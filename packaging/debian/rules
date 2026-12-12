@@ -15,6 +15,8 @@ override_dh_auto_install:
 	install -d debian/ucm/opt/ucm/frontend
 	install -d debian/ucm/var/lib/ucm
 	install -d debian/ucm/etc/ucm
+	# DNS hooks of the Custom Command provider: root's, never writable by the service account
+	install -d -m 0755 debian/ucm/etc/ucm/dns-hooks
 	install -d debian/ucm/var/log/ucm
 	install -d debian/ucm/usr/share/doc/ucm
 	
@@ -45,10 +47,8 @@ override_dh_auto_install:
 	install -m 755 packaging/scripts/configure-firewall.sh debian/ucm/opt/ucm/scripts/
 	install -m 755 packaging/scripts/ucm-watcher.sh debian/ucm/opt/ucm/scripts/
 	install -m 755 packaging/scripts/native-setup.sh debian/ucm/opt/ucm/scripts/
-	
-	# Install sudoers file for service management
-	install -d debian/ucm/opt/ucm/sudoers
-	install -m 644 packaging/sudoers/ucm debian/ucm/opt/ucm/sudoers/ucm
+	install -m 755 packaging/scripts/archive-leftovers.sh debian/ucm/opt/ucm/scripts/
+	install -m 644 packaging/scripts/pivot-guard.sh debian/ucm/opt/ucm/scripts/
 	
 	# Install firewall service definitions
 	install -d debian/ucm/usr/lib/firewalld/services
@@ -66,7 +66,7 @@ override_dh_auto_install:
 	
 	# Install systemd service and auto-updater units
 	install -d debian/ucm/lib/systemd/system
-	install -m 644 packaging/debian/ucm.service debian/ucm/lib/systemd/system/
+	install -m 644 packaging/systemd/ucm.service debian/ucm/lib/systemd/system/
 	install -m 644 packaging/systemd/ucm-watcher.path debian/ucm/lib/systemd/system/
 	install -m 644 packaging/systemd/ucm-watcher.service debian/ucm/lib/systemd/system/
 	
@@ -76,6 +76,11 @@ override_dh_auto_install:
 	chmod +x debian/ucm/opt/ucm/start-ucm.sh
 	chmod +x debian/ucm/opt/ucm/scripts/*.sh
 	chmod +x debian/ucm/opt/ucm/backend/app.py || true
+
+override_dh_installdeb:
+	dh_installdeb
+	# The preinst runs before the package unpacks: the version guard goes inside it
+	sh packaging/scripts/embed-pivot-guard.sh debian/ucm/DEBIAN/preinst
 
 override_dh_installinit:
 	# Skip - we install service manually

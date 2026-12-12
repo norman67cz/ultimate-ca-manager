@@ -12,6 +12,7 @@ import os
 import sys
 import json
 import tempfile
+from tests.sso_identity_support import legacy_user
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -31,9 +32,11 @@ def app():
 
     from app import create_app
     app = create_app('testing')
-    app.config['TESTING'] = True
-    app.config['WTF_CSRF_ENABLED'] = False
+    from tests.conftest import configure_test_app
+    configure_test_app(app)
 
+    from tests.conftest import clear_admin_password_flag
+    clear_admin_password_flag(app)
     yield app
 
     if os.path.exists(temp_db):
@@ -135,8 +138,8 @@ class TestSSOProviderCRUD:
         assert provider['name'] == 'test-ldap'
         assert provider['default_role'] == 'operator'
 
-    def test_create_provider_invalid_role_defaults_to_viewer(self, auth_client):
-        """POST /sso/providers with invalid default_role → fallback to viewer"""
+    def test_create_provider_invalid_role_is_refused(self, auth_client):
+        """An unknown default_role is refused, not stored as viewer."""
         r = auth_client.post('/api/v2/sso/providers',
             data=json.dumps({
                 'name': 'test-bad-role',
@@ -149,28 +152,31 @@ class TestSSOProviderCRUD:
                 'oauth2_userinfo_url': 'https://auth.test.com/userinfo',
             }),
             content_type='application/json')
-        assert r.status_code in (200, 201)
-        data = json.loads(r.data)
-        provider = data.get('data', data)
-        assert provider['default_role'] == 'viewer', \
-            f'Invalid role should fallback to viewer, got {provider["default_role"]}'
+        assert r.status_code == 400
+        assert 'default_role' in json.loads(r.data)['message']
 
     def test_update_provider_invalid_role(self, auth_client):
-        """PUT /sso/providers/<id> with invalid role → fallback to viewer"""
-        # First, get providers to find the test one
-        r = auth_client.get('/api/v2/sso/providers')
-        providers = json.loads(r.data).get('data', [])
-        test_provider = next((p for p in providers if p['name'] == 'test-ldap'), None)
-        if not test_provider:
-            pytest.skip('No test provider found')
-
+        """PUT /sso/providers/<id> with an unknown role → 400, role unchanged"""
+        # One LDAP provider per installation: the one there, else one of this test's own
+        providers = json.loads(auth_client.get('/api/v2/sso/providers').data)['data']
+        test_provider = next((p for p in providers if p['provider_type'] == 'ldap'), None)
+        made = test_provider is None
+        if made:
+            r = auth_client.post('/api/v2/sso/providers', data=json.dumps({
+                'name': 'role-probe-ldap', 'provider_type': 'ldap', 'enabled': False,
+                'default_role': 'viewer', 'ldap_server': 'ldap.test.com', 'ldap_port': 389,
+                'ldap_base_dn': 'ou=users,dc=test', 'ldap_user_filter': '(uid={username})'}),
+                content_type='application/json')
+            assert r.status_code in (200, 201), r.data
+            test_provider = json.loads(r.data)['data']
         r = auth_client.put(f'/api/v2/sso/providers/{test_provider["id"]}',
             data=json.dumps({'default_role': 'root'}),
             content_type='application/json')
-        assert r.status_code == 200
-        data = json.loads(r.data)
-        provider = data.get('data', data)
-        assert provider['default_role'] == 'viewer'
+        assert r.status_code == 400
+        r = auth_client.get(f'/api/v2/sso/providers/{test_provider["id"]}')
+        assert json.loads(r.data)['data']['default_role'] == test_provider['default_role']
+        if made:
+            assert auth_client.delete(f'/api/v2/sso/providers/{test_provider["id"]}').status_code in (200, 204)
 
     def test_available_providers_public(self, client):
         """GET /sso/available → public endpoint, no auth"""
@@ -377,6 +383,9 @@ class TestResolveRoleFromMapping:
 # ============================================================
 # SSO User Provisioning — _get_or_create_sso_user (#81)
 # ============================================================
+IDP_KEY = 'oauth2:https://idp.example.test'
+
+
 class TestSSOUserProvisioning:
     """Verify role/userinfo decoupling on SSO login (issue #81)."""
 
@@ -390,23 +399,30 @@ class TestSSOUserProvisioning:
         provider.sync_role_on_login = kwargs.get('sync_role_on_login', False)
         provider.default_role = kwargs.get('default_role', 'viewer')
         provider.role_mapping = kwargs.get('role_mapping', None)
+        provider.idp_key.return_value = kwargs.get('idp_key', IDP_KEY)
         return provider
 
     def _ensure_user(self, app, username='sso.alice', role='admin'):
-        from models import db, User
+        from models import db, User, UserSSOIdentity
+        from tests.sso_identity_support import legacy_user
+        # Not bound yet, orphaned by a deleted provider for this IdP: a kind a name matches.
         u = User.query.filter_by(username=username).first()
         if u:
             u.role = role
-            u.password_hash = '!sso-no-password!'
+            u.password_hash = '!SSO_NO_PASSWORD!'
+            u.sso_identities.clear()
+            u.sso_identities.append(UserSSOIdentity(orphan_of=IDP_KEY))
             db.session.commit()
             return u
-        u = User(
+        u = legacy_user(
             username=username,
             email=f'{username}@example.test',
             full_name='Alice',
             role=role,
             active=True,
-            password_hash='!sso-no-password!',
+            password_hash='!SSO_NO_PASSWORD!',
+            auth_source='oauth2',
+            sso_orphan_of=IDP_KEY,
         )
         db.session.add(u)
         db.session.commit()
@@ -445,16 +461,12 @@ class TestSSOUserProvisioning:
             assert user.role == 'admin'
 
     def test_existing_user_role_kept_when_no_mapping_match(self, app):
-        """sync_role_on_login=True but no mapping match → role unchanged
+        """sync_role_on_login=True without a mapping match → role unchanged
         (NEVER falls back to default_role for existing users — #81)."""
         with app.app_context():
             from api.v2.sso import _get_or_create_sso_user
             self._ensure_user(app, 'sso.carol', role='operator')
-            provider = self._make_provider(
-                default_role='viewer',
-                sync_role_on_login=True,
-                role_mapping=json.dumps({'admins': 'admin'}),
-            )
+            provider = self._make_provider(default_role='viewer', sync_role_on_login=True)
 
             user, err = _get_or_create_sso_user(
                 provider, 'sso.carol', 'carol@example.test', 'Carol',
@@ -462,6 +474,14 @@ class TestSSOUserProvisioning:
             )
             assert err is None
             assert user.role == 'operator', "default_role must NOT be applied to existing users"
+
+            # With rules, a user none of them matches is refused instead.
+            provider.role_mapping = json.dumps({'admins': 'admin'})
+            user, err = _get_or_create_sso_user(
+                provider, 'sso.carol', 'carol@example.test', 'Carol',
+                {'groups': ['users']}
+            )
+            assert user is None and err == 'sso_unmapped'
 
     def test_existing_user_userinfo_synced_without_role(self, app):
         """auto_update_users updates email/name without touching role."""
@@ -516,7 +536,6 @@ class TestSSOUserProvisioning:
             local = User(
                 username='local.bob136', email=shared, full_name='Local Bob',
                 role='admin', active=True, password_hash='hashed-local-pw',
-                auth_source='local',
             )
             db.session.add(local)
             db.session.commit()
@@ -528,7 +547,7 @@ class TestSSOUserProvisioning:
 
             assert err is None
             assert user is not None and user.username == 'sso.bob136'
-            assert user.sso_external_id == 'sub-bob-136'
+            assert [r.external_id for r in user.sso_identities] == ['sub-bob-136']
             # Both accounts coexist with the same email.
             assert User.query.filter_by(email=shared).count() == 2
 
@@ -542,7 +561,7 @@ class TestSSOUserProvisioning:
             db.session.commit()
             provider = self._make_provider(provider_type='oauth2', default_role='viewer',
                                            auto_update_users=True)
-            u = User(username='stable.user', email='old@example.test', full_name='S',
+            u = legacy_user(username='stable.user', email='old@example.test', full_name='S',
                      role='operator', active=True, password_hash='!SSO_NO_PASSWORD!',
                      auth_source='oauth2', sso_provider_id=provider.id,
                      sso_external_id='sub-stable-1')
@@ -568,7 +587,7 @@ class TestSSOUserProvisioning:
             User.query.filter(User.email == 'tofu@example.test').delete()
             db.session.commit()
             provider = self._make_provider(provider_type='oauth2', default_role='viewer')
-            linked = User(username='tofu.local', email='tofu@example.test', full_name='T',
+            linked = legacy_user(username='tofu.local', email='tofu@example.test', full_name='T',
                           role='admin', active=True, password_hash='pw',
                           auth_source='oauth2', sso_provider_id=provider.id,
                           sso_external_id=None)
@@ -581,7 +600,7 @@ class TestSSOUserProvisioning:
                 provider, 'tofu.sso', 'tofu@example.test', 'T', {'sub': 'sub-tofu', 'groups': []}
             )
             assert err is None and user.id == uid
-            assert user.sso_external_id == 'sub-tofu'
+            assert [r.external_id for r in user.sso_identities] == ['sub-tofu']
 
     def test_sso_login_adopts_linked_account_by_email(self, app):
         """#138: a linked account is adopted by email even when the SSO username
@@ -596,7 +615,7 @@ class TestSSOUserProvisioning:
 
             provider = self._make_provider(provider_type='ldap', default_role='viewer')
             # Admin linked the LOCAL account, keeping its local username 'jdoe.local'.
-            linked = User(
+            linked = legacy_user(
                 username='jdoe.local', email=email, full_name='J Doe', role='admin',
                 active=True, password_hash='hashed-local-pw',
                 auth_source='ldap', sso_provider_id=provider.id,
@@ -623,7 +642,7 @@ class TestSSOUserProvisioning:
             User.query.filter(User.email == 'Case.User@example.test').delete()
             db.session.commit()
             provider = self._make_provider(provider_type='ldap', default_role='viewer')
-            linked = User(
+            linked = legacy_user(
                 username='case.local', email='Case.User@example.test', full_name='C',
                 role='viewer', active=True, password_hash='x',
                 auth_source='ldap', sso_provider_id=provider.id,
@@ -686,6 +705,7 @@ class TestSamlStableMatch:
         p.id = kw.get('id', 1); p.provider_type = 'saml'
         p.auto_create_users = True; p.auto_update_users = True
         p.sync_role_on_login = False; p.default_role = 'viewer'; p.role_mapping = None
+        p.idp_key.return_value = None
         return p
 
     def test_saml_match_by_nameid(self, app):
@@ -694,7 +714,7 @@ class TestSamlStableMatch:
             from models import db, User
             User.query.filter_by(username='saml.local').delete(); db.session.commit()
             provider = self._make_provider()
-            u = User(username='saml.local', email='s@example.test', full_name='S',
+            u = legacy_user(username='saml.local', email='s@example.test', full_name='S',
                      role='admin', active=True, password_hash='!SSO_NO_PASSWORD!',
                      auth_source='saml', sso_provider_id=provider.id,
                      sso_external_id='nameid-persistent-1')
@@ -715,46 +735,38 @@ class TestLDAPRateLimiting:
     """Test LDAP brute-force protection"""
 
     def test_lockout_check_nonexistent_user(self, app):
-        """Non-existent user should not be locked"""
+        """An entry with no local account counts nothing and is not locked"""
         with app.app_context():
-            from api.v2.sso import _check_ldap_lockout
-            assert _check_ldap_lockout('nonexistent_user_xyz') is False
+            from api.v2.sso import _reserve_ldap_attempt
+            assert _reserve_ldap_attempt(None) == (None, None, None)
 
     def test_record_failed_attempts_and_lockout(self, app):
-        """After 5 failed attempts, user should be locked"""
+        """After 5 reserved attempts, user should be locked"""
         with app.app_context():
-            from api.v2.sso import (
-                _record_ldap_failed_attempt,
-                _check_ldap_lockout,
-                _clear_ldap_failed_attempts,
-            )
+            from api.v2.sso import _reserve_ldap_attempt, _clear_ldap_failed_attempts
             from models import db, User
 
-            # Use the admin user for testing
             user = User.query.filter_by(username='admin').first()
             assert user is not None
-
-            # Clear any existing lockout
             user.failed_logins = 0
             user.locked_until = None
             db.session.commit()
 
             # Default max attempts is 5
             max_attempts = 5
+            for rank in range(1, max_attempts):
+                assert _reserve_ldap_attempt(user) == (user, rank, None)
+            # The last one armed the lock: it is handed the lock it wrote
+            assert _reserve_ldap_attempt(user) == (user, max_attempts, user.locked_until)
+            assert user.locked_until is not None
 
-            # Record failures up to threshold
-            for i in range(max_attempts):
-                assert _check_ldap_lockout('admin') is False
-                _record_ldap_failed_attempt('admin')
+            # Locked now: no further attempt is counted
+            assert _reserve_ldap_attempt(user) == (user, None, None)
 
-            # Should now be locked
-            assert _check_ldap_lockout('admin') is True
+            _clear_ldap_failed_attempts(user)
+            assert _reserve_ldap_attempt(user) == (user, 1, None)
 
-            # Clear and verify unlocked
-            _clear_ldap_failed_attempts('admin')
-            assert _check_ldap_lockout('admin') is False
-
-            # Verify user state is clean
+            _clear_ldap_failed_attempts(user)
             db.session.refresh(user)
             assert user.failed_logins == 0
             assert user.locked_until is None

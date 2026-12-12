@@ -77,9 +77,9 @@ def test_create_and_exact_cleanup(provider, monkeypatch):
             return True, None, ""
         return True, {}, ""
     monkeypatch.setattr(provider, "_request", request)
-    assert provider.delete_txt_record_exact("example.cz", "_acme-challenge.example.cz", "token-A")[0]
+    assert provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "token-A")[0]
     assert deleted == ["1"]
-    assert provider.delete_txt_record_exact("example.cz", "_acme-challenge.example.cz", "missing") == (True, "TXT record is already absent")
+    assert provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "missing") == (True, "TXT record is already absent")
 
 
 @pytest.mark.parametrize("status,message", [(401, "Invalid ACTIVE24 credentials"), (403, "Invalid ACTIVE24 credentials"),
@@ -164,4 +164,78 @@ def test_active24_live_create_and_cleanup():
         assert records is not None, message
         assert any(record.get("name") == label and provider._value(record) == value for record in records)
     finally:
-        provider.delete_txt_record_exact(zone, record_name, value)
+        provider.delete_txt_record(zone, record_name, value)
+
+
+@pytest.mark.parametrize('value', [None, ''])
+def test_cleanup_without_value_never_calls_api(provider, monkeypatch, value):
+    request = Mock(side_effect=AssertionError('A valueless cleanup must never reach ACTIVE24'))
+    monkeypatch.setattr(provider, '_request', request)
+    assert not provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', value)[0]
+    request.assert_not_called()
+
+
+def test_client_and_proxy_use_active24_value_cleanup(app, monkeypatch):
+    """Use the real registry, stored credentials and new instances on cleanup."""
+    import json
+    from types import SimpleNamespace
+    from models import db
+    from models.acme_models import DnsProvider
+    from services.acme.acme_client_service import AcmeClientService
+    from services.acme.acme_proxy_service import AcmeProxyService
+    from services.acme.dns_providers import create_provider
+
+    records = [{'id': 1, 'type': 'TXT', 'name': '_acme-challenge', 'content': 'other-order'},
+               {'id': 2, 'type': 'TXT', 'name': '_other', 'content': 'ours'}]
+    next_id = 3
+
+    def request(self, method, path, payload=None, params=None):
+        nonlocal next_id
+        if path == '/v1/user/self/service':
+            return True, {'items': [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7}]}, ''
+        if method == 'GET':
+            # The API ignores filters: the provider must still match name, type and value.
+            return True, list(records), ''
+        if method == 'POST':
+            records.append(dict(payload, id=next_id))
+            next_id += 1
+            return True, None, ''
+        if method == 'DELETE':
+            records[:] = [r for r in records if r['id'] != int(path.rsplit('/', 1)[1])]
+            return True, None, ''
+        raise AssertionError((method, path))
+
+    monkeypatch.setattr(Active24DnsProvider, '_request', request)
+    credentials = {'api_key': 'test-key', 'api_secret': 'test-secret'}
+    name = '_acme-challenge.example.cz'
+    with app.app_context():
+        row = DnsProvider(name='active24-integration', provider_type='active24',
+                          credentials=json.dumps(credentials))
+        db.session.add(row)
+        db.session.commit()
+        try:
+            order = SimpleNamespace(challenge_type='dns-01', dns_provider_id=row.id,
+                                    challenges_dict={'*.example.cz': {'dns_txt_name': name, 'dns_txt_value': 'ours'}})
+            service = AcmeClientService.__new__(AcmeClientService)
+            assert service.setup_dns_challenge(order)[0]
+            assert service.setup_dns_challenge(order)[0]  # idempotent retry
+            assert [r['content'] for r in records].count('ours') == 2  # one under each name
+            assert service.cleanup_dns_challenge(order)[0]
+            assert [r['id'] for r in records] == [1, 2]
+            provider = create_provider('active24', credentials)
+            assert provider.create_txt_record('example.cz', name, 'proxy-value')[0]
+            AcmeProxyService._delete_dns_record(provider, 'example.cz', name, 'proxy-value')
+            assert [r['id'] for r in records] == [1, 2]
+            assert provider.create_txt_record('example.cz', name, 'ours')[0]
+
+            def refused_delete(self, method, path, payload=None, params=None):
+                if method == 'DELETE':
+                    return False, None, 'ACTIVE24 API error (HTTP 503)'
+                return request(self, method, path, payload, params)
+
+            monkeypatch.setattr(Active24DnsProvider, '_request', refused_delete)
+            assert service.cleanup_dns_challenge(order) == (False, 'ACTIVE24 API error (HTTP 503)')
+            assert any(r['content'] == 'ours' and r['name'] == '_acme-challenge' for r in records)
+        finally:
+            db.session.delete(row)
+            db.session.commit()

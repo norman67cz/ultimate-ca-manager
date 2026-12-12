@@ -1,606 +1,483 @@
 /**
- * CAs (Certificate Authorities) Page - Using ResponsiveLayout
+ * CAsPage: the mockup's Authorities view (pageHead, then caView(): the trust hierarchy beside the
+ * side panel of the selected authority, caSide()). The product keeps its state filters, its search,
+ * a flat list beside the tree, the chain repair, the import and the creation of an authority.
+ * The selected authority lives in the URL (`?authority=`), as in the mockup.
  */
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSearchParams, useParams, useNavigate } from 'react-router-dom'
-import { 
-  Certificate, UploadSimple, Clock, Plus, Crown, ShieldCheck, Columns, SquaresFour, List, Prohibit } from '@phosphor-icons/react'
+import { useSearchParams, useParams, useNavigate } from 'react-router'
 import {
-  Button, LoadingSpinner, MultiSelectFilter
-} from '../components'
+  Zone, PageHead, Btn, IconBtn, Icon, StateFilters, Toolbar, SearchField, EmptyBlock, LoadError, LoadCause, SkeletonCards, AtelierDialog, BatchBar,
+} from '../components/atelier'
 import { SmartImportModal } from '../components/SmartImport'
-import { ResponsiveLayout } from '../components/ui/responsive'
-import { casService } from '../services'
+import { casService, crlService } from '../services'
 import { useNotification } from '../contexts'
-import { useWindowManager } from '../contexts/WindowManagerContext'
-import { usePermission, useModals, useRecentHistory, useWebSocket, usePersistedState } from '../hooks'
+import { usePermission, useRecentHistory, useWebSocket } from '../hooks'
 import { useMobile } from '../contexts/MobileContext'
-import { extractData, cn, downloadBlob } from '../lib/utils'
-import { OrgView } from './cas/OrgView'
-import { ColumnsView } from './cas/ColumnsView'
-import { ListView } from './cas/ListView'
-import { CADetailsPanel } from './cas/CADetailsPanel'
+import { downloadExport } from '../lib/exportDownload'
+import { downloadBlob, warnSkippedExport } from '../lib/utils'
+import { useBulkAction } from '../hooks/useBulkAction'
+import { remembered } from '../lib/sharedRequest'
+import { HierarchyTree } from './cas/HierarchyTree'
+import { CAList } from './cas/CAList'
+import { CASide } from './cas/CASide'
+import { useCrossLinks } from './cas/useCrossLinks'
+import { useDetached } from '../components/detached/useDetached'
 import { ManageTemplatePinsModal } from '../components/cas/ManageTemplatePinsModal'
 import { ChainRepairBar } from './cas/ChainRepairBar'
 import { CreateCAModal } from './cas/CreateCAModal'
+import { RestorePrimaryModal } from '../components/cas/RestorePrimaryModal'
+import { IssueCertificateDialog } from './certificates/IssueCertificateDialog'
 import { soleImported } from '../lib/importResult'
 import { useOpenEntity } from '../hooks/useOpenEntity'
+import { buildForest, filterCAs, viewCounts, chainNeedsAttention, nameOfCA, layoutRoots } from './cas/caTree'
+import { useSetup, setupPending, openSetupAction } from '../components/shell/useSetup'
+
+const VIEW_MODES = ['tree', 'list']
+// 'org' and 'columns' are views the tree replaced: a stored choice of them opens the tree
+const storedViewMode = () => {
+  try {
+    const mode = localStorage.getItem('ucm-ca-view-mode')
+    return VIEW_MODES.includes(mode) ? mode : 'tree'
+  } catch { return 'tree' }
+}
+const REQUEST = 'GET /api/v2/cas'
+// A queued chain repair is polled every 5 s, ten minutes at most
+const REPAIR_POLL_MS = 5000
+const REPAIR_POLLS = 120
+
+/** No authority yet: while the first-run steps remain, the way to the assistant, else Create a CA (the mockup's emptyAction). */
+function CAsEmpty({ onCreate }) {
+  const { t } = useTranslation()
+  const { hasPermission } = usePermission()
+  // Mounted only on an empty page: the first-run state is read then, not on every visit
+  const setup = useSetup({ admin: hasPermission('*') })
+  const action = setupPending(setup) ? openSetupAction(t)
+    : onCreate ? { label: t('common.createCA'), icon: 'plus', primary: true, onClick: onCreate } : undefined
+  return <EmptyBlock id="cas" icon="shield" title={t('cas.empty.title')} text={t('cas.empty.text')} action={action} />
+}
 
 export default function CAsPage() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { id: urlCAId } = useParams()
   const navigate = useNavigate()
   const { isMobile } = useMobile()
-  const { openWindow } = useWindowManager()
   const openEntity = useOpenEntity()
-  const { showSuccess, showError, showConfirm } = useNotification()
-  const { canWrite, canDelete, hasPermission } = usePermission()
+  const detached = useDetached()
+  const { showSuccess, showError, showWarning, showConfirm } = useNotification()
+  const { canWrite, canDelete, canRead, hasPermission } = usePermission()
   const { muteToasts } = useWebSocket()
   const [searchParams, setSearchParams] = useSearchParams()
   const { addToHistory } = useRecentHistory('cas')
-  
+
   const [cas, setCAs] = useState([])
-  const [selectedCA, setSelectedCA] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
+  const [loaded, setLoaded] = useState(false)
   const [showPinsModal, setShowPinsModal] = useState(false)
   const [pinsModalCA, setPinsModalCA] = useState(null)
-  const { modals, open: openModal, close: closeModal } = useModals(['create'])
+  const [createOpen, setCreateOpen] = useState(false)
   const [showImportModal, setShowImportModal] = useState(false)
-  
-  // Filter state
-  const [filterType, setFilterType] = usePersistedState('ucm-filter-cas-type', [])
-  const [filterStatus, setFilterStatus] = usePersistedState('ucm-filter-cas-status', [])
+  const [helpOpen, setHelpOpen] = useState(false)
+  // On a phone the mockup hides the head's secondary buttons: they stay one tap away under « ⋯ »
+  const [pageMenu, setPageMenu] = useState(false)
+  const [issueCA, setIssueCA] = useState(null)
+  const [ocsp, setOcsp] = useState(null)
+  const sideRef = useRef(null)
+
+  // The search filters both views; the state tab lives in the URL (`view`)
   const [searchQuery, setSearchQuery] = useState('')
 
   // Chain repair state
   const [chainRepair, setChainRepair] = useState(null)
   const [chainRepairRunning, setChainRepairRunning] = useState(false)
-  
-  // Pagination state
-  const [page, setPage] = useState(1)
-  const [perPage, setPerPage] = useState(25)
-  
-  // Tree expanded state
-  const [expandedNodes, setExpandedNodes] = useState(new Set())
-  
-  // View mode: 'tree' or 'list'
-  const [viewMode, setViewMode] = useState(() => {
-    try { return localStorage.getItem('ucm-ca-view-mode') || 'org' } catch { return 'org' }
-  })
-  
-  // Save view mode preference
+  const [repairOpen, setRepairOpen] = useState(false)
+  // CA records damaged before cross-certificates existed (#400), with their explicit repairs
+  const [crossFindings, setCrossFindings] = useState([])
+  const [restoreFinding, setRestoreFinding] = useState(null)
+  // { from, to } authority ids: `from` issued a cross-certificate to `to`
+
+  const [viewMode, setViewMode] = useState(storedViewMode)
   useEffect(() => {
-    try { localStorage.setItem('ucm-ca-view-mode', viewMode) } catch {}
+    try { localStorage.setItem('ucm-ca-view-mode', viewMode) } catch { /* Storage is optional. */ }
   }, [viewMode])
 
-  // Memoised so the 'ucm:data-changed' listener below can depend on it without
-  // re-subscribing on every render. canWrite() is a fresh function each render,
-  // so depend on the boolean it computes, not on the function.
+  // canWrite() is a fresh function each render: depend on the boolean it computes
   const canWriteCAs = canWrite('cas')
+  // Import opens Smart Import, whose routes are global: read and write:certificates on every CA
+  const canImport = canWriteCAs && hasPermission('read:certificates') && hasPermission('write:certificates')
   const loadCAs = useCallback(async () => {
-    setLoading(true)
+    // What the tab last read, shown while the list is read again
+    const memory = remembered(() => casService.peekAll())
+    if (memory) {
+      setCAs(memory.data || [])
+      setLoadError(null)
+      setLoaded(true)
+    } else setLoading(true)
     try {
       const casData = await casService.getAll()
-      const casList = casData.data || []
-      setCAs(casList)
+      setCAs(casData.data || [])
+      setLoadError(null)
     } catch (error) {
-      showError(error.message || t('messages.errors.loadFailed.cas'))
+      if (memory) setCAs([])
+      setLoadError({ status: error?.status, request: REQUEST, message: error?.message })
     } finally {
       setLoading(false)
+      setLoaded(true)
     }
-
-    // Load chain repair status (non-blocking, admin/operator only)
+    // Chain repair status (non-blocking, writers only)
     if (canWriteCAs) {
-      casService.getChainRepairStatus()
-        .then(res => setChainRepair(res.data || null))
-        .catch(() => {})
+      casService.getChainRepairStatus().then((res) => setChainRepair(res.data || null)).catch(() => {})
+      casService.getCrossFindings().then((res) => setCrossFindings(res.data?.findings || [])).catch(() => setCrossFindings([]))
     }
-  }, [canWriteCAs, showError, t])
+  }, [canWriteCAs])
 
   useEffect(() => {
     loadCAs()
-    if (searchParams.get('action') === 'create') {
-      openModal('create')
-      searchParams.delete('action')
-      setSearchParams(searchParams)
-    }
+    if (canRead('certificates')) crlService.getOcspStatus().then((res) => setOcsp(res?.data || null)).catch(() => setOcsp(null))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Reload when floating window actions change data. loadCAs must be in the
-  // dependencies: a listener registered once keeps the loader captured at
-  // mount and reloads with the state of that moment (#345).
+  // `?action=create` (setup steps, the palette) opens the form, the page already open or not, then leaves the URL
+  const askedAction = searchParams.get('action')
   useEffect(() => {
-    const handler = (e) => {
-      if (e.detail?.type === 'ca') loadCAs()
-    }
+    if (askedAction !== 'create') return
+    if (canWriteCAs) setCreateOpen(true)
+    const next = new URLSearchParams(searchParams)
+    next.delete('action')
+    setSearchParams(next, { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askedAction])
+
+  // Reload when an action changed an authority; the listener follows the loader (#345)
+  useEffect(() => {
+    const handler = (e) => { if (e.detail?.type === 'ca') loadCAs() }
     window.addEventListener('ucm:data-changed', handler)
     return () => window.removeEventListener('ucm:data-changed', handler)
   }, [loadCAs])
 
-  // Handle open pins modal event from floating window
+  // « Gérer les épingles » of the actions opens the pins dialog of this page
   useEffect(() => {
     const handler = (e) => {
-      if (e.detail?.caId) {
-        const ca = cas.find(c => c.id === e.detail.caId)
-        if (ca) {
-          setPinsModalCA(ca)
-          setShowPinsModal(true)
-        }
-      }
+      const ca = cas.find((c) => c.id === e.detail?.caId)
+      if (ca) { setPinsModalCA(ca); setShowPinsModal(true) }
     }
     window.addEventListener('ucm:open-pins-modal', handler)
     return () => window.removeEventListener('ucm:open-pins-modal', handler)
   }, [cas])
 
-  // Handle selected param from navigation
+  // The authority shown beside the tree: `?authority=` (the mockup's), `?selected=` and /cas/:id lead there
+  const select = useCallback((id) => {
+    const next = new URLSearchParams(window.location.search)
+    next.set('authority', String(id))
+    next.delete('selected')
+    setSearchParams(next, { replace: true })
+  }, [setSearchParams])
   useEffect(() => {
-    const selectedId = searchParams.get('selected')
-    if (selectedId && cas.length > 0) {
-      const ca = cas.find(c => c.id === parseInt(selectedId))
-      if (ca) {
-        loadCADetails(ca)
-        searchParams.delete('selected')
-        setSearchParams(searchParams)
-      }
-    }
-  }, [cas, searchParams])
-
-  // Deep-link: auto-select CA from URL param /cas/:id
-  useEffect(() => {
-    // The row may be filtered out of the list: the detail is fetched by id
-    if (urlCAId && !loading) {
-      const id = parseInt(urlCAId, 10)
-      if (!isNaN(id)) {
-        if (!isMobile) {
-          openWindow('ca', id)
-        } else {
-          loadCADetails({ id })
-        }
-        navigate('/cas', { replace: true })
-      }
-    }
-  }, [urlCAId, loading])
-
-  // Expand all nodes that have children by default
-  useEffect(() => {
-    if (cas.length > 0 && expandedNodes.size === 0) {
-      const parentIds = cas.filter(c => cas.some(child => child.parent_id === c.id)).map(c => c.id)
-      const rootIds = cas.filter(c => !c.parent_id || c.type === 'root').map(c => c.id)
-      setExpandedNodes(new Set([...rootIds, ...parentIds]))
-    }
-  }, [cas])
-
-  const getParentName = (ca) => {
-    if (ca.is_root) return t('common.rootCA')
-    if (ca.parent_id) {
-      const parent = cas.find(c => c.id === ca.parent_id)
-      if (parent) return parent.common_name || parent.descr
-    }
-    return t('common.intermediate')
-  }
-
-  const loadCADetails = async (ca) => {
-    // Desktop: open floating window
-    if (!isMobile) {
-      openWindow('ca', ca.id)
-      addToHistory({
-        id: ca.id,
-        name: ca.common_name || ca.descr || `CA ${ca.id}`,
-        subtitle: getParentName(ca)
-      })
-      return
-    }
-
-    // Mobile: slide-over
-    try {
-      const caData = await casService.getById(ca.id)
-      const fullCA = extractData(caData) || ca
-      setSelectedCA(fullCA)
-      addToHistory({
-        id: fullCA.id,
-        name: fullCA.common_name || fullCA.descr || `CA ${fullCA.id}`,
-        subtitle: getParentName(fullCA)
-      })
-    } catch {
-      setSelectedCA(ca)
-    }
-  }
+    const legacy = urlCAId || searchParams.get('selected')
+    if (!legacy) return
+    const id = parseInt(legacy, 10)
+    if (Number.isNaN(id)) return
+    const next = new URLSearchParams(searchParams)
+    next.delete('selected')
+    next.set('authority', String(id))
+    navigate({ pathname: '/cas', search: `?${next.toString()}` }, { replace: true })
+  }, [urlCAId, searchParams, navigate])
 
   const runChainRepair = useCallback(async () => {
     setChainRepairRunning(true)
     try {
       const res = await casService.runChainRepair()
       setChainRepair(res.data || null)
-      loadCAs() // Refresh CAs after repair
-    } catch { /* ignore */ }
+      if (!res.data?.running) loadCAs()
+    } catch { /* the strip keeps its last status */ }
     finally { setChainRepairRunning(false) }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [loadCAs])
 
-  const handleDelete = async (id) => {
-    const confirmed = await showConfirm(t('messages.confirm.delete.ca'), {
-      title: t('cas.deleteCA'),
-      confirmText: t('cas.deleteCAButton'),
-      variant: 'danger'
+  // A run the scheduler process still holds: its counts are read once the task status moves
+  useEffect(() => {
+    if (!chainRepair?.running) return undefined
+    const queued = chainRepair.task || {}
+    let polls = 0
+    let done = false
+    // Every attempt counts toward the ceiling, a failed one too: the strip never waits forever
+    const id = setInterval(async () => {
+      polls += 1
+      let res = null
+      try { res = await casService.getChainRepairStatus() } catch { /* counted; asked again until the ceiling */ }
+      if (done) return
+      const task = res?.data?.task || {}
+      // Over when the task moved or when the server no longer reads the run as going
+      const moved = !!res && (task.run_count !== queued.run_count || task.last_run !== queued.last_run
+        || res.data?.running === false)
+      if (!moved && polls < REPAIR_POLLS) return
+      done = true
+      clearInterval(id)
+      if (!res) { setChainRepair({ ...chainRepair, running: false, unreadable: true }); return }
+      // At the ceiling the strip stops saying running, whatever the server still says
+      setChainRepair(res.data ? { ...res.data, running: res.data.running && moved } : null)
+      if (moved) loadCAs()
+    }, REPAIR_POLL_MS)
+    return () => { done = true; clearInterval(id) }
+  }, [chainRepair, loadCAs])
+
+  const handleConvertToCross = async (finding) => {
+    const confirmed = await showConfirm(t('crossCerts.convertConfirm', { name: finding.ca_name, root: finding.root_name }), {
+      title: t('crossCerts.convertToCross'), confirmText: t('crossCerts.convertToCross'), variant: 'danger',
     })
     if (!confirmed) return
-    
     try {
-      muteToasts()
-      await casService.delete(id)
-      showSuccess(t('messages.success.delete.ca'))
+      const res = await casService.convertToCross(finding.ca_id)
+      for (const w of res?.data?.warnings || []) showWarning(w)
+      showSuccess(t('crossCerts.converted'))
       loadCAs()
-      setSelectedCA(null)
     } catch (error) {
-      showError(error.message || t('cas.deleteFailed'))
+      showError(error.message || t('crossCerts.convertFailed'))
     }
   }
 
-  const handleExport = async (ca, format = 'pem', options = {}) => {
+  const handleDownload = async (ca) => {
     try {
-      const blob = await casService.export(ca.id, format, options)
-      const ext = { pem: 'pem', der: 'der', pkcs7: 'p7b', pkcs12: 'p12', jks: 'jks' }[format] || format
-      downloadBlob(blob, `${ca.name || ca.common_name || 'ca'}.${ext}`)
+      await downloadExport(casService.export(ca.id, 'pem'), { format: 'pem', name: nameOfCA(ca) || 'ca' })
       showSuccess(t('messages.success.export.ca'))
     } catch (error) {
-      showError(error.message || t('cas.exportFailed'))
+      showError(error?.status ? error.message : t('messages.errors.exportFailed.generic'))
     }
   }
 
-  // CA offline / restore are driven by TakeOfflineModal / RestoreModal in
-  // CADetailsPanel — they call casService directly and dispatch
-  // 'ucm:data-changed' which this page already listens to.
+  // Who cross-certified whom, for the links of the tree and the side panel
+  const crossLinks = useCrossLinks(cas)
 
-  // Check if intermediate CA is orphan
-  const isOrphanIntermediate = useCallback((ca) => {
-    if (ca.type !== 'intermediate') return false
-    if (!ca.parent_id) return true
-    return !cas.some(c => c.id === ca.parent_id)
-  }, [cas])
+  // State filters: the counters cover every authority, whatever the search
+  const counts = useMemo(() => viewCounts(cas), [cas])
+  const views = useMemo(() => counts.map(({ id, count }) => ({ id, count, label: t(`cas.views.${id || 'all'}`) })), [counts, t])
+  const urlView = searchParams.get('view') || ''
+  const activeView = counts.some((v) => v.id === urlView) ? urlView : ''
+  const setView = (id) => {
+    const next = new URLSearchParams(searchParams)
+    if (id) next.set('view', id)
+    else next.delete('view')
+    setSearchParams(next, { replace: true })
+  }
+  const resetFilters = () => { setSearchQuery(''); setView('') }
 
-  // Build tree structure
-  const treeData = useMemo(() => {
-    const rootCAs = cas.filter(ca => !ca.parent_id || ca.type === 'root' || isOrphanIntermediate(ca))
-    
-    const buildTree = (parentId) => {
-      return cas
-        .filter(ca => ca.parent_id === parentId && ca.type !== 'root')
-        .map(ca => ({
-          ...ca,
-          children: buildTree(ca.id)
-        }))
-    }
-    
-    return rootCAs.map(ca => ({
-      ...ca,
-      children: buildTree(ca.id)
-    }))
-  }, [cas, isOrphanIntermediate])
+  const allForest = useMemo(() => buildForest(cas), [cas])
+  const forest = useMemo(() => buildForest(cas, { view: activeView, query: searchQuery }), [cas, activeView, searchQuery])
+  const listed = useMemo(() => filterCAs(cas, { view: activeView, query: searchQuery }), [cas, activeView, searchQuery])
 
-  // Filter tree
-  const filteredTree = useMemo(() => {
-    let result = treeData
-    
-    // Apply search
-    if (searchQuery) {
-      const query = searchQuery.toLowerCase()
-      const matches = (ca) => 
-        (ca.name || '').toLowerCase().includes(query) ||
-        (ca.common_name || '').toLowerCase().includes(query) ||
-        (ca.subject || '').toLowerCase().includes(query)
-      
-      const filterTree = (nodes) => nodes.filter(node => {
-        if (matches(node)) return true
-        if (node.children?.length) {
-          node.children = filterTree(node.children)
-          return node.children.length > 0
-        }
-        return false
-      })
-      result = filterTree([...result])
-    }
-    
-    // Apply type filter
-    if (filterType.length > 0) {
-      const filterByType = (nodes) => nodes.filter(node => {
-        if (filterType.includes(node.type)) return true
-        if (node.children?.length) {
-          node.children = filterByType(node.children)
-          return node.children.length > 0
-        }
-        return false
-      })
-      result = filterByType([...result])
-    }
-    
-    // Apply status filter (map: Active/Expired from API)
-    if (filterStatus.length > 0) {
-      const filterByStatus = (nodes) => nodes.filter(node => {
-        if (filterStatus.includes(node.status)) return true
-        if (node.children?.length) {
-          node.children = filterByStatus(node.children)
-          return node.children.length > 0
-        }
-        return false
-      })
-      result = filterByStatus([...result])
-    }
-    
-    return result
-  }, [treeData, searchQuery, filterType, filterStatus])
-
-  // Stats
-  const stats = useMemo(() => {
-    const rootCount = cas.filter(c => c.type === 'root').length
-    const intermediateCount = cas.filter(c => c.type === 'intermediate').length
-    const activeCount = cas.filter(c => c.status === 'Active').length
-    const expiredCount = cas.filter(c => c.status === 'Expired').length
-    const pendingCount = cas.filter(c => c.status === 'Pending').length
-    const revokedCount = cas.filter(c => c.status === 'Revoked').length
-
-    return [
-      { icon: Crown, label: t('common.rootCA'), value: rootCount, variant: 'warning' },
-      { icon: ShieldCheck, label: t('common.intermediateCA'), value: intermediateCount, variant: 'primary' },
-      { icon: Certificate, label: t('common.active'), value: activeCount, variant: 'success' },
-      { icon: Clock, label: t('common.expired'), value: expiredCount, variant: 'danger' },
-      ...(pendingCount > 0
-        ? [{ icon: Clock, label: t('cas.awaitingCertificate'), value: pendingCount, variant: 'warning' }]
-        : []),
-      ...(revokedCount > 0
-        ? [{ icon: Prohibit, label: t('common.revoked'), value: revokedCount, variant: 'danger' }]
-        : [])
-    ]
-  }, [cas, t])
-
-  // Filters config
-  const filters = useMemo(() => [
-    {
-      key: 'type',
-      label: t('common.type'),
-      type: 'multiSelect',
-      value: filterType,
-      onChange: setFilterType,
-      placeholder: t('common.allTypes'),
-      options: [
-        { value: 'root', label: t('common.rootCA') },
-        { value: 'intermediate', label: t('common.intermediateCA') }
-      ]
-    },
-    {
-      key: 'status',
-      label: t('common.status'),
-      type: 'multiSelect',
-      value: filterStatus,
-      onChange: setFilterStatus,
-      placeholder: t('common.allStatus'),
-      options: [
-        { value: 'Active', label: t('common.active') },
-        { value: 'Expired', label: t('common.expired') },
-        { value: 'Revoked', label: t('common.revoked') },
-        { value: 'Pending', label: t('cas.awaitingCertificate') },
-      ]
-    }
-  ], [filterType, filterStatus, t])
-
-  const activeFiltersCount = (filterType.length > 0 ? 1 : 0) + (filterStatus.length > 0 ? 1 : 0)
-
-  // Toggle tree node
-  const toggleNode = (id) => {
-    setExpandedNodes(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) {
-        next.delete(id)
-      } else {
-        next.add(id)
-      }
-      return next
+  // The ticked authorities of the list: only those it shows, so a search or a tab never acts on a hidden one
+  const [picked, setPicked] = useState(() => new Set())
+  useEffect(() => {
+    setPicked((prev) => {
+      const shown = new Set(listed.map((ca) => ca.id))
+      const kept = new Set([...prev].filter((id) => shown.has(id)))
+      return kept.size === prev.size ? prev : kept
     })
+  }, [listed])
+  const pickedCAs = listed.filter((ca) => picked.has(ca.id))
+  const casById = useMemo(() => new Map(cas.map((ca) => [ca.id, ca])), [cas])
+  const bulk = useBulkAction({
+    type: 'cas', nameOf: (ca) => nameOfCA(ca) || `#${ca.id}`, lookup: (id) => casById.get(id),
+    open: (id) => openEntity('ca', id),
+    // The list reads again on the bulk's ucm:data-changed
+    onDone: () => setPicked(new Set()),
+  })
+  const exportPicked = async () => {
+    try {
+      const blob = await casService.bulkExport(pickedCAs.map((ca) => ca.id), 'pem')
+      if (blob) downloadBlob(blob, 'ca-certificates.pem')
+      showSuccess(t('operations.bulkSuccess', { action: t('common.export'), count: blob?.exportedCount ?? pickedCAs.length }))
+      warnSkippedExport(blob, t, showWarning)
+    } catch (error) {
+      showError(error?.status ? error.message : t('messages.errors.exportFailed.generic'))
+    }
+  }
+  // cas/bulk/delete is not ca_scoped: delete:cas held on every CA
+  const batch = pickedCAs.length > 0 && (
+    <BatchBar count={t('table.selectedCount', { count: pickedCAs.length })} onClear={() => setPicked(new Set())}>
+      <Btn icon="download" data-action="bulk-export" onClick={exportPicked}>{t('operations.exportPem')}</Btn>
+      {hasPermission('delete:cas') && (
+        <Btn tone="danger" icon="close" data-action="bulk-delete" onClick={() => bulk.ask('delete', pickedCAs)}>{t('common.delete')}</Btn>
+      )}
+    </BatchBar>
+  )
+
+  const wanted = Number(searchParams.get('authority'))
+  // The mockup shows its first authority when none is chosen: the first card of the tree
+  const first = useMemo(() => {
+    const { branches, compact, idle } = layoutRoots(forest, { query: searchQuery, linked: new Set(crossLinks.flatMap((l) => [l.from, l.to])) })
+    return branches[0] || compact[0] || idle[0] || cas[0]
+  }, [forest, searchQuery, crossLinks, cas])
+  const selected = allForest.byId.get(wanted) || (loaded ? first : null) || null
+  const selectedId = selected?.id
+
+  const onSelect = (ca, { keyboard = false } = {}) => {
+    if (!ca) return
+    select(ca.id)
+    addToHistory({ id: ca.id, name: nameOfCA(ca) || `CA ${ca.id}`, subtitle: t(ca.type === 'root' ? 'common.rootCA' : 'common.intermediateCA') })
+    // On a phone the panel sits under the tree: a tap brings it into view
+    if (isMobile && !keyboard) requestAnimationFrame(() => sideRef.current?.scrollIntoView?.({ block: 'start' }))
+  }
+  // A link of the side panel: the mockup's selectCA(), which then focuses the node in the tree
+  const pick = (id) => {
+    const ca = allForest.byId.get(id)
+    if (!ca) return
+    onSelect(ca, { keyboard: true })
+    requestAnimationFrame(() => document.getElementById(`ca-node-${id}`)?.focus())
+  }
+
+  const repairRunning = chainRepairRunning || !!chainRepair?.running
+  const repairNeeded = chainNeedsAttention(chainRepair, crossFindings, repairRunning)
+  const showRepair = !!chainRepair && (repairNeeded || repairOpen)
+
+  let body
+  if (loadError && !cas.length) {
+    body = <LoadError id="cas" title={t('cas.loadFailed')} cause={<LoadCause error={loadError} />} onRetry={loadCAs}
+      journal={canRead('audit') ? '/audit' : undefined} />
+  } else if (loading && !loaded) {
+    body = (
+      <div className="scroll-view" id="view-scroll" aria-busy="true">
+        <div className="ca-layout">
+          <section className="panel ca-tree-panel" aria-labelledby="ca-tree-title">
+            <header className="panel-heading"><div><h2 id="ca-tree-title">{t('cas.tree.title')}</h2><p>{t('cas.tree.hint')}</p></div></header>
+            <div className="ca-tree-scroll"><SkeletonCards count={3} /></div>
+          </section>
+        </div>
+      </div>
+    )
+  } else if (!cas.length) {
+    body = (
+      <div className="scroll-view" id="view-scroll">
+        <div className="panel">
+          <CAsEmpty onCreate={canWriteCAs ? () => setCreateOpen(true) : undefined} />
+        </div>
+      </div>
+    )
+  } else {
+    body = (
+      <div className="scroll-view" id="view-scroll">
+        <div className="ca-layout">
+          {viewMode === 'list' ? (
+            <CAList cas={listed} allCAs={cas} resetKey={`${searchQuery}|${activeView}`} selectedId={selectedId} onSelect={onSelect} onDownload={handleDownload} t={t}
+              picked={picked} onPick={setPicked} batch={batch}
+              empty={(
+                <div className="empty">
+                  <Icon name="search" /><h3>{t('cas.tree.noMatch')}</h3><p>{t('cas.tree.noMatchHint')}</p>
+                  <button type="button" className="btn" data-action="reset-filters" onClick={resetFilters}>{t('cas.tree.reset')}</button>
+                </div>
+              )} />
+          ) : (
+            <HierarchyTree
+              // A search or a tab opens the branches it kept; leaving it starts from the default folds
+              key={searchQuery.trim() || activeView ? 'filtered' : 'browse'}
+              forest={forest}
+              query={searchQuery}
+              filtered={!!activeView}
+              crossLinks={crossLinks}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              onReset={resetFilters}
+              total={cas.length}
+              t={t}
+            />
+          )}
+          {selected && (
+            <CASide key={selected.id} asideRef={sideRef} ca={selected} cas={cas} forest={allForest} crossLinks={crossLinks} ocsp={ocsp}
+                onDetach={detached?.available ? () => detached.open('ca', [selected.id]) : undefined}
+                onPick={pick} onIssue={(ca) => setIssueCA(ca)} onCreated={select}
+                onCleared={() => {
+                  const next = new URLSearchParams(window.location.search)
+                  next.delete('authority')
+                  setSearchParams(next, { replace: true })
+                  loadCAs()
+                }} />
+          )}
+        </div>
+      </div>
+    )
   }
 
   return (
-    <>
-      <ResponsiveLayout
+    <Zone testId="cas-page" after={(
+      <>
+        {pageMenu && (
+          <AtelierDialog title={t('cas.pageActions')} size="narrow" onClose={() => setPageMenu(false)} testId="cas-page-menu">
+            <div className="columns-list">
+              <button type="button" className="btn" onClick={() => { setPageMenu(false); setHelpOpen(true) }}><Icon name="help" />{t('cas.help.title')}</button>
+              {canImport && (
+                <button type="button" className="btn" data-write="" onClick={() => { setPageMenu(false); setShowImportModal(true) }}><Icon name="upload" />{t('common.import')}</button>
+              )}
+              {chainRepair && (
+                <button type="button" className="btn" onClick={() => { setPageMenu(false); setRepairOpen(true) }}><Icon name="link" />{t('dashboard.chainRepair')}</button>
+              )}
+            </div>
+          </AtelierDialog>
+        )}
+        {bulk.dialogs}
+        {helpOpen && (
+          <AtelierDialog title={t('cas.help.title')} size="narrow" onClose={() => setHelpOpen(false)} testId="cas-help">
+            <p className="event-detail">{t('cas.help.text')}</p>
+            <div className="modal-actions"><button type="button" className="btn primary" onClick={() => setHelpOpen(false)}>{t('common.close')}</button></div>
+          </AtelierDialog>
+        )}
+      </>
+    )}>
+      <PageHead
         title={t('common.cas')}
-        subtitle={t('cas.subtitle', { count: cas.length })}
-        icon={ShieldCheck}
-        stats={stats}
-        afterStats={<ChainRepairBar data={chainRepair} running={chainRepairRunning} onRun={runChainRepair} canRunRepair={canWrite('cas')} t={t} />}
-        helpPageKey="cas"
-        // Split view on xl+ screens - panel always visible
-        splitView={isMobile}
-        splitEmptyContent={isMobile ? (
-          <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-14 h-14 rounded-xl bg-bg-tertiary flex items-center justify-center mb-3">
-              <ShieldCheck size={24} className="text-text-tertiary" />
-            </div>
-            <p className="text-sm text-text-secondary">{t('cas.selectToView')}</p>
-          </div>
-        ) : undefined}
-        slideOverOpen={isMobile && !!selectedCA}
-        onSlideOverClose={() => setSelectedCA(null)}
-        slideOverTitle={t('cas.caDetails')}
-        slideOverWidth="wide"
-        slideOverContent={isMobile && selectedCA ? (
-          <CADetailsPanel 
-            ca={selectedCA}
-            canWrite={canWrite}
-            canDelete={canDelete}
-            hasPermission={hasPermission}
-            onExport={(format, options) => handleExport(selectedCA, format, options)}
-            onDelete={() => handleDelete(selectedCA.id)}
-            onChanged={(updated) => setSelectedCA(prev => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev))}
-            t={t}
-          />
-        ) : null}
-      >
-        {/* Tree View Content */}
-        <div className="flex flex-col h-full">
-          {/* Search Bar + Filters + Actions */}
-          <div className="shrink-0 p-3 border-b border-border-op50 bg-secondary-op30">
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1 min-w-0">
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t('common.searchPlaceholder')}
-                  className={cn(
-                    'w-full rounded-lg border border-border bg-bg-primary',
-                    'text-text-primary placeholder:text-text-tertiary',
-                    'focus:outline-none focus:ring-2 focus:ring-accent-primary-op30 focus:border-accent-primary',
-                    isMobile ? 'h-11 px-4 text-base' : 'h-8 px-3 text-sm'
-                  )}
-                />
-              </div>
-              {!isMobile && (
-                <>
-                  {/* View Mode Toggle — 3 views */}
-                  <div className="flex items-center rounded-lg border border-border bg-secondary-op50 p-0.5">
-                    {[
-                      { mode: 'org', icon: SquaresFour, tip: t('cas.orgView') },
-                      { mode: 'columns', icon: Columns, tip: t('cas.columnsView') },
-                      { mode: 'list', icon: List, tip: t('cas.listView') },
-                    ].map(({ mode, icon: Icon, tip }) => (
-                      <button
-                        key={mode}
-                        onClick={() => setViewMode(mode)}
-                        className={cn(
-                          'flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors',
-                          viewMode === mode
-                            ? 'bg-accent-primary text-white'
-                            : 'text-text-secondary hover:text-text-primary hover:bg-bg-tertiary'
-                        )}
-                        title={tip}
-                      >
-                        <Icon size={14} weight={viewMode === mode ? 'fill' : 'regular'} />
-                      </button>
-                    ))}
-                  </div>
-                  
-                  <div className="w-px h-5 bg-border-op50" />
-                  
-                  <MultiSelectFilter
-                    value={filterType}
-                    onChange={setFilterType}
-                    placeholder={t('common.allTypes')}
-                    options={[
-                      { value: 'root', label: t('common.rootCA') },
-                      { value: 'intermediate', label: t('common.intermediateCA') },
-                    ]}
-                  />
-                  <MultiSelectFilter
-                    value={filterStatus}
-                    onChange={setFilterStatus}
-                    placeholder={t('common.allStatus')}
-                    options={[
-                      { value: 'Active', label: t('common.active') },
-                      { value: 'Expired', label: t('common.expired') },
-                      { value: 'Revoked', label: t('common.revoked') },
-                      { value: 'Pending', label: t('cas.awaitingCertificate') },
-                    ]}
-                  />
-                </>
-              )}
-              {canWrite('cas') && (
-                isMobile ? (
-                  <Button type="button" size="lg" onClick={() => openModal('create')} className="w-11 h-11 p-0 shrink-0">
-                    <Plus size={22} weight="bold" />
-                  </Button>
-                ) : (
-                  <>
-                    <Button type="button" size="sm" onClick={() => openModal('create')} className="shrink-0">
-                      <Plus size={14} weight="bold" />
-                      {t('common.create')}
-                    </Button>
-                    <Button type="button" size="sm" variant="secondary" onClick={() => setShowImportModal(true)} className="shrink-0">
-                      <UploadSimple size={14} />
-                      {t('common.import')}
-                    </Button>
-                  </>
-                )
-              )}
-            </div>
-          </div>
-
-          {/* Tree List */}
-          <div className="flex-1 overflow-auto">
-            {loading ? (
-              <div className="flex items-center justify-center py-12">
-                <LoadingSpinner />
-              </div>
-            ) : filteredTree.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-16 px-4">
-                <div className="w-16 h-16 rounded-2xl bg-bg-tertiary flex items-center justify-center mb-4">
-                  <ShieldCheck size={32} className="text-text-secondary" />
-                </div>
-                <h3 className="text-lg font-medium text-text-primary mb-1">{t('common.noCA')}</h3>
-                <p className="text-sm text-text-secondary text-center mb-4">{t('cas.createFirst')}</p>
-                {canWrite('cas') && (
-                  <Button type="button" onClick={() => openModal('create')}>
-                    <Plus size={16} /> {t('common.createCA')}
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <div className={cn('p-3', viewMode === 'columns' ? '' : 'space-y-3')}>
-                {viewMode === 'org' ? (
-                  <OrgView
-                    tree={filteredTree}
-                    selectedId={selectedCA?.id}
-                    expandedNodes={expandedNodes}
-                    onToggle={toggleNode}
-                    onSelect={loadCADetails}
-                    isMobile={isMobile}
-                    t={t}
-                  />
-                ) : viewMode === 'columns' ? (
-                  <ColumnsView
-                    tree={filteredTree}
-                    orphans={filteredTree.filter(ca => ca.type !== 'root')}
-                    selectedId={selectedCA?.id}
-                    onSelect={loadCADetails}
-                    isMobile={isMobile}
-                    t={t}
-                  />
-                ) : (
-                  <ListView
-                    cas={cas.filter(ca => {
-                      if (searchQuery) {
-                        const q = searchQuery.toLowerCase()
-                        if (!(ca.name || '').toLowerCase().includes(q) &&
-                            !(ca.common_name || '').toLowerCase().includes(q) &&
-                            !(ca.subject || '').toLowerCase().includes(q)) return false
-                      }
-                      if (filterType.length > 0 && !filterType.includes(ca.type)) return false
-                      if (filterStatus.length > 0 && !filterStatus.includes(ca.status)) return false
-                      return true
-                    })}
-                    allCAs={cas}
-                    selectedId={selectedCA?.id}
-                    onSelect={loadCADetails}
-                    isMobile={isMobile}
-                    t={t}
-                  />
-                )}
-              </div>
+        total={loaded && !loadError ? t('cas.total', { count: cas.length }) : ''}
+        intent={t('cas.intent')}
+        actions={(
+          <>
+            {chainRepair && !repairNeeded && (
+              <Btn tone="quiet" icon="link" aria-expanded={repairOpen} onClick={() => setRepairOpen((v) => !v)}>{t('dashboard.chainRepair')}</Btn>
             )}
-          </div>
-        </div>
-      </ResponsiveLayout>
+            <Btn icon="help" data-action="ca-help" onClick={() => setHelpOpen(true)}>{t('cas.help.title')}</Btn>
+            {isMobile && (
+              <IconBtn icon="more" quiet label={t('cas.pageActions')} id="ca-page-menu" aria-haspopup="dialog" onClick={() => setPageMenu(true)} />
+            )}
+            {canWriteCAs && (
+              <>
+                {canImport && <Btn tone="quiet" icon="upload" write data-action="import" onClick={() => setShowImportModal(true)}>{t('common.import')}</Btn>}
+                <Btn tone="primary" icon="plus" data-action="create-ca" onClick={() => setCreateOpen(true)}>{t('common.createCA')}</Btn>
+              </>
+            )}
+          </>
+        )}
+      />
+      {showRepair && (
+        <ChainRepairBar data={chainRepair} running={repairRunning} onRun={runChainRepair} canRunRepair={canWriteCAs} t={t} locale={i18n?.language}
+          findings={crossFindings} canConvert={canWriteCAs && canDelete('cas')} canRestore={canWriteCAs}
+          onConvert={handleConvertToCross} onRestore={(finding, caId) => setRestoreFinding({ ...finding, caId })}
+          caName={(id) => nameOfCA(cas.find((c) => c.id === id)) || `#${id}`} />
+      )}
+      {cas.length > 0 && (
+        <>
+          <StateFilters views={views} active={activeView} onChange={setView} label={t('cas.viewsLabel')} />
+          <Toolbar>
+            <SearchField id="ca-search" name="caSearch" label={t('cas.searchLabel')} placeholder={t('cas.searchPlaceholder')}
+              value={searchQuery} onChange={setSearchQuery} />
+            <div className="segmented" role="group" aria-label={t('cas.viewMode')}>
+              {VIEW_MODES.map((mode) => (
+                <button key={mode} type="button" aria-pressed={viewMode === mode} data-view-mode={mode} onClick={() => setViewMode(mode)}>
+                  {t(mode === 'tree' ? 'cas.hierarchy' : 'cas.listMode')}
+                </button>
+              ))}
+            </div>
+          </Toolbar>
+        </>
+      )}
+      {body}
 
-      {/* Create CA Modal */}
       <CreateCAModal
-        open={modals.create}
-        onClose={() => closeModal('create')}
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
         cas={cas}
         onSuccess={(created) => {
           loadCAs()
-          if (created?.id) loadCADetails(created)
+          if (created?.id) select(created.id)
         }}
       />
-
-      {/* Smart Import Modal */}
       <SmartImportModal
         isOpen={showImportModal}
         onClose={() => setShowImportModal(false)}
@@ -608,19 +485,27 @@ export default function CAsPage() {
           setShowImportModal(false)
           loadCAs()
           const sole = soleImported(result)
-          if (sole?.type === 'ca') loadCADetails({ id: sole.id })
+          if (sole?.type === 'ca') select(sole.id)
           else if (sole) openEntity(sole.type, sole.id)
         }}
       />
-
-      {/* Manage Template Pins Modal */}
-      <ManageTemplatePinsModal
-        open={showPinsModal}
-        onOpenChange={setShowPinsModal}
-        ca={pinsModalCA}
-        t={t}
+      <RestorePrimaryModal
+        open={!!restoreFinding}
+        onClose={() => setRestoreFinding(null)}
+        ca={restoreFinding ? cas.find((c) => c.id === restoreFinding.caId) : null}
+        onDone={loadCAs}
       />
-      
-    </>
+      <ManageTemplatePinsModal open={showPinsModal} onOpenChange={setShowPinsModal} ca={pinsModalCA} t={t} />
+      <IssueCertificateDialog
+        open={!!issueCA}
+        onOpenChange={(open) => { if (!open) setIssueCA(null) }}
+        cas={cas}
+        casListed={loaded}
+        initialData={issueCA ? { ca_id: issueCA.id } : null}
+        onMutate={muteToasts}
+        onIssued={() => loadCAs()}
+        onOpen={(issued) => { if (issued?.id) openEntity('certificate', issued.id) }}
+      />
+    </Zone>
   )
 }

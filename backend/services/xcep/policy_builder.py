@@ -29,8 +29,6 @@ whether real clients tolerate the nil.
 import base64
 import json
 import logging
-import struct
-import uuid
 
 from asn1crypto import x509 as asn1_x509
 from lxml import etree
@@ -38,6 +36,8 @@ from lxml import etree
 import fips_mode
 from services.wstep.soap_envelope import build_envelope
 from utils import key_algorithms
+from utils.policy_identity import derived_oid_root, derived_policy_id, template_oid
+from utils.validity import DEFAULT_TEMPLATE_VALIDITY_DAYS, SECONDS_PER_DAY, stored_validity
 
 XCEP_NS = 'http://schemas.microsoft.com/windows/pki/2009/01/enrollmentpolicy'
 SOAP_NS = 'http://www.w3.org/2003/05/soap-envelope'
@@ -63,8 +63,9 @@ AUTH_USERNAME_PASSWORD = 4
 AUTH_CLIENT_CERTIFICATE = 8
 
 # oIDs/oID/group -- real MS-XCEP enum values (see module docstring).
-# No group entry for the key algorithm OID: algorithmOIDReference is
-# always nil (real-ADCS trace), so there's no reference to mint.
+# algorithmOIDReference stays nil for RSA (real-ADCS trace); an ECDSA or ML-DSA
+# template names its key algorithm, else CertEnroll generates its default RSA key.
+_GROUP_PUBLIC_KEY = 3  # "Public key identifier"
 _GROUP_POLICY = 9  # "Enrollment object identifier" (the template's own OID)
 _GROUP_EXTENSION = 6  # "Certificate extension or attribute identifier"
 _GROUP_HASH_ALGORITHM = 1  # "Hash algorithm identifier"
@@ -76,7 +77,6 @@ _HASH_ALGORITHM_OIDS = {
     'sha384': ('2.16.840.1.101.3.4.2.2', 'sha384'),
     'sha512': ('2.16.840.1.101.3.4.2.3', 'sha512'),
 }
-_DEFAULT_HASH = 'sha256'
 
 # id-ce-extKeyUsage / id-ce-keyUsage (RFC 5280) -- the extension OIDs
 # referenced by attributes/extensions/extension/oIDReference. Distinct from
@@ -101,7 +101,7 @@ _KEY_USAGE_BITS = {
 }
 
 # Families XCEP can describe to a Windows client (keySpec, provider, length).
-_XCEP_KEY_FAMILIES = ('RSA', 'EC')
+_XCEP_KEY_FAMILIES = ('RSA', 'EC', 'ML-DSA')
 # EC curves with an ECDSA_P<bits> CNG algorithm. Brainpool is left out: a real
 # Windows enrollment over XCEP in Brainpool has not been tested.
 _XCEP_EC_CURVES = ('P256', 'P384', 'P521')
@@ -119,6 +119,16 @@ _RSA_KEY_SPEC = '1'
 _RSA_CRYPTO_PROVIDERS = ('Microsoft Enhanced RSA and AES Cryptographic Provider',)
 # ECDSA, and RSA in FIPS mode: schema 3 + KSP is the only path where Windows honors the request hash.
 _KSP_CRYPTO_PROVIDERS = ('Microsoft Software Key Storage Provider',)
+# ML-DSA signs only (AT_SIGNATURE), as AD CS announces its signing-only CNG templates.
+# Windows then creates the key with the signing usage alone; left nil, it allows all usages.
+_SIGNATURE_KEY_SPEC = '2'
+_MLDSA_OIDS = {a.label: a.oid for a in key_algorithms.algorithms('ML-DSA')}
+# CNG names its ECDSA algorithms by the curve OID (certutil -oid: ECDSA_P256...)
+_ECDSA_CURVE_OIDS = {
+    'ECDSA_P256': '1.2.840.10045.3.1.7',
+    'ECDSA_P384': '1.3.132.0.34',
+    'ECDSA_P521': '1.3.132.0.35',
+}
 
 # subjectNameFlags: client supplies Subject (0x1) + SubjectAltName (0x10000).
 # Matches how EST/SCEP already accept a client-supplied CSR subject/SAN
@@ -139,10 +149,9 @@ _SUBJECT_NAME_FLAGS = 0x00000001 | 0x00010000
 # autoenrollment engine has no way to satisfy -- confirmed against the lab
 # that autoenrollment silently declines every other eligible machine template
 # with zero errors logged, while a manually-supplied-subject enrollment of the
-# same template type succeeds. These auto-derive bits tell Windows to build
-# CN/SAN from the computer's own DNS name itself, with no prompt needed --
-# unlike the user-template rationale above, this doesn't require UCM to
-# derive anything server-side; the machine already knows its own identity.
+# same template type succeeds. These bits make Windows send the request with
+# no prompt and no subject of its own; on the Kerberos binding WSTEP builds CN
+# and DNS SAN from the computer's AD dNSHostName, whatever the CSR names.
 _MACHINE_SUBJECT_NAME_FLAGS = 0x10000000 | 0x08000000
 
 # Per-template opt-in (CertificateTemplate.ad_derived_subject) gets its own
@@ -163,6 +172,18 @@ _USER_AD_DERIVED_SUBJECT_NAME_FLAGS = 0x80000000 | 0x02000000
 # enrollmentFlags: none of the AD-attribute-writeback / S/MIME bits apply.
 _ENROLLMENT_FLAGS = 0
 
+# Certificate binding (#465), Microsoft's key-based renewal template: the client supplies subject and SAN
+# (0x1 | 0x10000) by reusing those of its existing certificate (0x8, MS-XCEP 3.1.4.1.3.1), and signs
+# the renewal with that certificate's key (enrollmentFlags 0x40)
+CT_FLAG_OLD_CERT_SUPPLIES_SUBJECT_AND_ALT_NAME = 0x00000008
+_CERTIFICATE_SUBJECT_NAME_FLAGS = _SUBJECT_NAME_FLAGS | CT_FLAG_OLD_CERT_SUPPLIES_SUBJECT_AND_ALT_NAME
+CT_FLAG_PREVIOUS_APPROVAL_VALIDATE_REENROLLMENT = 0x00000040
+
+# The CEP bindings: what authenticates the client, and so what the policy may promise it
+BINDING_ACCOUNT = 'account'
+BINDING_KERBEROS = 'kerberos'
+BINDING_CERTIFICATE = 'certificate'
+
 # generalFlags bit 0x00000040 = GeneralMachineType: "this template is for
 # an end entity that represents a machine." Load-bearing: leaving it nil
 # made a real client default a server-type template like "Web Server" to
@@ -176,11 +197,49 @@ _ENROLLMENT_FLAGS = 0
 _GENERAL_MACHINE_TYPE = 0x00000040
 _MACHINE_TEMPLATE_TYPES = {'web_server', 'vpn_server', 'vpn_client', 'ocsp_signing'}
 
-# Stable namespace for deriving per-CA policy OIDs and policyIDs via uuid5,
-# which keeps derived values stable across requests -- matters both for a
-# client's policiesNotChanged caching and for the OID shape built in
-# _policy_oid_for_template below.
-_POLICY_OID_NAMESPACE = uuid.UUID('a12b3c4d-5e6f-4789-9abc-def012345678')
+CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x00000001
+CT_FLAG_SUBJECT_REQUIRE_DNS_AS_CN = 0x10000000
+CT_FLAG_SUBJECT_REQUIRE_DIRECTORY_PATH = 0x80000000
+
+
+def is_machine_template(template):
+    return template.template_type in _MACHINE_TEMPLATE_TYPES
+
+
+def subject_name_flags(template, ad_identity=True):
+    """The subjectNameFlags announced for ``template``, which WSTEP issuance follows.
+    Without an AD identity (UsernamePassword binding) the client supplies every subject."""
+    if not ad_identity:
+        return _SUBJECT_NAME_FLAGS
+    # A common name pattern is neither the dNSHostName, the cn nor the DN (MS-WCCE
+    # 3.2.2.6.2.1.4.5.9): only the SAN flags stay, the CA still ignores the request's subject
+    patterned = bool(getattr(template, 'subject_cn_pattern', None))
+    if is_machine_template(template):
+        return _MACHINE_SUBJECT_NAME_FLAGS & ~CT_FLAG_SUBJECT_REQUIRE_DNS_AS_CN if patterned \
+            else _MACHINE_SUBJECT_NAME_FLAGS
+    if getattr(template, 'ad_derived_subject', False):
+        return _USER_AD_DERIVED_SUBJECT_NAME_FLAGS & ~CT_FLAG_SUBJECT_REQUIRE_DIRECTORY_PATH if patterned \
+            else _USER_AD_DERIVED_SUBJECT_NAME_FLAGS
+    return _SUBJECT_NAME_FLAGS
+
+
+def announced_subject_name_flags(template, binding):
+    """The subjectNameFlags the CEP of *binding* announces for ``template``. The Kerberos issuance
+    reads ``subject_name_flags`` alone: the Certificate binding's value never reaches it."""
+    if binding == BINDING_CERTIFICATE:
+        return _CERTIFICATE_SUBJECT_NAME_FLAGS
+    if binding == BINDING_ACCOUNT:
+        return subject_name_flags(template, ad_identity=False)
+    if binding == BINDING_KERBEROS:
+        return subject_name_flags(template)
+    raise ValueError(f'unknown CEP binding {binding!r}')
+
+
+def announced_enrollment_flags(binding):
+    """The enrollmentFlags of every template on the CEP of *binding*."""
+    return CT_FLAG_PREVIOUS_APPROVAL_VALIDATE_REENROLLMENT if binding == BINDING_CERTIFICATE \
+        else _ENROLLMENT_FLAGS
+
 
 
 class _OidTable:
@@ -221,79 +280,115 @@ def _nil_element(parent, local_name):
     return el
 
 
-def _resolve_templates_for_ca(ca, all_active_templates):
-    """Templates pinned to this CA, or every active template when none are
-    pinned — mirrors the fallback the Templates UI already uses so XCEP
-    doesn't expose an empty policy set to a CA nobody has curated yet."""
-    pinned = [pin.template for pin in (ca.template_pins or []) if pin.template and pin.template.is_active]
-    if pinned:
-        return pinned
-    return list(all_active_templates)
+def _resolve_templates_for_ca(ca, all_active_templates, *, profile):
+    """The active templates pinned to this CA, or every active template when it has
+    no pin at all. Deactivating its pinned templates never widens what a CA offers.
+    A *profile* listing templates offers those of them its CA offers, never another's (A3)."""
+    pins = [pin for pin in (ca.template_pins or []) if pin.template]
+    if pins:
+        offered = [pin.template for pin in pins if pin.template.is_active]
+    else:
+        offered = list(all_active_templates)
+    from services.windows_profiles import profile_template_ids
+    listed = profile_template_ids(profile)
+    return [t for t in offered if t.id in listed] if listed else offered
 
 
-def _key_type_info(key_type):
+def announced_templates(ca, templates, *, log=True):
+    """``(template, (algorithm name, minimal key length))`` for each of *templates* (resolved for
+    *ca*) that XCEP announces: the others never reach a Windows client. *log* False: a reading
+    outside an XCEP request, which logs no XCEP line."""
+    from services.policy_service import PolicyViolation
+    from services.wstep.wstep_service import issues_only_capped_ekus
+
+    def say(level, msg, *args):
+        if log:
+            logger.log(level, msg, *args)
+
+    for template in templates:
+        if issues_only_capped_ekus(template):
+            # WSTEP refuses it (OCSP Signing): announcing it would have the client enroll in vain
+            say(logging.INFO, "XCEP: template %r left out, its EKUs are never issued to an enrollee",
+                template.name)
+            continue
+        try:
+            key_info = _key_type_info(template.key_type, ca.id, template.id)
+        except PolicyViolation as exc:
+            # A template without key whose default the policies refuse; the others stay offered
+            say(logging.WARNING, "XCEP: template %r left out: %s", template.name, exc)
+            continue
+        if key_info is None:
+            # Announcing a default would have the client generate the wrong key.
+            say(logging.WARNING, "XCEP: template %r left out, unsupported key type %r",
+                template.name, template.key_type)
+            continue
+        yield template, key_info
+
+
+def _key_type_info(key_type, ca_id=None, template_id=None):
     """``(algorithm name, minimal key length)`` from the key registry, or None
-    when the template's key type cannot be announced. Unset means the column default."""
-    alg = key_algorithms.get(key_type or 'RSA-2048')
+    when the template's key type cannot be announced. Unset means the default issue key
+    of the CA and template, the one WSTEP then enforces."""
+    from utils.issuance_defaults import default_issue_key_type
+    alg = key_algorithms.get(key_type or default_issue_key_type(ca_id, template_id=template_id))
     if alg is None or alg.family not in _XCEP_KEY_FAMILIES:
         return None
     if alg.family == 'EC' and alg.param not in _XCEP_EC_CURVES:
         return None
+    if alg.family == 'ML-DSA':
+        # Refused at enrollment in FIPS mode unless the module approves it; no key length
+        # (FIPS 204 fixes it per set)
+        return None if fips_mode.enabled() and not alg.fips_approved else (alg.label, 0)
     return ('RSA' if alg.family == 'RSA' else f'ECDSA_{alg.param}'), alg.key_size
 
 
-def _request_hash(template):
-    """The digest a client must sign its request with: the template's own
-    digest when it is one XCEP can announce, else SHA-256. Never SHA-1."""
-    digest = (getattr(template, 'digest', None) or _DEFAULT_HASH).strip().lower().replace('-', '')
+def _request_hash(template, key_label=None, ca_id=None):
+    """The digest a client must sign its request with: the template's own, raised to
+    the one matching its key (SHA-384 for P-384), SHA-512 for ML-DSA. Never SHA-1."""
+    from services.policy_service import POLICY_DIGESTS
+    from utils.issuance_defaults import BASELINE_ISSUE_KEY, default_issue_key_type, digest_for_label
+    if key_label in _MLDSA_OIDS:
+        # RFC 9882 §3.3: an ML-DSA CMS signer digests with SHA-512, the one hash it must support
+        return _HASH_ALGORITHM_OIDS['sha512']
+    # A template without key issues the default of its CA and template, as WSTEP resolves it;
+    # a template without a usable digest takes its key's own
+    key_label = key_label or default_issue_key_type(ca_id, template_id=getattr(template, 'id', None))
+    fallback = digest_for_label(key_label) or digest_for_label(BASELINE_ISSUE_KEY)
+    digest = (getattr(template, 'digest', None) or fallback).strip().lower().replace('-', '')
     if digest not in _HASH_ALGORITHM_OIDS:
         if digest == 'sha1':
             logger.warning("XCEP: template %r digest SHA-1 not announced, using %s",
-                           getattr(template, 'name', '?'), _DEFAULT_HASH)
-        digest = _DEFAULT_HASH
+                           getattr(template, 'name', '?'), fallback)
+        digest = fallback
+    floor = digest_for_label(key_label) if key_label else None
+    if floor in POLICY_DIGESTS and POLICY_DIGESTS.index(floor) > POLICY_DIGESTS.index(digest):
+        digest = floor
     return _HASH_ALGORITHM_OIDS[digest]
 
 
 def _policy_oid_for_template(ca, template):
-    """A stable per-(CA, template) policy OID.
-
-    Must not be a single arc holding a full 128-bit value (e.g. the
-    ITU-T X.667 ``2.25.<uuid-as-decimal>`` form) -- valid ASN.1, but a
-    real Windows client's ``CX509EnrollmentPolicyWebService.GetTemplates()``
-    silently aborts building the rest of the collection when a non-first
-    policy's OID has an arc that large (a certenroll.dll limitation,
-    confirmed by enumerating the COM collection directly and watching
-    Count stay at 1 regardless of which/how many templates were pinned).
-    Real ADCS's own template OIDs avoid this by using Microsoft's private
-    arc with several smaller components, each within uint32
-    (e.g. ``1.3.6.1.4.1.311.21.8.12100116.9312244.4475799.14553909.6134364.73.1.7``).
-    This mirrors that shape: a per-CA stable prefix (four uint32 chunks
-    derived from the CA's refid) plus the template's own integer id.
-    """
-    seed = uuid.uuid5(_POLICY_OID_NAMESPACE, f'ucm-ca-{ca.refid}')
-    chunks = struct.unpack('>4I', seed.bytes)
-    return '1.3.6.1.4.1.311.21.8.{}.{}.{}.{}.1.{}'.format(*chunks, template.id)
+    """The template OID 2.x derived from *ca* (``utils.policy_identity``), which certificates
+    issued before the profiles held their identity carry; renewal still recognises it."""
+    return template_oid(derived_oid_root(ca.refid), template.id)
 
 
 def _policy_id_for_ca(ca):
-    """A stable ``response/policyID`` for this CA -- must be deterministic,
-    not a fresh random UUID per response.
-
-    Real ADCS uses a stable ID (Windows caches a policy server's
-    ``PolicyID`` in the registry at enrollment-policy-registration time).
-    A randomized policyID broke real-client template resolution outright
-    (Windows appears to key its per-response template collection off
-    policyID), independent of the OID-arc-size issue fixed in
-    ``_policy_oid_for_template``.
-    """
-    derived = uuid.uuid5(_POLICY_OID_NAMESPACE, f'ucm-ca-policy-{ca.refid}')
-    return str(derived)
+    """The policyID 2.x derived from *ca*."""
+    return derived_policy_id(ca.refid)
 
 
-def _build_extensions_element(attributes, extensions, oids):
+def served_template_oid(profile, ca, template):
+    """The template OID announced and stamped: under the profile's root, which no CA change
+    moves; without a profile, the one derived from *ca*."""
+    if profile is None:
+        return _policy_oid_for_template(ca, template)
+    return profile.template_oid(template.id)
+
+
+def _build_extensions_element(attributes, extensions, oids, template_extension):
     """attributes/extensions -- real X.509 extensions (KeyUsage,
-    ExtendedKeyUsage) DER-encoded and referenced by OID, per the MS-XCEP
-    schema."""
+    ExtendedKeyUsage, the template's own) DER-encoded and referenced by OID,
+    per the MS-XCEP schema."""
     entries = []  # list of (oid, critical, der_bytes)
 
     eku_list = extensions.get('extended_key_usage')
@@ -326,9 +421,9 @@ def _build_extensions_element(attributes, extensions, oids):
         der = asn1_x509.KeyUsage(ku_bits).dump()
         entries.append((_EXT_KEY_USAGE_OID, True, der))
 
-    if not entries:
-        _nil_element(attributes, 'extensions')
-        return
+    # CertEnroll copies it into the request, which then names its template (MS-WCCE
+    # 2.2.2.7.7.2, schema 2 and later); WSTEP otherwise tells templates apart by EKU only
+    entries.append((template_extension.oid.dotted_string, False, template_extension.value))
 
     extensions_el = etree.SubElement(attributes, '{%s}extensions' % XCEP_NS)
     for oid, critical, der in entries:
@@ -343,7 +438,8 @@ def _build_extensions_element(attributes, extensions, oids):
         )
 
 
-def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=None):
+def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=None, binding=BINDING_KERBEROS,
+                                profile=None):
     """Build an MS-XCEP ``GetPoliciesResponse`` SOAP envelope.
 
     Args:
@@ -358,17 +454,26 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
             ``a:RelatesTo`` in the response header (see
             ``ACTION_GET_POLICIES_RESPONSE``'s comment for why this
             matters to a real client).
+        binding: the CEP binding that authenticated the client, ``BINDING_ACCOUNT``,
+            ``BINDING_KERBEROS`` or ``BINDING_CERTIFICATE`` (``announced_subject_name_flags``).
+        profile: the Windows enrollment profile served: its policyID and template OID root,
+            and its template list, which narrows the CA's.
 
     Returns:
         bytes: UTF-8 encoded, well-formed SOAP XML.
     """
+    from services.trust_store.csr_operations_mixin import (
+        MS_TEMPLATE_MAJOR_VERSION, MS_TEMPLATE_MINOR_VERSION, _certificate_template_extension)
+
     oids = _OidTable()
-    resolved_templates = _resolve_templates_for_ca(ca, templates)
+    resolved_templates = _resolve_templates_for_ca(ca, templates, profile=profile)
 
     response_root = etree.Element('{%s}GetPoliciesResponse' % XCEP_NS, nsmap=NSMAP)
 
     response = etree.SubElement(response_root, '{%s}response' % XCEP_NS)
-    etree.SubElement(response, '{%s}policyID' % XCEP_NS).text = _policy_id_for_ca(ca)
+    # Stable and per profile (MS-XCEP 3.1.4.1.3.23): Windows registers it, a change gives 0x8007000D
+    etree.SubElement(response, '{%s}policyID' % XCEP_NS).text = (
+        profile.policy_id if profile is not None else _policy_id_for_ca(ca))
     etree.SubElement(response, '{%s}policyFriendlyName' % XCEP_NS).text = (
         f'Ultimate CA Manager - {ca.descr or ca.refid}'
     )
@@ -387,13 +492,7 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
     # FIPS mode: announce schema 3 + a KSP + the request hash so no client signs with SHA-1.
     pin_request_hash = fips_mode.enabled()
 
-    for template in resolved_templates:
-        key_info = _key_type_info(template.key_type)
-        if key_info is None:
-            # Announcing a default would have the client generate the wrong key.
-            logger.warning("XCEP: template %r left out, unsupported key type %r",
-                           template.name, template.key_type)
-            continue
+    for template, key_info in announced_templates(ca, resolved_templates):
         algo_name, min_key_length = key_info
         extensions = {}
         if template.extensions_template:
@@ -404,7 +503,7 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
             except (TypeError, ValueError):
                 pass
 
-        policy_oid = _policy_oid_for_template(ca, template)
+        policy_oid = served_template_oid(profile, ca, template)
         policy_ref = oids.ref(policy_oid, group=_GROUP_POLICY, default_name=template.name)
 
         policy = etree.SubElement(policies, '{%s}policy' % XCEP_NS)
@@ -412,14 +511,21 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
         cas_el = etree.SubElement(policy, '{%s}cAs' % XCEP_NS)
         etree.SubElement(cas_el, '{%s}cAReference' % XCEP_NS).text = str(ca_ref_id)
 
+        # algorithmOIDReference and a KSP, which an ML-DSA template needs, are v3 attributes;
+        # MS-XCEP 3.1.4.1.3.1 announces the request hash of a schema 3 policy only, so
+        # every KSP template (ECDSA, ML-DSA, FIPS mode) is schema 3 and names its hash
+        mldsa_oid = _MLDSA_OIDS.get(algo_name)
+        key_oid = mldsa_oid or _ECDSA_CURVE_OIDS.get(algo_name)
+        schema3 = pin_request_hash or key_oid is not None
         attributes = etree.SubElement(policy, '{%s}attributes' % XCEP_NS)
         etree.SubElement(attributes, '{%s}commonName' % XCEP_NS).text = template.name
-        etree.SubElement(attributes, '{%s}policySchema' % XCEP_NS).text = (
-            '3' if pin_request_hash else '2'
-        )
+        etree.SubElement(attributes, '{%s}policySchema' % XCEP_NS).text = '3' if schema3 else '2'
 
         validity = etree.SubElement(attributes, '{%s}certificateValidity' % XCEP_NS)
-        validity_seconds = int(template.validity_days or 397) * 86400
+        # The exact duration WSTEP issues for the template (#477), an hour at least
+        from utils.validity import WINDOWS_MIN_VALIDITY_SECONDS
+        validity_seconds = max(WINDOWS_MIN_VALIDITY_SECONDS,
+                               stored_validity(template) or DEFAULT_TEMPLATE_VALIDITY_DAYS * SECONDS_PER_DAY)
         etree.SubElement(validity, '{%s}validityPeriodSeconds' % XCEP_NS).text = str(validity_seconds)
         # Offer renewal starting at 80% of validity elapsed — matches the
         # rule of thumb ADCS templates use and UCM's own auto-renewal window.
@@ -447,18 +553,25 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
         # are required-but-nillable (see _nil_element's docstring), so they
         # must appear even when nil. Outside FIPS mode keySpec and cryptoProviders
         # are populated per the real-ADCS trace referenced in the module
-        # docstring; algorithmOIDReference stays nil (same trace).
-        is_ecdsa = algo_name.startswith('ECDSA')
-        use_ksp = is_ecdsa or pin_request_hash
+        # docstring; algorithmOIDReference stays nil (same trace) except for ECDSA and ML-DSA,
+        # signature-only CNG keys (AT_SIGNATURE).
+        use_ksp = schema3
         pk_attrs = etree.SubElement(attributes, '{%s}privateKeyAttributes' % XCEP_NS)
         etree.SubElement(pk_attrs, '{%s}minimalKeyLength' % XCEP_NS).text = str(min_key_length)
-        if use_ksp:
+        if key_oid is not None:
+            etree.SubElement(pk_attrs, '{%s}keySpec' % XCEP_NS).text = _SIGNATURE_KEY_SPEC
+        elif use_ksp:
             _nil_element(pk_attrs, 'keySpec')
         else:
             etree.SubElement(pk_attrs, '{%s}keySpec' % XCEP_NS).text = _RSA_KEY_SPEC
         _nil_element(pk_attrs, 'keyUsageProperty')
         _nil_element(pk_attrs, 'permissions')
-        _nil_element(pk_attrs, 'algorithmOIDReference')
+        if key_oid is not None:
+            # Without it the client would generate the default (RSA) key
+            algo_ref = oids.ref(key_oid, group=_GROUP_PUBLIC_KEY, default_name=algo_name)
+            etree.SubElement(pk_attrs, '{%s}algorithmOIDReference' % XCEP_NS).text = str(algo_ref)
+        else:
+            _nil_element(pk_attrs, 'algorithmOIDReference')
         crypto_providers = etree.SubElement(pk_attrs, '{%s}cryptoProviders' % XCEP_NS)
         provider_names = _KSP_CRYPTO_PROVIDERS if use_ksp else _RSA_CRYPTO_PROVIDERS
         for provider_name in provider_names:
@@ -470,27 +583,23 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
         # hashAlgorithmOIDReference, rARequirements, keyArchivalAttributes,
         # extensions -- order matters (xs:sequence) and the nillable-but-
         # required tail elements must all be present, real value or nil.
+        # MS-XCEP 3.1.4.1.3.24: the versions the template extension and the issued certificate carry
         revision = etree.SubElement(attributes, '{%s}revision' % XCEP_NS)
-        etree.SubElement(revision, '{%s}majorRevision' % XCEP_NS).text = '1'
-        etree.SubElement(revision, '{%s}minorRevision' % XCEP_NS).text = '0'
+        etree.SubElement(revision, '{%s}majorRevision' % XCEP_NS).text = str(MS_TEMPLATE_MAJOR_VERSION)
+        etree.SubElement(revision, '{%s}minorRevision' % XCEP_NS).text = str(MS_TEMPLATE_MINOR_VERSION)
 
         _nil_element(attributes, 'supersededPolicies')
         _nil_element(attributes, 'privateKeyFlags')
-        is_machine_template = template.template_type in _MACHINE_TEMPLATE_TYPES
-        if is_machine_template:
-            subject_name_flags = _MACHINE_SUBJECT_NAME_FLAGS
-        elif getattr(template, 'ad_derived_subject', False):
-            subject_name_flags = _USER_AD_DERIVED_SUBJECT_NAME_FLAGS
-        else:
-            subject_name_flags = _SUBJECT_NAME_FLAGS
-        etree.SubElement(attributes, '{%s}subjectNameFlags' % XCEP_NS).text = str(subject_name_flags)
-        etree.SubElement(attributes, '{%s}enrollmentFlags' % XCEP_NS).text = str(_ENROLLMENT_FLAGS)
-        if is_machine_template:
+        etree.SubElement(attributes, '{%s}subjectNameFlags' % XCEP_NS).text = str(
+            announced_subject_name_flags(template, binding))
+        etree.SubElement(attributes, '{%s}enrollmentFlags' % XCEP_NS).text = str(
+            announced_enrollment_flags(binding))
+        if is_machine_template(template):
             etree.SubElement(attributes, '{%s}generalFlags' % XCEP_NS).text = str(_GENERAL_MACHINE_TYPE)
         else:
             _nil_element(attributes, 'generalFlags')
-        if pin_request_hash:
-            hash_oid, hash_name = _request_hash(template)
+        if schema3:
+            hash_oid, hash_name = _request_hash(template, key_algorithms.normalize_label(template.key_type), ca.id)
             hash_ref = oids.ref(hash_oid, group=_GROUP_HASH_ALGORITHM, default_name=hash_name)
             etree.SubElement(attributes, '{%s}hashAlgorithmOIDReference' % XCEP_NS).text = str(hash_ref)
         else:
@@ -498,7 +607,12 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
         _nil_element(attributes, 'rARequirements')
         _nil_element(attributes, 'keyArchivalAttributes')
 
-        _build_extensions_element(attributes, extensions, oids)
+        _build_extensions_element(attributes, extensions, oids,
+                                  _certificate_template_extension(policy_oid))
+
+    # PolicyCollection needs one policy: Windows refuses it empty (WS_E_INVALID_FORMAT), accepts nil.
+    if len(policies) == 0:
+        policies.set('{%s}nil' % XSI_NS, 'true')
 
     # GetPoliciesResponse's own sequence is response, cAs, oIDs (in that
     # order) -- an xs:sequence violation here produces WS_E_INVALID_FORMAT
@@ -535,6 +649,9 @@ def build_get_policies_response(ca, templates, enrollment_uris=(), message_id=No
         etree.SubElement(oid_el, '{%s}group' % XCEP_NS).text = str(meta['group'])
         etree.SubElement(oid_el, '{%s}oIDReferenceID' % XCEP_NS).text = str(meta['id'])
         etree.SubElement(oid_el, '{%s}defaultName' % XCEP_NS).text = meta['default_name']
+    # Same rule as PolicyCollection; nil on only one of the two still fails on Windows.
+    if len(oids_el) == 0:
+        oids_el.set('{%s}nil' % XSI_NS, 'true')
 
     return build_envelope(response_root, action=ACTION_GET_POLICIES_RESPONSE, relates_to=message_id)
 

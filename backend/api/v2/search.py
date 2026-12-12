@@ -2,21 +2,26 @@
 Global Search API - Search across all entities
 """
 from flask import Blueprint, request, g
-from sqlalchemy import or_
+from sqlalchemy import and_, not_, or_
+from auth import ca_scope
+from auth.ca_scope import ALL
 from auth.unified import require_auth, has_permission
-from models import Certificate, CA, User, CertificateTemplate
+from models import Certificate, CA, User, CertificateTemplate, AcmeAccount
+from models.scep import ScepProfile
 from utils.response import success_response
+from utils.cert_status import pending_condition
 from utils.pagination import parse_request_limit
 from utils.datetime_utils import utc_now
+from utils.serial_format import serial_search_forms
 
 bp = Blueprint('search', __name__)
 
 
 @bp.route('/api/v2/search', methods=['GET'])
-@require_auth()
+@require_auth(ca_scoped=True)
 def global_search():
     """
-    Search across certificates, CAs, users, and templates.
+    Search across certificates, CAs, users, templates, ACME accounts and SCEP profiles.
     
     Query params:
         q: search query (required, min 2 chars)
@@ -27,7 +32,9 @@ def global_search():
             "certificates": [...],
             "cas": [...],
             "users": [...],
-            "templates": [...]
+            "templates": [...],
+            "acme_accounts": [...],   # read:acme only
+            "scep_profiles": [...]    # read:scep only
         }
     """
     query = request.args.get('q', '').strip()
@@ -38,7 +45,9 @@ def global_search():
             'certificates': [],
             'cas': [],
             'users': [],
-            'templates': []
+            'templates': [],
+            'acme_accounts': [],
+            'scep_profiles': [],
         })
     
     # Escape LIKE wildcards in user input
@@ -46,15 +55,24 @@ def global_search():
     search_pattern = f'%{safe_query}%'
     results = {}
     
-    # Search certificates
-    certs = Certificate.query.filter(
-        or_(
-            Certificate.subject.ilike(search_pattern),
-            Certificate.issuer.ilike(search_pattern),
-            Certificate.descr.ilike(search_pattern),
-            Certificate.serial_number.ilike(search_pattern)
-        )
-    ).limit(limit).all()
+    # Each category to the readers of its own list only, as /api/v2/certificates, /cas
+    # and /templates answer them: certificates and CAs within the caller's scope (#464)
+    cert_terms = [
+        Certificate.subject.ilike(search_pattern, escape='\\'),
+        Certificate.issuer.ilike(search_pattern, escape='\\'),
+        Certificate.descr.ilike(search_pattern, escape='\\'),
+        Certificate.serial_number.ilike(search_pattern, escape='\\'),
+        Certificate.serial_number.in_(serial_search_forms(query)),
+        Certificate.comment.ilike(search_pattern, escape='\\'),
+    ]
+    # The rules of the lists: a pending request as the CSR list (a limited reader finds its own),
+    # any other row by its CA, archived ones too
+    cert_scope, csr_scope = ca_scope.scope_of('read:certificates'), ca_scope.scope_of('read:csrs')
+    owner = getattr(getattr(g, 'current_user', None), 'username', None)
+    readable = or_(and_(not_(pending_condition(scope=ALL)), ca_scope.scope_condition(cert_scope)),
+                   pending_condition(scope=csr_scope, owner=owner))
+    certs = (Certificate.query.filter(or_(*cert_terms), readable).limit(limit).all()
+             if cert_scope or csr_scope else [])
     
     from datetime import datetime
     
@@ -77,11 +95,12 @@ def global_search():
     # Search CAs
     cas = CA.query.filter(
         or_(
-            CA.descr.ilike(search_pattern),
-            CA.subject.ilike(search_pattern),
-            CA.issuer.ilike(search_pattern)
-        )
-    ).limit(limit).all()
+            CA.descr.ilike(search_pattern, escape='\\'),
+            CA.subject.ilike(search_pattern, escape='\\'),
+            CA.issuer.ilike(search_pattern, escape='\\')
+        ),
+        ca_scope.ca_filter('read:cas'),
+    ).limit(limit).all() if ca_scope.scope_of('read:cas') else []
     
     results['cas'] = [{
         'id': ca.id,
@@ -89,16 +108,16 @@ def global_search():
         'name': ca.descr or _extract_cn(ca.subject) or 'Unnamed CA',
         'subject': ca.subject,
         'type': 'ca',
-        'is_root': ca.caref is None
+        'is_root': ca.is_root
     } for ca in cas]
     
     # Search users — same scope as /api/v2/users (read:users)
     if has_permission('read:users', g.permissions):
         users = User.query.filter(
             or_(
-                User.username.ilike(search_pattern),
-                User.email.ilike(search_pattern),
-                User.full_name.ilike(search_pattern)
+                User.username.ilike(search_pattern, escape='\\'),
+                User.email.ilike(search_pattern, escape='\\'),
+                User.full_name.ilike(search_pattern, escape='\\')
             )
         ).limit(limit).all()
 
@@ -116,10 +135,10 @@ def global_search():
     # Search templates
     templates = CertificateTemplate.query.filter(
         or_(
-            CertificateTemplate.name.ilike(search_pattern),
-            CertificateTemplate.description.ilike(search_pattern)
+            CertificateTemplate.name.ilike(search_pattern, escape='\\'),
+            CertificateTemplate.description.ilike(search_pattern, escape='\\')
         )
-    ).limit(limit).all()
+    ).limit(limit).all() if has_permission('read:templates', g.permissions) else []
     
     results['templates'] = [{
         'id': t.id,
@@ -127,16 +146,53 @@ def global_search():
         'description': t.description,
         'type': 'template'
     } for t in templates]
-    
+
+    # The protocol objects the palette offers, each to the readers of its module only
+    results['acme_accounts'] = []
+    if has_permission('read:acme', g.permissions):
+        accounts = AcmeAccount.query.filter(
+            or_(
+                AcmeAccount.contact.ilike(search_pattern, escape='\\'),
+                AcmeAccount.account_id.ilike(search_pattern, escape='\\'),
+            )
+        ).order_by(AcmeAccount.created_at.desc()).limit(limit).all()
+        results['acme_accounts'] = [{
+            'id': a.id,
+            'name': _acme_account_name(a),
+            'account_id': a.account_id,
+            'status': a.status,
+            'type': 'acme_account',
+        } for a in accounts]
+
+    results['scep_profiles'] = []
+    if has_permission('read:scep', g.permissions):
+        profiles = ScepProfile.query.filter(
+            or_(
+                ScepProfile.name.ilike(search_pattern, escape='\\'),
+                ScepProfile.url_slug.ilike(search_pattern, escape='\\'),
+                ScepProfile.description.ilike(search_pattern, escape='\\'),
+            )
+        ).order_by(ScepProfile.name).limit(limit).all()
+        results['scep_profiles'] = [{
+            'id': p.id,
+            'name': p.name,
+            'url_slug': p.url_slug,
+            'enabled': p.enabled,
+            'type': 'scep_profile',
+        } for p in profiles]
+
     return success_response(data=results)
 
 
+def _acme_account_name(account):
+    """The first contact without its scheme, else the account's own id."""
+    for uri in account.contact_list:
+        if isinstance(uri, str) and uri:
+            return uri.split(':', 1)[1] if uri.lower().startswith('mailto:') else uri
+    return account.account_id
+
+
 def _extract_cn(subject):
-    """Extract CN from subject string"""
-    if not subject:
-        return None
-    for part in subject.split(','):
-        part = part.strip()
-        if part.upper().startswith('CN='):
-            return part[3:]
-    return None
+    """The first CN of a stored subject string, escapes honoured."""
+    from utils.dn_parse import stored_dn_common_name
+    return stored_dn_common_name(subject)

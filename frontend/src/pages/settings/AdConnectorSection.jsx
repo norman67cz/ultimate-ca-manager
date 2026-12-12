@@ -1,117 +1,232 @@
+import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { IdentificationBadge, TestTube, Power, PencilSimple, ArrowsClockwise } from '@phosphor-icons/react'
-import { Button, Badge, HelpCard, DetailHeader, DetailContent } from '../../components'
+import { Btn, ListView, Toolbar, SearchField, EmptyBlock, NoMatch, Pill, RecordList, RecordRow, useClientList, useSortParam } from '../../components/atelier'
+import { Modal, Notice } from '../../components/atelier/Form'
+import { adConnectorsService } from '../../services'
+import { useNotification } from '../../contexts'
 import { formatDate } from '../../lib/utils'
-import CopyableUrl from './CopyableUrl'
+import AdConnectorForm from './AdConnectorForm'
+import { useSectionLoad } from '../../hooks/useSectionLoad'
 
-export default function AdConnectorSection({ adConnectorConfig, adConnectorLoading, adConnectorTesting, handleAdConnectorEdit, handleAdConnectorToggle, handleAdConnectorTest, hasPermission }) {
+// The connectors by name, the sort in the address under this list's scope (the settings stack their sections)
+const BY_NAME = { key: 'name', asc: true }
+const SORT_KEYS = ['name', 'realm', 'servers', 'sid', 'test', 'state']
+
+// The probe's verdict next to the enabled switch: only while lookups still act on it, which the
+// server decides (health_fresh), so a wrong browser clock cannot hide or keep the badge.
+function connectorHealthBadge(connector, t) {
+  if (!connector.enabled) return null
+  if (!connector.health_fresh) return null
+  return {
+    up: { tone: 'good', label: t('adConnector.healthStateUp') },
+    down: { tone: 'bad', label: t('adConnector.healthStateDown') },
+    degraded: { tone: 'warn', label: t('adConnector.healthStateDegraded') },
+  }[connector.health?.state] || null
+}
+
+export default function AdConnectorSection({ hasPermission }) {
   const { t } = useTranslation()
-  const configured = Boolean(adConnectorConfig?.server)
-  const baseUrl = typeof window !== 'undefined' ? window.location.origin : ''
-  // Summarise rather than list: the row is one line, and a domain with
-  // four DCs would push the enabled/disabled badge off it.
-  const servers = adConnectorConfig?.servers || []
-  const summary = servers.length > 1
-    ? t('adConnector.serverSummary', { server: servers[0], port: adConnectorConfig.port, count: servers.length - 1 })
-    : `${adConnectorConfig?.server}:${adConnectorConfig?.port}`
-  const testMark = { success: '✓', partial: '!' }[adConnectorConfig?.last_test_result] || '✗'
-  // The probe's verdict next to the enabled switch: an enabled connector
-  // that reaches no DC is not "on" in any useful sense. Shown only while
-  // lookups are still acting on it, which the server decides (health_fresh)
-  // so a wrong browser clock cannot hide or keep the badge.
-  const healthState = adConnectorConfig?.health_fresh
-    ? adConnectorConfig?.health?.state
-    : null
-  const healthBadge = {
-    down: { variant: 'danger', label: t('adConnector.healthStateDown') },
-    degraded: { variant: 'warning', label: t('adConnector.healthStateDegraded') },
-  }[healthState]
+  const { showSuccess, showError, showWarning, showConfirm } = useNotification()
+  const [connectors, setConnectors] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [editing, setEditing] = useState(null) // a connector, or {} for a new one
+  const [testingId, setTestingId] = useState(null)
+  const [refusal, setRefusal] = useState(null) // { name, message, profiles, total }
+  const [search, setSearch] = useState('')
+  const canWrite = hasPermission('write:ad_connector')
 
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const response = await adConnectorsService.list()
+      setConnectors(response.data || [])
+    } catch (error) {
+      showError(error.message || t('messages.errors.loadFailed.generic'))
+    } finally {
+      setLoading(false)
+    }
+  }, [showError, t])
+
+  const track = useSectionLoad()
+  useEffect(() => { track(load()) }, [track, load])
+
+  const handleSave = async (data) => {
+    try {
+      if (editing?.id) await adConnectorsService.update(editing.id, data)
+      else await adConnectorsService.create(data)
+      showSuccess(t('messages.success.update.settings'))
+      setEditing(null)
+      load()
+    } catch (error) {
+      showError(error.message || t('messages.errors.updateFailed.settings'))
+    }
+  }
+
+  const handleToggle = async (connector) => {
+    try {
+      await adConnectorsService.update(connector.id, { enabled: !connector.enabled })
+      load()
+    } catch (error) {
+      showError(error.message || t('messages.errors.updateFailed.settings'))
+    }
+  }
+
+  const handleTest = async (connector) => {
+    setTestingId(connector.id)
+    try {
+      const response = await adConnectorsService.testSaved(connector.id)
+      const message = response.data?.message || t('adConnector.testSuccess')
+      // A partial pass is not a pass: it works today only because the reachable DC is up
+      if (response.data?.partial) showWarning(message)
+      else showSuccess(message)
+    } catch (error) {
+      showError(error.message || t('adConnector.testFailed'))
+    } finally {
+      setTestingId(null)
+      // The test records its verdict and the domain SID on the row
+      load()
+    }
+  }
+
+  const handleDelete = async (connector) => {
+    const ok = await showConfirm(t('adConnector.confirmDelete', { name: connector.name }), {
+      title: t('adConnector.deleteTitle'), confirmText: t('common.delete'), variant: 'danger',
+    })
+    if (!ok) return
+    try {
+      await adConnectorsService.remove(connector.id)
+      showSuccess(t('adConnector.deleted', { name: connector.name }))
+      load()
+    } catch (error) {
+      const profiles = error.data?.details?.profiles
+      if (error.status === 409 && Array.isArray(profiles)) {
+        setRefusal({
+          name: connector.name, message: error.message, profiles,
+          total: error.data.details.total ?? profiles.length,
+        })
+      } else {
+        showError(error.message || t('adConnector.deleteFailed'))
+      }
+    }
+  }
+
+  // The search reads the name and the realm, as the product's table did
+  const needle = search.trim().toLowerCase()
+  const shown = needle ? connectors.filter(c => [c.name, c.realm].some(v => (v || '').toLowerCase().includes(needle))) : connectors
+  const sortParam = useSortParam(BY_NAME, SORT_KEYS, { scope: 'ad' })
+  const list = useClientList(shown, {
+    sortParam,
+    resetKey: needle,
+    // No footer here: every connector on one page
+    sizes: [1000],
+    sorts: {
+      name: (r) => r.name, realm: (r) => r.realm || null, servers: (r) => r.servers?.[0] || null, sid: (r) => r.domain_sid || null,
+      test: (r) => (r.last_test_at ? Date.parse(r.last_test_at) : null), state: (r) => (r.enabled ? 0 : 1),
+    },
+  })
+  const servers = (row) => {
+    const list = row.servers || []
+    if (!list.length) return '—'
+    return list.length > 1
+      ? t('adConnector.serverSummary', { server: list[0], port: row.port, count: list.length - 1 })
+      : `${list[0]}:${row.port}`
+  }
+  const lastTest = (row) => {
+    if (!row.last_test_at) return '—'
+    const mark = { success: '✓', partial: '!' }[row.last_test_result] || '✗'
+    return `${mark} ${formatDate(row.last_test_at)}`
+  }
+  const state = (row) => {
+    const health = connectorHealthBadge(row, t)
+    return (
+      <span className="row-actions">
+        <Pill tone={row.enabled ? 'good' : 'muted'} label={row.enabled ? t('common.enabled') : t('common.disabled')} />
+        {health && <Pill tone={health.tone} label={health.label} />}
+      </span>
+    )
+  }
+
+  const rowActions = (row) => [
+    { icon: 'send', label: t('adConnector.testConnection'), onClick: () => { if (testingId !== row.id) handleTest(row) } },
+    ...(canWrite ? [
+      { icon: row.enabled ? 'block' : 'check', label: row.enabled ? t('common.disable') : t('common.enable'), write: true, onClick: () => handleToggle(row) },
+      { icon: 'close', label: t('common.delete'), write: true, onClick: () => handleDelete(row) },
+    ] : []),
+  ]
+
+  // The connectors as the mockup's module list: the name opens the form, the row holds test, switch and delete
   return (
-    <DetailContent>
-      <DetailHeader
-        icon={IdentificationBadge}
-        title={t('adConnector.title')}
-        subtitle={t('adConnector.subtitle')}
-      />
+    <>
+      <Notice><strong>{t('adConnector.helpTitle')}</strong>{' '}{t('adConnector.helpDescription')}</Notice>
 
-      <HelpCard variant="info" title={t('adConnector.helpTitle')} className="mb-4">
-        {t('adConnector.helpDescription')}
-      </HelpCard>
+      <ListView label={t('adConnector.title')} icon="globe" list={list} nameSort="name" loading={loading} scrollId="ad-connectors-scroll" cardActions
+        title={(row) => row.name} status={state}
+        openedId={editing?.id} onOpen={canWrite ? setEditing : undefined}
+        toolbar={(
+          <Toolbar>
+            <SearchField id="ad-connector-search" label={t('common.search')} placeholder={t('adConnector.searchPlaceholder')} value={search} onChange={setSearch} />
+          </Toolbar>
+        )}
+        columns={[
+          { id: 'realm', label: t('adConnector.realm'), cell: (row) => row.realm || t('adConnector.noRealm'), kind: 'text', priority: 2, sort: 'realm' },
+          { id: 'servers', label: t('adConnector.servers'), cell: servers, kind: 'text', priority: 4, grow: true, sort: 'servers' },
+          { id: 'sid', label: t('adConnector.domainSid'), cell: (row) => (row.domain_sid
+            ? <span className="mono" data-testid="domain-sid">{row.domain_sid}</span>
+            : <span className="muted">{t('adConnector.domainSidUnknown')}</span>), title: (row) => row.domain_sid || undefined, kind: 'text', priority: 4, sort: 'sid' },
+          { id: 'test', label: t('adConnector.lastTest'), cell: lastTest, kind: 'fit', priority: 3, labelled: true, sort: 'test' },
+          { status: true, sort: 'state' },
+        ]}
+        rowActions={rowActions}
+        empty={connectors.length ? (
+          <NoMatch title={t('common.noResults')} resetLabel={t('common.clear')} onReset={() => setSearch('')} />
+        ) : (
+          <EmptyBlock id="ad-connectors" icon="globe" title={t('adConnector.notConfigured')} text={t('adConnector.notConfiguredDesc')}
+            action={canWrite ? { label: t('adConnector.add'), icon: 'plus', onClick: () => setEditing({}), primary: true } : undefined} />
+        )} />
 
-      <HelpCard variant="tip" title={t('adConnector.gpoUrlsTitle')} className="mb-4">
-        <p className="mb-3">{t('adConnector.gpoUrlsDescription')}</p>
-        <div className="space-y-3">
-          <CopyableUrl
-            label={t('adConnector.gpoUsernamePasswordUrl')}
-            value={`${baseUrl}/ADPolicyProvider_CEP_UsernamePassword/service.svc`}
-            description={t('adConnector.gpoUsernamePasswordUrlDesc')}
-          />
-          <CopyableUrl
-            label={t('adConnector.gpoKerberosUrl')}
-            value={`${baseUrl}/ADPolicyProvider_CEP_Kerberos/service.svc`}
-            description={t('adConnector.gpoKerberosUrlDesc')}
-          />
-        </div>
-      </HelpCard>
-
-      {adConnectorLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <div className="w-6 h-6 border-2 border-accent-primary-op30 border-t-accent-primary rounded-full animate-spin" />
-        </div>
-      ) : (
-        <div className="flex items-center justify-between p-4 bg-tertiary-50 border border-border rounded-lg">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg flex items-center justify-center icon-bg-blue">
-              <IdentificationBadge size={20} weight="bold" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-medium text-text-primary">{t('adConnector.title')}</span>
-                {configured ? (
-                  <>
-                    <Badge variant={adConnectorConfig.enabled ? 'success' : 'secondary'} size="sm">
-                      {adConnectorConfig.enabled ? t('common.enabled') : t('common.disabled')}
-                    </Badge>
-                    {adConnectorConfig.enabled && healthBadge && (
-                      <Badge variant={healthBadge.variant} size="sm">{healthBadge.label}</Badge>
-                    )}
-                  </>
-                ) : (
-                  <Badge variant="secondary" size="sm">{t('adConnector.notConfigured')}</Badge>
-                )}
-              </div>
-              <p className="text-xs text-text-secondary">
-                {configured ? summary : t('adConnector.notConfiguredDesc')}
-              </p>
-              {adConnectorConfig?.last_test_at && (
-                <p className="text-xs text-text-tertiary">
-                  {t('adConnector.testConnection')}: {testMark} {formatDate(adConnectorConfig.last_test_at)}
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            {configured && (
-              <>
-                <Button type="button" size="sm" variant="secondary" onClick={handleAdConnectorTest} disabled={adConnectorTesting} title={t('adConnector.testConnection')}>
-                  {adConnectorTesting ? <ArrowsClockwise size={14} className="animate-spin" /> : <TestTube size={14} />}
-                </Button>
-                {hasPermission('write:ad_connector') && (
-                  <Button type="button" size="sm" variant="secondary" onClick={handleAdConnectorToggle} title={adConnectorConfig.enabled ? t('common.disable') : t('common.enable')}>
-                    <Power size={14} />
-                  </Button>
-                )}
-              </>
-            )}
-            {hasPermission('write:ad_connector') && (
-              <Button type="button" size="sm" variant="secondary" onClick={handleAdConnectorEdit} title={t('common.edit')}>
-                <PencilSimple size={14} />
-              </Button>
-            )}
-          </div>
+      {canWrite && connectors.length > 0 && (
+        <div className="settings-actions">
+          <Btn tone="primary" icon="plus" onClick={() => setEditing({})}>{t('adConnector.add')}</Btn>
         </div>
       )}
-    </DetailContent>
+
+      <Modal
+        open={Boolean(editing)}
+        onClose={() => setEditing(null)}
+        title={editing?.id ? t('adConnector.editTitle') : t('adConnector.addTitle')}
+        size="lg"
+      >
+        {editing && (
+          <AdConnectorForm
+            key={editing.id || 'new'}
+            config={editing.id ? editing : null}
+            onSave={handleSave}
+            onCancel={() => setEditing(null)}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(refusal)}
+        onClose={() => setRefusal(null)}
+        title={t('adConnector.deleteRefusedTitle', { name: refusal?.name })}
+        size="sm"
+      >
+        {refusal && (
+          <>
+            <p>{t('adConnector.deleteRefused', { count: refusal.total })}</p>
+            <div data-testid="refusal-profiles">
+              <RecordList>{refusal.profiles.map(profile => <RecordRow key={profile.id} title={profile.name} />)}</RecordList>
+            </div>
+            {refusal.total > refusal.profiles.length && (
+              <p className="small muted">{t('adConnector.deleteRefusedMore', { count: refusal.total - refusal.profiles.length })}</p>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn primary" data-write="false" data-action="close-modal" onClick={() => setRefusal(null)}>{t('common.close')}</button>
+            </div>
+          </>
+        )}
+      </Modal>
+    </>
   )
 }

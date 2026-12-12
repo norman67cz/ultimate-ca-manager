@@ -2,6 +2,7 @@
 import logging
 import base64
 from flask import request, g
+from auth.ca_scope import certificate_for, with_readable_related
 from auth.unified import require_auth
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
@@ -12,14 +13,16 @@ from cryptography.x509 import load_pem_x509_certificate
 from services.audit_service import AuditService
 from security.encryption import encrypt_private_key
 from . import bp
-from utils.key_codec import private_key_to_pem
+from services.import_service import KeyPasswordError, load_import_private_key
+from utils.key_codec import MalformedKey, private_key_to_pem
+from utils.algorithm_refusal import UnsupportedForKeyAlgorithm
 from utils.foreign_algorithms import describe_public_key, spki_der
 
 logger = logging.getLogger(__name__)
 
 
 @bp.route('/api/v2/certificates/<int:cert_id>/key', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def upload_private_key(cert_id):
     """
     Upload/attach a private key to an existing certificate
@@ -29,9 +32,7 @@ def upload_private_key(cert_id):
     - passphrase: Optional passphrase if key is encrypted
     """
 
-    cert = db.session.get(Certificate, cert_id)
-    if not cert:
-        return error_response('Certificate not found', 404)
+    cert = certificate_for(cert_id, 'write:certificates')
 
     if cert.has_private_key:
         return error_response('Certificate already has a private key', 400)
@@ -60,14 +61,12 @@ def upload_private_key(cert_id):
         password = passphrase.encode('utf-8') if passphrase else None
 
         try:
-            private_key = serialization.load_pem_private_key(
-                key_bytes,
-                password=password,
-                backend=default_backend()
-            )
+            private_key = load_import_private_key(key_bytes, password)
+        except UnsupportedForKeyAlgorithm:
+            raise
+        except (MalformedKey, KeyPasswordError) as e:
+            return error_response(str(e), 400)
         except Exception as e:
-            if 'password' in str(e).lower() or 'decrypt' in str(e).lower():
-                return error_response('Private key is encrypted - please provide passphrase', 400)
             logger.error(f"Invalid private key format: {e}")
             return error_response('Invalid private key format', 400)
 
@@ -107,13 +106,19 @@ def upload_private_key(cert_id):
         # Encrypt with our key encryption if configured
         key_encoded = base64.b64encode(unencrypted_key).decode('utf-8')
         cert.prv = encrypt_private_key(key_encoded)
+        username = g.current_user.username if hasattr(g, 'current_user') else 'system'
+        # The bindings a keyless renewal left behind for this certificate follow it now
+        from services.binding_attention import follow_key
+        https_moved = follow_key(cert, actor=username)
 
         ok, _err = safe_commit(logger, "Failed to upload private key")
         if not ok:
             return _err
+        if https_moved:
+            from services.https_binding import apply_bound_now
+            apply_bound_now(cert.refid)
 
         # Audit log
-        username = g.current_user.username if hasattr(g, 'current_user') else 'system'
         AuditService.log_action(
             action='certificate_key_uploaded',
             resource_type='certificate',
@@ -124,10 +129,13 @@ def upload_private_key(cert_id):
         )
 
         return success_response(
-            data=cert.to_dict(),
+            data=with_readable_related(cert, cert.to_dict()),
             message='Private key uploaded successfully'
         )
 
+    except UnsupportedForKeyAlgorithm:
+        db.session.rollback()
+        raise  # the app handler answers 400 with the algorithm problem type
     except Exception as e:
         db.session.rollback()
         logger.error(f"Failed to upload private key: {e}")

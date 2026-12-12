@@ -1,94 +1,93 @@
 export default {
   helpContent: {
-    title: 'Tableau de bord',
-    subtitle: 'Vue d\'ensemble et surveillance du système',
-    overview: 'Vue d\'ensemble en temps réel de votre infrastructure PKI. Les widgets affichent l\'état des certificats, les alertes d\'expiration, la santé du système et l\'activité récente. La disposition est entièrement personnalisable par glisser-déposer.',
+    title: 'Vue d’ensemble',
+    subtitle: 'Ce qui demande une action et l’état de la PKI',
+    overview: 'Un bandeau de quatre chiffres et, dessous, trois décomptes, puis les cartes de la vue d’ensemble sur les données en direct de votre PKI, dans l’ordre et la sélection que vous choisissez. Chaque carte se charge seule et affiche son propre état de chargement, de vide, d’erreur ou d’autorisation manquante. Chaque chiffre qui a une liste ouvre la liste des certificats filtrée sur exactement les certificats qu’il compte.',
     sections: [
       {
-        title: 'Widgets',
+        title: 'Cartes',
         items: [
-          { label: 'Statistiques', text: 'Total des CA, certificats actifs, CSR en attente et nombre d\'expirations imminentes' },
-          { label: 'Tendance des certificats', text: 'Graphique de l\'historique d\'émission dans le temps' },
-          { label: 'Distribution des statuts', text: 'Diagramme circulaire : valide / expirant / expiré / révoqué' },
-          { label: 'Prochaine expiration', text: 'Certificats expirant dans les 30 jours ; le signeur TSA dédié configuré est signalé par une pastille « TSA signer » (v2.218)' },
-          { label: 'État du système', text: 'Santé des services : ACME, SCEP, EST, OCSP, CRL/CDP, TSA (v2.218), renouvellement automatique, SMTP et webhooks. Les badges affichent un état d\'avertissement ambre distinct (signeur TSA proche de l\'expiration, SMTP configuré mais désactivé) et leur message de statut au survol' },
-          { label: 'Activité récente', text: 'Dernières opérations sur l\'ensemble du système' },
-          { label: 'Certificats récents', text: 'Certificats récemment émis ou importés' },
-          { label: 'Autorités de certification', text: 'Liste des CA avec informations sur la chaîne' },
-          { label: 'Comptes ACME', text: 'Comptes clients ACME enregistrés' },
+          { label: 'Chiffres', text: 'Les certificats (l’inventaire, ses émissions par jour sur 30 jours et les actifs), les éléments à traiter (répartis en critiques, à faire et à surveiller), les certificats qui expirent sous 30 jours (les 30 prochains jours UTC en colonnes par semaine, le jour le plus chargé nommé, les déjà expirés dessous), et les échecs ACME, SCEP et EST du jour UTC en cours (14 jours en colonnes et l’écart avec hier) ; pointer un chiffre ou y placer le focus en donne le détail ; le deuxième affiche la carte À traiter, le dernier la carte Santé de l’automatisation, une ligne par protocole. Dessous, les demandes de signature en attente, les certificats révoqués et les certificats SSH, chacun ouvrant sa liste' },
+          { label: 'Premiers pas', text: 'Sur une instance vide, un administrateur voit trois étapes au-dessus des chiffres (une AC racine, une AC émettrice, un protocole), chacune menant à son écran ; Plus tard les replie en une ligne qui garde la progression, Reprendre les rouvre' },
+          { label: 'À traiter', text: 'Les interventions par urgence, critiques d’abord, six affichées et Afficher les autres pour le reste ; chaque ligne donne le nom et son type, la cause, un délai court avec la date exacte dessous, et un bouton : Renouveler, Relancer ou Publier maintenant là où UCM peut agir, sinon Examiner, Voir l’AC ou Ouvrir. Des pastilles filtrent par type avec leurs totaux, et ce qui reste seulement à surveiller est replié à part ; une échéance à venir porte une barre qui se vide sur ses 30 derniers jours' },
+          { label: 'Santé de l’automatisation', text: 'Par protocole (ACME, SCEP, EST), la dernière opération, 30 jours de barres, les succès vers le haut et les échecs vers le bas, et le taux de réussite ; le taux ACME ouvre À traiter sur ACME, un jour d’échecs ACME ouvre les Journaux d’audit sur les opérations ACME échouées de ce jour. Puis, en pastilles, le signataire TSA, le planificateur (sa pastille bat quand un passage plus récent arrive) et, avec le droit de lire les paramètres, l’e-mail, les webhooks et le renouvellement automatique, chacun avec son état' },
+          { label: 'Hiérarchie', text: 'Dix autorités au plus, une colonne par racine : chaque racine avec sa marque hors ligne, sa CRL et la signature croisée, chaque autorité en dessous avec sa CRL, son OCSP et ses émissions sur 7 jours ; chaque autorité ouvre sa page, Explorer les ouvre toutes' },
+          { label: 'Horizon des expirations', text: 'Les expirations à venir sur 30 jours, 90 jours ou un an : une colonne par semaine UTC, les renouvellements automatiques en bas et les manuels hachurés au-dessus, puis un calendrier des jours teinté selon leur nombre, un losange où expire une autorité ou un signataire ; un jour ou une semaine donne à côté son compte et ses premiers certificats et ouvre la page Certificats sur exactement cet intervalle' },
+          { label: 'Conformité', text: 'Le score moyen en anneau avec sa note et les notes A+ à F, puis une jauge par règle (clés RSA d’au moins 3072 bits, validité serveur de 398 jours au plus, hachage de signature sûr, chaîne complète, clé privée gardée dans UCM) avec sa part conforme et son compte ; une règle ouvre la liste de ses écarts' },
+          { label: 'Dernières opérations', text: 'Les dernières opérations en chronologie groupée par jour, chacune avec l’icône de sa famille, son auteur et son heure ; les connexions successives d’un même utilisateur se replient en une ligne ; avec la permission d’audit, une opération ouvre le journal d’audit filtré sur elle et Tout voir ouvre toute la piste ; Tout, PKI et Accès gardent toutes les opérations, celles de la PKI, ou les connexions et les comptes' },
+          { label: 'Émissions par source', text: 'Les certificats émis et renouvelés par jour UTC sur 7, 30 ou 90 jours, empilés par source (ACME, SCEP, EST, WSTEP, import, manuel), avec le total, son écart avec la période précédente et la part automatisée ; un jour ouvre la page Certificats sur les certificats créés ce jour-là' },
+          { label: 'Autorités et HSM', text: 'Six tuiles au plus, les autorités en alerte d’abord, puis les plus actives, puis les modules HSM : une autorité avec son état, son algorithme, la garde de sa clé, la validité écoulée, sa CRL, son OCSP et ses émissions sur 7 jours, un module avec son état, ses clés, les autorités qu’il sert et son dernier test, que Tester relance' },
+          { label: 'Couverture de la révocation', text: 'La part des autorités actives dont la CRL est à jour, l’ensemble réparti entre à jour, à publier et sans point de distribution, puis les autorités à publier d’abord, chacune avec Publier quand elle peut signer une CRL' },
+          { label: 'Révocations par jour', text: 'Les certificats révoqués par jour UTC sur 7, 30 ou 90 jours, une colonne par jour avec le plus chargé indiqué, et leur total sur la période ; pointer un jour, ou placer le focus sur le graphique et utiliser les flèches, en donne le nombre ; Certificats révoqués ouvre la liste des certificats filtrée sur Révoqués' },
         ]
       },
     ],
     tips: [
-      'Glissez les widgets pour réorganiser la disposition de votre tableau de bord',
-      'Cliquez sur l\'icône œil dans l\'en-tête pour afficher/masquer des widgets spécifiques',
-      'Le tableau de bord se met à jour en temps réel via WebSocket : aucune actualisation manuelle nécessaire',
-      'La disposition est sauvegardée par utilisateur et persiste entre les sessions',
+      'Choisissez la présélection Opérateur ou Responsable dans l’en-tête, ou ouvrez Cartes pour afficher, masquer et réordonner les cartes ; la disposition est enregistrée avec votre compte et vous suit d’un navigateur à l’autre',
+      'Le menu d’une carte la masque ou ouvre la fenêtre Cartes ; une carte À traiter masquée revient quand un chiffre ou une autre carte la demande',
+      'Dans la liste des certificats, les filtres venant de la vue d’ensemble apparaissent sous forme de puces ; retirez-en une avec sa croix',
+      'Le menu d’une carte qui a un graphique affiche ses chiffres en tableau, que Télécharger en CSV enregistre ; sur un graphique, les flèches lisent un jour à la fois et Échap ferme l’infobulle',
     ],
   },
   helpGuides: {
-    title: 'Tableau de bord',
+    title: 'Vue d’ensemble',
     content: `
-## Vue d'ensemble
+## Aperçu
 
-Le tableau de bord est votre centre de surveillance principal. Il affiche des métriques en temps réel, des graphiques et des alertes sur l'ensemble de votre infrastructure PKI à travers des widgets personnalisables.
+La Vue d’ensemble est la page d’accueil : un bandeau de quatre chiffres, puis les cartes de la vue d’ensemble sur les données en direct de votre PKI. Chaque carte se charge seule et affiche son propre état de chargement, de vide, d’erreur ou d’autorisation manquante.
 
-## Widgets
+## Premiers pas
+Sur une instance sans aucun certificat, un administrateur voit trois étapes au-dessus des chiffres : créer une AC racine, puis une AC émettrice, puis configurer un protocole (ACME, SCEP ou EST). Chaque étape mène à l’écran qui la réalise ; une étape attend la précédente. **Plus tard** replie les étapes en une ligne qui garde la progression, **Reprendre** les rouvre. Une fois les trois faites, **Émettre un premier certificat** ouvre le formulaire de certificat et **Masquer** ferme les étapes pour de bon.
 
-### Carte de statistiques
-Affiche quatre compteurs clés :
-- **Total des CA** : Autorités de certification racines et intermédiaires
-- **Certificats actifs** : Certificats valides et non révoqués
-- **CSR en attente** : Demandes de signature de certificat en attente d'approbation
-- **Expiration imminente** : Certificats expirant dans les 30 jours
+## Chiffres
+Quatre chiffres ouvrent la page, chacun avec ce qui le situe. **Certificats** : l’inventaire complet, une courbe des certificats émis par jour sur 30 jours, combien ont été émis et combien sont actifs (valides ou à renouveler). **À traiter** : les éléments à traiter, répartis dans une barre en critiques, à faire et à surveiller. **Expirent sous 30 jours** : les certificats qui expirent dans les 30 prochains jours, les 30 prochains jours UTC en colonnes par semaine avec le jour le plus chargé nommé, et les déjà expirés dessous. **Échecs du jour** : les échecs ACME, SCEP et EST du jour UTC en cours, 14 jours en colonnes et l’écart avec hier, une hausse en rouge. Pointer un chiffre, ou y placer le focus, en donne le détail. Certificats et Expirent ouvrent la liste des certificats ; À traiter affiche la carte À traiter, en la réaffichant si vous l’aviez masquée ; les échecs affichent la carte Santé de l’automatisation, une ligne par protocole. Un chiffre que le serveur n’a pas donné se lit comme un tiret. Sous les chiffres, une ligne compte les demandes de signature en attente, les certificats révoqués et les certificats SSH ; chaque décompte ouvre sa liste (les demandes en attente, les certificats filtrés sur Révoqués, les certificats SSH pour qui peut les lire).
 
-### Tendance des certificats
-Un graphique linéaire montrant l'émission de certificats dans le temps. Survolez les points de données pour voir les comptages exacts.
+## Cartes
 
-### Distribution des statuts
-Diagramme circulaire montrant la répartition des états des certificats :
-- **Valide** : Dans la période de validité et non révoqué
-- **Expirant** : Expire dans les 30 jours
-- **Expiré** : Après la date « Not After »
-- **Révoqué** : Explicitement révoqué
+### À traiter
+Les interventions par urgence, critiques d’abord, puis par échéance ; six sont affichées et **Afficher les autres** liste le reste. Chaque ligne a deux niveaux : le nom avec son type, puis la cause. À droite, un délai court (« dans 12 j », « échu depuis 3 j ») avec la date exacte dessous, et un bouton : **Renouveler** pour un renouvellement manuel, **Relancer** pour un renouvellement que le client ACME a manqué, **Publier maintenant** pour une CRL à publier ou manquante, chacun avec la permission d’écriture correspondante ; le nom ouvre alors l’enregistrement. Toute autre ligne porte **Examiner** (une demande qui attend une approbation), **Voir l’AC** ou **Ouvrir**. Une relance ou une publication qui échoue laisse un message avec **Réessayer**, pour la relancer. Une échéance encore à venir porte, sous sa date, une fine barre qui se vide sur ses 30 derniers jours, dans la couleur de son délai. Les pastilles au-dessus de la liste filtrent par type et portent le total de chacun, et un lien dans l’en-tête de la carte ouvre les renouvellements manuels à faire. Ce qui ne demande rien aujourd’hui (certificats que leur client renouvelle, autorités et ancres de confiance encore loin de l’expiration) est compté sur une ligne à part, **Afficher** la déplie ; un élément critique n’y est jamais rangé. Avec le droit de lire le magasin de confiance, les certificats du magasin de confiance qui expirent dans 90 jours ou sont déjà expirés sont aussi listés (les expirés en critique).
 
-### Prochaine expiration
-Liste les certificats expirant le plus tôt. Cliquez sur n'importe quel certificat pour accéder à ses détails. Configurez le seuil dans **Paramètres → Général**.
+### Santé de l’automatisation
+Par protocole (ACME, SCEP, EST), sur 30 jours UTC : la dernière opération, une barre par jour, les succès vers le haut dans la couleur du protocole et les échecs vers le bas en rouge, un jour sans opération en tiret gris, et le taux de réussite avec les succès et les échecs de la période. Pointer un jour, ou placer le focus sur le graphique et appuyer sur les flèches (Début et Fin pour les extrémités), donne les chiffres de ce jour ; Échap les ferme. Le taux de réussite ACME ouvre la carte À traiter sur ses lignes ACME ; un jour d’échecs ACME ouvre la page Journaux d’audit sur les opérations ACME échouées de ce jour UTC, ou la carte À traiter pour qui ne peut pas lire la piste d’audit. Un dernier état en échec ou inconnu est dit à côté du nom. Dessous, en pastilles, le signataire TSA quand la TSA est activée (un avertissement tant que le certificat de l’AC signe, ses jetons ne satisfaisant pas la RFC 3161), le planificateur avec son nombre de tâches et son dernier passage, sa pastille battant quand un rechargement apporte un passage plus récent, et, avec le droit de lire les paramètres, si l’e-mail, les webhooks et le renouvellement automatique sont configurés : un réglage non configuré est une information, pas une alerte ; un e-mail configuré mais désactivé ou incomplet, ou des webhooks sans aucun actif, sont des alertes. Une ligne sous la carte compte les lignes qui signalent un problème.
 
-### État du système
-Affiche la santé des services UCM :
-- Serveur ACME (activé/désactivé)
-- Serveur SCEP
-- Protocole EST (activé/désactivé, CA assignée)
-- Auto-régénération CRL avec nombre de CDP
-- Répondeur OCSP
-- Statut du renouvellement automatique
-- Temps de fonctionnement du service
+### Hiérarchie
+Dix autorités au plus, quelle que soit la taille de l’installation, une colonne par racine : les arbres qui ont le plus émis en 7 jours viennent d’abord, puis les plus grands. Une racine donne sa marque hors ligne, sa CRL et la signature croisée ; chaque autorité en dessous donne sa CRL, son répondeur OCSP et ses émissions sur 7 jours. Une autorité dont les filles ne sont pas toutes affichées dit combien il en reste en dessous, et la ligne sous le titre dit combien sont affichées. Chaque autorité ouvre sa page ; **Explorer** ouvre la page Autorités de certification.
 
-### Activité récente
-Un flux en direct des dernières opérations : émission de certificats, révocations, importations, connexions utilisateurs. Se met à jour en temps réel via WebSocket.
+### Horizon des expirations
+Les expirations à venir sur 30 jours, 90 jours ou un an, comptées en jours UTC. Une colonne par semaine, du lundi au dimanche, la semaine en cours commençant aujourd’hui : les renouvellements automatiques en bas, les manuels hachurés au-dessus, la semaine la plus chargée étiquetée. Sous les colonnes, un calendrier d’une case par jour, d’autant plus foncée que plus de certificats expirent ce jour-là, et un losange le jour où expire une autorité ou un signataire. Choisir un jour ou une semaine, au pointeur ou au clavier (haut et bas pour un jour, gauche et droite pour une semaine, Début et Fin pour les extrémités), donne à côté du calendrier combien expirent, combien leur client renouvelle et combien d’autorités, les cinq premiers certificats, et un lien qui ouvre la page Certificats sur exactement cet intervalle.
 
-### Autorités de certification
-Vue rapide de toutes les CA avec leur type (racine/intermédiaire) et nombre de certificats.
+### Conformité
+Un anneau donne le score moyen de conformité sur 100 avec sa note, et une barre les notes A+ à F avec leurs comptes ; le score, ses notes et les jauges comptent les mêmes certificats. Puis une jauge par règle sur les certificats actifs : clés RSA d’au moins 3072 bits, validité serveur de 398 jours au plus, hachage de signature sûr, chaîne complète, clé privée gardée dans UCM. Chaque jauge donne la part conforme et le compte (22/211), l’écart compté sous son nom, et son état en icône : conforme, à surveiller (90 % et plus de conformes), écart majeur ; la clé privée n’est qu’une information. Une règle ouvre la liste des certificats filtrée sur ses écarts.
 
-### Comptes ACME
-Liste les comptes clients ACME enregistrés et leur nombre de commandes.
+### Dernières opérations
+Les opérations les plus récentes en chronologie groupée par jour (aujourd’hui, hier, puis la date), une ligne chacune avec l’icône de sa famille, l’opération, l’objet, son auteur et l’heure ; la date exacte s’affiche au survol. Les connexions successives d’un même utilisateur se replient en une ligne, par exemple 5 connexions de admin, avec leur plage horaire. Sans **read:audit**, vous ne voyez que vos propres opérations ; avec cette permission, l’objet ouvre la page Journaux d’audit filtrée sur cette opération et **Tout voir** ouvre toute la piste. **Tout**, **PKI** et **Accès**, en haut de la carte, gardent toutes les opérations, les seules opérations de la PKI, ou les seules connexions et modifications de comptes ; un filtre qui ne garde rien le dit en une ligne.
 
-## Personnalisation
+### Émissions par source
+Les certificats émis et renouvelés par jour UTC sur 7, 30 ou 90 jours, empilés par source : ACME, SCEP, EST, WSTEP, import et manuel, WSTEP et import hachurés dans la couleur d’un voisin. Au-dessus du graphique, le total de la période, son écart avec la période précédente et la part émise par un protocole. Pointer un jour, ou placer le focus sur le graphique et appuyer sur les flèches, donne ses chiffres par source ; choisir un jour ouvre la page Certificats sur les certificats créés ce jour-là (un renouvellement qui a gardé son certificat compte dans le graphique, pas dans cette liste). Une période sans émission affiche une phrase à la place d’un graphique vide.
 
-### Réorganiser les widgets
-Glissez n'importe quel widget par son en-tête pour le repositionner. La disposition utilise une grille responsive qui s'adapte à la taille de votre écran.
+### Autorités et HSM
+Six tuiles au plus : les autorités en alerte d’abord (révoquée, expirée, CRL échue ou manquante, expiration sous 90 jours), puis les plus actives sur 7 jours, puis par nom ; les modules HSM après elles, deux places au moins quand il y en a. La tuile d’une autorité donne son état en un mot, son algorithme, où sa clé est gardée, la validité écoulée (en ambre dans son dernier tiers) et ce qui reste, sa CRL, son OCSP et ses émissions sur 7 jours, et ouvre sa page. La tuile d’un module donne son état, son type, ses clés, les autorités qu’il sert et son dernier test ; **Tester**, avec le droit d’écrire les HSM, le teste à nouveau. **Explorer la hiérarchie** ouvre la page Autorités de certification.
 
-### Afficher/Masquer les widgets
-Cliquez sur l'**icône œil** dans l'en-tête de la page pour basculer la visibilité de chaque widget. Les widgets masqués sont mémorisés entre les sessions.
+### Couverture de la révocation
+La part des autorités actives dont la CRL est à jour, puis l’ensemble en une barre de trois parts : CRL à jour, CRL à publier (échue ou manquante) et sans point de distribution, chacune comptée dans la légende. Dessous, les autorités à publier d’abord, cinq au plus : chacune ouvre sa page CRL, et **Publier**, avec le droit d’écrire les CRL, publie une CRL pour une autorité qui peut en signer une ; une autorité hors ligne est dite telle à la place.
 
-### Persistance de la disposition
-Votre configuration de disposition est sauvegardée par utilisateur dans le navigateur. Elle persiste entre les sessions et les appareils partageant le même profil de navigateur.
+### Révocations par jour
+Les certificats révoqués par jour UTC sur 7, 30 ou 90 jours : une colonne par jour, le plus chargé indiqué, et le total de la période au-dessus. Pointer un jour, ou placer le focus sur le graphique et utiliser les flèches (Début et Fin pour les extrémités), donne le nombre de ce jour. **Certificats révoqués** ouvre la liste des certificats filtrée sur Révoqués. Une période sans révocation le dit en une ligne.
 
-## Mises à jour en temps réel
-Le tableau de bord reçoit des mises à jour en direct via WebSocket. Aucune actualisation manuelle n'est nécessaire : les nouveaux certificats, changements de statut et entrées d'activité apparaissent automatiquement.
+## Graphiques et tableaux
+Le menu d’une carte qui a un graphique (Santé de l’automatisation, Horizon des expirations, Émissions par source, Conformité, Couverture de la révocation, Révocations par jour) propose **Vue en tableau** : la carte affiche ses chiffres en tableaux, pour un lecteur d’écran ou pour les copier, et **Télécharger en CSV** les enregistre ; **Vue graphique** ramène le graphique. Tous les graphiques se lisent de la même façon : pointer une marque ou y placer le focus affiche une infobulle, la valeur d’abord, et Échap la ferme. Quand le système demande de réduire les animations, les graphiques s’affichent sans mouvement.
 
-> 💡 Si le WebSocket est déconnecté, un indicateur jaune apparaît dans la barre latérale. Les données s'actualiseront à la reconnexion.
+## Ouvrir une liste filtrée
+Chaque chiffre qui a une liste ouvre la page Certificats filtrée sur exactement les certificats qu’il compte. Le filtre apparaît sous forme de puce au-dessus du tableau ; retirez-le avec sa croix. Un intervalle choisi sur l’horizon des expirations ou sur les émissions (un jour, une semaine) se lit comme une seule puce qui donne ses dates, et sa croix retire les deux bornes.
+
+## Choisir et ordonner les cartes
+Choisissez la présélection **Opérateur** (À traiter, Santé de l’automatisation, Hiérarchie, Horizon des expirations) ou **Responsable** (Conformité, Horizon des expirations, Hiérarchie, Dernières opérations) dans l’en-tête de la page, ou ouvrez **Cartes** pour cocher les cartes à afficher, les monter et les descendre, ou appliquer une présélection (**Toutes les cartes** affiche toutes les cartes dans l’ordre initial). Le menu d’une carte la masque, le bouton Cartes la réaffichant, ou ouvre la même fenêtre. L’ordre et les cartes masquées sont enregistrés avec votre compte et vous suivent d’un navigateur à l’autre ; quand toutes les cartes sont masquées, la page le dit et propose le bouton Cartes.
+
+## Actions rapides
+L’en-tête propose **Émettre**, qui ouvre le formulaire de certificat, à qui peut émettre des certificats.
+
+## Actualisation
+Les cartes se chargent à l’ouverture de la page puis se rechargent d’elles-mêmes, sans quitter la page, quand des certificats ou des AC changent, quand le lien en direct revient et quand vous revenez sur l’onglet ; le bouton d’actualisation de l’en-tête les recharge toutes d’un coup. Tant que le lien en direct est coupé, elles se rechargent une fois par minute. Une carte qui n’a pas pu lire dit pourquoi (l’état et la requête) et propose **Réessayer**, et **Voir le journal** à qui peut le lire. L’icône de connexion de la barre supérieure indique l’état du lien en direct, et la barre d’état en bas affiche la version et si le service répond.
 `
   }
 }

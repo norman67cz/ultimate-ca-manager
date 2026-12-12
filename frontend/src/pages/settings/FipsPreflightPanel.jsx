@@ -1,15 +1,17 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ShieldCheck } from '@phosphor-icons/react'
-import { Button, DetailSection } from '../../components'
 import PreflightReport from '../../components/PreflightReport'
 import { systemService } from '../../services'
+import { SettingsGroup, SettingsTest } from '../../components/atelier/SettingsView'
+import { useRefocusAfter } from '../../hooks/useRefocus'
 
 export default function FipsPreflightPanel() {
   const { t } = useTranslation()
   const [report, setReport] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const runRef = useRef(null)
+  useRefocusAfter(loading, runRef)
 
   const runCheck = async () => {
     setLoading(true)
@@ -25,21 +27,14 @@ export default function FipsPreflightPanel() {
     }
   }
 
+  // The check as the mockup's test zone: the button, its hint or its failure beside it, the report under it
   return (
-    <DetailSection title={t('settings.fipsPreflight.title')} icon={ShieldCheck} iconClass="icon-bg-violet" className="mt-4">
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-3 p-3 bg-tertiary-50 border border-border rounded-lg">
-          <div className="min-w-0 text-xs text-text-secondary">{t('settings.fipsPreflight.hint')}</div>
-          <Button type="button" size="sm" variant="secondary" onClick={runCheck} disabled={loading}>
-            <ShieldCheck size={14} />
-            {loading ? t('settings.fipsPreflight.running') : t('settings.fipsPreflight.run')}
-          </Button>
-        </div>
-
-        {error && <p className="text-sm status-danger-text">{error}</p>}
-
-        {report && <PreflightReport report={report} testId="fips-preflight-report" checkBase="settings.fipsPreflight.checks" />}
-      </div>
-    </DetailSection>
+    <SettingsGroup legend={t('settings.fipsPreflight.title')} grid={false}>
+      <SettingsTest id="fips-preflight" icon="shield" label={loading ? t('settings.fipsPreflight.running') : t('settings.fipsPreflight.run')}
+        onTest={runCheck} busy={loading} buttonRef={runRef} write={false}
+        result={error ? { ok: false, text: error } : null} hint={t('settings.fipsPreflight.hint')} />
+      {report?.module_known === false && <p className="group-hint">{t('settings.fipsPreflight.withoutModule')}</p>}
+      {report && <PreflightReport report={report} testId="fips-preflight-report" checkBase="settings.fipsPreflight.checks" />}
+    </SettingsGroup>
   )
 }

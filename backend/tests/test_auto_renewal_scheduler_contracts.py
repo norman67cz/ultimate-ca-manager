@@ -7,6 +7,8 @@ from sqlalchemy import text
 
 from models import db, AuditLog, CA, Certificate, SystemConfig
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 FAILED = 'certificate.auto_renewal_failed'
 SETTING_KEYS = ('auto_renewal_enabled', 'auto_renewal_days', 'auto_renewal_sources',
                 'auto_renewal_notify_on_renewal', 'auto_renewal_notify_on_failure',
@@ -89,7 +91,7 @@ class TestActor:
     def test_scheduler_queues_approval_under_the_actor(self, app, svc, cert_id, monkeypatch):
         seen = []
         monkeypatch.setattr('services.approval_gate.queue_renewal',
-                            lambda user, cert, scheduled_by=None: seen.append(scheduled_by) or (None, None))
+                            lambda user, cert, scheduled_by=None, **_kw: seen.append(scheduled_by) or (None, None))
         with app.app_context():
             cert = db.session.get(Certificate, cert_id)
             assert svc.AutoRenewalService._held_for_approval(cert, already_queued=False) is None

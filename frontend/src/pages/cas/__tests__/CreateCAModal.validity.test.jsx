@@ -33,23 +33,13 @@ vi.mock('../../../lib/utils', () => ({
   extractData: (r) => r?.data ?? r,
   cn: (...a) => a.filter(Boolean).join(' '),
   downloadBlob: vi.fn(),
+  formatDate: (d) => String(d).slice(0, 10),
 }))
 
 vi.mock('../../../components', () => ({
   Modal: ({ open, children }) => (open ? <div>{children}</div> : null),
   Button: ({ children, ...props }) => <button {...props}>{children}</button>,
   Input: ({ label, helperText: _h, ...props }) => <input aria-label={label || props.name} {...props} />,
-  Select: ({ label, options = [], value, onChange }) => (
-    <select
-      aria-label={label}
-      value={value ?? ''}
-      onChange={(e) => onChange?.(e.target.value)}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>{o.label}</option>
-      ))}
-    </select>
-  ),
 }))
 
 import { CreateCAModal } from '../CreateCAModal'
@@ -84,6 +74,8 @@ describe('CreateCAModal validity (#378)', () => {
     await openRoot()
     fireEvent.change(screen.getByLabelText('common.validityPeriod'), { target: { value: 'custom' } })
     fireEvent.change(screen.getByLabelText('cas.validityDays'), { target: { value: '400' } })
+    // The days read as a duration and an end under the field (#477)
+    expect(screen.getByTestId('validity-hint')).toHaveTextContent('common.validityDaysHint')
     const payload = await submittedPayload()
     expect(payload.validityDays).toBe(400)
     expect(payload).not.toHaveProperty('validityYears')

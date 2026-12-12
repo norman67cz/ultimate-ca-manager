@@ -8,24 +8,10 @@ vi.mock('react-i18next', () => ({
 vi.mock('../../../components', () => ({
   Button: ({ children, ...props }) => <button {...props}>{children}</button>,
   Input: ({ label }) => <label>{label}</label>,
-  Select: ({ label, options, value, onChange, disabled }) => (
-    <label>
-      {label}
-      <select aria-label={label} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
-        {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-    </label>
-  ),
   FileUpload: () => <div />,
   Badge: ({ children }) => <span>{children}</span>,
-  DetailHeader: ({ title }) => <header>{title}</header>,
-  DetailSection: ({ title, children }) => <section><h2>{title}</h2>{children}</section>,
-  DetailContent: ({ children }) => <div>{children}</div>,
 }))
 
-vi.mock('../../../components/ui/ToggleSwitch', () => ({
-  ToggleSwitch: ({ label }) => <span>{label}</span>,
-}))
 
 import BackupSection from '../BackupSection'
 

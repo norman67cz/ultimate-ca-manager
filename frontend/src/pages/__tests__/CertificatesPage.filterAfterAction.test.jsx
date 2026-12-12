@@ -9,14 +9,23 @@
  * screen while the list showed everything.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, renderHook, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  i18n: {
+    t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
+    i18n: { language: 'en', changeLanguage: () => {}, on: () => {}, off: () => {} },
+  },
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showInfo: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(false), showPrompt: () => Promise.resolve(null),
+  },
+}))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
-    i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
-  }),
+  useTranslation: () => stable.i18n,
   Trans: ({ children }) => children,
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
@@ -24,16 +33,16 @@ vi.mock('react-i18next', () => ({
 let mockIsMobile = false
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false), showPrompt: vi.fn().mockResolvedValue(null),
-  }),
-  useMobile: () => ({ isMobile: mockIsMobile, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useNotification: () => stable.notify,
+  useMobile: () => ({ isMobile: mockIsMobile, isDesktop: !mockIsMobile, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
+
+// The zone's table reads the phone from the context module itself
+vi.mock('../../contexts/MobileContext', () => ({ useMobile: () => ({ isMobile: mockIsMobile }) }))
 
 vi.mock('../../hooks', async () => {
   const actual = await vi.importActual('../../hooks/usePersistedState')
@@ -60,10 +69,9 @@ vi.mock('../../services', () => ({
 }))
 
 import CertificatesPage from '../CertificatesPage'
-import { useCertificateColumns } from '../certificates/useCertificateColumns'
 
-const renderPage = () => render(
-  <MemoryRouter><CertificatesPage /></MemoryRouter>
+const renderPage = (url = '/certificates') => render(
+  <MemoryRouter initialEntries={[url]}><CertificatesPage /></MemoryRouter>
 )
 
 const lastParams = () => getAll.mock.calls[getAll.mock.calls.length - 1][0]
@@ -81,8 +89,8 @@ describe('CertificatesPage — filter survives an external action (#345)', () =>
     await waitFor(() => expect(getAll).toHaveBeenCalled())
     expect(lastParams().status).toBeUndefined()
 
-    // A stat card sets the status filter, like the filter dropdown does
-    fireEvent.click(screen.getByText('common.valid'))
+    // A state tab sets the status filter
+    fireEvent.click(screen.getByRole('button', { name: /^certificates\.views\.valid/ }))
     await waitFor(() => expect(lastParams().status).toEqual(['valid']))
 
     const before = getAll.mock.calls.length
@@ -94,15 +102,17 @@ describe('CertificatesPage — filter survives an external action (#345)', () =>
     expect(lastParams().status).toEqual(['valid'])
   })
 
-  it('names a row by its Common Name and shows the description under it (#365)', async () => {
+  it('names a row by its Common Name and shows the description in its own column (#365)', async () => {
     getAll.mockResolvedValue({ data: [{
       id: 42, cn: 'host.example.com', common_name: 'host.example.com',
       descr: 'Renamed by an operator', status: 'valid', caref: 'ca-1',
     }], meta: { total: 1 } })
     renderPage()
     const row = await screen.findByRole('row', { name: /host\.example\.com/ })
-    const name = within(row).getByText('host.example.com')
-    expect(name.parentElement).toHaveTextContent(/^host\.example\.comRenamed by an operator$/)
+    const name = within(row).getByRole('button', { name: 'host.example.com' })
+    // One line per row: the name's cell holds the name alone, the description sits in the next cell
+    expect(name.closest('td')).toHaveTextContent(/^host\.example\.com$/)
+    expect(name.closest('td').nextElementSibling).toHaveTextContent(/^Renamed by an operator$/)
   })
 
   it('shows the description under the Common Name on mobile too', async () => {
@@ -111,15 +121,10 @@ describe('CertificatesPage — filter survives an external action (#345)', () =>
       id: 43, cn: 'phone.example.com', descr: 'Renamed on mobile', status: 'valid', caref: 'ca-1',
     }], meta: { total: 1 } })
     renderPage()
+    // The record shows the description on its own line, under the name
     const name = await screen.findByText('phone.example.com')
-    expect(name.parentElement).toHaveTextContent(/^phone\.example\.comRenamed on mobile$/)
-  })
-
-  it('exports the description with the Common Name', () => {
-    const { result } = renderHook(() => useCertificateColumns((key) => key))
-    const column = result.current.find(col => col.key === 'cn')
-    expect(column.accessor({ cn: 'host.example.com', subtitle: 'Renamed' })).toBe('host.example.com · Renamed')
-    expect(column.accessor({ cn: 'host.example.com', subtitle: null })).toBe('host.example.com')
+    const record = name.closest('article.mobile-record')
+    expect(record.querySelector('.row-description')).toHaveTextContent(/^Renamed on mobile$/)
   })
 
   it('does not repeat a description that is the CN', async () => {
@@ -141,9 +146,8 @@ describe('CertificatesPage — filter survives an external action (#345)', () =>
     expect(getAll.mock.calls.length).toBe(before)
   })
 
-  it('restores a filter persisted from an earlier session', async () => {
-    window.localStorage.setItem('ucm-filter-certs-source', JSON.stringify(['import']))
-    renderPage()
+  it('keeps a filter the address carries when an action elsewhere reloads the list', async () => {
+    renderPage('/certificates?source=import')
     await waitFor(() => expect(getAll).toHaveBeenCalled())
     expect(lastParams().source).toEqual(['import'])
 

@@ -3,6 +3,7 @@ SCEP Message Parser - PKCS#7 message parsing, envelope decryption,
 and CMS signature verification (RFC 8894 §3.2.1, §5.4 of RFC 5652).
 """
 import logging
+from collections import namedtuple
 from typing import Dict, Any, Optional
 
 import asn1crypto.cms
@@ -11,17 +12,22 @@ import asn1crypto.x509
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 from cryptography.hazmat.primitives.asymmetric import padding
 
 import fips_mode
 from fips_mode import FipsRestricted
 from services.scep.crypto_helpers import oaep_padding
+from utils import key_algorithms
 
 logger = logging.getLogger(__name__)
+
+
+class UnsupportedScepAlgorithm(ValueError):
+    """An envelope algorithm UCM does not take: answered with badAlg (RFC 8894 §3.2.1.4)."""
 
 
 # Mapping for SignerInfo.digest_algorithm (cms native names) → cryptography hash
@@ -33,10 +39,8 @@ _DIGEST_MAP = {
     "sha512": hashes.SHA512,
 }
 
-# Hash algorithms we are *willing to verify* on incoming CMS signatures.
-# MD5 and SHA-1 are intentionally accepted on inbound messages because some
-# legacy SCEP clients still sign with them, but we never *advertise* them in
-# GetCACaps and never sign outbound responses with them.
+# Hash algorithms accepted on incoming CMS signatures: SHA-1 for legacy clients
+# (RFC 8894 §2.9 MAY), never advertised nor used outbound; MD5 is refused (MUST NOT).
 _INBOUND_DIGEST_ALLOWED = {"sha1", "sha224", "sha256", "sha384", "sha512"}
 _TDES_CBC = "1.2.840.113549.3.7"
 
@@ -169,7 +173,28 @@ def _pss_padding(params, digest_name: str) -> padding.PSS:
     return padding.PSS(mgf=padding.MGF1(hash_cls()), salt_length=params["salt_length"].native)
 
 
-def verify_cms_signature(signed_data, signer_cert) -> None:
+def _check_mldsa_signer_info(signer_info, public_key, digest_name: str) -> None:
+    """RFC 9882: SHA-512 digest, the key's own OID as signatureAlgorithm, no parameters."""
+    label = key_algorithms.label_for_public_key(public_key)
+    sig_alg = signer_info["signature_algorithm"]
+    if digest_name != "sha512":
+        raise ValueError(f"{label} CMS signatures take a SHA-512 digest, not {digest_name}")
+    if sig_alg["algorithm"].dotted != key_algorithms.get(label).oid:
+        raise ValueError(f"{label} CMS signature names another algorithm: {sig_alg['algorithm'].dotted}")
+    # Absent, not NULL: a NULL read off the wire has empty contents too
+    if not isinstance(sig_alg["parameters"], asn1crypto.core.Void):
+        raise ValueError(f"{label} CMS signature algorithm carries parameters")
+
+
+def request_digest_name(signed_data) -> Optional[str]:
+    """Digest named by the first SignerInfo of a request, None when absent or unreadable."""
+    try:
+        return signed_data["signer_infos"][0]["digest_algorithm"]["algorithm"].native
+    except (IndexError, KeyError, ValueError, TypeError):
+        return None
+
+
+def verify_cms_signature(signed_data, signer_cert, signer_info=None) -> None:
     """Verify the CMS SignerInfo signature against signer_cert's public key.
 
     This is the *outer* signature wrapping the SCEP envelope. RFC 8894 §3.1
@@ -191,7 +216,9 @@ def verify_cms_signature(signed_data, signer_cert) -> None:
     signer_infos = signed_data["signer_infos"]
     if len(signer_infos) == 0:
         raise ValueError("SCEP CMS message has no SignerInfo")
-    signer_info = signer_infos[0]
+    # The first SignerInfo unless the caller picked one (a WSTEP renewal carries two)
+    if signer_info is None:
+        signer_info = signer_infos[0]
 
     digest_name = signer_info["digest_algorithm"]["algorithm"].native
     sig_alg = signer_info["signature_algorithm"]["algorithm"].native
@@ -219,11 +246,14 @@ def verify_cms_signature(signed_data, signer_cert) -> None:
     else:
         signed_bytes = b"\x31" + raw[1:]
 
-    public_key = (
-        signer_cert.public_key()
-        if isinstance(signer_cert, x509.Certificate)
-        else signer_cert
-    )
+    try:
+        public_key = (
+            signer_cert.public_key()
+            if isinstance(signer_cert, x509.Certificate)
+            else signer_cert
+        )
+    except UnsupportedAlgorithm as exc:  # a key this provider cannot load, e.g. ML-DSA on a FIPS build
+        raise ValueError(f"Unsupported CMS signer public key type: {exc}") from exc
     if isinstance(public_key, rsa.RSAPublicKey) and sig_alg == "rsassa_pss":
         public_key.verify(
             bytes(signature), signed_bytes,
@@ -240,7 +270,9 @@ def verify_cms_signature(signed_data, signer_cert) -> None:
             bytes(signature), signed_bytes, padding.PKCS1v15(), hash_cls()
         )
     elif isinstance(public_key, ec.EllipticCurvePublicKey):
-        if sig_alg != f"{digest_name}_ecdsa":
+        # Windows CertEnroll puts the key type (id-ecPublicKey) there instead of
+        # RFC 5753's ecdsa-with-SHA*; the digest then comes from digestAlgorithm
+        if sig_alg not in (f"{digest_name}_ecdsa", "1.2.840.10045.2.1"):
             raise ValueError(f"Unsupported ECDSA CMS signature algorithm: {sig_alg}")
         public_key.verify(bytes(signature), signed_bytes, ec.ECDSA(hash_cls()))
     elif isinstance(public_key, dsa.DSAPublicKey):
@@ -250,6 +282,14 @@ def verify_cms_signature(signed_data, signer_cert) -> None:
     elif isinstance(public_key, ed25519.Ed25519PublicKey):
         if sig_alg != "ed25519" or digest_name != "sha512":
             raise ValueError(f"Unsupported Ed25519 CMS algorithms: {sig_alg}")
+        public_key.verify(bytes(signature), signed_bytes)
+    elif isinstance(public_key, ed448.Ed448PublicKey):
+        raise ValueError("Ed448 CMS signatures are not supported")
+    elif key_algorithms.family_for_public_key(public_key) == "ML-DSA":
+        # Refused whatever key the CSR carries unless the loaded module approves it
+        label = key_algorithms.label_for_public_key(public_key)
+        fips_mode.refuse_unless_approved(label, f"{label} CMS signatures")
+        _check_mldsa_signer_info(signer_info, public_key, digest_name)
         public_key.verify(bytes(signature), signed_bytes)
     else:
         raise ValueError("Unsupported CMS signer public key type")
@@ -310,66 +350,68 @@ def _remove_pkcs7_padding(plaintext: bytes, block_size: int) -> bytes:
     return plaintext[:-pad_len]
 
 
+# A key a request may be encrypted for; role names it for the caller ('ca' for the CA)
+Recipient = namedtuple('Recipient', 'key certificate role')
+
+
+def _rid_names(rid, cert: x509.Certificate) -> bool:
+    """Whether a KTRI recipient identifier names *cert* (RFC 5652 §6.2.1)."""
+    if rid.name == "subject_key_identifier":
+        try:
+            ski = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest
+            return rid.chosen.native == ski
+        except Exception:
+            return False
+    if rid.name != "issuer_and_serial_number":
+        return False
+    identifier = rid.chosen
+    named = asn1crypto.x509.Certificate.load(cert.public_bytes(serialization.Encoding.DER))
+    if identifier["serial_number"].native != named.serial_number:
+        return False
+    # Semantic comparison: embedded stacks re-encode the issuer with BER
+    # or different string types — byte-exact DER comparison rejected them
+    try:
+        return (identifier["issuer"].dump() == named.issuer.dump()
+                or identifier["issuer"].native == named.issuer.native)
+    except Exception:
+        return identifier["issuer"].dump() == named.issuer.dump()
+
+
 def decrypt_scep_envelope(
     encrypted_bytes: bytes,
     ca_key,
     recipient_cert: x509.Certificate,
 ) -> bytes:
     """Decrypt and validate a SCEP CMS EnvelopedData value."""
+    recipient = Recipient(ca_key, recipient_cert, 'ca')
+    return decrypt_for_recipients(encrypted_bytes, [recipient], fallback=recipient)[0]
+
+
+def decrypt_for_recipients(encrypted_bytes: bytes, candidates, *, fallback=None, refused=()):
+    """(plaintext, the candidate it was encrypted for) of a SCEP EnvelopedData.
+
+    The key is the first of *candidates* a KeyTransRecipientInfo names: one key is tried,
+    never several in turn (a PKCS#1 v1.5 oracle). A single KTRI naming none of them is tried
+    with *fallback* alone (legacy clients naming a stale CA certificate), unless it names one
+    of the *refused* certificates.
+    """
     envdata = asn1crypto.cms.ContentInfo.load(encrypted_bytes)
     if envdata["content_type"].native != "enveloped_data":
         raise ValueError("SCEP messageData must be CMS EnvelopedData")
 
     # asn1crypto handles both DER and BER, including indefinite-length BER.
     env = envdata["content"]
-    recipient_asn1 = asn1crypto.x509.Certificate.load(
-        recipient_cert.public_bytes(serialization.Encoding.DER)
-    )
+    ktri_list = [info.chosen for info in env["recipient_infos"] if info.name == "ktri"]
 
-    # CA cert SKI, for subjectKeyIdentifier-style rids
-    ca_ski = None
-    try:
-        ca_ski = recipient_cert.extensions.get_extension_for_class(
-            x509.SubjectKeyIdentifier
-        ).value.digest
-    except Exception:
-        pass
-
-    matching_ktri = None
-    ktri_list = []
-    for recipient_info in env["recipient_infos"]:
-        if recipient_info.name != "ktri":
-            continue
-        ktri = recipient_info.chosen
-        ktri_list.append(ktri)
-        rid = ktri["rid"]
-        if rid.name == "subject_key_identifier":
-            # RFC 5652 allows identifying the recipient by SKI
-            try:
-                if ca_ski is not None and rid.chosen.native == ca_ski:
-                    matching_ktri = ktri
-                    break
-            except Exception:
-                continue
-            continue
-        if rid.name != "issuer_and_serial_number":
-            continue
-        identifier = rid.chosen
-        # Semantic comparison: embedded stacks re-encode the issuer with BER
-        # or different string types — byte-exact DER comparison rejected them
-        serial_matches = identifier["serial_number"].native == recipient_asn1.serial_number
-        try:
-            issuer_matches = (
-                identifier["issuer"].dump() == recipient_asn1.issuer.dump()
-                or identifier["issuer"].native == recipient_asn1.issuer.native
-            )
-        except Exception:
-            issuer_matches = identifier["issuer"].dump() == recipient_asn1.issuer.dump()
-        if serial_matches and issuer_matches:
-            matching_ktri = ktri
+    matching_ktri = recipient = None
+    for candidate in candidates:
+        matching_ktri = next((k for k in ktri_list if _rid_names(k["rid"], candidate.certificate)), None)
+        if matching_ktri is not None:
+            recipient = candidate
             break
 
-    if matching_ktri is None and len(ktri_list) == 1:
+    if (matching_ktri is None and len(ktri_list) == 1 and fallback is not None
+            and not any(_rid_names(ktri_list[0]["rid"], cert) for cert in refused)):
         # Legacy clients point the rid at a stale CA cert (e.g. after a CA
         # renewal that kept the key). With a single recipient there is no
         # ambiguity — attempt it; decryption fails naturally on a key mismatch.
@@ -377,10 +419,20 @@ def decrypt_scep_envelope(
             "SCEP RecipientInfo does not identify the configured CA; "
             "attempting the single recipient present (legacy client)"
         )
-        matching_ktri = ktri_list[0]
+        matching_ktri, recipient = ktri_list[0], fallback
 
+    if matching_ktri is None and any(_rid_names(k["rid"], cert) for k in ktri_list for cert in refused):
+        # An RA of the CA this endpoint does not serve: out of service, turned off, another profile's
+        logger.warning("SCEP RecipientInfo names an RA certificate this endpoint does not serve; "
+                       "the client must fetch GetCACert from this endpoint again")
+        raise ValueError("SCEP RecipientInfo names an RA certificate this endpoint does not serve")
     if matching_ktri is None:
         raise ValueError("SCEP RecipientInfo does not identify configured CA")
+    return _open_envelope(env, matching_ktri, recipient.key), recipient
+
+
+def _open_envelope(env, matching_ktri, key) -> bytes:
+    """The content of *env*, its key unwrapped from *matching_ktri* with *key*."""
     key_algorithm = matching_ktri["key_encryption_algorithm"]
     key_algorithm_name = key_algorithm["algorithm"].native
     if key_algorithm_name == "rsaes_pkcs1v15":
@@ -389,7 +441,7 @@ def decrypt_scep_envelope(
         # Windows (Intune's SCEP client) wraps the content key with OAEP
         key_padding = oaep_padding(key_algorithm["parameters"])
     else:
-        raise ValueError("Unsupported SCEP key transport algorithm")
+        raise UnsupportedScepAlgorithm("Unsupported SCEP key transport algorithm")
     if fips_mode.enabled():
         # Refused before the CA key is used: the module has no 3DES and lets v1.5 through
         if key_algorithm_name == "rsaes_pkcs1v15":
@@ -397,7 +449,7 @@ def decrypt_scep_envelope(
         if env["encrypted_content_info"]["content_encryption_algorithm"]["algorithm"].dotted == _TDES_CBC:
             fips_mode.refuse("3DES content encryption")
 
-    content_encryption_key = ca_key.decrypt(
+    content_encryption_key = key.decrypt(
         matching_ktri["encrypted_key"].native,
         key_padding,
     )
@@ -415,7 +467,7 @@ def decrypt_scep_envelope(
 
     if alg_oid == "1.3.14.3.2.7":
         logger.warning("SCEP client using DES encryption: rejected (insecure)")
-        raise ValueError("DES encryption is not supported: use AES or 3DES")
+        raise UnsupportedScepAlgorithm("DES encryption is not supported: use AES or 3DES")
 
     if alg_oid == _TDES_CBC:
         if len(iv) != 8:
@@ -444,4 +496,4 @@ def decrypt_scep_envelope(
         )
         return _remove_pkcs7_padding(plaintext, 16)
 
-    raise ValueError(f"Unsupported encryption algorithm: {alg_oid}")
+    raise UnsupportedScepAlgorithm(f"Unsupported encryption algorithm: {alg_oid}")

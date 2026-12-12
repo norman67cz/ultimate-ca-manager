@@ -1,28 +1,29 @@
 """Interoperability tests for the MS-XCEP GetPolicies endpoint (Phase 1)."""
 import base64
 import json
+from pathlib import Path
 
 import pytest
 from lxml import etree
 
 from models import CA, CATemplatePin, CertificateTemplate, db
 from models.system_config import SystemConfig
+from tests.fixtures.templates import delete_templates
 from services.wstep.soap_envelope import SOAP_NS
+from tests.windows_profile_support import get_config, restore, set_config, snapshot
+from tests.windows_profile_support import windows_profiles_restored  # noqa: F401
 
 
 XCEP_URL = '/ADPolicyProvider_CEP_UsernamePassword/service.svc'
 XCEP_USER = 'xcep-test'
 XCEP_PASSWORD = 'xcep-password'
 XCEP_NS = 'http://schemas.microsoft.com/windows/pki/2009/01/enrollmentpolicy'
+# The CAs this file creates are removed after it
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
 
 
 def _set_config(key, value):
-    row = SystemConfig.query.filter_by(key=key).first()
-    if row is None:
-        db.session.add(SystemConfig(key=key, value=value))
-    else:
-        row.value = value
-    db.session.commit()
+    set_config(key, value)
 
 
 @pytest.fixture(scope='module')
@@ -30,11 +31,7 @@ def xcep_config(app, create_ca):
     ca_data = create_ca(cn='XCEP Policy CA')
     keys = ('xcep_enabled', 'xcep_ca_refid', 'xcep_username', 'xcep_password')
     with app.app_context():
-        previous = {
-            key: (SystemConfig.query.filter_by(key=key).first().value
-                  if SystemConfig.query.filter_by(key=key).first() else None)
-            for key in keys
-        }
+        previous = snapshot(keys)
         ca = db.session.get(CA, ca_data['id'])
         _set_config('xcep_enabled', 'true')
         _set_config('xcep_ca_refid', ca.refid)
@@ -61,28 +58,13 @@ def xcep_config(app, create_ca):
         db.session.add(pin)
         db.session.commit()
         template_id = template.id
-        pin_id = pin.id
 
     yield {'ca': ca_data, 'template_id': template_id}
 
     with app.app_context():
-        pin_row = db.session.get(CATemplatePin, pin_id)
-        if pin_row:
-            db.session.delete(pin_row)
-        tmpl = db.session.get(CertificateTemplate, template_id)
-        if tmpl:
-            db.session.delete(tmpl)
+        delete_templates([template_id])
         db.session.commit()
-        for key, value in previous.items():
-            row = SystemConfig.query.filter_by(key=key).first()
-            if value is None:
-                if row is not None:
-                    db.session.delete(row)
-            elif row is None:
-                db.session.add(SystemConfig(key=key, value=value))
-            else:
-                row.value = value
-        db.session.commit()
+        restore(previous)
 
 
 def _basic_auth():
@@ -92,8 +74,7 @@ def _basic_auth():
 
 def test_get_policies_disabled_returns_503(client, app):
     with app.app_context():
-        row = SystemConfig.query.filter_by(key='xcep_enabled').first()
-        previous = row.value if row else None
+        previous = get_config('xcep_enabled')
         _set_config('xcep_enabled', 'false')
     try:
         r = client.post(XCEP_URL, data=b'<GetPolicies/>', headers=_basic_auth())
@@ -259,16 +240,12 @@ def test_get_policies_returns_pinned_template(client, xcep_config):
     assert ca_reference_id is not None
     assert ca_reference.text == ca_reference_id.text
 
-    # Machine templates (web_server here) get the auto-derive-from-DNS-name
-    # subjectNameFlags, not the enrollee-supplies-subject one -- confirmed
-    # against the lab's real ADCS "Computer" template's own msPKI-Certificate-
-    # Name-Flag AD attribute (0x18000000). Required for unattended GPO
-    # autoenrollment to work at all: with enrollee-supplies-subject, Windows'
-    # background autoenrollment engine has no interactive session to ask for
-    # a subject and silently declines the template (see policy_builder.py's
-    # _MACHINE_SUBJECT_NAME_FLAGS docstring).
+    # The UsernamePassword binding has no AD identity to build a subject from:
+    # every template, machine ones included, announces a client-supplied
+    # subject there (0x00010001). The Kerberos binding announces 0x18000000
+    # for machine templates (test_wstep_subject_source).
     subject_name_flags = policies[0].find(f'.//{{{XCEP_NS}}}subjectNameFlags')
-    assert int(subject_name_flags.text) == (0x10000000 | 0x08000000)
+    assert int(subject_name_flags.text) == (0x00000001 | 0x00010000)
 
     # generalFlags/GeneralMachineType (0x40) must be set for a web_server
     # template -- real-client regression: leaving this nil made Windows
@@ -324,8 +301,7 @@ def test_get_policies_falls_back_to_active_templates_when_unpinned(client, app, 
     ca_data = create_ca(cn='XCEP Fallback CA')
     with app.app_context():
         ca = db.session.get(CA, ca_data['id'])
-        previous_refid = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-        previous_value = previous_refid.value if previous_refid else None
+        previous_value = get_config('xcep_ca_refid')
         _set_config('xcep_ca_refid', ca.refid)
 
         template = CertificateTemplate(
@@ -350,20 +326,12 @@ def test_get_policies_falls_back_to_active_templates_when_unpinned(client, app, 
         assert 'XCEP Fallback Template' in names
     finally:
         with app.app_context():
-            tmpl = db.session.get(CertificateTemplate, template_id)
-            if tmpl:
-                db.session.delete(tmpl)
+            delete_templates([template_id])
             db.session.commit()
-            if previous_value is None:
-                row = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-                if row:
-                    db.session.delete(row)
-                db.session.commit()
-            else:
-                _set_config('xcep_ca_refid', previous_value)
+            restore({'xcep_ca_refid': previous_value})
 
 
-def test_get_policies_autoenroll_reflects_per_template_flag(client, app, create_ca):
+def test_get_policies_autoenroll_reflects_per_template_flag(client, app, create_ca, xcep_config):
     """autoEnroll must be per-template (autoenroll_enabled), independent of
     enroll -- a template with it on gets autoEnroll=true; one without still
     gets enroll=true (can be requested manually) but autoEnroll=false (not
@@ -372,8 +340,7 @@ def test_get_policies_autoenroll_reflects_per_template_flag(client, app, create_
     ca_data = create_ca(cn='XCEP Autoenroll CA')
     with app.app_context():
         ca = db.session.get(CA, ca_data['id'])
-        previous_refid = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-        previous_value = previous_refid.value if previous_refid else None
+        previous_value = get_config('xcep_ca_refid')
         _set_config('xcep_ca_refid', ca.refid)
 
         auto_template = CertificateTemplate(
@@ -410,21 +377,112 @@ def test_get_policies_autoenroll_reflects_per_template_flag(client, app, create_
         assert manual_permission.find(f'{{{XCEP_NS}}}autoEnroll').text == 'false'
     finally:
         with app.app_context():
-            for tid in (auto_id, manual_id):
-                tmpl = db.session.get(CertificateTemplate, tid)
-                if tmpl:
-                    db.session.delete(tmpl)
+            delete_templates([auto_id, manual_id])
             db.session.commit()
-            if previous_value is None:
-                row = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-                if row:
-                    db.session.delete(row)
-                db.session.commit()
-            else:
-                _set_config('xcep_ca_refid', previous_value)
+            restore({'xcep_ca_refid': previous_value})
 
 
-def test_get_policies_template_oid_arcs_fit_uint32(client, app, create_ca):
+# Validity days ("null" = unset) to the renewalPeriodSeconds the policy announces (20% of the validity).
+XCEP_RENEWAL_FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'xcep_renewal.json'
+
+
+def test_get_policies_renewal_period_is_a_fifth_of_the_validity(client, app, create_ca, xcep_config):
+    """Windows renews once inside the announced renewal period: the policy serves 20% of the validity."""
+    expected = json.loads(XCEP_RENEWAL_FIXTURE.read_text())
+    ca_data = create_ca(cn='XCEP Renewal Period CA')
+    with app.app_context():
+        ca = db.session.get(CA, ca_data['id'])
+        previous_value = get_config('xcep_ca_refid')
+        _set_config('xcep_ca_refid', ca.refid)
+        templates = []
+        for days in expected:
+            template = CertificateTemplate(
+                name=f'XCEP Renewal {days}',
+                template_type='client_auth',
+                validity_days=None if days == 'null' else int(days),
+                extensions_template=json.dumps({'extended_key_usage': ['clientAuth']}),
+                is_active=True,
+                autoenroll_enabled=True,
+            )
+            db.session.add(template)
+            templates.append(template)
+        db.session.commit()
+        ids = [t.id for t in templates]
+
+    try:
+        r = client.post(XCEP_URL, data=b'<GetPolicies/>', headers=_basic_auth())
+        assert r.status_code == 200
+        root = etree.fromstring(r.data)
+        served = {
+            p.find(f'.//{{{XCEP_NS}}}commonName').text:
+                int(p.find(f'.//{{{XCEP_NS}}}renewalPeriodSeconds').text)
+            for p in root.findall(f'.//{{{XCEP_NS}}}policy')
+        }
+        assert {days: served[f'XCEP Renewal {days}'] for days in expected} == expected
+    finally:
+        with app.app_context():
+            delete_templates(ids)
+            db.session.commit()
+            restore({'xcep_ca_refid': previous_value})
+
+
+def test_get_policies_announces_a_duration_in_seconds_exactly(client, app, create_ca, xcep_config):
+    """#477: a template of an hour is announced as 3600 seconds, renewal at a fifth of it."""
+    ca_data = create_ca(cn='XCEP Seconds CA')
+    with app.app_context():
+        previous_value = get_config('xcep_ca_refid')
+        _set_config('xcep_ca_refid', db.session.get(CA, ca_data['id']).refid)
+        template = CertificateTemplate(
+            name='XCEP Seconds Hour', template_type='client_auth', validity_days=1, validity_seconds=3600,
+            extensions_template=json.dumps({'extended_key_usage': ['clientAuth']}),
+            is_active=True, autoenroll_enabled=True)
+        db.session.add(template)
+        db.session.commit()
+        tid = template.id
+    try:
+        r = client.post(XCEP_URL, data=b'<GetPolicies/>', headers=_basic_auth())
+        assert r.status_code == 200
+        policy = next(p for p in etree.fromstring(r.data).findall(f'.//{{{XCEP_NS}}}policy')
+                      if p.find(f'.//{{{XCEP_NS}}}commonName').text == 'XCEP Seconds Hour')
+        assert policy.find(f'.//{{{XCEP_NS}}}validityPeriodSeconds').text == '3600'
+        assert policy.find(f'.//{{{XCEP_NS}}}renewalPeriodSeconds').text == '720'
+    finally:
+        with app.app_context():
+            delete_templates([tid])
+            db.session.commit()
+            restore({'xcep_ca_refid': previous_value})
+
+
+def test_a_template_under_an_hour_is_announced_for_an_hour(client, app, create_ca, xcep_config):
+    """Windows enrolment issues an hour at least, the floor of its profiles."""
+    from services.wstep.wstep_service import _template_seconds
+    ca_data = create_ca(cn='XCEP Minute CA')
+    with app.app_context():
+        previous_value = get_config('xcep_ca_refid')
+        _set_config('xcep_ca_refid', db.session.get(CA, ca_data['id']).refid)
+        template = CertificateTemplate(
+            name='XCEP Seconds Minute', template_type='client_auth', validity_days=1, validity_seconds=60,
+            extensions_template=json.dumps({'extended_key_usage': ['clientAuth']}),
+            is_active=True, autoenroll_enabled=True)
+        db.session.add(template)
+        db.session.commit()
+        tid = template.id
+        assert _template_seconds(template, 1) == 3600
+        assert _template_seconds(None, 1, 600) == 3600
+    try:
+        r = client.post(XCEP_URL, data=b'<GetPolicies/>', headers=_basic_auth())
+        assert r.status_code == 200
+        policy = next(p for p in etree.fromstring(r.data).findall(f'.//{{{XCEP_NS}}}policy')
+                      if p.find(f'.//{{{XCEP_NS}}}commonName').text == 'XCEP Seconds Minute')
+        assert policy.find(f'.//{{{XCEP_NS}}}validityPeriodSeconds').text == '3600'
+    finally:
+        with app.app_context():
+            delete_templates([tid])
+            db.session.commit()
+            restore({'xcep_ca_refid': previous_value})
+
+
+def test_get_policies_template_oid_arcs_fit_uint32(client, app, create_ca, xcep_config):
     """A policy OID with a single arc holding a full 128-bit value (the
     ITU-T X.667 ``2.25.<uuid-as-decimal>`` form) makes a real Windows
     client's ``CX509EnrollmentPolicyWebService.GetTemplates()`` silently
@@ -441,10 +499,8 @@ def test_get_policies_template_oid_arcs_fit_uint32(client, app, create_ca):
     ca_data = create_ca(cn='XCEP OID Arc CA')
     with app.app_context():
         ca = db.session.get(CA, ca_data['id'])
-        previous_refid = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-        previous_value = previous_refid.value if previous_refid else None
+        previous_value = get_config('xcep_ca_refid')
         _set_config('xcep_ca_refid', ca.refid)
-        _set_config('xcep_enabled', 'true')
 
         templates = [
             CertificateTemplate(
@@ -488,15 +544,29 @@ def test_get_policies_template_oid_arcs_fit_uint32(client, app, create_ca):
                 pin_row = db.session.get(CATemplatePin, pid)
                 if pin_row:
                     db.session.delete(pin_row)
-            for tid in template_ids:
-                tmpl = db.session.get(CertificateTemplate, tid)
-                if tmpl:
-                    db.session.delete(tmpl)
+            delete_templates(template_ids)
             db.session.commit()
-            if previous_value is None:
-                row = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-                if row:
-                    db.session.delete(row)
-                db.session.commit()
-            else:
-                _set_config('xcep_ca_refid', previous_value)
+            restore({'xcep_ca_refid': previous_value})
+
+
+def _fault_code(data):
+    return etree.fromstring(data).find(f'.//{{{SOAP_NS}}}Fault/{{{SOAP_NS}}}Code/{{{SOAP_NS}}}Value').text
+
+
+def test_client_faults_are_sender_faults(client, xcep_config):
+    """SOAP 1.2: a fault the request causes is env:Sender, which its HTTP binding sends as 400."""
+    for headers, body in (({}, b'<GetPolicies/>'), (_basic_auth(), b'<GetPolicies')):
+        r = client.post(XCEP_URL, data=body, headers=headers)
+        assert r.status_code == 400, body
+        assert _fault_code(r.data) == 's:Sender', body
+
+
+def test_a_server_failure_is_a_receiver_fault(client, xcep_config, monkeypatch):
+    from services.xcep import policy_builder
+
+    def _fail(*_args, **_kwargs):
+        raise RuntimeError('database unreachable')
+    monkeypatch.setattr(policy_builder, 'build_get_policies_response', _fail)
+    r = client.post(XCEP_URL, data=b'<GetPolicies/>', headers=_basic_auth())
+    assert r.status_code == 500
+    assert _fault_code(r.data) == 's:Receiver'

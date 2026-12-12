@@ -1,46 +1,74 @@
 /**
- * RBAC Management Page
- * Role-Based Access Control with custom roles and permissions
- * 
- * Migrated to ResponsiveLayout for consistent UX
+ * Roles: no screen of the mockup, drawn as its module list (the users module's frame): the roles
+ * with System and Custom chips, then a role's dock, its overview and its permissions, in the group
+ * dialog's grid, which a custom role edits as check boxes and a system role only reads. The creation form stays the
+ * product's dialog.
  */
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { 
-  Shield, Plus, Trash, Lock, CheckCircle, XCircle, Warning, UsersThree
-} from '@phosphor-icons/react'
+import { Input, FormModal, Select } from '../components/atelier/Form'
 import {
-  Badge, Button, Input, FormModal,
-  CompactSection, CompactGrid, CompactField, CompactStats, CompactHeader,
-  FormSelect
-} from '../components'
-import { ResponsiveLayout, ResponsiveDataTable } from '../components/ui/responsive'
-import { useNotification, useMobile } from '../contexts'
+  Zone, Icon, Btn, Pill, PageHead, Toolbar, SearchField, ListView, Dock, DockBody, Section, Facts,
+  EmptyBlock, NoMatch, LoadError, LoadCause, PermissionGrid, ScopeCell, CaScopePicker, useClientList, useSortParam,
+} from '../components/atelier'
+import { useNotification } from '../contexts'
 import { useModals, usePersistedState } from '../hooks'
-import { rolesService } from '../services'
+import { useDockSelection } from '../components/atelier/useDockParam'
+import { rolesService, casService } from '../services'
+import { scopeState, withScopeState, sameSet, caLabel } from '../lib/caScope'
 import {
-  groupPermissions, normalizePermissions, ignoredPermissions, appliedPermissions,
+  groupPermissions, normalizePermissions, ignoredPermissions, appliedPermissions, describePermissions,
 } from '../lib/rbacPermissions'
+
+/** A resource's check box: checked when every action is, mixed when only some are. */
+function CategoryBox({ label, all, some, disabled, onChange }) {
+  const ref = useRef(null)
+  useEffect(() => { if (ref.current) ref.current.indeterminate = some && !all }, [some, all])
+  return <input ref={ref} type="checkbox" checked={all} disabled={disabled} onChange={onChange} aria-label={label} />
+}
+
+const ROLE_SECTIONS = ['overview', 'permissions', 'scope']
+// Named configuration: by name, kept in the address
+const BY_NAME = { key: 'name', asc: true }
+const SORT_KEYS = ['name', 'description', 'inherits', 'permissions', 'users', 'state']
+
+// The roles the server seeds (their English names), keyed as the account list's role names
+const SYSTEM_ROLES = { Administrator: 'admin', Operator: 'operator', Auditor: 'auditor', Viewer: 'viewer', 'No access': 'none' }
+const SYSTEM_ROLE_NAMES = { admin: 'users.admin', operator: 'common.operator', auditor: 'common.auditor', viewer: 'common.viewer', none: 'common.noAccess' }
+
+// A role as the editor holds it: legacy names normalised, the scope lists always present
+const editable = (role) => ({
+  ...role,
+  permissions: normalizePermissions(role.permissions),
+  scoped_permissions: role.scoped_permissions || [],
+  ca_ids: role.ca_ids || [],
+})
 
 export default function RBACPage() {
   const { t } = useTranslation()
   const { showSuccess, showError, showConfirm } = useNotification()
   const { modals, open: openModal, close: closeModal } = useModals(['create'])
-  const { isMobile } = useMobile()
-  
+
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
   const [roles, setRoles] = useState([])
-  // What a custom role may grant, as the server enforces it
+  // What a custom role may grant, as the server enforces it, and what it may limit to some CAs (#464)
   const [grantable, setGrantable] = useState([])
+  const [scopable, setScopable] = useState([])
+  // The CAs a scope may name, read when the scope section first opens
+  const [scopeCas, setScopeCas] = useState({ loading: false, list: null, error: null })
   const categories = useMemo(() => groupPermissions(grantable), [grantable])
-  const totalPermissions = grantable.length || 1
-  const [selectedRole, setSelectedRole] = useState(null)
+  // The open role and its section live in the URL (`item`, `section`); an unsaved permission edit is held
+  const roleDock = useDockSelection(roles, { ready: !loading && !loadError, sections: ROLE_SECTIONS })
+  const { section, setSection, select: setSelectedRole } = roleDock
   // Legacy names normalised once, so toggles and display read the same list
+  const selectedRole = useMemo(() => (roleDock.selected ? editable(roleDock.selected) : null), [roleDock.selected])
   const selectRole = useCallback((role) => {
-    setSelectedRole(role ? { ...role, permissions: normalizePermissions(role.permissions) } : null)
-  }, [])
-  const [filterType, setFilterType] = usePersistedState('ucm-filter-rbac-type', [])
-  
+    setSelectedRole(role ? editable(role) : null)
+  }, [setSelectedRole])
+  const [kind, setKind] = usePersistedState('ucm-rbac-kind', '')
+  const [query, setQuery] = useState('')
+
   const [formData, setFormData] = useState({
     name: '',
     description: '',
@@ -49,17 +77,10 @@ export default function RBACPage() {
     is_system: false
   })
 
-  useEffect(() => {
-    loadRoles()
-  }, [])
-
-  const handleApplyFilterPreset = useCallback((filters) => {
-    if (filters.is_system) setFilterType(Array.isArray(filters.is_system) ? filters.is_system : [filters.is_system])
-    else setFilterType([])
-  }, [])
-
-  const loadRoles = async () => {
-    setLoading(true)
+  // The latest notifier, so a provider that renders a new one each time does not reload the roles
+  const notify = useRef(showError)
+  notify.current = showError
+  const loadRoles = useCallback(async () => {
     try {
       const [res, perms] = await Promise.all([
         rolesService.listRoles(),
@@ -67,12 +88,18 @@ export default function RBACPage() {
       ])
       setRoles(res.data || [])
       setGrantable(perms.data || [])
+      setScopable(perms.meta?.scopable || [])
+      setLoadError(null)
     } catch (error) {
-      showError(t('messages.errors.loadFailed.roles'))
+      setLoadError(error)
+      notify.current(t('messages.errors.loadFailed.roles'))
     } finally {
       setLoading(false)
     }
-  }
+  }, [t])
+
+  // Loaded once on mount; later loads follow a change made here
+  useEffect(() => { loadRoles() }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleCreate = async () => {
     try {
@@ -91,7 +118,9 @@ export default function RBACPage() {
     try {
       await rolesService.updateRole(selectedRole.id, {
         ...selectedRole,
-        permissions: normalizePermissions(selectedRole.permissions)
+        permissions: normalizePermissions(selectedRole.permissions),
+        scoped_permissions: selectedRole.scoped_permissions || [],
+        ca_ids: selectedRole.ca_ids || [],
       })
       showSuccess(t('messages.success.update.role'))
       loadRoles()
@@ -117,358 +146,177 @@ export default function RBACPage() {
     }
   }
 
-  const togglePermission = (permission) => {
+  const setPermissionState = (permission, state) => {
     if (!selectedRole || selectedRole.is_system) return
-    const current = selectedRole.permissions || []
-    const updated = current.includes(permission)
-      ? current.filter(p => p !== permission)
-      : [...current, permission]
-    setSelectedRole({ ...selectedRole, permissions: updated })
+    setSelectedRole({ ...selectedRole, ...withScopeState(selectedRole, permission, state) })
   }
 
+  // The resource's box, as it is drawn (own and inherited), grants all its actions on every CA or takes the role's own away
   const toggleCategoryPermissions = (category) => {
     if (!selectedRole || selectedRole.is_system) return
     const categoryPerms = categories.find(c => c.key === category)?.permissions || []
-    const current = selectedRole.permissions || []
-    const allSelected = categoryPerms.every(p => current.includes(p))
-    const updated = allSelected
-      ? current.filter(p => !categoryPerms.includes(p))
-      : [...new Set([...current, ...categoryPerms])]
-    setSelectedRole({ ...selectedRole, permissions: updated })
+    const allSelected = categoryPerms.every(holds)
+    let next = selectedRole
+    for (const p of categoryPerms) {
+      if (above.includes(p)) continue
+      const own = scopeState(p, next)
+      next = { ...next, ...withScopeState(next, p, allSelected ? 'none' : (own !== 'none' ? own : 'all')) }
+    }
+    setSelectedRole(next)
   }
 
-  // Table columns with icon-bg classes
-  const columns = [
-    {
-      key: 'name',
-      header: t('rbac.roleName'),
-      priority: 1,
-      sortable: true,
-      render: (val, row) => (
-        <div className="flex items-center gap-2">
-          <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-            row.is_system ? 'icon-bg-amber' : 'icon-bg-violet'
-          }`}>
-            {row.is_system ? <Lock size={14} weight="duotone" /> : <Shield size={14} weight="duotone" />}
-          </div>
-          <span className="font-medium truncate">{val}</span>
-        </div>
-      ),
-      mobileRender: (val, row) => (
-        <div className="flex items-center justify-between gap-2 w-full">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-              row.is_system ? 'icon-bg-amber' : 'icon-bg-violet'
-            }`}>
-              {row.is_system ? <Lock size={14} weight="duotone" /> : <Shield size={14} weight="duotone" />}
-            </div>
-            <span className="font-medium truncate">{val}</span>
-          </div>
-          <Badge variant={row.is_system ? 'warning' : 'success'} size="sm" dot>
-            {row.is_system ? t('common.system') : t('common.custom')}
-          </Badge>
-        </div>
-      )
-    },
-    {
-      key: 'is_system',
-      header: t('common.type'),
-      priority: 2,
-      sortable: true,
-      hideOnMobile: true,
-      render: (val) => (
-        <Badge variant={val ? 'warning' : 'success'} size="sm" dot>
-          {val ? t('common.system') : t('common.custom')}
-        </Badge>
-      )
-    },
-    {
-      key: 'inherits_from',
-      header: t('rbac.inherits'),
-      priority: 3,
-      hideOnMobile: true,
-      render: (val, row) => val ? (
-        <Badge variant="cyan" size="sm" icon={Shield}>
-          {row.parent_name || `#${val}`}
-        </Badge>
-      ) : (
-        <span className="text-text-tertiary text-xs">—</span>
-      )
-    },
-    {
-      key: 'permissions',
-      header: t('common.permissions'),
-      priority: 2,
-      hideOnMobile: true,
-      render: (val, row) => {
-        const permCount = row.all_permissions?.length ?? 0
-        const percentage = Math.round((permCount / totalPermissions) * 100)
-        return (
-          <div className="flex items-center gap-2">
-            <div className="w-16 h-1.5 bg-bg-tertiary rounded-full overflow-hidden">
-              <div className="h-full bg-accent-primary transition-all" style={{ width: `${percentage}%` }} />
-            </div>
-            <span className="text-xs text-text-secondary">{permCount}</span>
-          </div>
-        )
-      },
-      mobileRender: (val, row) => {
-        const permCount = row.all_permissions?.length ?? 0
-        return (
-          <div className="flex items-center gap-2 text-xs">
-            <span className="text-text-tertiary">{t('common.permissions')}:</span>
-            <span className="text-text-secondary">{permCount}</span>
-          </div>
-        )
-      }
-    },
-    {
-      key: 'user_count',
-      header: t('common.users'),
-      priority: 3,
-      hideOnMobile: true,
-      render: (val) => (
-        <Badge variant={val > 0 ? 'primary' : 'secondary'} size="sm">
-          {val || 0}
-        </Badge>
-      )
-    }
+  const setCaIds = (ids) => {
+    if (!selectedRole || selectedRole.is_system) return
+    setSelectedRole({ ...selectedRole, ca_ids: ids })
+  }
+
+
+  // The five roles the server seeds are named and described in the language, as the account list names them
+  const seeded = (r) => (r?.is_system ? SYSTEM_ROLES[r.name] : null)
+  const nameOf = (r) => (seeded(r) ? t(SYSTEM_ROLE_NAMES[seeded(r)]) : r?.name)
+  const describe = (r) => (seeded(r) ? t(`rbac.systemRoles.${seeded(r)}`) : r?.description)
+  const typeOf = (r) => (r.is_system ? 'system' : 'custom')
+  // A type, not a state: a neutral pill, the lock of a system role or the shield of a custom one (the dock's icons)
+  const pill = (r) => <Pill label={t(r.is_system ? 'common.system' : 'common.custom')} icon={r.is_system ? 'lock' : 'shield'} />
+  const searched = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return roles.filter((r) => !q || [r.name, r.description, nameOf(r), describe(r)].some((v) => String(v || '').toLowerCase().includes(q)))
+  }, [roles, query, t]) // eslint-disable-line react-hooks/exhaustive-deps -- nameOf and describe follow t
+  const rows = searched.filter((r) => !kind || typeOf(r) === kind)
+  const views = [
+    { id: '', label: t('common.all'), count: searched.length },
+    { id: 'system', label: t('common.system'), count: searched.filter((r) => r.is_system).length },
+    { id: 'custom', label: t('common.custom'), count: searched.filter((r) => !r.is_system).length },
   ]
+  const narrowed = Boolean(query.trim() || kind)
+  const create = { label: t('rbac.createRole'), icon: 'plus', onClick: () => openModal('create'), primary: true }
+  // The rights of a role: those on every CA and those limited to its CAs (#464)
+  const rightsOf = (r) => new Set([...(r.all_permissions || []), ...(r.scoped_permissions || [])]).size
+  const parentOf = (r) => (r.inherits_from ? (nameOf(roles.find((x) => x.id === r.inherits_from)) || r.parent_name || `#${r.inherits_from}`) : '—')
+  const sortParam = useSortParam(BY_NAME, SORT_KEYS)
+  const list = useClientList(rows, {
+    sortParam,
+    resetKey: `${query}|${kind}`,
+    sorts: {
+      name: nameOf, description: describe, inherits: (r) => (r.inherits_from ? parentOf(r) : null),
+      permissions: rightsOf, users: (r) => r.user_count || 0, state: (r) => (r.is_system ? 0 : 1),
+    },
+  })
 
-  const rowActions = (row) => row.is_system ? [] : [
-    { label: t('common.delete'), icon: Trash, variant: 'danger', onClick: () => handleDelete(row) }
-  ]
+  const role = selectedRole
+  // Save waits for a change: the open role's permissions against the ones the server listed
+  const saved = role ? roles.find((r) => r.id === role.id) : null
+  const changed = !!role && !!saved && (!sameSet(role.permissions, saved.permissions)
+    || !sameSet(role.scoped_permissions, saved.scoped_permissions) || !sameSet(role.ca_ids, saved.ca_ids))
+  const limited = role ? (role.scoped_permissions || []) : []
+  const direct = role ? appliedPermissions(role.permissions, grantable) : []
+  const granted = role ? new Set([...direct, ...appliedPermissions(limited, grantable)]).size : 0
+  // What the parent chain grants, as the server reads it (a built-in parent by its stored row): on every CA,
+  // and {permission: CA ids} on some CAs only
+  const above = useMemo(() => saved?.inherited_permissions || [], [saved])
+  const holds = (p) => (role ? scopeState(p, role) !== 'none' : false) || above.includes(p)
+  const ignored = role ? ignoredPermissions(role.permissions, grantable) : []
+  const limitedAbove = useMemo(() => new Map(Object.entries(saved?.inherited_scopes || {})), [saved])
+  const caNames = (ids) => [...ids].map((id) => {
+    const ca = (scopeCas.list || []).find((c) => c.id === id)
+    return ca ? caLabel(ca) : `#${id}`
+  }).join(', ')
 
-  const stats = useMemo(() => {
-    const systemRoles = roles.filter(r => r.is_system).length
-    const customRoles = roles.filter(r => !r.is_system).length
-    // Every user holds exactly one built-in role, so system roles count each user once.
-    const totalUsers = roles.filter(r => r.is_system).reduce((acc, r) => acc + (r.user_count || 0), 0)
-    return [
-      { label: t('common.total'), value: roles.length, icon: Shield, variant: 'primary' },
-      { label: t('common.system'), value: systemRoles, icon: Lock, variant: 'warning' },
-      { label: t('common.custom'), value: customRoles, icon: Shield, variant: 'success' },
-      { label: t('common.users'), value: totalUsers, icon: UsersThree, variant: 'cyan' },
-    ]
-  }, [roles, t])
+  // The CAs, read when the scope section opens or the grid names the CAs a parent limits a permission to
+  const needCas = section === 'scope' || (section === 'permissions' && limitedAbove.size > 0)
+  useEffect(() => {
+    if (!needCas || scopeCas.list || scopeCas.loading) return
+    setScopeCas({ loading: true, list: null, error: null })
+    casService.getAll()
+      .then((res) => setScopeCas({ loading: false, list: res?.data || [], error: null }))
+      .catch((error) => setScopeCas({ loading: false, list: null, error }))
+  }, [needCas]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const filteredRoles = useMemo(() => {
-    if (filterType.length === 0) return roles
-    return roles.filter(r => {
-      const val = r.is_system ? 'true' : 'false'
-      return filterType.includes(val)
-    })
-  }, [roles, filterType])
-
-  // Help content
-  // Help content now provided via FloatingHelpPanel (helpPageKey="rbac")
-
-  // Details panel content
-  const renderDetails = (role) => (
-    <div className="p-3 space-y-3">
-      <CompactHeader
-        icon={role.is_system ? Lock : Shield}
-        iconClass={role.is_system ? 'icon-bg-amber' : 'icon-bg-violet'}
-        title={role.name}
-        subtitle={role.description || t('rbac.noDescription')}
-        badge={
-          <Badge variant={role.is_system ? 'secondary' : 'primary'} size="sm">
-            {role.is_system ? t('common.system') : t('common.custom')}
-          </Badge>
-        }
-      />
-
-      <CompactStats stats={[
-        { icon: CheckCircle, value: t('rbac.permissionCount', { count: appliedPermissions(role.permissions, grantable).length }) },
-        { icon: UsersThree, value: t('rbac.userCount', { count: role.user_count || 0 }) },
-      ]} />
-
-      {!role.is_system && (
-        <div className="flex gap-2">
-          <Button type="button" size="sm" className="flex-1" onClick={handleUpdate}>
-            <CheckCircle size={14} /> {t('common.saveChanges')}
-          </Button>
-          <Button type="button" size="sm" variant="danger" onClick={() => handleDelete(role)}>
-            <Trash size={14} />
-          </Button>
-        </div>
-      )}
-
-      {role.is_system && (
-        <div className="p-3 rounded-lg status-warning-bg status-warning-border border">
-          <div className="flex items-center gap-2 status-warning-text text-xs">
-            <Warning size={14} />
-            <span>{t('rbac.systemRoleWarning')}</span>
+  const dock = role && (
+    <Dock label={t('atelier.detailOf', { name: t('common.rbac') })} tabsLabel={t('atelier.openItem')} activeKey={role.id}
+      tabs={[{ key: role.id, title: nameOf(role), icon: role.is_system ? 'lock' : 'shield' }]} onClose={() => setSelectedRole(null)}>
+      <DockBody icon={role.is_system ? 'lock' : 'shield'} title={nameOf(role)} badge={pill(role)} section={section} onSection={setSection}
+        sectionsLabel={t('atelier.sectionsOf', { name: nameOf(role) })}
+        sections={[['overview', t('atelier.overview')], ['permissions', t('common.permissions')], ['scope', t('rbac.scope.title')]]}
+        actions={!role.is_system && <>
+          <Btn tone="primary" icon="check" id="rbac-save" write disabled={!changed || undefined} onClick={handleUpdate}>{t('common.saveChanges')}</Btn>
+          <Btn tone="danger" icon="block" id="rbac-delete" onClick={() => handleDelete(role)}>{t('common.delete')}</Btn>
+        </>}>
+        {role.is_system && <p className="notice warn" id="rbac-system"><Icon name="lock" /><span>{t('rbac.systemRoleWarning')}</span></p>}
+        {section === 'overview' && (
+          <div className="module-detail">
+            <Section title={t('atelier.properties')}>
+              <Facts items={[
+                { label: t('common.type'), value: pill(role) },
+                role.inherits_from ? [t('rbac.inheritsFrom'), parentOf(role)] : { label: t('rbac.inheritsFrom'), absent: '—' },
+                [t('rbac.columns.users'), t('users.unit', { count: role.user_count || 0 })],
+                [t('rbac.columns.permissions'), `${granted}/${grantable.length}`],
+              ]} />
+            </Section>
+            <Section title={t('atelier.summary')}>
+              <p className="summary">{describe(role) || t('rbac.noDescription')}</p>
+            </Section>
           </div>
-        </div>
-      )}
-
-      <CompactSection title={t('rbac.roleInformation')}>
-        <CompactGrid>
-          <CompactField autoIcon="name" label={t('common.name')} value={role.name} />
-          <CompactField autoIcon="type" label={t('common.type')} value={role.is_system ? t('common.system') : t('common.custom')} />
-          {role.inherits_from && (
-            <CompactField autoIcon="inheritsFrom" label={t('rbac.inheritsFrom')} value={role.parent_name || `Role #${role.inherits_from}`} />
-          )}
-        </CompactGrid>
-        {role.description && <p className="text-xs text-text-secondary mt-2">{role.description}</p>}
-      </CompactSection>
-
-      <CompactSection title={t('common.permissions')}>
-        <div className="space-y-4">
-          {categories.map(category => {
-            const key = category.key
-            const categoryPerms = category.permissions
-            const directPerms = appliedPermissions(role.permissions, grantable)
-            const allPerms = role.all_permissions || directPerms
-            const allSelected = categoryPerms.every(p => allPerms.includes(p))
-            const someSelected = categoryPerms.some(p => allPerms.includes(p))
-
-            return (
-              <div key={key} className="border-b border-border-op30 pb-3 last:border-0 last:pb-0">
-                <button
-                  onClick={() => toggleCategoryPermissions(key)}
-                  disabled={role.is_system}
-                  className="flex items-center gap-2 mb-2 text-xs font-medium text-text-primary hover:text-accent-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {allSelected ? (
-                    <CheckCircle size={14} weight="fill" className="status-success-text" />
-                  ) : someSelected ? (
-                    <CheckCircle size={14} weight="duotone" className="status-warning-text" />
-                  ) : (
-                    <XCircle size={14} weight="duotone" className="text-text-tertiary" />
-                  )}
-                  {category.labelKey ? t(category.labelKey) : category.label}
-                </button>
-                <div className="flex flex-wrap gap-1.5 pl-5">
-                  {categoryPerms.map(perm => {
-                    const isDirect = directPerms.includes(perm)
-                    const isInherited = !isDirect && allPerms.includes(perm)
-                    const permLabel = perm.split(':')[0]
-                    return (
-                      <button
-                        key={perm}
-                        onClick={() => togglePermission(perm)}
-                        disabled={role.is_system || isInherited}
-                  title={isInherited ? t('rbac.inherited', { name: role.parent_name }) : undefined}
-                        className={`flex items-center gap-1 px-2 py-1 rounded text-2xs transition-all ${
-                          isDirect
-                            ? 'status-success-bg status-success-text status-success-border border'
-                            : isInherited
-                            ? 'status-primary-bg status-primary-text border border-dashed border-accent-primary-op30'
-                            : 'bg-bg-tertiary text-text-secondary hover:bg-tertiary-op80'
-                        } disabled:opacity-50 disabled:cursor-not-allowed`}
-                      >
-                        {isDirect ? <CheckCircle size={10} weight="fill" /> : isInherited ? <CheckCircle size={10} weight="duotone" /> : <XCircle size={10} />}
-                        {permLabel}
-                        {isInherited && <span className="opacity-60">↑</span>}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </CompactSection>
-
-      {ignoredPermissions(role.permissions, grantable).length > 0 && (
-        <CompactSection title={t('rbac.ignoredPermissions')}>
-          <p className="text-xs text-text-secondary mb-2">{t('rbac.ignoredPermissionsHint')}</p>
-          <div className="flex flex-wrap gap-1.5" data-testid="rbac-ignored-permissions">
-            {ignoredPermissions(role.permissions, grantable).map(perm => (
-              <span key={perm} className="px-2 py-1 rounded text-2xs bg-bg-tertiary text-text-tertiary">
-                {perm}
-              </span>
-            ))}
+        )}
+        {section === 'permissions' && (
+          <div className="module-detail rbac-perms">
+            <PermissionGrid label={t('common.permissions')} permissions={grantable}
+              lead={{ label: t('common.all'), cell: ({ resource, name }) => (
+                // Every action granted on every CA above: a click would change nothing
+                <CategoryBox label={t('rbac.allOf', { name })} all={resource.permissions.every(holds)}
+                  disabled={role.is_system || resource.permissions.every((p) => above.includes(p))}
+                  some={resource.permissions.some(holds)} onChange={() => toggleCategoryPermissions(resource.key)} />
+              ) }}
+              cell={({ perm, actionName, resourceName }) => {
+                const state = scopeState(perm, role)
+                // Granted on every CA up the chain: neither an own limit nor an own grant changes it
+                const isInherited = above.includes(perm)
+                // Limited above: the child may still grant it on every CA or on its own CAs, so it stays editable
+                const limitedOn = !isInherited ? limitedAbove.get(perm) : null
+                const names = { action: actionName, resource: resourceName }
+                // A permission no CA limits applies to all of them, which a role with a scope says
+                const everyCa = limited.length > 0 && state === 'all' && !scopable.includes(perm)
+                return (
+                  <>
+                    <ScopeCell state={isInherited ? 'all' : state} scopable={scopable.includes(perm)} reserve={scopable.length > 0} disabled={role.is_system || isInherited}
+                      onChange={(next) => setPermissionState(perm, next)} label={t('groups.grant', names)} limitLabel={t('rbac.scope.limit', names)}
+                      title={isInherited ? t('rbac.inherited', { name: role.parent_name }) : everyCa ? t('rbac.scope.allCas') : undefined} />
+                    {isInherited && <span className="sr-only">{t('rbac.inherited', { name: role.parent_name })}</span>}
+                    {limitedOn && <span className="small muted rbac-inherited-cas">{t('rbac.inheritedCas', { cas: caNames(limitedOn) })}</span>}
+                  </>
+                )
+              }} />
+            {limited.length > 0 && <p className="small muted perm-intro" id="rbac-scope-note">{t('rbac.scope.globalNote')}</p>}
+            {ignored.length > 0 && (
+              <Section title={t('rbac.ignoredPermissions')}>
+                <p className="small muted perm-intro">{t('rbac.ignoredPermissionsHint')}</p>
+                <ul className="perm-list" data-testid="rbac-ignored-permissions">
+                  {ignored.map((perm) => <li key={perm}><span className="flag muted"><Icon name="block" />{t('users.notAllowed')}</span><span>{describePermissions(t, [perm])}</span></li>)}
+                </ul>
+              </Section>
+            )}
           </div>
-        </CompactSection>
-      )}
-
-      <CompactSection title={t('rbac.coverage')}>
-        <div className="flex items-center gap-4">
-          <div className="flex-1 bg-bg-tertiary rounded-full h-2 overflow-hidden">
-            <div className="h-full bg-accent-primary transition-all" style={{ width: `${(appliedPermissions(role.permissions, grantable).length / totalPermissions) * 100}%` }} />
+        )}
+        {section === 'scope' && (
+          <div className="module-detail rbac-scope">
+            <Section title={t('rbac.scope.title')}>
+              <p className="small muted perm-intro">{t('rbac.scope.intro')}</p>
+              {limited.length === 0
+                ? <p className="notice" id="rbac-scope-unused"><Icon name="help" /><span>{t('rbac.scope.noneLimited')}</span></p>
+                : <p className="small perm-intro">{t('rbac.scope.limitedList', { permissions: describePermissions(t, limited) })}</p>}
+              {limited.length > 0 && !(role.ca_ids || []).length && <p className="notice warn" id="rbac-scope-empty"><Icon name="warning" /><span>{t('rbac.scope.noCa')}</span></p>}
+              {scopeCas.error ? <p className="field-error" role="alert"><Icon name="warning" /><span>{t('rbac.scope.loadFailed')}</span></p>
+                : !scopeCas.list ? <p className="small muted" aria-busy="true">{t('common.loading')}</p>
+                  : <CaScopePicker key={role.id} cas={scopeCas.list} value={role.ca_ids || []} onChange={setCaIds} disabled={role.is_system} label={t('rbac.scope.casLabel')} id="rbac-scope-cas" />}
+            </Section>
           </div>
-          <span className="text-xs text-text-secondary">{appliedPermissions(role.permissions, grantable).length}/{grantable.length}</span>
-        </div>
-      </CompactSection>
-    </div>
+        )}
+      </DockBody>
+    </Dock>
   )
 
   return (
-    <>
-      <ResponsiveLayout
-        title={t('rbac.title')}
-        subtitle={t('rbac.subtitle', { count: roles.length })}
-        icon={Shield}
-        stats={stats}
-        helpPageKey="rbac"
-        splitView={true}
-        splitEmptyContent={
-          <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-14 h-14 rounded-xl bg-bg-tertiary flex items-center justify-center mb-3">
-              <Shield size={24} className="text-text-tertiary" weight="duotone" />
-            </div>
-            <p className="text-sm text-text-secondary">{t('rbac.selectRole')}</p>
-          </div>
-        }
-        slideOverOpen={!!selectedRole}
-        slideOverTitle={selectedRole?.name || t('rbac.roleDetails')}
-        slideOverContent={selectedRole && renderDetails(selectedRole)}
-        slideOverWidth="lg"
-        onSlideOverClose={() => setSelectedRole(null)}
-      >
-        <div className="flex flex-col h-full min-h-0">
-          <ResponsiveDataTable
-            data={filteredRoles}
-            columns={columns}
-            loading={loading}
-            onRowClick={selectRole}
-            selectedId={selectedRole?.id}
-            searchable
-            searchPlaceholder={t('rbac.searchRoles')}
-            searchKeys={['name', 'description']}
-            toolbarFilters={[
-              {
-                key: 'is_system',
-                label: t('common.type'),
-                type: 'multiSelect',
-                value: filterType,
-                onChange: setFilterType,
-                placeholder: t('common.allTypes'),
-                options: [
-                  { value: 'true', label: t('common.system') },
-                  { value: 'false', label: t('common.custom') }
-                ]
-              }
-            ]}
-            filterPresetsKey="ucm-rbac-presets"
-            densityStorageKey="ucm-rbac-density"
-            onApplyFilterPreset={handleApplyFilterPreset}
-            toolbarActions={
-              isMobile ? (
-                <Button type="button" size="lg" onClick={() => openModal('create')} className="w-11 h-11 p-0">
-                  <Plus size={22} weight="bold" />
-                </Button>
-              ) : (
-                <Button type="button" size="sm" onClick={() => openModal('create')}>
-                  <Plus size={16} /> {t('rbac.createRole')}
-                </Button>
-              )
-            }
-            emptyIcon={Shield}
-            emptyTitle={t('rbac.noRoles')}
-            emptyDescription={t('rbac.noRolesDescription')}
-            emptyAction={
-              <Button type="button" onClick={() => openModal('create')}>
-                <Plus size={16} /> {t('rbac.createRole')}
-              </Button>
-            }
-          />
-        </div>
-      </ResponsiveLayout>
-
+    <Zone dock={dock} after={(
       <FormModal
         open={modals.create}
         onClose={() => closeModal('create')}
@@ -478,18 +326,23 @@ export default function RBACPage() {
         disabled={!formData.name}
       >
         <Input
+          id="rbac-role-name"
+          data-autofocus=""
           label={t('rbac.roleName')}
           value={formData.name}
           onChange={(e) => setFormData({ ...formData, name: e.target.value })}
           placeholder={t('rbac.roleNamePlaceholder')}
         />
         <Input
+          id="rbac-role-description"
           label={t('common.description')}
           value={formData.description}
           onChange={(e) => setFormData({ ...formData, description: e.target.value })}
           placeholder={t('rbac.roleDescription')}
         />
-        <FormSelect
+        <Select
+          id="rbac-role-inherits"
+          full
           label={t('rbac.inheritsFrom')}
           value={formData.inherits_from?.toString() || '__none__'}
           onChange={(value) => setFormData({ ...formData, inherits_from: value && value !== '__none__' ? parseInt(value) : null })}
@@ -503,6 +356,35 @@ export default function RBACPage() {
           hint={t('rbac.inheritHint')}
         />
       </FormModal>
-    </>
+    )}>
+      <PageHead title={t('common.rbac')} total={t('rbac.unit', { count: roles.length })} intent={t('shell.moduleDesc.rbac')}
+        actions={<Btn tone="primary" icon="plus" id="rbac-new" onClick={create.onClick}>{create.label}</Btn>} />
+      <ListView label={t('common.rbac')} caption={t('rbac.caption')} icon="shield" list={list} nameSort="name" loading={loading}
+        filters={{ views, active: kind, onChange: setKind, label: t('rbac.filterByType') }}
+        toolbar={(
+          <Toolbar>
+            <SearchField id="rbac-search" name="q" label={t('rbac.searchRoles')} placeholder={t('rbac.searchRoles')} value={query} onChange={setQuery} />
+          </Toolbar>
+        )}
+        title={nameOf} status={pill} openedId={role?.id} onOpen={(r) => { setSection('overview'); selectRole(r) }}
+        columns={[
+          { id: 'description', label: t('common.description'), cell: (r) => describe(r) || '—', kind: 'text', priority: 4, grow: true, muted: true, sort: 'description' },
+          { id: 'inherits', label: t('rbac.inheritsFrom'), cell: parentOf, kind: 'text', priority: 3, sort: 'inherits' },
+          { id: 'permissions', label: t('rbac.columns.permissions'), labelFull: t('common.permissions'), cell: rightsOf, kind: 'number', priority: 3, sort: 'permissions' },
+          { id: 'users', label: t('rbac.columns.users'), labelFull: t('common.users'), cell: (r) => r.user_count || 0, kind: 'number', priority: 3, sort: 'users' },
+          { status: true, label: t('common.type'), sort: 'state' },
+        ]}
+        error={loadError && (
+          <LoadError id="rbac" title={t('messages.errors.loadFailed.roles')} onRetry={() => { setLoading(true); loadRoles() }}
+            cause={<LoadCause error={{ status: loadError.status, request: loadError.status && 'GET /api/v2/rbac/roles', message: loadError.message }} />} />
+        )}
+        empty={narrowed && roles.length ? (
+          <NoMatch title={t('table.noResults')} text={t('table.adjustFilters')} resetLabel={t('table.clearFilters')}
+            onReset={() => { setQuery(''); setKind('') }} />
+        ) : (
+          <EmptyBlock id="rbac" icon="shield" title={t('rbac.noRoles')} text={t('rbac.noRolesDescription')} action={create} />
+        )}
+        footer={{ range: t('rbac.range', list.counts(roles.length)) }} />
+    </Zone>
   )
 }

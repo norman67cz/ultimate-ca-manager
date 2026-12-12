@@ -17,11 +17,16 @@ export default {
       {
         title: '操作',
         items: [
-          { label: '添加提供商', text: '配置 HSM 连接（库路径、凭据、插槽）' },
-          { label: '测试连接', text: '验证 HSM 可达且凭据有效' },
-          { label: '生成密钥', text: '直接在 HSM 上创建新的密钥对' },
-          { label: '状态', text: '监控提供商连接健康状况' },
+          { label: '新提供商', text: '配置 HSM 连接（库路径、凭据、插槽）' },
+          { label: '测试连接', text: '验证 HSM 可达且凭据有效；对于 PKCS#11 模块，还会记录其上报的信息（库、制造商、库版本和固件版本），显示在提供商页面上' },
+          { label: '生成', text: '直接在 HSM 上创建新的密钥对' },
+          { label: '同步密钥', text: '从令牌重新读取提供商的密钥：新密钥会被添加，已从令牌消失的密钥会被移除，但 CA 正在使用的密钥会被保留。令牌列表读取失败时不会移除任何密钥。提示信息会给出各项数量、保留的密钥和无法读取的密钥；同步进行期间按钮保持禁用' },
+          { label: '状态', text: '列表显示每个提供程序的类型、密钥、上次检查（其上次连接测试）和状态：已连接、出错、已断开或未测试。提供程序详情包含概览、密钥和配置' },
           { label: '认证', text: '声明 HSM 的认证：Common Criteria EAL 4+、EUCC high、FIPS 140-3 级别 3、FIPS 140-2 级别 3 或其他。留空表示未声明。对于由 HSM 支持的 CA，eu-acm 合规配置仅接受 Common Criteria EAL 4+、EUCC high 以及 FIPS 140-3 级别 3（至 2030 年 12 月 31 日）' },
+          { label: '名称已存在 (v2.249)', text: '在 OpenBao 或 Azure Key Vault 已存在的名称下生成密钥会被拒绝 (409)：请通过密钥同步 (POST /api/v2/hsm/providers/<id>/sync) 引入现有密钥' },
+          { label: '一次一个生成 (v2.249)', text: '每个提供商上的密钥生成依次进行，等待超过 60 秒的会得到 409。记录无法保存的密钥会从 HSM 中移除' },
+          { label: '备份中的 PIN (v2.249)', text: '备份在归档内以明文保存提供商的 PIN 或令牌，并由其密码保护，因此可在另一个安装上恢复。仅另一个安装的密钥才能打开的值会在恢复时丢弃，并在日志中提示重新输入' },
+          { label: 'FIPS 模式下的 SoftHSM (v2.247)', text: 'FIPS 模式拒绝新的 SoftHSM 提供商，因为 SoftHSM 不是经过验证的模块；设置 UCM_FIPS_ALLOW_SOFTHSM=1 可在测试时允许创建' },
         ]
       },
       {
@@ -33,13 +38,25 @@ export default {
           { label: '导出限制', text: 'HSM-CA 禁用 PKCS#12、JKS 和仅密钥导出(只能导出公共证书 / 链)' },
           { label: 'CRL 和 OCSP', text: '两者都与 HSM-CA 透明工作(通过 HSM 签名)' },
           { label: '迁移', text: '现有本地 CA 在创建后无法移至 HSM, 在创建时选择' },
+          { label: '一个密钥一个机构', text: '一个 HSM 密钥只能用于一个认证机构，X.509 或 SSH。现有密钥列表只提供未使用的密钥，同一密钥上的第二个 CA 会被拒绝 (409) 并给出持有它的 CA 的名称，只要有 CA 持有，密钥及其提供商就无法删除' },
+          { label: '权限', text: '在 HSM 密钥上创建 CA（X.509 或 SSH）除 write:cas 或 write:ssh_cas 外还需要 read:hsm；没有它则无法选择 HSM' },
+          { label: 'SSH CA', text: 'SSH 用户 CA 或主机 CA 可以使用 RSA 或 ECDSA P-256/P-384/P-521 签名密钥（见 SSH CA）。在 HA 模式下，位于 SoftHSM 或本地智能卡读卡器上的密钥会被拒绝，因为它只存在于一个节点' },
         ]
       },
-
+      {
+        title: 'ML-DSA 密钥',
+        content: 'ML-DSA-44、ML-DSA-65 和 ML-DSA-87（FIPS 204）密钥仅在能用其签名的提供商上提供。它们直接对数据签名，因此无需选择摘要。',
+        items: [
+          { label: 'PKCS#11', text: '实现 PKCS#11 3.2 并支持 ML-DSA 机制的令牌' },
+          { label: 'OpenBao / Vault Transit', text: 'Transit 密钥类型 mldsa-44、mldsa-65 和 mldsa-87' },
+          { label: 'Google Cloud KMS', text: 'PQ_SIGN_ML_DSA 密钥版本，已按 KMS API 映射，但尚未针对该服务测试。KMS 最多签署 64 KiB 数据，因此更大的 CRL 无法签名' },
+          { label: '不可用', text: 'Azure Key Vault 和 AWS CloudHSM 提供商不持有 ML-DSA 密钥，FIPS 模式在所有提供商上都拒绝 ML-DSA' },
+        ]
+      },
     ],
     tips: [
       '在部署物理 HSM 前，使用 SoftHSM 进行测试',
-      '在 HSM 上生成的密钥永远不会离开硬件:, 无法导出',
+      '在 HSM 上生成的密钥永远不会离开硬件：无法导出',
       '在使用 HSM 提供商进行 CA 签名前先测试连接',
       '对于生产中长寿命的根 CA,首选 HSM 支持的密钥存储',
     ],
@@ -65,11 +82,12 @@ export default {
 - **SoftHSM**（基于软件，用于测试）
 - 任何兼容 PKCS#11 的设备
 
-> 💡 **Docker**：SoftHSM 已预装在 Docker 镜像中。首次启动时，会自动初始化默认令牌并注册为 \`SoftHSM-Default\` 提供商:, 开箱即用。
+> 💡 **Docker**：SoftHSM 已预装在 Docker 镜像中。首次启动时，会自动初始化默认令牌并注册为 \`SoftHSM-Default\` 提供商：开箱即用。在 FIPS 模式下，SoftHSM 不是经过验证的模块：不会创建默认提供商，并且会拒绝 SoftHSM 提供商，除非设置 \`UCM_FIPS_ALLOW_SOFTHSM=1\` 允许用于测试。
 
 配置：
 - **库路径**: PKCS#11 共享库路径（.so/.dll）
-- **插槽**: HSM 插槽号
+- **令牌标签**: 要使用的令牌标签（必填）
+- **插槽**: HSM 插槽号（可选）
 - **PIN**: 用户 PIN 用于认证
 
 ### AWS CloudHSM
@@ -104,21 +122,24 @@ OpenBao 或 HashiCorp Vault Transit Secrets Engine。密钥通过 Transit API �
 支持的密钥类型：
 - RSA 2048、3072、4096
 - ECDSA P-256、P-384、P-521
+- ML-DSA-44、ML-DSA-65、ML-DSA-87（Transit \`mldsa-*\` 密钥，需 OpenBao 版本支持）
 - AES-256-GCM（对称）
 
 > 💡 OpenBao 是 HashiCorp Vault 的社区分支。UCM 两者都支持。
 
+> 💡 开发时可以用开发模式运行 OpenBao：\`docker run -d -p 8200:8200 -e BAO_DEV_ROOT_TOKEN_ID=test-token quay.io/openbao/openbao:latest server -dev\`
+
 ## 管理提供商
 
 ### 添加提供商
-1. 点击**添加提供商**
+1. 点击**新提供商**
 2. 选择**提供商类型**
 3. 输入连接详情
-4. 点击**测试连接**进行验证
-5. 点击**保存**
+4. 点击**创建**
+5. 在新建的提供商上点击**测试**以验证连接
 
 ### 测试连接
-创建或修改提供商后始终测试连接。UCM 验证能否与 HSM 通信和认证。
+创建或修改提供商后始终测试连接。UCM 验证能否与 HSM 通信和认证。对于 PKCS#11 模块，测试还会记录模块上报的信息（库、制造商、库版本和固件版本），显示在提供商页面上。
 
 ### 提供商状态
 每个提供商显示连接状态指示器：
@@ -130,15 +151,34 @@ OpenBao 或 HashiCorp Vault Transit Secrets Engine。密钥通过 Transit API �
 
 ### 生成密钥
 1. 选择一个已连接的提供商
-2. 点击**生成密钥**
+2. 点击**生成**
 3. 选择算法（RSA 2048/4096、ECDSA P-256/P-384）
 4. 输入密钥标签/别名
 5. 点击**生成**
 
 密钥直接在 HSM 上创建。UCM 仅存储引用。
 
+### ML-DSA 密钥
+ML-DSA-44、ML-DSA-65 和 ML-DSA-87（FIPS 204）仅在能用其签名的提供商上提供：
+- **PKCS#11**: 实现 PKCS#11 3.2 并支持 ML-DSA 机制的令牌
+- **OpenBao / Vault Transit**: 密钥类型 \`mldsa-44\`、\`mldsa-65\` 和 \`mldsa-87\`
+- **Google Cloud KMS**: \`PQ_SIGN_ML_DSA_*\` 密钥版本，已按 KMS API 映射，但尚未针对该服务测试。KMS 最多签署 64 KiB 数据，因此更大的 CRL 无法签名
+
+Azure Key Vault 和 AWS CloudHSM 提供商不持有 ML-DSA 密钥，FIPS 模式在所有提供商上都拒绝 ML-DSA。ML-DSA 密钥直接对数据签名，因此无需选择摘要。
+
+### 同步密钥
+在提供商详情中点击**同步密钥**，重新读取令牌上的密钥。
+- 新密钥会被添加。
+- 已从令牌消失的密钥会被移除，但 CA 正在使用的密钥会被保留。
+- 令牌列表读取失败时，不会移除任何密钥。
+
+提示信息会给出各项数量、因 CA 使用而保留的密钥数、无法读取的密钥数，以及被 CA 使用且其内容在令牌上已变化的密钥数。同步进行期间按钮保持禁用。
 ### 使用 HSM 密钥
 创建 CA 时，选择 HSM 提供商和密钥而非生成软件密钥。CA 的签名操作将在 HSM 上执行。
+
+一个 HSM 密钥只能用于一个认证机构，X.509 或 SSH。在 HSM 密钥上创建 CA 除 \`write:cas\`（SSH CA 为 \`write:ssh_cas\`）外还需要 \`read:hsm\` 权限，被 CA 持有的密钥无法删除。
+
+\`POST /api/v2/hsm/keys/{id}/sign\` 对 X.509 或 SSH CA 持有的密钥，或同一令牌密钥的另一行，返回 \`409\`：该密钥只能通过其 CA 签名，处于 CA/Browser Forum 模式的 CA 会先行检查。拒绝会记入审计日志。
 
 > ⚠ 在 HSM 上生成的密钥无法导出。如果您失去对 HSM 的访问权限，将丢失密钥。
 

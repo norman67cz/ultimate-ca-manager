@@ -29,10 +29,11 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID, NameOID
 
 from models import Certificate, db
 from services.trust_store.constraints_mixin import validate_name_constraints
+from services.tsa_service import TSA_SIGNER_FAMILIES
 from utils.datetime_utils import cert_not_before, utc_now
 from utils.db_transaction import safe_commit
 from utils import key_algorithms
-from utils.key_type import parse_issue_key_type
+from utils.key_type import issue_key_size, names_its_key, parse_issue_key_type
 from utils.key_codec import private_key_to_pem
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_CN = 'UCM Timestamping Authority'
 DEFAULT_VALIDITY_DAYS = 397
 DEFAULT_KEY_TYPE = 'rsa'
-DEFAULT_KEY_SIZE = '3072'
+_MIN_RSA_BITS = 3072  # a TSA signer outlives a leaf: never below this
+from utils.signing_ca import chain_refusal
 from utils.validity import MAX_VALIDITY_DAYS  # noqa: F401  (re-exported here)
 
 from security.encryption import encrypt_private_key
@@ -58,18 +60,32 @@ class TsaSignerIssueError(Exception):
         self.status = status
 
 
-def _generate_key(key_type, key_size, curve):
+def default_key_size(ca_id=None) -> str:
+    """RSA size of a TSA signer key when none is asked: the default issue key's, at least 3072."""
+    from utils.issuance_defaults import default_rsa_key_size
+    return str(max(int(default_rsa_key_size(ca_id)), _MIN_RSA_BITS))
+
+
+def _generate_key(key_type, key_size, curve, ca_id=None):
     # With neither curve nor size, the RSA default size would be parsed as a curve.
     if str(key_type or '').strip().lower() in ('ec', 'ecdsa') and not key_size and not curve:
         raise TsaSignerIssueError(
             'An EC key needs a curve: pass curve (P-256, P-384 or P-521, or outside FIPS mode '
             'brainpoolP256r1, brainpoolP384r1 or brainpoolP512r1)', 400)
+    # The default is only looked up when the request leaves its key unnamed
+    # (a curve names an EC key, so no size default applies then).
     try:
-        normalized = parse_issue_key_type(key_type or DEFAULT_KEY_TYPE,
-                                          key_size or DEFAULT_KEY_SIZE,
-                                          curve=curve)
+        if names_its_key(key_type, key_size, curve):
+            size = key_size or None
+        else:
+            size = issue_key_size(key_type, key_size, lambda: default_key_size(ca_id))
+        normalized = parse_issue_key_type(key_type or DEFAULT_KEY_TYPE, size, curve=curve)
     except ValueError as exc:
         raise TsaSignerIssueError(str(exc), 400)
+    alg = key_algorithms.get(normalized)
+    if alg is None or alg.family not in TSA_SIGNER_FAMILIES:
+        raise TsaSignerIssueError(
+            f'A TSA signer key must be RSA, ECDSA or ML-DSA, not {alg.label if alg else normalized}', 400)
     return key_algorithms.generate(normalized)
 
 
@@ -99,8 +115,9 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         raise TsaSignerIssueError('CA is awaiting its certificate', 400)
     if ca.offline:
         raise TsaSignerIssueError('CA is offline; restore it before issuing', 400)
-    if ca.revoked_in_chain:
-        raise TsaSignerIssueError('CA is revoked and can no longer issue certificates', 400)
+    refusal = chain_refusal(ca, 'CA is revoked and can no longer issue certificates')
+    if refusal:
+        raise TsaSignerIssueError(refusal, 400)
 
     if cn is not None and not isinstance(cn, str):
         raise TsaSignerIssueError('cn must be a string', 400)
@@ -134,7 +151,9 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
     except ValueError as exc:
         raise TsaSignerIssueError(f'Failed to load CA signing key: {exc}', 500)
 
-    new_key = _generate_key(key_type, key_size, curve)
+    new_key = _generate_key(key_type, key_size, curve, ca.id)
+    from models.generated_key import remember_generated_key
+    remember_generated_key(new_key.public_key())  # a key pair UCM generated (BR 6.1.1.3)
     # The operator did not choose the validity in the one-click flow, so clamp
     # to the CA's own expiry instead of refusing (cert_create.py 400s here).
     not_after = clamp_not_after(now + timedelta(days=validity_days), ca_cert)
@@ -180,21 +199,18 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
     )
     builder = _copy_ca_pointer_extensions(builder, ca)
 
-    # SHA-256 by default, matching cert_create.py's non-template path. Follow the
-    # CA certificate's own signature hash when it is stronger, so a SHA-384/512
-    # CA does not get a weaker-signed child.
-    sign_hash = hashes.SHA256()
+    # The CA certificate's own hash when it is SHA-384/512, else the CA key's (#397)
+    preferred = None
     try:
         ca_sig_hash = ca_cert.signature_hash_algorithm
         if isinstance(ca_sig_hash, (hashes.SHA384, hashes.SHA512)):
-            sign_hash = ca_sig_hash
+            preferred = ca_sig_hash.name
     except Exception:
         pass
-    # Issuance policies (#397): that default yields to the digests they allow
     from services.policy_service import PolicyEvaluationService, key_label_for_public_key
     sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
         PolicyEvaluationService.applicable_policies(ca.id, None, cn),
-        ca_key, sign_hash.name, explicit=False,
+        ca_key, preferred, explicit=False,
         key_type=key_label_for_public_key(new_key.public_key()),
         not_after=not_after.date(), tsa_signer=True,
         context={'operation': 'issuance', 'subject': cn, 'ca_id': ca.id})
@@ -235,7 +251,7 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         subject=new_cert.subject.rfc4514_string(),
         subject_cn=cn,
         issuer=new_cert.issuer.rfc4514_string(),
-        serial_number=format(new_cert.serial_number, 'x'),
+        serial_number=new_cert.serial_number,
         aki=aki,
         ski=ski,
         valid_from=not_before,
@@ -248,6 +264,9 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         created_by=actor,
     )
     db.session.add(db_cert)
+    # Counted in the commit that writes the certificate, undone with it
+    from utils.ca_serial_counter import next_ca_serial
+    next_ca_serial(ca)
     ok, _err = safe_commit(logger, 'Failed to persist TSA signer certificate')
     if not ok:
         raise TsaSignerIssueError('Failed to persist TSA signer certificate', 500)

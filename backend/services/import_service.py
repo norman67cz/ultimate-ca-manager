@@ -6,10 +6,43 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 import re
 import base64
-from utils.cert_issuer import is_self_signed
+from datetime import datetime, timezone
+from utils.cert_issuer import cas_by_ski, is_self_signed
 from utils.foreign_algorithms import describe_public_key, spki_der
-from utils.key_codec import private_key_to_pem, refuse_eddsa_key
+from fips_mode import FipsRestricted
+from utils.algorithm_refusal import UnsupportedForKeyAlgorithm
+from utils import key_algorithms
+from utils.key_codec import MalformedKey, load_private_key_any, private_key_to_pem, refuse_eddsa_key
 from utils.pkcs12_import import refuse_pkcs12_import
+from utils.certificate_readability import (UnreadableCertificate, load_certificate, raise_if_not_der,  # noqa: F401  # re-exported for the routes
+                                            require_readable_extensions)
+from services.smart_import.parser import PasswordNotTried, inspected_key, open_pkcs12
+
+
+class KeyPasswordError(ValueError):
+    """The private key in the file is encrypted and the password given does not open it,
+    or was not tried on it (a derivation too costly to run): the message says which."""
+
+
+def load_import_private_key(key_pem, password=None):
+    """Private key of an imported PEM block. An encrypted block the password does not
+    open, or none was given for, raises KeyPasswordError saying which."""
+    if isinstance(key_pem, str):
+        key_pem = key_pem.encode('utf-8')
+    if isinstance(password, str):
+        password = password.encode('utf-8')
+    try:
+        return load_private_key_any(*inspected_key(key_pem, password))
+    except PasswordNotTried as e:
+        raise KeyPasswordError(str(e)) from e
+    except (FipsRestricted, MalformedKey):
+        raise
+    except (TypeError, ValueError) as e:
+        # A wrong password can also unpad by chance: a decoding failure on an encrypted key is the password's
+        if b'ENCRYPTED' in key_pem:
+            raise KeyPasswordError('Invalid password for the private key' if password
+                                   else 'The private key is encrypted: give its password') from e
+        raise
 
 
 def parse_certificate_file(file_data, filename, password=None, import_key=True):
@@ -53,20 +86,18 @@ def parse_certificate_file(file_data, filename, password=None, import_key=True):
                 pass
         
         if not cert:
-            cert = x509.load_pem_x509_certificate(pem_data, default_backend())
+            cert = load_certificate(pem_data)
         
         # Try to extract private key
         if import_key and b'PRIVATE KEY' in file_data:
             key_match = re.search(b'-----BEGIN.*?PRIVATE KEY-----.+?-----END.*?PRIVATE KEY-----', file_data, re.DOTALL)
             if key_match:
                 try:
-                    private_key = serialization.load_pem_private_key(
-                        key_match.group(0), 
-                        password=password.encode() if password else None, 
-                        backend=default_backend()
-                    )
-                except Exception:
-                    pass
+                    private_key = load_import_private_key(key_match.group(0), password)
+                except (FipsRestricted, MalformedKey, KeyPasswordError):
+                    raise
+                except Exception as e:  # an unreadable key is said, never dropped
+                    raise MalformedKey('The private key in the file could not be read') from e
                 
     elif format_type == 'der':
         try:
@@ -79,18 +110,20 @@ def parse_certificate_file(file_data, filename, password=None, import_key=True):
                 if certs:
                     cert = certs[0]
             except Exception:
+                raise_if_not_der(der_err, labelled=False)
                 raise der_err
         
     elif format_type == 'pkcs12':
-        from cryptography.hazmat.primitives.serialization import pkcs12
         refuse_pkcs12_import()
         try:
-            private_key, cert, chain = pkcs12.load_key_and_certificates(
-                file_data, password.encode() if password else None, default_backend()
-            )
+            private_key, cert, chain = open_pkcs12(file_data, password.encode() if password else None)
+        except PasswordNotTried as e:
+            raise KeyPasswordError(str(e)) from e
+        except UnsupportedForKeyAlgorithm:
+            raise
         except Exception as e:
             if 'password' in str(e).lower() or 'mac' in str(e).lower():
-                raise ValueError('Invalid password for PKCS12 file')
+                raise KeyPasswordError('Invalid password for PKCS12 file')
             raise
     
     elif format_type == 'pkcs7':
@@ -104,6 +137,8 @@ def parse_certificate_file(file_data, filename, password=None, import_key=True):
     
     if not cert:
         raise ValueError('Could not parse certificate. Supported formats: PEM, DER, PKCS12 (.p12, .pfx), PKCS7 (.p7b)')
+    require_readable_extensions(cert)
+    key_algorithms.refuse_unapproved_mldsa((cert, private_key), 'the imported file')
     
     return cert, private_key, format_type
 
@@ -172,7 +207,6 @@ def extract_cert_info(cert):
         'country': get_name_attr(subject, NameOID.COUNTRY_NAME),
         'subject': subject.rfc4514_string(),
         'issuer': issuer.rfc4514_string(),
-        'is_self_signed': cert.subject == cert.issuer,
         'valid_from': cert.not_valid_before_utc,
         'valid_to': cert.not_valid_after_utc,
         'serial_number': cert.serial_number,
@@ -190,10 +224,35 @@ class AmbiguousImportTarget(ValueError):
     """Several records share the certificate's names and none can be told
     to be the one it belongs to."""
 
+    code = None
+
+    @property
+    def details(self):
+        return {'code': self.code} if self.code else None
+
 
 class CrossCertificateImport(AmbiguousImportTarget):
-    """The certificate cross-certifies a self-signed CA already stored: applying
-    it would replace the root's own certificate and parent it under another CA."""
+    """The certificate re-certifies a CA's key under another issuer: applying it
+    would replace the stored certificate and parent the CA under that issuer."""
+
+    code = 'cross_certificate_detected'
+
+    def __init__(self, message, record=None):
+        super().__init__(message)
+        self.record = record
+
+    @property
+    def details(self):
+        details = {'code': self.code}
+        if self.record is not None:
+            stored = _record_identity(self.record)[0]
+            details['ca_id'] = self.record.id
+            details['options'] = ['attach'] if stored is not None and is_self_signed(stored) else ['attach', 'replace']
+        return details
+
+
+class ImportConflict(ValueError):
+    """The record cannot be updated from the imported certificate; nothing was changed."""
 
 
 def _spki(public_key):
@@ -285,28 +344,128 @@ def path_length_of(cert):
 def relink_parent_caref(cert, current_caref, exclude_ca_id=None):
     """The caref a CA record should hold once *cert* is its certificate.
 
-    None for a self-signed certificate; the CA whose key verifies the
-    signature, found by AKI then by issuer name; *current_caref* when UCM
-    holds no such CA (an external root imported later relinks it).
+    None for a self-signed certificate; the CA whose subject is the issuer
+    name (RFC 5280 6.1.3(a)(4)) and whose key verifies the signature, found
+    by AKI then by issuer name, the self-signed record before a cross or link
+    certificate of the same key; else *current_caref* while it still names and
+    verifies the certificate; else None (an external root imported later
+    relinks it).
     """
     from models import CA
-    from utils.cert_issuer import certificate_signed_by, authority_key_identifier_hex, is_self_signed
+    from utils.cert_issuer import VERIFIED, authority_key_identifier_hex, is_self_signed, self_signed_first, \
+        signature_verdict
+    from utils.dn_match import same_name
     if is_self_signed(cert):
         return None
+
+    def issued_by(parent_cert):
+        # A key shared by two names does not make both the issuer: the name chains too
+        return same_name(parent_cert.subject, cert.issuer) and signature_verdict(cert, parent_cert)[0] == VERIFIED
     aki = authority_key_identifier_hex(cert)
-    candidates = CA.query.filter(CA.ski == aki).all() if aki else []
-    if not candidates:
-        candidates = CA.query.filter(CA.subject == cert.issuer.rfc4514_string()).all()
-    for parent in candidates:
+    by_key = cas_by_ski(aki) if aki else []
+    by_name = CA.query.filter(CA.subject == cert.issuer.rfc4514_string()).order_by(CA.id).all()
+    # The AKI only orders the search: a record of the issuer name stored under another SKI still counts
+    for parent in by_key + [ca for ca in self_signed_first(by_name) if ca not in by_key]:
         if exclude_ca_id is not None and parent.id == exclude_ca_id or not parent.crt:
             continue
         try:
             parent_cert = x509.load_pem_x509_certificate(base64.b64decode(parent.crt), default_backend())
-            if certificate_signed_by(cert, parent_cert):
+            # Unverifiable here: never linked without a confirmation (services/ca/parent_confirmation)
+            if issued_by(parent_cert):
+                from models.ca_parent_lock import note_parent_read
+                note_parent_read(parent.refid)
                 return parent.refid
         except Exception:
             continue
-    return current_caref
+    current = CA.query.filter_by(refid=current_caref).first() if current_caref else None
+    try:
+        if current is not None and current.id != exclude_ca_id and current.crt and issued_by(
+                x509.load_pem_x509_certificate(base64.b64decode(current.crt))):
+            from models.ca_parent_lock import note_parent_read
+            note_parent_read(current_caref)
+            return current_caref
+    except Exception:
+        pass
+    return None
+
+
+def lock_ca_row(ca_id):
+    """The CA row read afresh, locked until the commit: FOR UPDATE on PostgreSQL, the database
+    write lock (no-op UPDATE) on SQLite, which has no row lock."""
+    from sqlalchemy import update
+    from models import CA, db
+    if db.session.get_bind().dialect.name == 'sqlite':
+        table = CA.__table__
+        db.session.execute(update(table).where(table.c.id == ca_id).values(id=table.c.id))
+    return CA.query.filter_by(id=ca_id).with_for_update().populate_existing().one_or_none()
+
+
+def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=None, encrypted_prv=None, name=None):
+    """Apply an imported CA certificate to its existing record; returns whether the stored key was unbound.
+
+    The stored key is checked before anything is changed, then the CA row is locked until the
+    caller's commit. Raises ImportConflict when the key cannot be checked (HSM unreachable, key
+    unreadable), when it changed meanwhile, or when the CA was deleted. The caller commits.
+    """
+    from services.ca_service import CAService
+    from utils.cert_issuer import stored_private_key_matches, hsm_key_binding_matches
+    # The key state the decision below is made on, compared again under the CA row lock
+    decided_on = (existing_ca.prv, existing_ca.hsm_key_id)
+    # An HSM lookup flushes its public key cache, so the key is decided before the record is touched
+    key_dropped = False
+    if key_pem:
+        # The new certificate's key arrived with it: it replaces whatever the record held
+        pass
+    elif existing_ca.hsm_key_id:
+        # Unreachable HSM key: left untouched rather than kept or dropped on a guess
+        bound = hsm_key_binding_matches(existing_ca.hsm_key_id, cert)
+        if bound is None:
+            raise ImportConflict('Cannot verify the HSM key bound to this CA against the new '
+                                 'certificate; the HSM key is unreachable')
+        key_dropped = bound is False
+    elif existing_ca.prv:
+        # A re-keyed certificate imported without its key would leave a pair that signs nothing verifiable
+        matches = stored_private_key_matches(existing_ca.prv, cert, context=f"CA {existing_ca.id}")
+        if matches is None:
+            raise ImportConflict('Cannot verify the stored private key against the new '
+                                 'certificate; the stored key could not be read')
+        key_dropped = matches is False
+
+    # The key state is read again under the CA row lock: an HSM key attached since the decision is seen
+    if lock_ca_row(existing_ca.id) is None:
+        raise ImportConflict('CA was deleted during the import')
+    if not key_pem and (existing_ca.prv, existing_ca.hsm_key_id) != decided_on:
+        raise ImportConflict('The key of this CA changed during the import; import the certificate again')
+
+    old_serial = stored_certificate_serial(existing_ca)
+    # A name given since the first import is the operator's: only one given now replaces it
+    existing_ca.descr = name or existing_ca.descr or cert_info['cn']
+    existing_ca.crt = base64.b64encode(cert_pem).decode('utf-8')
+    if key_pem:
+        existing_ca.prv = encrypted_prv
+        existing_ca.hsm_key_id = None
+    elif key_dropped:
+        existing_ca.prv = None
+        existing_ca.hsm_key_id = None
+    existing_ca.issuer = cert_info['issuer']
+    existing_ca.valid_from = cert_info['valid_from']
+    existing_ca.valid_to = cert_info['valid_to']
+    existing_ca.ski = cert_info.get('ski')
+    if old_serial is not None and old_serial != cert.serial_number:
+        # Revocation is per certificate (RFC 5280): the new one is not the revoked one
+        existing_ca.revoked = False
+        existing_ca.revoked_at = None
+        existing_ca.revoke_reason = None
+        existing_ca.invalidity_at = None
+    existing_ca.serial_number = str(cert.serial_number)
+    from services.ca import parent_confirmation
+    parent_confirmation.settle_parent(existing_ca, cert)
+    existing_ca.path_length = path_length_of(cert)
+    # Deleted after its revocation and imported again, or renewed into a serial its parent revoked (#343)
+    CAService.apply_persisted_revocation(existing_ca)
+    from services.cabf import activation as cabf_activation
+    cabf_activation.key_arrived(existing_ca, had_key=any(decided_on))
+    return key_dropped
 
 
 def _issuer_identity(cert, parents_by_name):
@@ -364,7 +523,52 @@ def _same_issuer(stored_cert, cert, parents_by_name):
     return stored_id[1] == new_id[1]
 
 
-def _select_existing(candidates, cert, kind):
+def _signed_by_held_ca(cert):
+    """None when UCM holds no CA named as *cert*'s issuer, else whether one of them signed it."""
+    from models import CA
+    from utils.cert_issuer import certificate_signed_by
+    held = [ca for ca in CA.query.filter(CA.subject == cert.issuer.rfc4514_string()).all() if ca.crt]
+    if not held:
+        return None
+    for ca in held:
+        try:
+            if certificate_signed_by(cert, x509.load_pem_x509_certificate(base64.b64decode(ca.crt))):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _would_replace_valid_certificate(stored, new, any_validity=False):
+    """Of one key (the caller checked): a self-signed certificate replaced by another is a
+    cross-certificate, and so is any other with *any_validity* (explicit attach or refuse).
+    Otherwise two unexpired certificates are one when their issuers' names differ, or when a
+    held CA of that name exists and none of them signed the new one (another hierarchy's
+    homonym); the same name with an unknown or held new key is a root rollover."""
+    if is_self_signed(new):
+        return False
+    if is_self_signed(stored) or any_validity:
+        return True
+    now = datetime.now(timezone.utc)
+    if stored.not_valid_after_utc <= now or new.not_valid_after_utc <= now:
+        return False
+    return stored.issuer != new.issuer or _signed_by_held_ca(new) is False
+
+
+def refused_as_cross_certificate(record, stored, new, replace_cross=False, any_validity=False):
+    """Whether installing *new* over *record*'s *stored* certificate is refused as a
+    cross-certificate. ``replace_cross`` lets an intermediate be overwritten, a revoked
+    ancestor (not a looping chain) makes the old certificate not worth keeping."""
+    if not _would_replace_valid_certificate(stored, new, any_validity):
+        return False
+    if is_self_signed(stored):
+        return True
+    if replace_cross:
+        return False
+    return any_validity or getattr(record, 'chain_revocation', None) != 'revoked'
+
+
+def _select_existing(candidates, cert, kind, replace_cross=False, any_validity=False):
     """Among *candidates*, the records sharing the certificate's names, the
     one the certificate belongs to; None when there is none (#347 review).
 
@@ -409,11 +613,13 @@ def _select_existing(candidates, cert, kind):
             f"does not tell them apart; the record to update cannot be determined")
     if len(same_key) == 1:
         stored_cert, _ = _record_identity(same_key[0])
-        if stored_cert is not None and is_self_signed(stored_cert) and not is_self_signed(cert):
+        if kind == 'CA' and stored_cert is not None and refused_as_cross_certificate(
+                same_key[0], stored_cert, cert, replace_cross, any_validity):
             raise CrossCertificateImport(
-                f"This certificate is a cross-certificate of the self-signed {kind} "
-                f"'{getattr(same_key[0], 'descr', '')}' (same subject and key, another issuer); "
-                f"importing it would replace that {kind}'s own certificate, so it is refused")
+                f"This certificate re-certifies the key of the {kind} "
+                f"'{getattr(same_key[0], 'descr', '')}' under another issuer "
+                f"(a cross-certificate); importing it would replace the certificate that record "
+                f"holds, so it is refused", record=same_key[0])
         return same_key[0]
     if same_key:
         raise AmbiguousImportTarget(
@@ -432,7 +638,8 @@ def _select_existing(candidates, cert, kind):
         f"certificate's key; the record to update cannot be determined")
 
 
-def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=None):
+def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=None, description=None,
+                          replace_cross=False):
     """Install *cert_pem* on a CA waiting for its certificate, or holding an
     outstanding renewal request, through the same path as the dedicated
     upload (key match, validity, chain to the issuer, activation, the
@@ -443,30 +650,74 @@ def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=No
     keys. Returns (ca_dict, warnings, superseded); raises ValueError with a
     user-safe message when the certificate is refused (#347 review).
     """
-    from models import db
     from services.ca_service import CAService
     from services.webhook_service import emit_ca_updated
+    from services.audit_service import AuditService
+    from services.ca import labels as ca_labels
+    had_key = ca.has_private_key
     if encrypted_prv and not ca.prv and not ca.hsm_key_id:
         ca.prv = encrypted_prv
-    ca, warnings, superseded = CAService.complete_external_ca(ca, cert_pem, username=username)
-    if name and name != ca.descr:
-        ca.descr = name
-        db.session.commit()
+    # The labels go in the certificate's own commit: a refused certificate rolls them back with it
+    old_name, old_description = ca.descr, ca.description
+    ca.descr = name or ca.descr
+    ca.description = description or ca.description
+    changed = ca_labels.changes(old_name, old_description, ca)
+    ca, warnings, superseded = CAService.complete_external_ca(
+        ca, cert_pem, username=username, replace_cross=replace_cross, had_key=had_key)
+    if changed:
+        AuditService.log_action(action='ca_updated', resource_type='ca', resource_id=ca.id,
+                                resource_name=ca.descr, success=True,
+                                details=ca_labels.audit_details(f'CA {ca.descr} labelled at import', changed))
     # Snapshot before emit: subscribers may commit and expire the instance
     ca_dict = ca.to_dict()
     emit_ca_updated(ca_dict, actor=username, changes={'certificate': 'installed'})
     return ca_dict, warnings, superseded
 
 
-def find_existing_ca(cert_info, cert):
+def find_existing_ca(cert_info, cert, replace_cross=False, any_validity=False):
     """
     The existing CA record *cert* belongs to, by subject, or None.
     Raises AmbiguousImportTarget when several CAs share the subject and
-    the certificate's key does not single one out.
+    the certificate's key does not single one out; CrossCertificateImport
+    when it would overwrite a certificate that is valid (``replace_cross``
+    allows that for an intermediate, never for a self-signed root).
     """
     from models import CA
     candidates = CA.query.filter_by(subject=cert_info['subject']).order_by(CA.id).all()
-    return _select_existing(candidates, cert, 'CA')
+    return _select_existing(candidates, cert, 'CA', replace_cross=replace_cross, any_validity=any_validity)
+
+
+CROSS_MODES = ('auto', 'attach', 'replace', 'refuse')
+
+
+def cross_mode_from(value):
+    """The requested cross_mode, 'auto' when absent, None when unknown."""
+    mode = (value or 'auto').strip().lower() if isinstance(value, str) or value is None else None
+    return mode if mode in CROSS_MODES else None
+
+
+def find_existing_ca_for_import(cert_info, cert, cross_mode='auto', username='system'):
+    """``(existing, attached)``: find_existing_ca, with a cross-certificate handled by *cross_mode*.
+
+    ``auto`` attaches it to a self-signed root and refuses on an intermediate; ``attach``
+    attaches on either; ``replace`` lets an intermediate be overwritten; ``refuse`` never
+    touches the record. *attached* is ``(row, warnings)`` once the certificate was stored
+    as a cross-certificate of *existing*; the caller commits."""
+    try:
+        return find_existing_ca(cert_info, cert, replace_cross=cross_mode == 'replace',
+                                any_validity=cross_mode in ('refuse', 'attach')), None
+    except CrossCertificateImport as e:
+        record = e.record
+        if cross_mode in ('refuse', 'replace') or record is None:
+            raise
+        stored = _record_identity(record)[0]
+        if cross_mode == 'auto' and not (stored is not None and is_self_signed(stored)):
+            raise
+        from services.ca import cross_certs
+        try:
+            return record, cross_certs.attach_certificate(record, cert, username, commit=False)
+        except cross_certs.CrossCertError as err:
+            raise ImportConflict(err.message) from err
 
 
 def find_existing_certificate(cert_info, cert):
@@ -494,8 +745,9 @@ def find_pending_csr_for_certificate(cert):
     """
     from models import Certificate
     wanted = _spki_of(cert)
+    from auth.ca_scope import ALL
     from utils.cert_status import pending_requests
-    pending = pending_requests().order_by(Certificate.id.desc()).all()
+    pending = pending_requests(scope=ALL).order_by(Certificate.id.desc()).all()
     for record in pending:
         try:
             stored = record.csr
@@ -514,9 +766,10 @@ def _issued_for_request(stored_csr, cert):
     a request put back to be signed again (#389) shares that certificate's key,
     and importing the certificate again must not complete it."""
     from models import Certificate
+    from auth.ca_scope import ALL
     from utils.cert_status import signed_requests
     der = cert.public_bytes(serialization.Encoding.DER)
-    for row in signed_requests().filter(Certificate.csr == stored_csr).all():
+    for row in signed_requests(scope=ALL).filter(Certificate.csr == stored_csr).all():
         try:
             pem = row.crt.encode('utf-8') if row.crt.startswith('-----BEGIN') else base64.b64decode(row.crt)
             issued = x509.load_pem_x509_certificate(pem, default_backend())
@@ -537,3 +790,13 @@ def serialize_key_to_pem(private_key):
     if not private_key:
         return None
     return private_key_to_pem(private_key)
+
+
+def finish_cross_attach(ca, attached, username):
+    """Commit a cross-certificate attached by an import and announce it; returns the response data."""
+    from models import db
+    from services.ca import cross_certs
+    row, warnings = attached
+    db.session.commit()
+    cross_certs.announce(ca, 'attached', row, username)
+    return {**ca.to_dict(), 'cross_certificate': row.to_dict(), 'warnings': warnings}

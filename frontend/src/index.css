@@ -1,37 +1,262 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import './styles/tokens.css';
+@import './styles/tokens.system.css';
+@import './styles/primitives.css';
+@import './styles/atelier/adjust.css';
+@import './styles/families.css';
+
+/* Tailwind 4 in the cascade of the 3.x build: preflight, the base rules and the utilities stay unlayered
+   and in this order, so a mockup rule beats a utility on weight or on order exactly as before. */
+@import 'tailwindcss/theme.css' layer(theme);
+@import './styles/preflight.css';
+
+/* The files scanned for class names, as under Tailwind 3: the page and the sources, not the docs
+   or the end-to-end tests (source(none) on the utilities turns the automatic scan off) */
+@source "../index.html";
+@source "./**/*.{js,ts,jsx,tsx}";
+
+/* Grid classes the pages build from a column count, which the source scan cannot see */
+@source inline("{,lg:,xl:}grid-cols-{1,2,3,4}");
+@source inline("lg:gap-4 lg:gap-6 lg:p-6 lg:space-y-6");
+/* Tailwind 3 had no border-3: the large LoadingSpinner drew no ring, and still draws none */
+@source not inline("border-3");
+/* sr-only is written out below as 3.x had it (clip), where Tailwind 4 clips with clip-path */
+@source not inline("sr-only");
+
+/* hover: on every pointer, as under Tailwind 3 (Tailwind 4 limits it to devices that can hover) */
+@custom-variant hover (&:hover);
+
+/* Colours resolve where they are used, as palette variables of tokens.css (inline: the utility
+   holds var(--bg-primary), not a copy taken on :root). Sizes are those of the 3.x configuration. */
+@theme inline {
+  --color-bg-primary: var(--bg-primary);
+  --color-bg-secondary: var(--bg-secondary);
+  --color-bg-tertiary: var(--bg-tertiary);
+  --color-bg-hover: var(--bg-tertiary);
+
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+
+  --color-accent-primary: var(--accent-primary);
+  --color-accent-pro: var(--accent-pro);
+  /* Text on an accent fill; contrast checked per palette in themeContrast.test.js */
+  --color-on-accent: var(--on-accent);
+  /* Fixed in every theme: QR backing, knobs, fixed-colour tiles */
+  --color-paper: var(--paper);
+
+  --color-status-success: var(--accent-success);
+  --color-status-warning: var(--accent-warning);
+  --color-status-danger: var(--accent-danger);
+  --color-status-error: var(--accent-danger);
+  --color-status-info: var(--accent-primary);
+
+  --color-accent-success: var(--accent-success);
+  --color-accent-warning: var(--accent-warning);
+  --color-accent-danger: var(--accent-danger);
+
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-border-hover: var(--text-tertiary);
+
+  /* Compact UI sizes; 12px is the floor, so they equal text-xs in size */
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem;
+  --text-3xs: 0.75rem;
+  --text-3xs--line-height: 1rem;
+
+  /* The 3.x breakpoints in px: Tailwind 4's rem ones move with the browser's default font size */
+  --breakpoint-sm: 640px;
+  --breakpoint-md: 768px;
+  --breakpoint-lg: 1024px;
+  --breakpoint-xl: 1280px;
+  --breakpoint-2xl: 1536px;
+
+  /* The 3.x type scale: line heights in rem, where Tailwind 4 gives ratios that inherit differently */
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.875rem;
+  --text-3xl--line-height: 2.25rem;
+  --text-4xl: 2.25rem;
+  --text-4xl--line-height: 2.5rem;
+  --text-5xl: 3rem;
+  --text-5xl--line-height: 1;
+
+  --font-sans: IBM Plex Sans, system-ui, sans-serif;
+  --font-mono: Fira Code, ui-monospace, monospace;
+
+  --radius-sm: 0.125rem;
+  --radius-md: 0.25rem;
+  --radius-lg: 0.375rem;
+  --radius-xl: 0.5rem;
+
+  --animate-pulse-slow: pulse 4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  --animate-slide-in-right: slideInRight 0.2s ease-out;
+  --animate-slide-up: slideUp 0.25s ease-out;
+
+  @keyframes slideInRight {
+    0% { transform: translateX(100%); opacity: 0; }
+    100% { transform: translateX(0); opacity: 1; }
+  }
+  @keyframes slideUp {
+    0% { transform: translateY(100%); opacity: 0; }
+    100% { transform: translateY(0); opacity: 1; }
+  }
+}
+
+/* Base rules: after preflight, before the utilities */
+* {
+  @apply border-border;
+}
+
+body {
+  @apply bg-bg-primary text-text-primary font-sans antialiased;
+}
+
+/* Native checkboxes in the accent colour, as the Atelier mockup draws them */
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 0;
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+input[type="radio"] {
+  accent-color: var(--accent-primary);
+}
+
+/* Smooth transitions for interactive elements */
+button, a, input, select, textarea {
+  @apply transition-all duration-150;
+}
+
+/* Fix autofill background color - browser autofill can make inputs bright white */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+input:-webkit-autofill:active,
+textarea:-webkit-autofill,
+textarea:-webkit-autofill:hover,
+textarea:-webkit-autofill:focus,
+textarea:-webkit-autofill:active,
+select:-webkit-autofill,
+select:-webkit-autofill:hover,
+select:-webkit-autofill:focus,
+select:-webkit-autofill:active {
+  -webkit-box-shadow: 0 0 0 1000px var(--bg-tertiary) inset !important;
+  -webkit-text-fill-color: var(--text-primary) !important;
+  background-color: var(--bg-tertiary) !important;
+  caret-color: var(--text-primary) !important;
+  transition: background-color 5000s ease-in-out 0s;
+}
+
+/* Firefox autofill */
+input:autofill,
+textarea:autofill,
+select:autofill {
+  background-color: var(--bg-tertiary) !important;
+  color: var(--text-primary) !important;
+}
+
+/* Ensure form inputs have correct background in all cases; a zone copied from the Atelier mockup (.atl) keeps its own.
+   The doubled class keeps the rule's weight (0,2,1) above the primitives' :hover and :focus rules. */
+input:not(.atl.atl *), textarea:not(.atl.atl *), select:not(.atl.atl *) {
+  background-color: var(--bg-secondary) !important;
+  color: var(--text-primary);
+  transition: 
+    background-color var(--duration-normal) var(--ease-smooth),
+    border-color var(--duration-normal) var(--ease-smooth),
+    box-shadow var(--duration-normal) var(--ease-smooth);
+}
+
+/* Focus as the Atelier mockup draws it: a 2 px accent outline 3 px out, no halo */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* Smooth scrolling */
+html {
+  scroll-behavior: smooth;
+}
+
+/* The first utility, as Tailwind 3 generated it */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+@import 'tailwindcss/utilities.css' source(none);
 
 /* ============================================
    SELF-HOSTED FONTS
    ============================================ */
+/* IBM Plex Sans of the Atelier mockup; its files hold TrueType data, hence the format hint */
 @font-face {
-  font-family: 'Inter';
+  font-family: 'IBM Plex Sans';
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('/fonts/Inter-Regular.woff2') format('woff2');
+  src: url('/fonts/plex-0.woff2') format('truetype');
 }
 @font-face {
-  font-family: 'Inter';
+  font-family: 'IBM Plex Sans';
   font-style: normal;
   font-weight: 500;
   font-display: swap;
-  src: url('/fonts/Inter-Medium.woff2') format('woff2');
+  src: url('/fonts/plex-1.woff2') format('truetype');
 }
 @font-face {
-  font-family: 'Inter';
+  font-family: 'IBM Plex Sans';
   font-style: normal;
   font-weight: 600;
   font-display: swap;
-  src: url('/fonts/Inter-SemiBold.woff2') format('woff2');
+  src: url('/fonts/plex-2.woff2') format('truetype');
 }
 @font-face {
-  font-family: 'Inter';
+  font-family: 'IBM Plex Sans';
   font-style: normal;
   font-weight: 700;
   font-display: swap;
-  src: url('/fonts/Inter-Bold.woff2') format('woff2');
+  src: url('/fonts/plex-3.woff2') format('truetype');
+}
+/* IBM Plex Serif: the titles of the Encre theme family (#485) */
+@font-face {
+  font-family: 'IBM Plex Serif';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/IBMPlexSerif-Regular.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'IBM Plex Serif';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/IBMPlexSerif-SemiBold.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Fira Code';
@@ -70,51 +295,42 @@
   --kofi-coral: #FF5E5B;
   --kofi-coral-strong: #D63B36;
   --kofi-coral-hover: #B8312C;
-  --bg-primary: #12161C;
-  --bg-secondary: #1C222A;
-  --bg-tertiary: #252D38;
-  --text-primary: #F0F4F8;
-  --text-secondary: #9CA8B8;
-  --text-tertiary: #6E7A8A;
-  --accent-primary: #4F8EF7;
-  --accent-success: #34D399;
-  --accent-warning: #FBBF24;
-  --accent-danger: #F87171;
-  --accent-purple: #A78BFA;
-  --border: #3A4555;
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-strong: rgba(255, 255, 255, 0.12);
-  
-  /* Logo gradient colors */
-  --logo-gradient-start: #fb923c;
-  --logo-gradient-mid: #f97316;
-  --logo-gradient-end: #ea580c;
-  --logo-gradient-accent: #fbbf24;
+
+  /* The stacking of the shell, back to front: the page (its own menus up to 25), the Ko-fi card, the detached windows,
+     the masthead and the status bar with their menus, the notifications, the session alert, the messages. Modals
+     open in the top layer, over all of them. On a phone the Ko-fi card, the shell and its panels take back the
+     mockup's places around its full-screen inspector (30); the session alert stays in front of it. */
+  --z-detached: 30;
+  --z-kofi: 28;
+  --z-shell: 40;
+  --z-shell-panel: 42;
+  --z-session: 44;
+  --z-toast: 46;
   
   /* ===== ENHANCED SHADOW SYSTEM ===== */
-  --shadow-color: 220deg 40% 2%;
+  --shadow-color: var(--ink);
   
   /* Layered shadows for realistic depth */
   --shadow-xs: 
-    0 1px 2px hsl(var(--shadow-color) / 0.1);
+    0 1px 2px color-mix(in srgb, var(--shadow-color) 10%, transparent);
   --shadow-sm: 
-    0 1px 2px hsl(var(--shadow-color) / 0.08),
-    0 2px 4px hsl(var(--shadow-color) / 0.08);
+    0 1px 2px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    0 2px 4px color-mix(in srgb, var(--shadow-color) 8%, transparent);
   --shadow-md: 
-    0 2px 4px hsl(var(--shadow-color) / 0.06),
-    0 4px 8px hsl(var(--shadow-color) / 0.08),
-    0 8px 16px hsl(var(--shadow-color) / 0.08);
+    0 2px 4px color-mix(in srgb, var(--shadow-color) 6%, transparent),
+    0 4px 8px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    0 8px 16px color-mix(in srgb, var(--shadow-color) 8%, transparent);
   --shadow-lg: 
-    0 4px 8px hsl(var(--shadow-color) / 0.04),
-    0 8px 16px hsl(var(--shadow-color) / 0.06),
-    0 16px 32px hsl(var(--shadow-color) / 0.08),
-    0 24px 48px hsl(var(--shadow-color) / 0.1);
+    0 4px 8px color-mix(in srgb, var(--shadow-color) 4%, transparent),
+    0 8px 16px color-mix(in srgb, var(--shadow-color) 6%, transparent),
+    0 16px 32px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    0 24px 48px color-mix(in srgb, var(--shadow-color) 10%, transparent);
   --shadow-xl: 
-    0 4px 8px hsl(var(--shadow-color) / 0.04),
-    0 8px 16px hsl(var(--shadow-color) / 0.05),
-    0 16px 32px hsl(var(--shadow-color) / 0.06),
-    0 32px 64px hsl(var(--shadow-color) / 0.08),
-    0 48px 96px hsl(var(--shadow-color) / 0.1);
+    0 4px 8px color-mix(in srgb, var(--shadow-color) 4%, transparent),
+    0 8px 16px color-mix(in srgb, var(--shadow-color) 5%, transparent),
+    0 16px 32px color-mix(in srgb, var(--shadow-color) 6%, transparent),
+    0 32px 64px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    0 48px 96px color-mix(in srgb, var(--shadow-color) 10%, transparent);
   
   /* Glow shadows */
   --shadow-glow-primary: 0 0 24px color-mix(in srgb, var(--accent-primary) 30%, transparent);
@@ -123,21 +339,21 @@
   --shadow-glow-warning: 0 0 24px color-mix(in srgb, var(--accent-warning) 30%, transparent);
   
   /* Inner highlights for depth */
-  --shadow-inner-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
-  --shadow-inner-sm: inset 0 1px 2px hsl(var(--shadow-color) / 0.15);
+  --shadow-inner-highlight: inset 0 1px 0 0 color-mix(in srgb, var(--paper) 5%, transparent);
+  --shadow-inner-sm: inset 0 1px 2px color-mix(in srgb, var(--shadow-color) 15%, transparent);
   
   /* ===== GLASSMORPHISM ===== */
   --glass-blur: 12px;
   --glass-bg: color-mix(in srgb, var(--bg-secondary) 75%, transparent);
-  --glass-border: rgba(255, 255, 255, 0.08);
-  --glass-shadow: 0 4px 30px rgba(0, 0, 0, 0.15);
+  --glass-border: color-mix(in srgb, var(--paper) 8%, transparent);
+  --glass-shadow: 0 4px 30px color-mix(in srgb, var(--ink) 15%, transparent);
   
   /* ===== GRADIENTS ===== */
-  --gradient-primary: linear-gradient(135deg, var(--accent-primary), color-mix(in srgb, var(--accent-primary) 70%, #8B5CF6));
-  --gradient-success: linear-gradient(135deg, var(--accent-success), color-mix(in srgb, var(--accent-success) 70%, #059669));
-  --gradient-danger: linear-gradient(135deg, var(--accent-danger), color-mix(in srgb, var(--accent-danger) 70%, #DC2626));
+  --gradient-primary: linear-gradient(135deg, var(--accent-primary), color-mix(in srgb, var(--accent-primary) 70%, var(--accent-pro)));
+  --gradient-success: linear-gradient(135deg, var(--accent-success), color-mix(in srgb, var(--accent-success) 70%, var(--accent-primary)));
+  --gradient-danger: linear-gradient(135deg, var(--accent-danger), color-mix(in srgb, var(--accent-danger) 70%, var(--accent-pro)));
   --gradient-surface: linear-gradient(180deg, var(--bg-secondary), var(--bg-primary));
-  --gradient-shine: linear-gradient(135deg, rgba(255,255,255,0.12), transparent 50%);
+  --gradient-shine: linear-gradient(135deg, color-mix(in srgb, var(--paper) 12%, transparent), transparent 50%);
   
   /* ===== TIMING & EASING ===== */
   --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
@@ -148,152 +364,15 @@
   --duration-normal: 250ms;
   --duration-slow: 400ms;
   
-  /* DetailCard soft colors - dark theme */
-  --detail-header-bg: linear-gradient(135deg, 
-    color-mix(in srgb, var(--accent-primary) 8%, transparent),
-    color-mix(in srgb, var(--logo-gradient-end) 4%, transparent),
-    transparent
-  );
-  --detail-header-border: rgba(255, 255, 255, 0.06);
-  --detail-header-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
-  --detail-icon-bg: linear-gradient(135deg, var(--accent-primary), color-mix(in srgb, var(--accent-primary) 70%, transparent));
-  --detail-icon-shadow: 0 4px 12px color-mix(in srgb, var(--accent-primary) 25%, transparent);
-  --detail-stats-border: rgba(255, 255, 255, 0.06);
-  --detail-section-bg: color-mix(in srgb, var(--bg-secondary) 60%, transparent);
-  --detail-section-border: var(--border);
-  --detail-field-bg: rgba(255, 255, 255, 0.02);
-  --detail-field-border: rgba(255, 255, 255, 0.05);
   
   /* Floating window shadow */
   --floating-window-shadow: 
-    0 10px 40px rgba(0,0,0,0.30),
-    0 2px 10px rgba(0,0,0,0.20);
+    0 10px 40px color-mix(in srgb, var(--ink) 30%, transparent),
+    0 2px 10px color-mix(in srgb, var(--ink) 20%, transparent);
   
-  /* Icon colors - defaults for dark theme, overridden by ThemeContext for colored themes */
-  --icon-orange-bg: rgba(249, 115, 22, 0.15);
-  --icon-orange-text: #FB923C;
-  --icon-amber-bg: rgba(245, 158, 11, 0.15);
-  --icon-amber-text: #FBBF24;
-  --icon-emerald-bg: rgba(52, 211, 153, 0.15);
-  --icon-emerald-text: #34D399;
-  --icon-blue-bg: rgba(79, 142, 247, 0.15);
-  --icon-blue-text: #60A5FA;
-  --icon-violet-bg: rgba(139, 92, 246, 0.15);
-  --icon-violet-text: #A78BFA;
-  --icon-teal-bg: rgba(20, 184, 166, 0.15);
-  --icon-teal-text: #2DD4BF;
 }
-
-/* ============================================
-   THEME: Light (legacy - most values now in ThemeContext)
-   ============================================ */
-.theme-light {
-  --bg-primary: #EFF2F7;
-  --bg-secondary: #FFFFFF;
-  --bg-tertiary: #E4E8EF;
-  --text-primary: #111827;
-  --text-secondary: #4B5563;
-  --text-tertiary: #6B7280;
-  --accent-primary: #2563EB;
-  --accent-success: #059669;
-  --accent-warning: #D97706;
-  --accent-danger: #DC2626;
-  --accent-purple: #7C3AED;
-  --border: #CBD5E1;
-  --border-subtle: rgba(0, 0, 0, 0.06);
-  --border-strong: rgba(0, 0, 0, 0.12);
-  
-  /* Logo gradient colors - light */
-  --logo-gradient-start: #ea580c;
-  --logo-gradient-mid: #c2410c;
-  --logo-gradient-end: #9a3412;
-  --logo-gradient-accent: #d97706;
-  
-  /* Light theme shadow adjustments — stronger, colored */
-  --shadow-color: 220deg 30% 50%;
-  --shadow-xs: 
-    0 1px 2px hsl(var(--shadow-color) / 0.06),
-    0 1px 3px hsl(var(--shadow-color) / 0.08);
-  --shadow-sm: 
-    0 1px 2px hsl(var(--shadow-color) / 0.06),
-    0 2px 6px hsl(var(--shadow-color) / 0.10);
-  --shadow-md: 
-    0 2px 4px hsl(var(--shadow-color) / 0.05),
-    0 4px 12px hsl(var(--shadow-color) / 0.08),
-    0 8px 24px hsl(var(--shadow-color) / 0.06);
-  --shadow-lg: 
-    0 4px 8px hsl(var(--shadow-color) / 0.04),
-    0 8px 24px hsl(var(--shadow-color) / 0.08),
-    0 16px 48px hsl(var(--shadow-color) / 0.06);
-  --shadow-xl: 
-    0 4px 8px hsl(var(--shadow-color) / 0.03),
-    0 8px 24px hsl(var(--shadow-color) / 0.06),
-    0 24px 64px hsl(var(--shadow-color) / 0.08),
-    0 40px 96px hsl(var(--shadow-color) / 0.06);
-
-  /* Glow shadows — softer for light */
-  --shadow-glow-primary: 0 0 20px color-mix(in srgb, var(--accent-primary) 20%, transparent);
-  --shadow-glow-success: 0 0 20px color-mix(in srgb, var(--accent-success) 20%, transparent);
-  --shadow-glow-danger: 0 0 20px color-mix(in srgb, var(--accent-danger) 20%, transparent);
-  --shadow-glow-warning: 0 0 20px color-mix(in srgb, var(--accent-warning) 20%, transparent);
-  
-  /* Glass adjustments for light */
-  --glass-bg: color-mix(in srgb, #FFFFFF 80%, transparent);
-  --glass-border: rgba(0, 0, 0, 0.08);
-  --glass-shadow: 0 4px 30px rgba(0, 0, 0, 0.06);
-  
-  /* Inner highlight for light theme */
-  --shadow-inner-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.9);
-  --shadow-inner-sm: inset 0 1px 3px hsl(var(--shadow-color) / 0.08);
-  
-  /* Gradient shine for light */
-  --gradient-shine: linear-gradient(135deg, rgba(255,255,255,0.7), transparent 50%);
-  --gradient-surface: linear-gradient(180deg, #FFFFFF, #F8FAFC);
-  
-  /* DetailCard soft colors - light theme */
-  --detail-header-bg: linear-gradient(135deg, 
-    color-mix(in srgb, var(--accent-primary) 8%, white),
-    color-mix(in srgb, var(--logo-gradient-end) 4%, white),
-    white
-  );
-  --detail-header-border: rgba(0, 0, 0, 0.08);
-  --detail-header-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-  --detail-icon-bg: linear-gradient(135deg, var(--accent-primary), color-mix(in srgb, var(--accent-primary) 80%, #4F46E5));
-  --detail-icon-shadow: 0 4px 14px color-mix(in srgb, var(--accent-primary) 30%, transparent);
-  --detail-stats-border: rgba(0, 0, 0, 0.08);
-  --detail-section-bg: #F1F5F9;
-  --detail-section-border: var(--border);
-  --detail-field-bg: rgba(0, 0, 0, 0.035);
-  --detail-field-border: rgba(0, 0, 0, 0.08);
-  
-  /* Floating window shadow — stronger for light mode */
-  --floating-window-shadow: 
-    0 4px 16px rgba(0,0,0,0.10),
-    0 12px 48px rgba(0,0,0,0.12),
-    0 2px 6px rgba(0,0,0,0.06);
-}
-
-/* Light mode: stronger section header gradient */
-.theme-light .section-header-gradient {
-  background: linear-gradient(to right, 
-    color-mix(in srgb, var(--accent-primary) 8%, color-mix(in srgb, var(--bg-tertiary) 60%, transparent)), 
-    transparent
-  );
-}
-.theme-light .section-header-gradient:hover {
-  background: linear-gradient(to right, 
-    color-mix(in srgb, var(--accent-primary) 12%, color-mix(in srgb, var(--bg-tertiary) 80%, transparent)), 
-    transparent
-  );
-}
-
-/* Light mode: stronger card borders */
-.theme-light .card-soft {
-  border-color: var(--border);
-  box-shadow: var(--shadow-sm);
-}
-.theme-light .card-soft:hover {
-  box-shadow: var(--shadow-md);
+@media (max-width: 800px) {
+  :root { --z-kofi: 9; --z-shell: 10; --z-shell-panel: 31; }
 }
 
 /* Custom scrollbar styling - thin and subtle */
@@ -349,37 +428,16 @@
   background-clip: text;
 }
 
-/* ============================================
-   DetailCard Component Styles (theme-aware)
-   ============================================ */
-.detail-header-gradient {
-  background: var(--detail-header-bg);
-  border: 1px solid var(--detail-header-border);
-  box-shadow: var(--detail-header-shadow);
+/* The interface reads at the font's own line height, as the Atelier mockup does */
+html {
+  line-height: normal;
 }
 
-.detail-icon-gradient {
-  background: var(--detail-icon-bg);
-  box-shadow: var(--detail-icon-shadow);
-}
-
-.detail-stats-border {
-  border-color: var(--detail-stats-border);
-}
-
-.detail-section-frame {
-  background: var(--detail-section-bg);
-  border: 1px solid var(--detail-section-border);
-}
-
-.detail-field-frame {
-  background: var(--detail-field-bg);
-  border: 1px solid var(--detail-field-border);
-}
-
+/* Body text of the mockup is 13 px; rem sizes keep the 16 px root */
 body {
   margin: 0;
-  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 13px;
+  font-family: 'IBM Plex Sans', system-ui, sans-serif;
   background-color: var(--bg-primary);
   color: var(--text-primary);
   overflow: hidden;
@@ -394,150 +452,11 @@ html, body, #root {
   width: 100%;
 }
 
-@layer base {
-  * {
-    @apply border-border;
-  }
-  
-  body {
-    @apply bg-bg-primary text-text-primary font-sans antialiased;
-  }
-  
-  /* Theme-aware checkboxes & radios */
-  input[type="checkbox"] {
-    appearance: none;
-    -webkit-appearance: none;
-    width: 16px;
-    height: 16px;
-    min-width: 16px;
-    min-height: 16px;
-    border: 1.5px solid var(--border);
-    border-radius: 4px;
-    background-color: var(--bg-secondary);
-    background-repeat: no-repeat;
-    background-position: center;
-    background-size: 12px 12px;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: all 0.15s ease;
-  }
-  input[type="checkbox"]:hover {
-    border-color: var(--accent-primary);
-    background-color: var(--bg-tertiary);
-  }
-  input[type="checkbox"]:checked {
-    background-color: var(--accent-primary) !important;
-    border-color: var(--accent-primary) !important;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E") !important;
-  }
-  input[type="checkbox"]:focus-visible {
-    outline: 2px solid var(--accent-primary);
-    outline-offset: 2px;
-  }
-  input[type="radio"] {
-    accent-color: var(--accent-primary);
-  }
-
-  /* Smooth transitions for interactive elements */
-  button, a, input, select, textarea {
-    @apply transition-all duration-150;
-  }
-  
-  /* Fix autofill background color - browser autofill can make inputs bright white */
-  input:-webkit-autofill,
-  input:-webkit-autofill:hover,
-  input:-webkit-autofill:focus,
-  input:-webkit-autofill:active,
-  textarea:-webkit-autofill,
-  textarea:-webkit-autofill:hover,
-  textarea:-webkit-autofill:focus,
-  textarea:-webkit-autofill:active,
-  select:-webkit-autofill,
-  select:-webkit-autofill:hover,
-  select:-webkit-autofill:focus,
-  select:-webkit-autofill:active {
-    -webkit-box-shadow: 0 0 0 1000px var(--bg-tertiary) inset !important;
-    -webkit-text-fill-color: var(--text-primary) !important;
-    background-color: var(--bg-tertiary) !important;
-    caret-color: var(--text-primary) !important;
-    transition: background-color 5000s ease-in-out 0s;
-  }
-  
-  /* Firefox autofill */
-  input:autofill,
-  textarea:autofill,
-  select:autofill {
-    background-color: var(--bg-tertiary) !important;
-    color: var(--text-primary) !important;
-  }
-  
-  /* Ensure form inputs have correct background in all cases */
-  input, textarea, select {
-    background-color: var(--bg-secondary) !important;
-    color: var(--text-primary);
-    transition: 
-      background-color var(--duration-normal) var(--ease-smooth),
-      border-color var(--duration-normal) var(--ease-smooth),
-      box-shadow var(--duration-normal) var(--ease-smooth);
-  }
-  
-  input:hover, textarea:hover, select:hover {
-    background-color: color-mix(in srgb, var(--bg-secondary) 90%, var(--bg-tertiary)) !important;
-  }
-  
-  /* Better focus styles for accessibility */
-  :focus-visible {
-    @apply outline-none ring-2 ring-offset-2 ring-offset-bg-primary;
-    --tw-ring-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-  }
-  
-  /* Smooth scrolling */
-  html {
-    scroll-behavior: smooth;
-  }
-}
-
-/* Subtle animations */
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes slideIn {
-  from { opacity: 0; transform: translateX(-8px); }
-  to { opacity: 1; transform: translateX(0); }
-}
-
-@keyframes scaleIn {
-  from { opacity: 0; transform: scale(0.95); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-.animate-fadeIn {
-  animation: fadeIn 0.2s ease-out;
-}
-
-.animate-slideIn {
-  animation: slideIn 0.2s ease-out;
-}
-
-.animate-scaleIn {
-  animation: scaleIn 0.15s ease-out;
-}
-
 /* Glass effect utility */
 .glass {
   backdrop-filter: blur(12px);
-  background: rgba(22, 27, 34, 0.8);
-  border: 1px solid rgba(48, 54, 61, 0.5);
-}
-
-/* Hero gradient - theme-aware */
-.hero-gradient {
-  background: linear-gradient(to right, 
-    color-mix(in srgb, var(--accent-primary) 10%, transparent),
-    color-mix(in srgb, var(--accent-primary) 5%, transparent)
-  );
+  background: color-mix(in srgb, var(--bg-secondary) 80%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
 }
 
 /* Gradient text utility */
@@ -558,28 +477,24 @@ html, body, #root {
 .status-success-bg-solid { background-color: var(--accent-success); }
 .status-success-text { color: var(--accent-success); }
 .status-success-border { border-color: color-mix(in srgb, var(--accent-success) 30%, transparent); }
-.status-success-glow { box-shadow: 0 0 8px color-mix(in srgb, var(--accent-success) 30%, transparent); }
 
 /* Warning (amber/yellow) */
 .status-warning-bg { background-color: color-mix(in srgb, var(--accent-warning) 15%, var(--bg-tertiary)); }
 .status-warning-bg-solid { background-color: var(--accent-warning); }
 .status-warning-text { color: var(--accent-warning); }
 .status-warning-border { border-color: color-mix(in srgb, var(--accent-warning) 30%, transparent); }
-.status-warning-glow { box-shadow: 0 0 8px color-mix(in srgb, var(--accent-warning) 30%, transparent); }
 
 /* Danger (red) */
 .status-danger-bg { background-color: color-mix(in srgb, var(--accent-danger) 15%, var(--bg-tertiary)); }
 .status-danger-bg-solid { background-color: var(--accent-danger); }
 .status-danger-text { color: var(--accent-danger); }
 .status-danger-border { border-color: color-mix(in srgb, var(--accent-danger) 30%, transparent); }
-.status-danger-glow { box-shadow: 0 0 8px color-mix(in srgb, var(--accent-danger) 30%, transparent); }
 
 /* Primary (blue) */
 .status-primary-bg { background-color: color-mix(in srgb, var(--accent-primary) 15%, var(--bg-tertiary)); }
 .status-primary-bg-solid { background-color: var(--accent-primary); }
 .status-primary-text { color: var(--accent-primary); }
 .status-primary-border { border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent); }
-.status-primary-glow { box-shadow: 0 0 8px color-mix(in srgb, var(--accent-primary) 30%, transparent); }
 
 /* Status card styles */
 .stat-card-success {
@@ -604,17 +519,6 @@ html, body, #root {
   border-color: color-mix(in srgb, var(--accent-warning) 40%, transparent);
 }
 
-.stat-card-danger {
-  background: linear-gradient(to bottom right, 
-    color-mix(in srgb, var(--accent-danger) 5%, transparent),
-    color-mix(in srgb, var(--accent-danger) 10%, transparent)
-  );
-  border-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-.stat-card-danger:hover {
-  border-color: color-mix(in srgb, var(--accent-danger) 40%, transparent);
-}
-
 .stat-card-primary {
   background: linear-gradient(to bottom right, 
     color-mix(in srgb, var(--accent-primary) 5%, transparent),
@@ -628,29 +532,12 @@ html, body, #root {
 
 /* Purple (HSM/special) */
 .status-purple-bg { background-color: color-mix(in srgb, var(--accent-purple) 15%, var(--bg-tertiary)); }
-.status-purple-bg-solid { background-color: var(--accent-purple); }
 .status-purple-text { color: var(--accent-purple); }
 .status-purple-border { border-color: color-mix(in srgb, var(--accent-purple) 30%, transparent); }
 
 /* Orange (expiring soon) */
-.status-orange-bg { background-color: color-mix(in srgb, var(--accent-warning) 20%, transparent); }
-.status-orange-text { color: color-mix(in srgb, var(--accent-warning) 80%, var(--accent-danger)); }
 
 /* Yellow (root CA / pending) */
-.status-yellow-bg { background-color: color-mix(in srgb, var(--accent-warning) 20%, transparent); }
-.status-yellow-text { color: var(--accent-warning); }
-.status-yellow-border { border-color: color-mix(in srgb, var(--accent-warning) 30%, transparent); }
-
-/* Dashboard widget */
-.dashboard-widget {
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border);
-  border-radius: 0.75rem;
-  transition: border-color 0.2s, box-shadow 0.2s;
-}
-.dashboard-widget:hover {
-  border-color: color-mix(in srgb, var(--border) 70%, var(--text-tertiary));
-}
 
 /* Border left accent for Card */
 .border-l-accent-success { border-left-color: var(--accent-success); }
@@ -659,36 +546,30 @@ html, body, #root {
 .border-l-accent-primary { border-left-color: var(--accent-primary); }
 .border-l-accent-purple { border-left-color: var(--accent-purple); }
 
-/* Combined bg+text utility classes */
-.status-success-badge { @apply status-success-bg status-success-text status-success-border border; }
-.status-warning-badge { @apply status-warning-bg status-warning-text status-warning-border border; }
-.status-danger-badge { @apply status-danger-bg status-danger-text status-danger-border border; }
-.status-primary-badge { @apply status-primary-bg status-primary-text status-primary-border border; }
-
 /* Badge with subtle shadow and hover */
 .badge-enhanced {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent);
   transition: 
     box-shadow var(--duration-normal) var(--ease-smooth),
     transform var(--duration-fast) var(--ease-smooth);
 }
 .badge-enhanced:hover {
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 2px 4px color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 /* Subtle depth effect for cards */
 .depth-card {
   box-shadow: 
-    0 1px 2px rgba(0, 0, 0, 0.04),
-    0 2px 4px rgba(0, 0, 0, 0.04),
-    0 4px 8px rgba(0, 0, 0, 0.04);
+    0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent),
+    0 2px 4px color-mix(in srgb, var(--ink) 4%, transparent),
+    0 4px 8px color-mix(in srgb, var(--ink) 4%, transparent);
 }
 
 .depth-card:hover {
   box-shadow: 
-    0 2px 4px rgba(0, 0, 0, 0.06),
-    0 4px 8px rgba(0, 0, 0, 0.06),
-    0 8px 16px rgba(0, 0, 0, 0.06);
+    0 2px 4px color-mix(in srgb, var(--ink) 6%, transparent),
+    0 4px 8px color-mix(in srgb, var(--ink) 6%, transparent),
+    0 8px 16px color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
 /* Table row selection */
@@ -708,7 +589,12 @@ tr.row-selected td:first-child {
 
 /* Hover lift effect */
 .hover-lift {
-  @apply transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg;
+  @apply transition-all duration-200;
+}
+/* transform, as Tailwind 3 moved it (Tailwind 4 moves through the separate translate property) */
+.hover-lift:hover {
+  transform: translateY(-0.125rem);
+  @apply shadow-lg;
 }
 
 /* Interactive card hover */
@@ -818,70 +704,13 @@ tr.row-selected td:first-child {
 .bg-accent-25 { background-color: color-mix(in srgb, var(--accent-primary) 25%, transparent); }
 .text-accent-70 { color: color-mix(in srgb, var(--accent-primary) 70%, transparent); }
 
-
 /* ========================================
  * Color-mix opacity utilities
- * Auto-generated - do not edit manually
+ * Written by hand; opacityClasses.test.js checks the markup uses only these
  * ======================================== */
-
-.bg-accent-danger-op10 {
-  background-color: color-mix(in srgb, var(--accent-danger) 10%, transparent);
-}
-
-.bg-accent-danger-op15 {
-  background-color: color-mix(in srgb, var(--accent-danger) 15%, transparent);
-}
-
-.bg-accent-danger-op5 {
-  background-color: color-mix(in srgb, var(--accent-danger) 5%, transparent);
-}
-
-.bg-accent-primary-op10 {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.bg-accent-primary-op15 {
-  background-color: color-mix(in srgb, var(--accent-primary) 15%, transparent);
-}
-
-.bg-accent-primary-op20 {
-  background-color: color-mix(in srgb, var(--accent-primary) 20%, transparent);
-}
 
 .bg-accent-primary-op5 {
   background-color: color-mix(in srgb, var(--accent-primary) 5%, transparent);
-}
-
-.bg-accent-primary-op80 {
-  background-color: color-mix(in srgb, var(--accent-primary) 80%, transparent);
-}
-
-.bg-accent-success-op15 {
-  background-color: color-mix(in srgb, var(--accent-success) 15%, transparent);
-}
-
-.bg-accent-success-op20 {
-  background-color: color-mix(in srgb, var(--accent-success) 20%, transparent);
-}
-
-.bg-accent-success-op5 {
-  background-color: color-mix(in srgb, var(--accent-success) 5%, transparent);
-}
-
-.bg-accent-warning-op10 {
-  background-color: color-mix(in srgb, var(--accent-warning) 10%, transparent);
-}
-
-.bg-accent-warning-op15 {
-  background-color: color-mix(in srgb, var(--accent-warning) 15%, transparent);
-}
-
-.bg-accent-warning-op20 {
-  background-color: color-mix(in srgb, var(--accent-warning) 20%, transparent);
-}
-
-.bg-accent-warning-op5 {
-  background-color: color-mix(in srgb, var(--accent-warning) 5%, transparent);
 }
 
 .bg-primary-op50 {
@@ -892,32 +721,8 @@ tr.row-selected td:first-child {
   background-color: color-mix(in srgb, var(--bg-primary) 80%, transparent);
 }
 
-.bg-primary-op90 {
-  background-color: color-mix(in srgb, var(--bg-primary) 90%, transparent);
-}
-
 .bg-secondary-op10 {
   background-color: color-mix(in srgb, var(--bg-secondary) 10%, transparent);
-}
-
-.bg-secondary-op20 {
-  background-color: color-mix(in srgb, var(--bg-secondary) 20%, transparent);
-}
-
-.bg-secondary-op30 {
-  background-color: color-mix(in srgb, var(--bg-secondary) 30%, transparent);
-}
-
-.bg-secondary-op40 {
-  background-color: color-mix(in srgb, var(--bg-secondary) 40%, transparent);
-}
-
-.bg-secondary-op50 {
-  background-color: color-mix(in srgb, var(--bg-secondary) 50%, transparent);
-}
-
-.bg-secondary-op95 {
-  background-color: color-mix(in srgb, var(--bg-secondary) 95%, transparent);
 }
 
 .bg-tertiary-op30 {
@@ -928,40 +733,8 @@ tr.row-selected td:first-child {
   background-color: color-mix(in srgb, var(--bg-tertiary) 40%, transparent);
 }
 
-.bg-tertiary-op50 {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 50%, transparent);
-}
-
-.bg-tertiary-op60 {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 60%, transparent);
-}
-
-.bg-tertiary-op80 {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 80%, transparent);
-}
-
 .border-border-op30 {
   border-color: color-mix(in srgb, var(--border) 30%, transparent);
-}
-
-.border-border-op40 {
-  border-color: color-mix(in srgb, var(--border) 40%, transparent);
-}
-
-.border-border-op50 {
-  border-color: color-mix(in srgb, var(--border) 50%, transparent);
-}
-
-.border-border-op60 {
-  border-color: color-mix(in srgb, var(--border) 60%, transparent);
-}
-
-.border-border-primary-op50 {
-  border-color: color-mix(in srgb, var(--border-primary) 50%, transparent);
-}
-
-.enabled\:hover\:bg-accent-primary-op5:enabled:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 5%, transparent);
 }
 
 .from-accent-primary-op5 {
@@ -970,76 +743,8 @@ tr.row-selected td:first-child {
   --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
 }
 
-.group:hover .group-hover\:bg-accent-primary-op10 {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.hover\:bg-accent-danger-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-danger) 10%, transparent);
-}
-
-.hover\:bg-accent-primary-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.hover\:bg-accent-primary-op20:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 20%, transparent);
-}
-
-.hover\:bg-accent-primary-op60:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 60%, transparent);
-}
-
 .hover\:bg-accent-primary-op90:hover {
   background-color: color-mix(in srgb, var(--accent-primary) 90%, transparent);
-}
-
-.hover\:bg-accent-success-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-success) 10%, transparent);
-}
-
-.hover\:bg-primary-op50:hover {
-  background-color: color-mix(in srgb, var(--bg-primary) 50%, transparent);
-}
-
-.hover\:bg-secondary-op50:hover {
-  background-color: color-mix(in srgb, var(--bg-secondary) 50%, transparent);
-}
-
-.hover\:bg-tertiary-op30:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 30%, transparent);
-}
-
-.hover\:bg-tertiary-op50:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 50%, transparent);
-}
-
-.hover\:bg-tertiary-op60:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 60%, transparent);
-}
-
-.hover\:bg-tertiary-op70:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 70%, transparent);
-}
-
-.hover\:bg-tertiary-op80:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 80%, transparent);
-}
-
-.hover\:border-secondary-op40:hover {
-  border-color: color-mix(in srgb, var(--text-secondary) 40%, transparent);
-}
-
-.hover\:border-secondary-op50:hover {
-  border-color: color-mix(in srgb, var(--text-secondary) 50%, transparent);
-}
-
-.hover\:border-tertiary-op30:hover {
-  border-color: color-mix(in srgb, var(--text-tertiary) 30%, transparent);
-}
-
-.hover\:file\:bg-accent-primary-op80:hover::file-selector-button {
-  background-color: color-mix(in srgb, var(--accent-primary) 80%, transparent);
 }
 
 .text-secondary-op60 {
@@ -1050,225 +755,20 @@ tr.row-selected td:first-child {
   color: color-mix(in srgb, var(--text-tertiary) 50%, transparent);
 }
 
-
-.bg-accent-op10 {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.bg-accent-op5 {
-  background-color: color-mix(in srgb, var(--accent-primary) 5%, transparent);
-}
-
-.bg-border-op30 {
-  background-color: color-mix(in srgb, var(--border) 30%, transparent);
-}
-
-.bg-border-op40 {
-  background-color: color-mix(in srgb, var(--border) 40%, transparent);
-}
-
-.bg-border-op50 {
-  background-color: color-mix(in srgb, var(--border) 50%, transparent);
-}
-
-.bg-status-danger-op10 {
-  background-color: color-mix(in srgb, var(--accent-danger) 10%, transparent);
-}
-
-.bg-status-danger-op20 {
-  background-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-
-.bg-status-danger-op5 {
-  background-color: color-mix(in srgb, var(--accent-danger) 5%, transparent);
-}
-
-.bg-status-error-op10 {
-  background-color: color-mix(in srgb, var(--accent-danger) 10%, transparent);
-}
-
-.bg-status-error-op20 {
-  background-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-
-.bg-status-info-op10 {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.bg-status-info-op15 {
-  background-color: color-mix(in srgb, var(--accent-primary) 15%, transparent);
-}
-
-.bg-status-success-op10 {
-  background-color: color-mix(in srgb, var(--accent-success) 10%, transparent);
-}
-
-.bg-status-success-op20 {
-  background-color: color-mix(in srgb, var(--accent-success) 20%, transparent);
-}
-
-.bg-status-warning-op10 {
-  background-color: color-mix(in srgb, var(--accent-warning) 10%, transparent);
-}
-
 .bg-status-warning-op20 {
   background-color: color-mix(in srgb, var(--accent-warning) 20%, transparent);
-}
-
-.bg-status-warning-op5 {
-  background-color: color-mix(in srgb, var(--accent-warning) 5%, transparent);
-}
-
-.bg-text-muted-op20 {
-  background-color: color-mix(in srgb, var(--text-tertiary) 20%, transparent);
-}
-
-.border-accent-danger-op20 {
-  border-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-
-.border-accent-danger-op30 {
-  border-color: color-mix(in srgb, var(--accent-danger) 30%, transparent);
 }
 
 .border-accent-primary-op20 {
   border-color: color-mix(in srgb, var(--accent-primary) 20%, transparent);
 }
 
-.border-accent-primary-op30 {
-  border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
-}
-
-.border-accent-primary-op40 {
-  border-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
-}
-
-.border-accent-primary-op50 {
-  border-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-}
-
-.border-accent-success-op20 {
-  border-color: color-mix(in srgb, var(--accent-success) 20%, transparent);
-}
-
-.border-accent-warning-op20 {
-  border-color: color-mix(in srgb, var(--accent-warning) 20%, transparent);
-}
-
-.border-accent-warning-op30 {
-  border-color: color-mix(in srgb, var(--accent-warning) 30%, transparent);
-}
-
-.border-status-danger-op20 {
-  border-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-
-.border-status-danger-op30 {
-  border-color: color-mix(in srgb, var(--accent-danger) 30%, transparent);
-}
-
-.border-status-error-op20 {
-  border-color: color-mix(in srgb, var(--accent-danger) 20%, transparent);
-}
-
-.border-status-warning-op20 {
-  border-color: color-mix(in srgb, var(--accent-warning) 20%, transparent);
-}
-
-.border-status-warning-op30 {
-  border-color: color-mix(in srgb, var(--accent-warning) 30%, transparent);
-}
-
-.border-status-warning-op40 {
-  border-color: color-mix(in srgb, var(--accent-warning) 40%, transparent);
-}
-
-.border-status-info-op30 {
-  border-color: color-mix(in srgb, var(--accent-info) 30%, transparent);
-}
-
 .divide-border-op30 > :not([hidden]) ~ :not([hidden]) {
   border-color: color-mix(in srgb, var(--border) 30%, transparent);
 }
 
-.enabled\:hover\:border-accent-primary-op50:enabled:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-}
-
-.focus\:ring-accent-danger-op50:focus {
-  --tw-ring-color: color-mix(in srgb, var(--accent-danger) 50%, transparent);
-}
-
-.focus\:ring-accent-primary-op30:focus {
-  --tw-ring-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
-}
-
-.focus\:ring-accent-primary-op40:focus {
-  --tw-ring-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
-}
-
-.focus\:ring-accent-primary-op50:focus {
-  --tw-ring-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-}
-
-.focus\:ring-accent-warning-op50:focus {
-  --tw-ring-color: color-mix(in srgb, var(--accent-warning) 50%, transparent);
-}
-
-.group:hover .group-hover\:bg-accent-op10 {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.hover\:bg-accent-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, transparent);
-}
-
-.hover\:bg-status-danger-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-danger) 10%, transparent);
-}
-
-.hover\:bg-status-success-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-success) 10%, transparent);
-}
-
-.hover\:bg-status-warning-op10:hover {
-  background-color: color-mix(in srgb, var(--accent-warning) 10%, transparent);
-}
-
-.hover\:border-accent-op50:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-}
-
-.hover\:border-accent-primary-op30:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
-}
-
-.hover\:border-accent-primary-op50:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
-}
-
-.hover\:text-accent-op80:hover {
-  color: color-mix(in srgb, var(--accent-primary) 80%, transparent);
-}
-
-.hover\:text-accent-primary-op70:hover {
-  color: color-mix(in srgb, var(--accent-primary) 70%, transparent);
-}
-
-.hover\:text-accent-primary-op80:hover {
-  color: color-mix(in srgb, var(--accent-primary) 80%, transparent);
-}
-
 .ring-accent-primary-op30 {
   --tw-ring-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
-}
-
-.ring-accent-primary-op40 {
-  --tw-ring-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
-}
-
-.ring-accent-primary-op50 {
-  --tw-ring-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
 }
 
 .text-accent-primary-op60 {
@@ -1277,10 +777,6 @@ tr.row-selected td:first-child {
 
 .text-secondary-op60 {
   color: color-mix(in srgb, var(--text-secondary) 60%, transparent);
-}
-
-.to-accent-op70 {
-  --tw-gradient-to: color-mix(in srgb, var(--accent-primary) 70%, transparent);
 }
 
 .to-accent-primary-op70 {
@@ -1295,38 +791,8 @@ tr.row-selected td:first-child {
    utility resolved to nothing: the tint, the border and the hover feedback
    simply did not render. `opacityClasses.test.js` now fails when a `-opNN`
    class is used without a matching rule. */
-.bg-accent-success-op10 {
-  background-color: color-mix(in srgb, var(--accent-success) 10%, transparent);
-}
 
-.border-accent-success-op30 {
-  border-color: color-mix(in srgb, var(--accent-success) 30%, transparent);
-}
-
-.border-status-success-op30 {
-  border-color: color-mix(in srgb, var(--accent-success) 30%, transparent);
-}
-
-.hover\:bg-accent-primary-op5:hover {
-  background-color: color-mix(in srgb, var(--accent-primary) 5%, transparent);
-}
-
-.hover\:bg-tertiary-op40:hover {
-  background-color: color-mix(in srgb, var(--bg-tertiary) 40%, transparent);
-}
 /* CompactSection header gradient - theme aware with accent tint */
-.section-header-gradient {
-  background: linear-gradient(to right, 
-    color-mix(in srgb, var(--accent-primary) 4%, color-mix(in srgb, var(--bg-tertiary) 40%, transparent)), 
-    transparent
-  );
-}
-.section-header-gradient:hover {
-  background: linear-gradient(to right, 
-    color-mix(in srgb, var(--accent-primary) 6%, color-mix(in srgb, var(--bg-tertiary) 60%, transparent)), 
-    transparent
-  );
-}
 
 /* Resize handle - theme aware */
 .resize-handle {
@@ -1354,16 +820,10 @@ button, a, input, select, textarea {
   transition: all var(--duration-fast) var(--ease-smooth);
 }
 
-/* Better focus styles with subtle glow */
+/* Focus of the Atelier mockup: outline only, the field keeps its border */
 :focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-}
-
-/* Input focus glow (subtle) */
-input:focus, select:focus, textarea:focus {
-  border-color: var(--accent-primary) !important;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 15%, transparent);
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 /* Force Tailwind to generate responsive grid classes */
@@ -1385,15 +845,6 @@ input:focus, select:focus, textarea:focus {
 .elevation-glow-primary { box-shadow: var(--shadow-md), var(--shadow-glow-primary); }
 .elevation-glow-success { box-shadow: var(--shadow-md), var(--shadow-glow-success); }
 .elevation-glow-danger { box-shadow: var(--shadow-md), var(--shadow-glow-danger); }
-
-/* === GLASSMORPHISM PANEL === */
-.glass-panel {
-  background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur));
-  -webkit-backdrop-filter: blur(var(--glass-blur));
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
-}
 
 /* === SOFT CARDS (subtle) === */
 .card-soft {
@@ -1443,13 +894,13 @@ input:focus, select:focus, textarea:focus {
   background: var(--gradient-primary);
   border: none;
   border-radius: 8px;
-  color: white;
+  color: var(--on-accent);
   font-weight: 500;
   position: relative;
   overflow: hidden;
   box-shadow: 
-    0 1px 2px rgba(0,0,0,0.1),
-    0 2px 4px rgba(0,0,0,0.08);
+    0 1px 2px color-mix(in srgb, var(--ink) 10%, transparent),
+    0 2px 4px color-mix(in srgb, var(--ink) 8%, transparent);
   transition: 
     box-shadow var(--duration-normal) var(--ease-smooth),
     transform var(--duration-fast) var(--ease-smooth);
@@ -1466,7 +917,7 @@ input:focus, select:focus, textarea:focus {
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(255, 255, 255, 0.2),
+    color-mix(in srgb, var(--paper) 20%, transparent),
     transparent
   );
   transition: left 0.5s var(--ease-smooth);
@@ -1478,8 +929,8 @@ input:focus, select:focus, textarea:focus {
 
 .btn-gradient:hover {
   box-shadow: 
-    0 4px 8px rgba(0,0,0,0.15),
-    0 8px 16px rgba(0,0,0,0.1),
+    0 4px 8px color-mix(in srgb, var(--ink) 15%, transparent),
+    0 8px 16px color-mix(in srgb, var(--ink) 10%, transparent),
     var(--shadow-glow-primary);
   transform: translateY(-1px);
 }
@@ -1487,8 +938,8 @@ input:focus, select:focus, textarea:focus {
 .btn-gradient:active {
   transform: translateY(0);
   box-shadow: 
-    inset 0 2px 4px rgba(0,0,0,0.2),
-    0 1px 2px rgba(0,0,0,0.1);
+    inset 0 2px 4px color-mix(in srgb, var(--ink) 20%, transparent),
+    0 1px 2px color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 .btn-gradient.success { 
@@ -1496,8 +947,8 @@ input:focus, select:focus, textarea:focus {
 }
 .btn-gradient.success:hover { 
   box-shadow: 
-    0 4px 8px rgba(0,0,0,0.15),
-    0 8px 16px rgba(0,0,0,0.1),
+    0 4px 8px color-mix(in srgb, var(--ink) 15%, transparent),
+    0 8px 16px color-mix(in srgb, var(--ink) 10%, transparent),
     var(--shadow-glow-success);
 }
 .btn-gradient.danger { 
@@ -1505,8 +956,8 @@ input:focus, select:focus, textarea:focus {
 }
 .btn-gradient.danger:hover { 
   box-shadow: 
-    0 4px 8px rgba(0,0,0,0.15),
-    0 8px 16px rgba(0,0,0,0.1),
+    0 4px 8px color-mix(in srgb, var(--ink) 15%, transparent),
+    0 8px 16px color-mix(in srgb, var(--ink) 10%, transparent),
     var(--shadow-glow-danger);
 }
 
@@ -1535,9 +986,9 @@ input:focus, select:focus, textarea:focus {
 
 /* === DANGER SOFT BUTTON (less aggressive) === */
 .btn-danger-soft {
-  background: color-mix(in srgb, var(--status-error) 10%, var(--bg-secondary));
-  border: 1px solid color-mix(in srgb, var(--status-error) 30%, var(--border));
-  color: var(--status-error);
+  background: color-mix(in srgb, var(--accent-danger) 10%, var(--bg-secondary));
+  border: 1px solid color-mix(in srgb, var(--accent-danger) 30%, var(--border));
+  color: var(--accent-danger);
   border-radius: 8px;
   position: relative;
   box-shadow: var(--shadow-xs);
@@ -1545,23 +996,23 @@ input:focus, select:focus, textarea:focus {
 }
 
 .btn-danger-soft:hover {
-  background: color-mix(in srgb, var(--status-error) 20%, var(--bg-secondary));
-  border-color: color-mix(in srgb, var(--status-error) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent-danger) 20%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--accent-danger) 50%, var(--border));
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
 }
 
 .btn-danger-soft:active {
   transform: translateY(0);
-  background: color-mix(in srgb, var(--status-error) 25%, var(--bg-secondary));
+  background: color-mix(in srgb, var(--accent-danger) 25%, var(--bg-secondary));
   box-shadow: var(--shadow-inner-sm);
 }
 
 /* === WARNING SOFT BUTTON === */
 .btn-warning-soft {
-  background: color-mix(in srgb, var(--status-warning) 10%, var(--bg-secondary));
-  border: 1px solid color-mix(in srgb, var(--status-warning) 30%, var(--border));
-  color: color-mix(in srgb, var(--status-warning) 80%, #000);
+  background: color-mix(in srgb, var(--accent-warning) 10%, var(--bg-secondary));
+  border: 1px solid color-mix(in srgb, var(--accent-warning) 30%, var(--border));
+  color: color-mix(in srgb, var(--accent-warning) 80%, var(--ink));
   border-radius: 8px;
   position: relative;
   box-shadow: var(--shadow-xs);
@@ -1569,8 +1020,8 @@ input:focus, select:focus, textarea:focus {
 }
 
 .btn-warning-soft:hover {
-  background: color-mix(in srgb, var(--status-warning) 20%, var(--bg-secondary));
-  border-color: color-mix(in srgb, var(--status-warning) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent-warning) 20%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--accent-warning) 50%, var(--border));
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
 }
@@ -1642,15 +1093,10 @@ input:focus, select:focus, textarea:focus {
   background-color: color-mix(in srgb, var(--accent-primary) 5%, var(--bg-tertiary));
 }
 
-/* Light theme select arrow */
-.theme-light .select-native {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 256 256'%3E%3Cpath fill='%236B7280' d='M213.66 101.66l-80 80a8 8 0 0 1-11.32 0l-80-80a8 8 0 0 1 11.32-11.32L128 164.69l74.34-74.35a8 8 0 0 1 11.32 11.32Z'/%3E%3C/svg%3E");
-}
-
 /* Size variants */
 .select-native-sm {
   padding: 0.25rem 1.75rem 0.25rem 0.5rem;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   border-radius: 5px;
 }
 
@@ -1682,97 +1128,6 @@ input:focus, select:focus, textarea:focus {
 .table-row-accent:hover::before,
 .table-row-accent.selected::before {
   transform: scaleY(1);
-}
-
-/* === STAT CARD WITH ACCENT (subtle) === */
-.stat-card-enhanced {
-  --card-accent: var(--accent-primary);
-  position: relative;
-  background: linear-gradient(135deg,
-    var(--bg-secondary),
-    color-mix(in srgb, var(--card-accent) 3%, var(--bg-secondary))
-  );
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  overflow: hidden;
-  transition: all var(--duration-fast) var(--ease-smooth);
-}
-
-.stat-card-enhanced::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: linear-gradient(90deg, var(--card-accent), color-mix(in srgb, var(--card-accent) 60%, transparent));
-}
-
-.stat-card-enhanced:hover {
-  border-color: color-mix(in srgb, var(--card-accent) 40%, var(--border));
-  box-shadow: 0 4px 16px color-mix(in srgb, var(--card-accent) 12%, transparent);
-}
-
-.stat-card-enhanced.success { --card-accent: var(--accent-success); }
-.stat-card-enhanced.warning { --card-accent: var(--accent-warning); }
-.stat-card-enhanced.danger { --card-accent: var(--accent-danger); }
-.stat-card-enhanced.primary { --card-accent: var(--accent-primary); }
-.stat-card-enhanced.pro { --card-accent: var(--accent-pro); }
-
-/* === DASHBOARD GRID LAYOUT === */
-.dashboard-grid .react-grid-item {
-  transition: all 200ms ease;
-}
-
-/* Compact headers/body for dashboard widgets */
-.dashboard-grid .section-header-gradient {
-  padding: 8px 12px 6px;
-}
-.dashboard-grid .px-4.py-3 {
-  padding: 4px 12px 6px;
-}
-
-.dashboard-grid .react-grid-item.react-grid-placeholder {
-  background: var(--accent-primary);
-  opacity: 0.1;
-  border-radius: 12px;
-  border: 2px dashed var(--accent-primary);
-}
-
-.dashboard-grid.edit-mode .react-grid-item {
-  border: 1px dashed color-mix(in srgb, var(--accent-primary) 30%, transparent);
-  border-radius: 12px;
-}
-
-.dashboard-grid.edit-mode .react-grid-item:hover {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 20%, transparent);
-}
-
-.dashboard-grid.edit-mode .react-grid-item {
-  pointer-events: auto;
-}
-
-.dashboard-grid.edit-mode .react-grid-item > *:not(.react-resizable-handle):not(.widget-drag-handle) {
-  pointer-events: none;
-}
-
-.dashboard-grid.edit-mode .widget-drag-handle,
-.dashboard-grid.edit-mode .react-resizable-handle {
-  pointer-events: auto;
-}
-
-.dashboard-grid .react-grid-item > .react-resizable-handle::after {
-  border-color: var(--accent-primary);
-  opacity: 0.5;
-}
-
-.dashboard-grid .react-grid-item > .react-resizable-handle {
-  opacity: 0;
-}
-
-.dashboard-grid.edit-mode .react-grid-item:hover > .react-resizable-handle {
-  opacity: 1;
 }
 
 /* === ENHANCED ANIMATIONS === */
@@ -1820,11 +1175,6 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
-@keyframes pulse-soft {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.7; }
-}
-
 @keyframes shimmer {
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
@@ -1844,7 +1194,6 @@ input:focus, select:focus, textarea:focus {
 .animate-fade-in-down { animation: fade-in-down var(--duration-normal) var(--ease-smooth) both; }
 .animate-scale-in { animation: scale-in-center var(--duration-normal) var(--ease-smooth) both; }
 .animate-slide-right { animation: slide-in-from-right var(--duration-normal) var(--ease-smooth) both; }
-.animate-pulse-soft { animation: pulse-soft 2s var(--ease-smooth) infinite; }
 .animate-glow-pulse { animation: glow-pulse 2s var(--ease-smooth) infinite; }
 
 /* Skeleton shimmer effect */
@@ -1922,15 +1271,9 @@ input:focus, select:focus, textarea:focus {
   border: 1px solid var(--border);
   border-radius: 16px;
   box-shadow: 
-    0 8px 32px rgba(0,0,0,0.2),
-    0 16px 48px rgba(0,0,0,0.15),
+    0 8px 32px color-mix(in srgb, var(--ink) 20%, transparent),
+    0 16px 48px color-mix(in srgb, var(--ink) 15%, transparent),
     var(--shadow-inner-highlight);
-}
-
-.modal-backdrop {
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 
 /* === ACCESSIBILITY === */
@@ -1945,13 +1288,6 @@ input:focus, select:focus, textarea:focus {
 }
 
 @media (prefers-contrast: high) {
-  .glass-panel {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: var(--bg-secondary);
-    border-width: 2px;
-  }
-  
   .card-soft,
   .card-interactive {
     border-width: 2px;
@@ -1960,9 +1296,8 @@ input:focus, select:focus, textarea:focus {
 
 /* Enhanced focus for keyboard navigation */
 .focus-ring:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-primary) 20%, transparent);
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .focus-ring:focus:not(:focus-visible) {
@@ -1974,56 +1309,6 @@ input:focus, select:focus, textarea:focus {
    VISUAL EXCELLENCE UTILITIES
    Global classes for elevating all pages
    ============================================ */
-
-/* Icon containers with colored backgrounds */
-.icon-box {
-  @apply w-8 h-8 rounded-lg flex items-center justify-center transition-colors duration-200;
-}
-.icon-box-sm {
-  @apply w-6 h-6 rounded-md flex items-center justify-center transition-colors duration-200;
-}
-.icon-box-lg {
-  @apply w-10 h-10 rounded-lg flex items-center justify-center transition-colors duration-200;
-}
-
-/* Colored icon boxes - theme aware */
-.icon-box-primary {
-  background: color-mix(in srgb, var(--accent-primary) 15%, transparent);
-  color: var(--accent-primary);
-}
-.icon-box-success {
-  background: color-mix(in srgb, var(--accent-success) 15%, transparent);
-  color: var(--accent-success);
-}
-.icon-box-warning {
-  background: color-mix(in srgb, var(--accent-warning) 15%, transparent);
-  color: var(--accent-warning);
-}
-.icon-box-danger {
-  background: color-mix(in srgb, var(--accent-danger) 15%, transparent);
-  color: var(--accent-danger);
-}
-.icon-box-purple {
-  background: color-mix(in srgb, var(--accent-purple) 15%, transparent);
-  color: var(--accent-purple);
-}
-.icon-box-neutral {
-  background: color-mix(in srgb, var(--bg-tertiary) 60%, transparent);
-  color: var(--text-secondary);
-}
-/* Additional color variants for avatars and special icons */
-.icon-box-cyan {
-  background: color-mix(in srgb, #06b6d4 15%, transparent);
-  color: #06b6d4;
-}
-.icon-box-teal {
-  background: color-mix(in srgb, #14b8a6 15%, transparent);
-  color: #14b8a6;
-}
-.icon-box-indigo {
-  background: color-mix(in srgb, #6366f1 15%, transparent);
-  color: #6366f1;
-}
 
 /* Help panel statistics cards */
 .help-stat-card {
@@ -2077,9 +1362,6 @@ input:focus, select:focus, textarea:focus {
 .table-icon-cell {
   @apply flex items-center gap-2;
 }
-.table-icon-cell .icon-box {
-  @apply shrink-0;
-}
 
 /* Gradient accent line (top of cards) */
 .accent-line-top::before {
@@ -2114,9 +1396,6 @@ input:focus, select:focus, textarea:focus {
     transparent
   );
 }
-.empty-state-enhanced .icon-box {
-  @apply w-16 h-16 mx-auto mb-4 rounded-2xl;
-}
 
 /* Table name cell with icon */
 .table-name-cell {
@@ -2145,8 +1424,8 @@ input:focus, select:focus, textarea:focus {
   );
   border-bottom: 1px solid var(--border);
   box-shadow: 
-    inset 0 1px 0 rgba(255,255,255,0.03),
-    0 1px 3px rgba(0,0,0,0.1);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 3%, transparent),
+    0 1px 3px color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 .rich-stat-item {
@@ -2157,26 +1436,33 @@ input:focus, select:focus, textarea:focus {
   );
   border: 1px solid var(--border);
   box-shadow: 
-    0 2px 4px rgba(0,0,0,0.08),
-    0 1px 2px rgba(0,0,0,0.06),
-    inset 0 1px 0 rgba(255,255,255,0.04);
+    0 2px 4px color-mix(in srgb, var(--ink) 8%, transparent),
+    0 1px 2px color-mix(in srgb, var(--ink) 6%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 4%, transparent);
   transition: all 0.2s ease;
 }
 
 .rich-stat-item:hover {
   border-color: color-mix(in srgb, var(--accent-primary) 40%, var(--border));
   box-shadow: 
-    0 4px 12px rgba(0,0,0,0.15),
-    0 2px 4px rgba(0,0,0,0.1),
-    inset 0 1px 0 rgba(255,255,255,0.06);
+    0 4px 12px color-mix(in srgb, var(--ink) 15%, transparent),
+    0 2px 4px color-mix(in srgb, var(--ink) 10%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 6%, transparent);
   transform: translateY(-2px);
+}
+
+/* A card used as an active filter: here, not as utilities, which the rules above override */
+.rich-stat-item.rich-stat-item-active {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-secondary));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 50%, transparent);
 }
 
 .rich-stat-icon {
   @apply w-9 h-9 rounded-xl flex items-center justify-center shrink-0;
   box-shadow: 
-    inset 0 1px 0 rgba(255,255,255,0.1),
-    inset 0 -2px 0 rgba(0,0,0,0.1);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 10%, transparent),
+    inset 0 -2px 0 color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 .rich-stat-icon-success {
@@ -2187,7 +1473,7 @@ input:focus, select:focus, textarea:focus {
   color: var(--accent-success);
   box-shadow: 
     0 0 12px color-mix(in srgb, var(--accent-success) 15%, transparent),
-    inset 0 1px 0 rgba(255,255,255,0.15);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 15%, transparent);
 }
 
 .rich-stat-icon-warning {
@@ -2198,7 +1484,7 @@ input:focus, select:focus, textarea:focus {
   color: var(--accent-warning);
   box-shadow: 
     0 0 12px color-mix(in srgb, var(--accent-warning) 15%, transparent),
-    inset 0 1px 0 rgba(255,255,255,0.15);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 15%, transparent);
 }
 
 .rich-stat-icon-danger {
@@ -2209,7 +1495,7 @@ input:focus, select:focus, textarea:focus {
   color: var(--accent-danger);
   box-shadow: 
     0 0 12px color-mix(in srgb, var(--accent-danger) 15%, transparent),
-    inset 0 1px 0 rgba(255,255,255,0.15);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 15%, transparent);
 }
 
 .rich-stat-icon-primary {
@@ -2220,7 +1506,7 @@ input:focus, select:focus, textarea:focus {
   color: var(--accent-primary);
   box-shadow: 
     0 0 12px color-mix(in srgb, var(--accent-primary) 15%, transparent),
-    inset 0 1px 0 rgba(255,255,255,0.15);
+    inset 0 1px 0 color-mix(in srgb, var(--paper) 15%, transparent);
 }
 
 .rich-stat-icon-neutral {
@@ -2229,7 +1515,7 @@ input:focus, select:focus, textarea:focus {
     color-mix(in srgb, var(--text-secondary) 8%, transparent)
   );
   color: var(--text-secondary);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--paper) 8%, transparent);
 }
 
 .rich-stat-content {
@@ -2308,7 +1594,7 @@ input:focus, select:focus, textarea:focus {
   height: 3px;
   background: linear-gradient(90deg, 
     var(--accent-primary), 
-    color-mix(in srgb, var(--accent-primary) 50%, #8B5CF6)
+    color-mix(in srgb, var(--accent-primary) 50%, var(--accent-pro))
   );
   opacity: 0.6;
 }
@@ -2335,58 +1621,6 @@ input:focus, select:focus, textarea:focus {
   background: var(--bg-secondary);
   color: var(--accent-primary);
   box-shadow: var(--shadow-xs);
-}
-
-/* ============================================
-   ICON CONTAINERS - COLORFUL BACKGROUNDS
-   ============================================ */
-.icon-container {
-  @apply w-7 h-7 rounded-lg flex items-center justify-center shrink-0;
-}
-
-.icon-container-primary {
-  background: rgba(79, 142, 247, 0.15);
-  color: var(--accent-primary);
-}
-
-.icon-container-success {
-  background: rgba(52, 211, 153, 0.15);
-  color: var(--accent-success);
-}
-
-.icon-container-warning {
-  background: rgba(245, 158, 11, 0.15);
-  color: #F59E0B;
-}
-
-.icon-container-orange {
-  background: rgba(249, 115, 22, 0.15);
-  color: #F97316;
-}
-
-.icon-container-danger {
-  background: rgba(248, 113, 113, 0.15);
-  color: var(--accent-danger);
-}
-
-.icon-container-violet {
-  background: rgba(139, 92, 246, 0.15);
-  color: #8B5CF6;
-}
-
-.icon-container-amber {
-  background: rgba(245, 158, 11, 0.15);
-  color: #F59E0B;
-}
-
-.icon-container-teal {
-  background: rgba(20, 184, 166, 0.15);
-  color: #14B8A6;
-}
-
-.icon-container-neutral {
-  background: var(--bg-tertiary);
-  color: var(--text-tertiary);
 }
 
 /* ============================================
@@ -2438,11 +1672,6 @@ input:focus, select:focus, textarea:focus {
   color: var(--icon-teal-text);
 }
 
-.icon-bg-rose {
-  background: color-mix(in srgb, #F472B6 15%, transparent);
-  color: var(--icon-rose-text, #F472B6);
-}
-
 .icon-bg-gray {
   background: color-mix(in srgb, var(--text-tertiary) 15%, transparent);
   color: var(--text-secondary);
@@ -2458,7 +1687,6 @@ input:focus, select:focus, textarea:focus {
 .icon-text-green { color: var(--icon-emerald-text); }
 .icon-text-purple { color: var(--icon-violet-text); }
 .icon-text-cyan { color: var(--icon-teal-text); }
-.icon-text-rose { color: var(--icon-rose-text, #F472B6); }
 
 /* CA Type Icons - Gradient backgrounds with borders */
 .ca-icon-root {
@@ -2519,18 +1747,13 @@ input:focus, select:focus, textarea:focus {
 }
 
 .alert-bg-red {
-  background: color-mix(in srgb, var(--status-danger) 15%, transparent);
-  color: var(--status-danger);
+  background: color-mix(in srgb, var(--accent-danger) 15%, transparent);
+  color: var(--accent-danger);
 }
 
 .icon-bg-red {
-  background: color-mix(in srgb, var(--status-danger) 15%, transparent);
-  color: var(--status-danger);
-}
-
-.icon-bg-sky {
-  background: color-mix(in srgb, #38BDF8 15%, transparent);
-  color: #38BDF8;
+  background: color-mix(in srgb, var(--accent-danger) 15%, transparent);
+  color: var(--accent-danger);
 }
 
 /* ============================================
@@ -2612,7 +1835,7 @@ input:focus, select:focus, textarea:focus {
   height: 2px;
   background: linear-gradient(90deg,
     var(--accent-primary),
-    color-mix(in srgb, var(--accent-primary) 40%, #8B5CF6),
+    color-mix(in srgb, var(--accent-primary) 40%, var(--accent-pro)),
     transparent
   );
 }
@@ -2644,16 +1867,6 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 4px 12px color-mix(in srgb, var(--accent-primary) 30%, transparent);
 }
 
-.help-modal-btn {
-  background: var(--gradient-primary);
-  color: white;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-primary) 30%, transparent);
-}
-.help-modal-btn:hover {
-  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent-primary) 40%, transparent);
-  transform: translateY(-1px);
-}
-
 /* ============================================
    MOBILE PREMIUM POLISH
    Visual enhancements for mobile experience
@@ -2681,7 +1894,7 @@ input:focus, select:focus, textarea:focus {
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   background: color-mix(in srgb, var(--bg-tertiary) 60%, transparent);
   transition: all 0.15s var(--ease-smooth);
@@ -2884,8 +2097,8 @@ input:focus, select:focus, textarea:focus {
 
 /* Search highlight for Help reader */
 ::highlight(search-results) {
-  background-color: #fbbf24;
-  color: #1a1a1a;
+  background-color: var(--warn);
+  color: var(--on-accent);
 }
 
 /* Keyboard shortcut indicator */
@@ -2896,7 +2109,7 @@ input:focus, select:focus, textarea:focus {
   min-width: 1.25rem;
   padding: 0 0.25rem;
   height: 1.125rem;
-  font-size: 0.625rem;
+  font-size: 0.75rem;
   font-family: inherit;
   line-height: 1;
   border-radius: 0.25rem;
@@ -2905,13 +2118,31 @@ input:focus, select:focus, textarea:focus {
   color: var(--text-tertiary);
 }
 
-/* Ko-fi support card and About link */
-.kofi-card {
-  background-image: linear-gradient(to right, color-mix(in srgb, var(--kofi-coral) 10%, var(--bg-secondary)), var(--bg-secondary));
-  border-left: 3px solid var(--kofi-coral);
-}
-.kofi-badge { background-color: var(--kofi-coral-strong); color: #FFFFFF; }
-.kofi-button { background-color: var(--kofi-coral-strong); color: #FFFFFF; transition: background-color 150ms; }
+/* Ko-fi button of the support card (drawn in components/shell/shell.css) and the About link icon */
+.kofi-button { background-color: var(--kofi-coral-strong); color: var(--paper); transition: background-color 150ms; }
 .kofi-button:hover { background-color: var(--kofi-coral-hover); }
 /* Pulled toward the text colour: darker on light themes, lighter on dark ones (≥ 3:1) */
 .kofi-icon { color: color-mix(in srgb, var(--kofi-coral) 75%, var(--text-primary)); }
+
+/* Fixed-ink overlays and on-accent hairlines (no Tailwind /opacity on var colours) */
+.bg-scrim-40 { background-color: color-mix(in srgb, var(--scrim) 40%, transparent); }
+.bg-scrim-50 { background-color: color-mix(in srgb, var(--scrim) 50%, transparent); }
+.bg-scrim-60 { background-color: color-mix(in srgb, var(--scrim) 60%, transparent); }
+.bg-scrim-70 { background-color: color-mix(in srgb, var(--scrim) 70%, transparent); }
+/* One rule for ring and arc, so no later shorthand can repaint the arc */
+.spinner-on-accent { border-color: color-mix(in srgb, var(--on-accent) 30%, transparent); border-top-color: var(--on-accent); }
+
+/* The guide scrolls in the document (a reader view and the printer see its article): it unrolls
+   instead of holding the window's height as the console does */
+html:has(.guide-app), html:has(.guide-app) body, html:has(.guide-app) #root {
+  height: auto;
+  overflow: visible;
+}
+
+/* Phone: the console's document scrolls under its 62 px sticky masthead; whatever a scroll brings
+   into view (scrollIntoView, an anchor) lands 8 px below it. The guide clears its own head. */
+@media (max-width: 800px) {
+  html:has(.atl .masthead):not(:has(.guide-app)) {
+    scroll-padding-top: calc(62px + 8px);
+  }
+}

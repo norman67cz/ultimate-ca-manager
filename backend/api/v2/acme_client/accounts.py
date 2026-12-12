@@ -11,7 +11,7 @@ Routes (all under /api/v2):
   POST   /acme/client/accounts              create (optional external key import)
   GET    /acme/client/accounts/<id>         detail
   PATCH  /acme/client/accounts/<id>         update
-  DELETE /acme/client/accounts/<id>         delete (detaches orders)
+  DELETE /acme/client/accounts/<id>         delete (409 while issued orders renew through it)
   POST   /acme/client/accounts/<id>/register  register with the CA
   POST   /acme/client/accounts/<id>/default   mark as default
   POST   /acme/client/accounts/<id>/deactivate deactivate upstream (RFC 8555 §7.3.6) + remove
@@ -28,9 +28,13 @@ from utils.db_transaction import safe_commit
 from utils.ssrf_protection import validate_url_not_cloud_metadata
 from models import db
 from models.acme_client_account import AcmeClientAccount
+from models.acme_dns_update import AcmeDnsUpdateKey
 from models.acme_models import AcmeClientOrder
 from services.acme.acme_client_service import AcmeClientService, ACCOUNT_KEY_TYPES
+from services.acme.dns_update import records as dns_update_records
+from services.acme.dns_update.keys import invalidate_keys
 from services.audit_service import AuditService
+from services.deletion_blockers import acme_account_deletion_blockers, first_blocker
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,10 @@ def _validate_imported_account_key(pem: str) -> str:
         raise ValueError(
             'Invalid account key: expected an unencrypted RSA or ECDSA private key in PEM format'
         )
+    from services.acme.acme_client_service import fips_private_key_refusal
+    refusal = fips_private_key_refusal(key)
+    if refusal:
+        raise ValueError(refusal)
     if isinstance(key, rsa.RSAPrivateKey):
         if key.key_size < 2048:
             raise ValueError('RSA account keys must be at least 2048 bits')
@@ -150,11 +158,22 @@ def _clear_other_defaults(except_id=None):
 @bp.route('/api/v2/acme/client/accounts', methods=['GET'])
 @require_auth(['read:acme'])
 def list_ca_accounts():
-    """List all configured external ACME CA accounts."""
+    """List all configured external ACME CA accounts.
+
+    Each account has ``dns_update_key_count``: its DNS UPDATE keys of any status.
+    The UI shows the keys of an account whose proxy is off, so they can be revoked.
+    """
     accounts = AcmeClientAccount.query.order_by(
         AcmeClientAccount.is_default.desc(), AcmeClientAccount.label.asc()
     ).all()
-    return success_response(data=[a.to_dict() for a in accounts])
+    # One grouped query for the whole list.
+    counts = dict(
+        db.session.query(AcmeDnsUpdateKey.acme_client_account_id, db.func.count(AcmeDnsUpdateKey.id))
+        .group_by(AcmeDnsUpdateKey.acme_client_account_id).all()
+    )
+    return success_response(data=[
+        {**a.to_dict(), 'dns_update_key_count': counts.get(a.id, 0)} for a in accounts
+    ])
 
 
 @bp.route('/api/v2/acme/client/accounts/<int:account_id>', methods=['GET'])
@@ -195,6 +214,8 @@ def create_ca_account():
         return error_response('label is required', 400)
     if len(label) > 100:
         return error_response('label too long (max 100 chars)', 400)
+    if _label_taken(label):
+        return error_response(f'An ACME account labelled {label!r} already exists', 409)
     if not email:
         return error_response('email is required', 400)
     if len(email) > 254:
@@ -256,6 +277,7 @@ def create_ca_account():
     ok, err = safe_commit(logger, 'Failed to create ACME CA account')
     if not ok:
         return err
+    invalidate_keys()  # proxy_enabled/slug/deletion change usable TSIG keys
 
     AuditService.log_action(
         action='acme_ca_account_create',
@@ -269,6 +291,19 @@ def create_ca_account():
         success=True,
     )
     return success_response(data=acct.to_dict(), status=201)
+
+
+def _label_taken(label, except_id=None):
+    """Labels are unique (migration 124): accounts sharing a directory URL are told apart by it."""
+    query = AcmeClientAccount.query.filter(AcmeClientAccount.label == label)
+    if except_id is not None:
+        query = query.filter(AcmeClientAccount.id != except_id)
+    return db.session.query(query.exists()).scalar()
+
+
+def _existing_key_algorithm(acct):
+    """Algorithm of the account key already held, None while there is no key."""
+    return acct.held_key_algorithm()
 
 
 @bp.route('/api/v2/acme/client/accounts/<int:account_id>', methods=['PATCH'])
@@ -291,6 +326,8 @@ def update_ca_account(account_id):
         label = (data.get('label') or '').strip()
         if not label or len(label) > 100:
             return error_response('label is required (max 100 chars)', 400)
+        if _label_taken(label, acct.id):
+            return error_response(f'An ACME account labelled {label!r} already exists', 409)
         acct.label = label
     if 'email' in data:
         email = (data.get('email') or '').strip()
@@ -301,6 +338,10 @@ def update_ca_account(account_id):
         algorithm = data.get('account_key_algorithm') or 'ES256'
         if algorithm not in ACCOUNT_KEY_TYPES:
             return error_response('Invalid account_key_algorithm', 400)
+        held = _existing_key_algorithm(acct)
+        if held and algorithm != held:
+            return error_response(
+                f'account_key_algorithm cannot change: the account key is already {held}', 400)
         acct.account_key_algorithm = algorithm
     if 'eab_kid' in data:
         acct.eab_kid = (data.get('eab_kid') or '').strip() or None
@@ -311,6 +352,9 @@ def update_ca_account(account_id):
     if data.get('is_default') is True:
         _clear_other_defaults(except_id=acct.id)
         acct.is_default = True
+    elif data.get('is_default') is False and acct.is_default:
+        return error_response(
+            'is_default cannot be unset: make another account the default instead', 400)
 
     try:
         _apply_timing_fields(acct, data)
@@ -322,6 +366,7 @@ def update_ca_account(account_id):
     ok, err = safe_commit(logger, 'Failed to update ACME CA account')
     if not ok:
         return err
+    invalidate_keys()  # proxy_enabled/slug/deletion change usable TSIG keys
 
     AuditService.log_action(
         action='acme_ca_account_update',
@@ -341,6 +386,13 @@ def _remove_account_row(acct: AcmeClientAccount) -> None:
     AcmeClientOrder.query.filter_by(acme_client_account_id=acct.id).update(
         {AcmeClientOrder.acme_client_account_id: None}
     )
+    # SQLite does not enforce the FK cascade: remove keys and expected values
+    # in the same transaction so nothing outlives the account.
+    from models.acme_dns_update import AcmeDnsUpdateKey, AcmeProxyDnsChallenge
+    AcmeDnsUpdateKey.query.filter_by(acme_client_account_id=acct.id).delete(
+        synchronize_session=False)
+    AcmeProxyDnsChallenge.query.filter_by(acme_client_account_id=acct.id).delete(
+        synchronize_session=False)
     db.session.delete(acct)
     if was_default:
         replacement = AcmeClientAccount.query.filter(
@@ -353,11 +405,14 @@ def _remove_account_row(acct: AcmeClientAccount) -> None:
 @bp.route('/api/v2/acme/client/accounts/<int:account_id>', methods=['DELETE'])
 @require_auth(['delete:acme'])
 def delete_ca_account(account_id):
-    """Delete a CA account. Orders pinned to it are detached (set NULL) so they
-    fall back to the default account on the next renewal."""
+    """Delete a CA account: 409 while issued orders renew through it; other orders
+    pinned to it are detached (set NULL)."""
     acct = db.session.get(AcmeClientAccount, account_id)
     if not acct:
         return error_response('ACME account not found', 404)
+    blocker = first_blocker(acme_account_deletion_blockers(acct))
+    if blocker:
+        return error_response(blocker.message, blocker.status)
 
     label = acct.label
     _remove_account_row(acct)
@@ -365,6 +420,8 @@ def delete_ca_account(account_id):
     ok, err = safe_commit(logger, 'Failed to delete ACME CA account')
     if not ok:
         return err
+    invalidate_keys()  # proxy_enabled/slug/deletion change usable TSIG keys
+    dns_update_records.invalidate_cache()  # expected values of the account are gone
 
     AuditService.log_action(
         action='acme_ca_account_delete',
@@ -394,6 +451,10 @@ def deactivate_ca_account(account_id):
         return error_response(
             'Account is not registered with the CA: use Delete to remove it locally', 400
         )
+    # Before the CA is told: deactivation cannot be undone
+    blocker = first_blocker(acme_account_deletion_blockers(acct, deactivate=True))
+    if blocker:
+        return error_response(blocker.message, blocker.status)
 
     label = acct.label
     try:
@@ -409,6 +470,8 @@ def deactivate_ca_account(account_id):
     ok, err = safe_commit(logger, 'Failed to remove deactivated ACME CA account')
     if not ok:
         return err
+    invalidate_keys()  # proxy_enabled/slug/deletion change usable TSIG keys
+    dns_update_records.invalidate_cache()  # expected values of the account are gone
 
     AuditService.log_action(
         action='acme_ca_account_deactivate',

@@ -6,34 +6,57 @@
  *   onClose    — called when modal should close
  *   cas        — array of existing CAs (for parent CA select dropdown)
  *   onSuccess  — called with the new CA after it is created
+ *   initialData — a duplicate's prefill (lib/duplicateCertificate duplicateCA), read once on mount
  */
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { Fragment, cloneElement, isValidElement, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CaretRight, CaretDown, X, Plus } from '@phosphor-icons/react'
-import { Modal, Input, Select, Button } from '../../components'
+import { AtelierDialog, Icon } from '../../components/atelier'
+import { ValidityDaysHint } from '../../components/atelier/ValidityDaysHint'
+import { HelpTip, WithTip } from '../../components/atelier/HelpTip'
+import { RadioOption } from '../../components/atelier/Form'
+import { hintAsTip } from '../../components/atelier/hintRule'
+import { sectionHint } from '../../components/atelier/sectionHint'
+import { validityHintId } from '../../lib/duration'
 import { casService, hsmService } from '../../services'
 import { useNotification } from '../../contexts'
 import { useWebSocket } from '../../hooks'
-import { extractData, cn, downloadBlob } from '../../lib/utils'
-import { signingCas } from '../../lib/caSelection'
+import { extractData, downloadBlob } from '../../lib/utils'
+import { dnLabel } from '../../lib/dnLabel'
+import { signingCas, unlistedSigningCas, withLevels } from '../../lib/caSelection'
 import { CA_KEY_CHOICES, POLICY_DIGESTS, caKeyLabel, isAllowed, useEffectiveAlgorithms } from '../../lib/policyAlgorithms'
 import { PSS_HSM_TYPES } from '../../lib/signatureName'
-import { KEY_ALGORITHMS, defaultDigestFor, groupedOptions, listAlgorithms } from '../../lib/keyAlgorithms'
-import { BrainpoolNotice } from '../../components/BrainpoolNotice'
+import {
+  CA_DEFAULT_LABELS, KEY_ALGORITHMS, algorithmForKeyType, algorithmName, defaultDigestFor, defaultKeyChoice, findAlgorithm,
+  parentDigestFor, strongerDigest,
+  groupedOptions, isBrainpool, isPostQuantum, isUntestedOn, isUsable, keyFamilyOptions, listAlgorithms,
+} from '../../lib/keyAlgorithms'
 import { COMPLIANCE_PROFILE_NAMES, limitsWithProfile, useComplianceDefault, useComplianceProfiles } from '../../lib/complianceProfiles'
+import { duplicateCA, resolveDuplicateDigest, resolveDuplicateHsm, resolveDuplicateParent } from '../../lib/duplicateCertificate'
+import { PrefillFromFile } from '../../components/PrefillFromFile'
+import { VALIDATION_TYPES, cabfRefusalOf } from '../../lib/cabf'
+import { CabfRefusal } from '../../components/cabf/CabfRefusal'
 
-const EC_CA_ALGORITHMS = KEY_ALGORITHMS.filter(k => k.ca && k.ca[0] === 'ECDSA')
+const CA_FAMILY_OPTIONS = keyFamilyOptions('ca')
+const [DEFAULT_KEY_ALGO, DEFAULT_KEY_SIZE] = findAlgorithm(CA_DEFAULT_LABELS[0]).ca
 const VALIDITY_YEAR_PRESETS = [1, 2, 3, 5, 10, 15, 20]
 const CUSTOM_VALIDITY = 'custom'
-const DEFAULT_KEY_SIZE = { RSA: '3072', ECDSA: 'prime256v1' }
-// ANSSI PG-083 accepts RSA-2048 until the end of 2030, ETSI TS 119 312 until the end of 2026
-const RSA_2048_HORIZON = Date.UTC(2031, 0, 1)
+// ANSSI PG-083 accepts RSA below 3072 bits until the end of 2030, ETSI TS 119 312 until the end of 2026
+const SHORT_RSA_BITS = 3072
+const SHORT_RSA_HORIZON = Date.UTC(2031, 0, 1)
 // The API ceiling: 50 years
 const MAX_CA_VALIDITY_DAYS = 18250
+// serverAuth and anyExtendedKeyUsage: a CA certificate with either may issue TLS server certificates
+const TLS_EKUS = ['1.3.6.1.5.5.7.3.1', '2.5.29.37.0']
 
 const ROOT_KEY_USAGE = ['keyCertSign', 'cRLSign']
 const INTERMEDIATE_KEY_USAGE = ['digitalSignature', 'keyCertSign', 'cRLSign']
 const CA_KU_OPTIONS = ['digitalSignature', 'keyCertSign', 'cRLSign']
+
+// The policy settings a duplicate carries without a field of the form, by their RFC 5280 names
+const CARRIED_NAMES = {
+  inhibitAnyPolicy: 'inhibitAnyPolicy', policyConstraintsRequire: 'requireExplicitPolicy',
+  policyConstraintsInhibit: 'inhibitPolicyMapping', siaUrls: 'SIA',
+}
 
 const NC_TYPE_OPTIONS = [
   { value: 'dns', labelKey: 'cas.nameConstraintTypeDns' },
@@ -45,80 +68,113 @@ const NC_TYPE_OPTIONS = [
  * Repeatable {type, value} rows for a NameConstraints subtree list.
  * Mirrors the SAN editor in IssueCertificateForm.
  */
-function NameConstraintRows({ label, hint, addLabel, rows, onChange }) {
+/** Consecutive options of one key group (groupedOptions) as one optgroup, the others as they are. */
+function groupRuns(options) {
+  const runs = []
+  for (const o of options) {
+    const last = runs[runs.length - 1]
+    if (last && last.group === o.group) last.options.push(o)
+    else runs.push({ group: o.group, options: [o] })
+  }
+  return runs
+}
+
+function NameConstraintRows({ id, label, hint, addLabel, rows, onChange }) {
   const { t } = useTranslation()
-  const typeOptions = NC_TYPE_OPTIONS.map((o) => ({ value: o.value, label: t(o.labelKey) }))
   const update = (idx, key, val) =>
     onChange(rows.map((r, i) => (i === idx ? { ...r, [key]: val } : r)))
   const add = () => onChange([...rows, { type: 'dns', value: '' }])
   const remove = (idx) => onChange(rows.filter((_, i) => i !== idx))
 
+  // The mockup's SAN rows of the issue form: type, value, remove; then « Ajouter »
+  const head = sectionHint({ id, legend: label, hint })
   return (
-    <fieldset className="space-y-2">
-      <legend className="text-xs font-medium text-text-secondary">{label}</legend>
-      {rows.map((row, idx) => (
-        <div key={idx} className="flex items-center gap-2">
-          <div className="w-28 flex-shrink-0">
-            <Select
-              value={row.type}
-              onChange={(val) => update(idx, 'type', val)}
-              options={typeOptions}
-            />
+    <fieldset className="field full" {...head.props}>
+      {head.legend}{head.intro}
+      <div className="row-list">
+        {rows.map((row, idx) => (
+          <div key={idx} className="san-row">
+            <label className="sr-only" htmlFor={`${id}-type-${idx}`}>{t('cas.create.constraintType', { n: idx + 1 })}</label>
+            <select id={`${id}-type-${idx}`} value={row.type} onChange={(e) => update(idx, 'type', e.target.value)}>
+              {NC_TYPE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{t(o.labelKey)}</option>)}
+            </select>
+            <label className="sr-only" htmlFor={`${id}-value-${idx}`}>{t('cas.create.constraintValue', { n: idx + 1 })}</label>
+            <input id={`${id}-value-${idx}`} placeholder={t('cas.nameConstraintValuePlaceholder')} value={row.value}
+              autoComplete="off" spellCheck={false} onChange={(e) => update(idx, 'value', e.target.value)} />
+            <button type="button" className="icon-btn" aria-label={t('common.remove')} onClick={() => remove(idx)}><Icon name="close" /></button>
           </div>
-          <div className="flex-1">
-            <Input
-              placeholder={t('cas.nameConstraintValuePlaceholder')}
-              value={row.value}
-              onChange={(e) => update(idx, 'value', e.target.value)}
-            />
-          </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => remove(idx)}
-            className="flex-shrink-0 text-text-tertiary hover:text-accent-danger"
-            aria-label={t('common.remove')}
-          >
-            <X size={14} />
-          </Button>
-        </div>
-      ))}
-      <Button type="button" variant="ghost" size="sm" onClick={add} className="text-xs">
-        <Plus size={12} /> {addLabel}
-      </Button>
-      {hint && <p className="text-xs text-text-tertiary">{hint}</p>}
+        ))}
+      </div>
+      <button type="button" className="btn quiet add-row" onClick={add}><Icon name="plus" />{addLabel}</button>
     </fieldset>
   )
 }
 
-export function CreateCAModal({ open, onClose, cas, onSuccess }) {
+export function CreateCAModal(props) {
+  // « Prefill from a file » (#474): the file's prefill replaces the opener's and the form starts over from it
+  const [fromFile, setFromFile] = useState(null)
+  useEffect(() => { if (!props.open) setFromFile(null) }, [props.open])
+  const prefillFile = useCallback((detail, file) => {
+    setFromFile((prev) => ({ initialData: duplicateCA(detail, { file }).initialData, n: (prev?.n || 0) + 1 }))
+  }, [])
+  return <CreateCAForm key={fromFile?.n || 0} {...props} initialData={fromFile?.initialData || props.initialData || null}
+    onPrefillFile={prefillFile} />
+}
+
+function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPrefillFile }) {
   const { t } = useTranslation()
   const { showSuccess, showError } = useNotification()
   const { muteToasts } = useWebSocket()
 
-  const [createFormType, setCreateFormType] = useState('root')
-  const [createFormParentCAId, setCreateFormParentCAId] = useState(null)
-  const [createFormKeyAlgo, setCreateFormKeyAlgo] = useState('RSA')
-  const [createFormKeySize, setCreateFormKeySize] = useState(DEFAULT_KEY_SIZE.RSA)
-  const [createFormValidity, setCreateFormValidity] = useState('10')
-  const [createFormValidityDays, setCreateFormValidityDays] = useState('')
-  const [showAdvanced, setShowAdvanced] = useState(false)
-  const [createFormPathLength, setCreateFormPathLength] = useState('')
-  const [createFormNamedUrls, setCreateFormNamedUrls] = useState(false)
-  const [createFormNCPermitted, setCreateFormNCPermitted] = useState([])
-  const [createFormNCExcluded, setCreateFormNCExcluded] = useState([])
-  const [createFormDigest, setCreateFormDigest] = useState('auto')
-  const [createFormSignatureScheme, setCreateFormSignatureScheme] = useState('pkcs1v15')
+  // A duplicate (#474) seeds the form once; its parent is kept only while the picker offers it
+  const dup = initialData?.duplicate ? initialData : null
+  const [seed] = useState(() => {
+    if (!dup) return null
+    const parent = resolveDuplicateParent(dup.duplicate, cas)
+    const parentKeyType = (cas || []).find((c) => String(c.id) === parent.parentId)?.key_type
+    return {
+      parentId: parent.parentId,
+      digest: resolveDuplicateDigest(dup, parentKeyType),
+      notes: [...(dup.duplicate.notes || []), ...(parent.note ? [parent.note] : [])],
+    }
+  })
+  const [dupNotes, setDupNotes] = useState(() => seed?.notes || [])
+  const noteId = (n) => `${n.key}:${JSON.stringify(n.params || {})}`
+  const addDupNote = (n) => setDupNotes((all) => (all.some((x) => noteId(x) === noteId(n)) ? all : [...all, n]))
+  const carried = dup?.carried || {}
+
+  const [createFormType, setCreateFormType] = useState(dup?.type || 'root')
+  const [createFormParentCAId, setCreateFormParentCAId] = useState(seed?.parentId ?? null)
+  const [createFormKeyAlgo, setCreateFormKeyAlgo] = useState(dup?.key?.keyAlgo ?? DEFAULT_KEY_ALGO)
+  const [createFormKeySize, setCreateFormKeySize] = useState(dup?.key?.keySize ?? DEFAULT_KEY_SIZE)
+  const [createFormValidity, setCreateFormValidity] = useState(
+    dup?.validity?.years ? String(dup.validity.years) : dup?.validity?.days ? CUSTOM_VALIDITY : '10')
+  const [createFormValidityDays, setCreateFormValidityDays] = useState(dup?.validity?.days ? String(dup.validity.days) : '')
+  const [showAdvanced, setShowAdvanced] = useState(!!dup)
+  const [createFormPathLength, setCreateFormPathLength] = useState(dup?.pathLength ?? '')
+  const [createFormNamedUrls, setCreateFormNamedUrls] = useState(!!dup?.namedUrls)
+  const [createFormNCPermitted, setCreateFormNCPermitted] = useState(dup?.ncPermitted || [])
+  const [createFormNCExcluded, setCreateFormNCExcluded] = useState(dup?.ncExcluded || [])
+  const [createFormDigest, setCreateFormDigest] = useState(seed?.digest || 'auto')
+  const [createFormSignatureScheme, setCreateFormSignatureScheme] = useState(dup?.signatureScheme || 'pkcs1v15')
   // null = untouched (the proposal applies), '' = no profile
-  const [createFormProfile, setCreateFormProfile] = useState(null)
-  const [createFormKeyUsage, setCreateFormKeyUsage] = useState(ROOT_KEY_USAGE)
-  const [createFormEkuServerAuth, setCreateFormEkuServerAuth] = useState(false)
-  const [showCertProfile, setShowCertProfile] = useState(false)
+  const [createFormProfile, setCreateFormProfile] = useState(dup ? (dup.complianceProfile ?? null) : null)
+  // A source without KeyUsage takes the default of its type and key family
+  const [createFormKeyUsage, setCreateFormKeyUsage] = useState(() => dup?.keyUsage
+    || (dup && !(dup.type === 'root' && dup.key?.keyAlgo !== 'ML-DSA' && !/^ML-DSA/.test(dup.hsm?.algorithm || ''))
+      ? INTERMEDIATE_KEY_USAGE : ROOT_KEY_USAGE))
+  const [createFormEkuServerAuth, setCreateFormEkuServerAuth] = useState(!!dup?.ekuServerAuth)
+  // A duplicate's other EKU OIDs, sent as they are beside the serverAuth box
+  const [ekuKept, setEkuKept] = useState(dup?.ekuKept || [])
+  const [showCertProfile, setShowCertProfile] = useState(!!dup)
   // #269: guard against double submits (slow RSA keygens invite double-clicks).
   // A ref, not state: state updates don't apply before React re-renders, so a
   // fast second click would slip through a state-closure guard.
   const [creating, setCreating] = useState(false)
+  // CA/Browser Forum mode (#483): asked for a root, inherited by a TLS subordinate of a CA in it
+  const [createFormCabf, setCreateFormCabf] = useState(false)
+  const [createFormCabfType, setCreateFormCabfType] = useState('dv')
+  const [cabfRefusal, setCabfRefusal] = useState(null)
   const creatingRef = useRef(false)
 
   // HSM key storage state
@@ -126,11 +182,15 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
   const [createFormHsmProviderId, setCreateFormHsmProviderId] = useState('')
   const [createFormHsmKeyMode, setCreateFormHsmKeyMode] = useState('generate') // 'generate' | 'existing'
   const [createFormHsmKeyLabel, setCreateFormHsmKeyLabel] = useState('')
-  const [createFormHsmKeyAlgorithm, setCreateFormHsmKeyAlgorithm] = useState('RSA-3072')
+  const [createFormHsmKeyAlgorithm, setCreateFormHsmKeyAlgorithm] = useState(CA_DEFAULT_LABELS[0])
   const [createFormHsmKeyId, setCreateFormHsmKeyId] = useState('')
   const [hsmProviders, setHsmProviders] = useState([])
   const [hsmKeys, setHsmKeys] = useState([])
   const [hsmLoading, setHsmLoading] = useState(false)
+  const [hsmLoaded, setHsmLoaded] = useState(false)
+  // The server refused the HSM list (no read:hsm) or the creation on the chosen key (403, 409)
+  const [hsmDenied, setHsmDenied] = useState(false)
+  const [hsmRefusal, setHsmRefusal] = useState('')
 
   // Load HSM providers when modal opens
   useEffect(() => {
@@ -142,31 +202,47 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
         if (cancelled) return
         const list = extractData(res) || []
         setHsmProviders(list.filter(p => p.enabled))
+        setHsmDenied(false)
       })
-      .catch(() => { if (!cancelled) setHsmProviders([]) })
-      .finally(() => { if (!cancelled) setHsmLoading(false) })
+      .catch((error) => {
+        if (cancelled) return
+        setHsmProviders([])
+        setHsmDenied(error?.status === 403)
+      })
+      .finally(() => { if (!cancelled) { setHsmLoading(false); setHsmLoaded(true) } })
     return () => { cancelled = true }
   }, [open])
 
-  // Apply RFC 5280 defaults when CA type changes. No EKU on any CA unless
-  // asked for: a serverAuth-only issuing CA invalidates every clientAuth
-  // leaf beneath it for OpenSSL-based validators (the v2.196 API default).
+  // A duplicate's HSM key is generated anew on the same provider while it is offered, else locally
+  const hsmSeeded = useRef(false)
+  const hsmFellBack = useRef(false)
   useEffect(() => {
-    setCreateFormKeyUsage(createFormType === 'root' ? ROOT_KEY_USAGE : INTERMEDIATE_KEY_USAGE)
-    setCreateFormEkuServerAuth(false)
-  }, [createFormType])
+    if (!dup?.hsm || !hsmLoaded || hsmSeeded.current) return
+    hsmSeeded.current = true
+    const res = resolveDuplicateHsm(dup.hsm, hsmProviders)
+    if (!res.providerId) { hsmFellBack.current = true; addDupNote(res.note); return }
+    setCreateFormKeyStorage('hsm')
+    setCreateFormHsmProviderId(res.providerId)
+    setCreateFormHsmKeyMode('generate')
+    if (res.algorithm) setCreateFormHsmKeyAlgorithm(res.algorithm)
+  }, [hsmLoaded]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A refusal belongs to the key that was tried
+  useEffect(() => { setHsmRefusal('') },
+    [createFormHsmKeyId, createFormHsmProviderId, createFormHsmKeyMode, createFormKeyStorage])
 
   // Reset form when modal closes
   useEffect(() => {
     if (open) return
     setCreateFormType('root')
-    setCreateFormKeyAlgo('RSA')
-    setCreateFormKeySize(DEFAULT_KEY_SIZE.RSA)
+    setCreateFormKeyAlgo(DEFAULT_KEY_ALGO)
+    setCreateFormKeySize(DEFAULT_KEY_SIZE)
     setCreateFormDigest('auto')
     setCreateFormSignatureScheme('pkcs1v15')
     setCreateFormProfile(null)
     setCreateFormKeyUsage(ROOT_KEY_USAGE)
     setCreateFormEkuServerAuth(false)
+    setEkuKept([])
     setShowCertProfile(false)
     setShowAdvanced(false)
     setCreateFormPathLength('')
@@ -184,7 +260,7 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
     setCreateFormHsmProviderId('')
     setCreateFormHsmKeyMode('generate')
     setCreateFormHsmKeyLabel('')
-    setCreateFormHsmKeyAlgorithm('RSA-3072')
+    setCreateFormHsmKeyAlgorithm(CA_DEFAULT_LABELS[0])
     setCreateFormHsmKeyId('')
   }, [open])
 
@@ -203,23 +279,67 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
   const proposedProfile = COMPLIANCE_PROFILE_NAMES.includes(parentProfile) ? parentProfile : defaultProfile
   const profileName = createFormProfile ?? proposedProfile
   const profile = profiles[profileName]
-  const { allowedKeyTypes, allowedDigests, allowedSchemes, horizons, requireHsm } =
+  const { allowedKeyTypes, allowedDigests, allowedSchemes, horizons, requireHsm, pqStandalone } =
     useMemo(() => limitsWithProfile(policyLimits, profile), [policyLimits, profile])
   // eu-acm: the CA key lives on an HSM
   const keyStorage = requireHsm ? 'hsm' : createFormKeyStorage
-  const fips = policyLimits.fips
+
+  // Apply RFC 5280 defaults when CA type changes. No EKU on any CA unless
+  // asked for: a serverAuth-only issuing CA invalidates every clientAuth
+  // leaf beneath it for OpenSSL-based validators (the v2.196 API default).
+  // An ML-DSA root keeps digitalSignature, as the API gives it by default (RFC 9881).
+  // The new CA's key: the local choice, the HSM key to generate, or the existing one picked
+  const keyLabel = keyStorage === 'local'
+    ? caKeyLabel(createFormKeyAlgo, createFormKeySize)
+    : createFormHsmKeyMode === 'generate'
+      ? createFormHsmKeyAlgorithm
+      : hsmKeys.find(k => String(k.id) === createFormHsmKeyId)?.algorithm
+  const keyRow = findAlgorithm(keyLabel)
+  const mldsaKey = keyRow?.family === 'ML-DSA'
+  // A duplicate's key usage and EKU stand until the type or the key family changes, even when the
+  // source had no KeyUsage (idempotent under StrictMode)
+  const kuFor = useRef(null)
+  useEffect(() => {
+    const now = `${createFormType}|${mldsaKey}`
+    if (kuFor.current === null && dup) { kuFor.current = now; return }
+    if (kuFor.current === now) return
+    kuFor.current = now
+    setCreateFormKeyUsage(createFormType === 'root' && !mldsaKey ? ROOT_KEY_USAGE : INTERMEDIATE_KEY_USAGE)
+    setCreateFormEkuServerAuth(false)
+    setEkuKept([])
+  }, [createFormType, mldsaKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  const { fips, fipsKeys, mldsa } = policyLimits
   const allowedLocalKeys = useMemo(
     () => CA_KEY_CHOICES.filter(([algo, size]) => isAllowed(allowedKeyTypes, caKeyLabel(algo, size))
-      && (!fips || listAlgorithms({ labels: [caKeyLabel(algo, size)], fips: true }).length > 0)),
-    [allowedKeyTypes, fips],
+      && isUsable(findAlgorithm(caKeyLabel(algo, size)), { fips, fipsKeys, mldsa })
+      && !(pqStandalone && isPostQuantum(caKeyLabel(algo, size)))),
+    [allowedKeyTypes, fips, fipsKeys, mldsa, pqStandalone],
   )
   const allowedDigestChoices = useMemo(
     () => POLICY_DIGESTS.filter(d => isAllowed(allowedDigests, d)), [allowedDigests])
   const noKeyAllowed = allowedLocalKeys.length === 0
-  const noDigestAllowed = allowedDigestChoices.length === 0
-  // 'auto' resolves like the server: the key's own digest when allowed, else the weakest allowed
-  const suggested = defaultDigestFor(createFormKeyAlgo, createFormKeySize)
+  // The parent signs an intermediate: its key decides whether a digest applies (ML-DSA takes none)
+  const parentKeyType = createFormType === 'intermediate'
+    ? (cas || []).find(c => String(c.id) === String(createFormParentCAId))?.key_type
+    : null
+  const parentKeyRow = algorithmForKeyType(parentKeyType)
+  // A key outside the registry (an HSM's RSA-8192) takes a digest
+  const childHasDigest = keyRow?.digest !== null
+  // A parent key outside the registry (RSA-8192) takes a digest, as on the server
+  const keyHasDigest = parentKeyType ? parentKeyRow?.digest !== null : childHasDigest
+  const noDigestAllowed = keyHasDigest && allowedDigestChoices.length === 0
+  // 'auto' resolves like the server: the stronger of the child key's and the parent key's digests,
+  // the parent's alone when the child takes none
+  const childDigest = defaultDigestFor(createFormKeyAlgo, createFormKeySize)
+  const parentDigest = parentDigestFor(parentKeyType)
+  const suggested = childHasDigest ? strongerDigest(childDigest, parentDigest) : (parentDigest || childDigest)
   const autoDigest = allowedDigestChoices.includes(suggested) ? suggested : allowedDigestChoices[0]
+  // A duplicate's digest is resolved again for each parent picked, against the form's current key,
+  // until the operator picks a digest; a key outside the registry (keyRow undefined) falls back to the source's digest
+  const digestPicked = useRef(false)
+  useEffect(() => {
+    if (dup && !digestPicked.current) setCreateFormDigest(resolveDuplicateDigest(dup, parentKeyType, keyRow?.digest))
+  }, [parentKeyType]) // eslint-disable-line react-hooks/exhaustive-deps
   const validityDaysValue = createFormValidity === CUSTOM_VALIDITY
     ? parseInt(createFormValidityDays) : parseInt(createFormValidity) * 365
   // Load HSM signing keys when provider selected and "use existing" mode active
@@ -238,23 +358,29 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
     return () => { cancelled = true }
   }, [keyStorage, createFormHsmKeyMode, createFormHsmProviderId])
 
-  const usesRsa2048 = keyStorage === 'local'
-    ? createFormKeyAlgo === 'RSA' && createFormKeySize === '2048'
-    : createFormHsmKeyMode === 'generate' && createFormHsmKeyAlgorithm === 'RSA-2048'
-  const rsa2048PastHorizon = createFormType !== 'external' && usesRsa2048
-    && Number.isFinite(validityDaysValue) && Date.now() + validityDaysValue * 86400000 >= RSA_2048_HORIZON
+  const horizonLabel = keyStorage === 'local'
+    ? caKeyLabel(createFormKeyAlgo, createFormKeySize)
+    : createFormHsmKeyMode === 'generate' ? createFormHsmKeyAlgorithm : null
+  const horizonRow = findAlgorithm(horizonLabel)
+  const usesShortRsa = horizonRow?.family === 'RSA' && horizonRow.bits < SHORT_RSA_BITS
+  const rsa2048PastHorizon = createFormType !== 'external' && usesShortRsa
+    && Number.isFinite(validityDaysValue) && Date.now() + validityDaysValue * 86400000 >= SHORT_RSA_HORIZON
   const hsmProviderType = hsmProviders.find(p => String(p.id) === createFormHsmProviderId)?.provider_type
-  // Brainpool only on a PKCS#11 provider; none shown until a provider is chosen
+  // Brainpool only on a PKCS#11 provider; none shown until a provider is chosen. An HSM key
+  // signs outside the loaded module: in FIPS mode only what every module approves (no fipsKeys)
   const hsmAlgorithms = useMemo(
-    () => listAlgorithms({ generate: true, provider: hsmProviderType ?? '', fips })
-      .filter(a => isAllowed(allowedKeyTypes, a.label)),
-    [allowedKeyTypes, hsmProviderType, fips])
+    () => listAlgorithms({ generate: true, provider: hsmProviderType ?? '', fips, mldsa })
+      .filter(a => isAllowed(allowedKeyTypes, a.label) && !(pqStandalone && isPostQuantum(a.label))),
+    [allowedKeyTypes, hsmProviderType, fips, mldsa, pqStandalone])
   const hsmAlgorithmOptions = useMemo(() => hsmAlgorithms.map(a => a.label), [hsmAlgorithms])
-  const keyIsRsa = keyStorage === 'local'
-    ? createFormKeyAlgo === 'RSA'
-    : createFormHsmKeyMode === 'generate'
-      ? createFormHsmKeyAlgorithm.startsWith('RSA')
-      : Boolean(hsmKeys.find(k => String(k.id) === createFormHsmKeyId)?.algorithm?.startsWith('RSA'))
+  // Existing keys pass the same filters; one outside the registry (RSA-8192) is refused only in FIPS mode
+  const usableHsmKeys = useMemo(() => hsmKeys.filter(k => {
+    const row = findAlgorithm(k.algorithm)
+    return isAllowed(allowedKeyTypes, k.algorithm) && (row ? isUsable(row, { fips, mldsa }) : !fips)
+      && !(pqStandalone && isPostQuantum(k.algorithm))
+  }), [hsmKeys, allowedKeyTypes, fips, mldsa, pqStandalone])
+  // An HSM key synced from the token may be an RSA size the registry does not list ('RSA-8192')
+  const keyIsRsa = keyRow?.family === 'RSA' || /^RSA-\d+$/.test(keyLabel ?? '')
   const pssAvailable = keyIsRsa && (keyStorage === 'local' || PSS_HSM_TYPES.includes(hsmProviderType))
   // The schemes the profile leaves: PSS imposed under bsi
   const schemeChoices = [
@@ -262,24 +388,36 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
     ...(pssAvailable && isAllowed(allowedSchemes, 'rsa_pss') ? ['pss'] : []),
   ]
   const noSchemeAllowed = keyIsRsa && schemeChoices.length === 0
-  const horizonLabel = keyStorage === 'local'
-    ? caKeyLabel(createFormKeyAlgo, createFormKeySize)
-    : createFormHsmKeyMode === 'generate' ? createFormHsmKeyAlgorithm : null
   const profileHorizon = createFormType !== 'external' ? horizons[horizonLabel] : null
   const pastProfileHorizon = Boolean(profileHorizon) && Number.isFinite(validityDaysValue)
     && Date.now() + validityDaysValue * 86400000 > Date.parse(profileHorizon) + 86400000
+  // An intermediate is signed by a parent: without one the server refuses it
+  const missingParent = createFormType === 'intermediate' && !createFormParentCAId
+  const parentCa = createFormType === 'intermediate' && createFormParentCAId
+    ? (cas || []).find((c) => String(c.id) === String(createFormParentCAId)) : null
+  // No EKU, serverAuth or anyExtendedKeyUsage: the subordinate may issue TLS server certificates
+  const tlsSubordinate = createFormEkuServerAuth || !ekuKept.length || ekuKept.some((o) => TLS_EKUS.includes(o))
+  const cabfInherited = !!parentCa?.cabf_mode && tlsSubordinate
+  const cabfOn = (createFormType === 'root' && createFormCabf) || cabfInherited
   const policyBlocksCreate = noDigestAllowed || noSchemeAllowed || (keyStorage === 'local'
     ? noKeyAllowed
     : createFormHsmKeyMode === 'generate' && hsmAlgorithmOptions.length === 0)
 
   // A key or digest the policies forbid switches to the first allowed one
+  const dupKeyRefused = useRef(false)
   useEffect(() => {
     if (noKeyAllowed) return
     if (allowedLocalKeys.some(([a, sz]) => a === createFormKeyAlgo && sz === createFormKeySize)) return
+    if (dup?.key && dup.key.keyAlgo === createFormKeyAlgo && dup.key.keySize === createFormKeySize) dupKeyRefused.current = true
     const [algo, size] = allowedLocalKeys.find(([a]) => a === createFormKeyAlgo) || allowedLocalKeys[0]
     setCreateFormKeyAlgo(algo)
     setCreateFormKeySize(size)
-  }, [allowedLocalKeys, noKeyAllowed, createFormKeyAlgo, createFormKeySize])
+  }, [allowedLocalKeys, noKeyAllowed, createFormKeyAlgo, createFormKeySize]) // eslint-disable-line react-hooks/exhaustive-deps
+  // The duplicate's refused key is said once it is known to be local: its own, or an HSM one whose provider is gone
+  useEffect(() => {
+    if (!dupKeyRefused.current || keyStorage !== 'local' || (dup?.hsm && !hsmFellBack.current)) return
+    addDupNote({ key: 'certificates.duplicate.notes.keyReplaced', params: { key: caKeyLabel(dup.key.keyAlgo, dup.key.keySize) } })
+  }, [keyStorage, hsmLoaded, createFormKeyAlgo, createFormKeySize]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (createFormDigest !== 'auto' && !allowedDigestChoices.includes(createFormDigest)) {
       setCreateFormDigest('auto')
@@ -292,13 +430,22 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
   }, [schemeChoices.join(), createFormSignatureScheme]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (hsmAlgorithmOptions.length && !hsmAlgorithmOptions.includes(createFormHsmKeyAlgorithm)) {
+      // The duplicate's HSM algorithm the provider or the policies refuse: replaced, and said
+      if (dup?.hsm?.algorithm && hsmSeeded.current && !hsmFellBack.current && createFormHsmKeyAlgorithm === dup.hsm.algorithm) {
+        addDupNote({ key: 'cas.duplicate.notes.hsmAlgorithm', params: { key: dup.hsm.algorithm } })
+      }
       setCreateFormHsmKeyAlgorithm(hsmAlgorithmOptions[0])
     }
-  }, [hsmAlgorithmOptions, createFormHsmKeyAlgorithm])
+  }, [hsmAlgorithmOptions, createFormHsmKeyAlgorithm]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (createFormHsmKeyId && !usableHsmKeys.some(k => String(k.id) === createFormHsmKeyId)) {
+      setCreateFormHsmKeyId('')
+    }
+  }, [usableHsmKeys, createFormHsmKeyId])
 
   const handleCreateCA = async (e) => {
     e.preventDefault()
-    if (creatingRef.current) return
+    if (creatingRef.current || missingParent) return
     creatingRef.current = true
     setCreating(true)
     try {
@@ -320,7 +467,8 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
         locality: formData.get('locality'),
         description: formData.get('description'),
         keyAlgo: createFormKeyAlgo,
-        keySize: createFormKeyAlgo === 'ECDSA' ? createFormKeySize : parseInt(createFormKeySize),
+        // RSA bits and ML-DSA levels are numbers, curves are names
+        keySize: /^\d+$/.test(createFormKeySize) ? parseInt(createFormKeySize, 10) : createFormKeySize,
         type: createFormType,
         // Validity and parent are decided by the external signer in external mode
         ...(createFormType !== 'external' && {
@@ -331,15 +479,21 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
         }),
         ...(createFormPathLength !== '' && { pathLength: parseInt(createFormPathLength) }),
         namedUrls: createFormNamedUrls,
-        hashAlgorithm: createFormDigest,
+        ...(keyHasDigest && { hashAlgorithm: createFormDigest }),
         ...(pssAvailable && { signatureScheme: createFormSignatureScheme }),
         ...(profileName ? { complianceProfile: profileName } : createFormProfile !== null && { complianceProfile: null }),
         keyUsage: createFormKeyUsage,
         ...(createFormType === 'intermediate' && {
-          extendedKeyUsage: createFormEkuServerAuth ? ['serverAuth'] : [],
+          // Under a parent in the CA/Browser Forum mode a TLS subordinate carries serverAuth (BR 7.1.2.6)
+          extendedKeyUsage: createFormEkuServerAuth || ekuKept.length || !cabfInherited
+            ? [...(createFormEkuServerAuth ? ['serverAuth'] : []), ...ekuKept] : ['serverAuth'],
         }),
         ...(ncPermitted.length && { nameConstraintsPermitted: ncPermitted }),
         ...(ncExcluded.length && { nameConstraintsExcluded: ncExcluded }),
+        // A duplicate's policy settings without a field here; an external signer sets its own
+        ...(createFormType !== 'external' && carried),
+        ...(createFormType === 'root' && createFormCabf && { cabfMode: true }),
+        ...(cabfOn && { cabfValidationType: createFormCabfType }),
       }
 
       // HSM key storage — replaces local key fields
@@ -372,12 +526,14 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
         }
       }
 
+      setHsmRefusal('')
+      setCabfRefusal(null)
       muteToasts()
       const response = await casService.create(data)
       const created = extractData(response)
       if (created?.pending && created?.csr_pem) {
         // Hand the CSR to the user right away — it goes to the external CA.
-        const name = (created.descr || created.common_name || 'ca').replace(/[^a-zA-Z0-9._-]+/g, '_')
+        const name = created.descr || created.common_name || 'ca'
         downloadBlob(new Blob([created.csr_pem], { type: 'application/x-pem-file' }), `${name}.csr`)
         showSuccess(t('cas.csrDownloadStarted'))
       } else {
@@ -386,466 +542,300 @@ export function CreateCAModal({ open, onClose, cas, onSuccess }) {
       onClose()
       onSuccess(created)
     } catch (error) {
-      showError(error.message || t('cas.createFailed'))
+      // A refusal of the mode lists its violations in the form, the entry kept for a correction
+      const refusal = cabfRefusalOf(error)
+      if (refusal) setCabfRefusal(refusal)
+      else showError(error.message || t('cas.createFailed'))
+      if (keyStorage === 'hsm' && (error?.status === 403 || error?.status === 409)) {
+        setHsmRefusal(error.message || t('cas.createFailed'))
+      }
     } finally {
       creatingRef.current = false
       setCreating(false)
     }
   }
 
+  // A hint under its field when short, in the « ? » beside the label when long; the control is described by it either way
+  const field = (id, label, control, hint) => {
+    const tip = hintAsTip(hint?.text)
+    const described = hint?.text && isValidElement(control) && control.type !== Fragment && !control.props['aria-describedby']
+      ? cloneElement(control, { 'aria-describedby': `hint-${id}` }) : control
+    return (
+      <div className={hint?.full ? 'field full' : 'field'}>
+        <WithTip tip={tip} id={`hint-${id}`} label={label} hint={hint?.text}><label htmlFor={id}>{label}</label></WithTip>
+        {described}
+        {hint?.text && !tip && <small id={`hint-${id}`}>{hint.text}</small>}
+      </div>
+    )
+  }
+  /** A check line whose hint follows its label: in the « ? » when long, under it when short or `mode` « inline ». */
+  const checkHint = (id, label, hint, box, mode) => (
+    <div className="field full">
+      <WithTip tip={hintAsTip(hint, mode)} id={`hint-${id}`} label={label} hint={hint}><label className="checkbox-line">{box(`hint-${id}`)}<span>{label}</span></label></WithTip>
+      {!hintAsTip(hint, mode) && <small id={`hint-${id}`}>{hint}</small>}
+    </div>
+  )
+  const select = (id, value, onChange, options, extra = {}) => (
+    <select id={id} value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...extra}>
+      {extra.required && !value && <option value="" disabled hidden>{t('cas.create.choose')}</option>}
+      {groupRuns(options).map((run) => (run.group
+        ? <optgroup key={run.group} label={run.group}>{run.options.map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}</optgroup>
+        : run.options.map((x) => <option key={x.value} value={x.value}>{x.label}</option>)))}
+    </select>
+  )
+  const warn = (text, role = 'note') => <p className="notice warn" role={role}><Icon name="warning" /><span>{text}</span></p>
+  const refuse = (text) => <p className="field-error" role="alert"><Icon name="warning" /><span>{text}</span></p>
+  const radio = (name, value, current, onChange, label, { disabled = false, hint } = {}) => (
+    <RadioOption id={`${name}-${value}`} name={name} option={{ value, label, hint }} checked={current === value} disabled={disabled} onPick={() => onChange(value)} />
+  )
+  /** A fold's toggle, then the « ? » of its introduction when long (a button cannot hold another). */
+  const foldHead = (toggleEl, id, label, hint) => (hintAsTip(hint)
+    ? <div className="advanced-head">{toggleEl}<HelpTip id={`hint-${id}`} label={label}>{hint}</HelpTip></div>
+    : toggleEl)
+  const toggle = (id, open, onToggle, label, sub) => (
+    <button type="button" className="advanced-toggle" id={`${id}-toggle`} aria-expanded={open} aria-controls={id} onClick={onToggle}>
+      <Icon name={open ? 'down' : 'right'} /><span>{label}</span>{sub && <small>{sub}</small>}
+    </button>
+  )
+  const parentHint = unlistedSigningCas(cas) > 0 ? t('cas.notListedForSigning', { count: unlistedSigningCas(cas) }) : undefined
+  const profileHint = createFormProfile === null && profileName
+    ? t(COMPLIANCE_PROFILE_NAMES.includes(parentProfile) ? 'cas.complianceProfileFromParent' : 'cas.complianceProfileFromDefault')
+    : t('cas.complianceProfileHelp')
+
+  const subject = dup?.subject || {}
+  const keptList = Object.entries(carried).map(([k, v]) => `${CARRIED_NAMES[k] || k} ${Array.isArray(v) ? v.join(' ') : v}`)
+  if (createFormType === 'intermediate' && ekuKept.length) keptList.push(`extendedKeyUsage ${ekuKept.map((oid) => dup?.ekuNames?.[oid] || `(${oid})`).join(' ')}`)
+
+  if (!open) return null
+  // The mockup's setupDialog(): a modal holding a form of `.form-fields`, then Annuler and the primary action
   return (
-    <Modal
-      open={open}
-      onOpenChange={onClose}
-      title={t('common.createCA')}
-      size="lg"
-    >
-      <form onSubmit={handleCreateCA} className="space-y-6 p-4">
-        <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-text-primary">{t('cas.subjectInfo')}</h3>
-          <Input name="commonName" label={t('common.commonName') + ' (CN)'} placeholder={t('cas.cnPlaceholder')} required />
-          <div className="grid grid-cols-2 gap-4">
-            <Input name="country" label={t('common.country') + ' (C)'} placeholder={t('common.countryPlaceholder')} maxLength={2} />
-            <Input name="state" label={t('common.stateProvince') + ' (ST)'} placeholder={t('common.statePlaceholder')} />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <Input name="locality" label={t('cas.locality') + ' (L)'} placeholder={t('cas.localityPlaceholder')} />
-            <Input name="organization" label={t('common.organization') + ' (O)'} placeholder={t('cas.orgPlaceholder')} />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <Input name="organizationalUnit" label={t('common.orgUnit') + ' (OU)'} placeholder={t('csrs.departmentPlaceholder')} />
-            <Input name="description" label={t('common.description')} placeholder={t('cas.descriptionPlaceholder')} />
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <Select
-            label={t('cas.complianceProfile')}
-            options={[
-              { value: '', label: t('cas.complianceProfileNone') },
-              ...COMPLIANCE_PROFILE_NAMES.map(n => ({
-                value: n,
-                label: profiles[n] ? `${profiles[n].title} (${profiles[n].reference})` : n,
-              })),
-            ]}
-            value={profileName}
-            onChange={(value) => setCreateFormProfile(value)}
-            helperText={
-              createFormProfile === null && profileName
-                ? t(COMPLIANCE_PROFILE_NAMES.includes(parentProfile) ? 'cas.complianceProfileFromParent' : 'cas.complianceProfileFromDefault')
-                : t('cas.complianceProfileHelp')
-            }
-          />
-          {requireHsm && (
-            <p className="text-xs text-text-secondary">{t('cas.create.profileRequiresHsm')}</p>
-          )}
-        </div>
-
-        <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-text-primary">{t('cas.create.keyStorage')}</h3>
-          <div className="flex gap-2">
-            <label className={cn(
-              'flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer transition-all',
-              keyStorage === 'local'
-                ? 'border-accent-primary bg-accent-primary-op10 text-accent-primary font-semibold'
-                : 'border-border hover:border-border-hover text-text-secondary'
-            )}>
-              <input
-                type="radio"
-                name="keyStorage"
-                value="local"
-                className="sr-only"
-                checked={keyStorage === 'local'}
-                disabled={requireHsm}
-                onChange={() => setCreateFormKeyStorage('local')}
-              />
-              {t('cas.create.keyStorageLocal')}
-            </label>
-            <label className={cn(
-              'flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer transition-all',
-              keyStorage === 'hsm'
-                ? 'border-accent-primary bg-accent-primary-op10 text-accent-primary font-semibold'
-                : 'border-border hover:border-border-hover text-text-secondary'
-            )}>
-              <input
-                type="radio"
-                name="keyStorage"
-                value="hsm"
-                className="sr-only"
-                checked={keyStorage === 'hsm'}
-                onChange={() => setCreateFormKeyStorage('hsm')}
-              />
-              {t('cas.create.keyStorageHsm')}
-            </label>
-          </div>
-        </div>
-
-        {keyStorage === 'local' && (
-        <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-text-primary">{t('cas.keyConfiguration')}</h3>
-          <div className="grid grid-cols-2 gap-4">
-            <Select
-              label={t('common.keyAlgorithm')}
-              options={[
-                { value: 'RSA', label: 'RSA' },
-                { value: 'ECDSA', label: 'ECDSA' }
-              ].filter(o => noKeyAllowed || allowedLocalKeys.some(([a]) => a === o.value))}
-              value={createFormKeyAlgo}
-              onChange={(value) => {
-                setCreateFormKeyAlgo(value)
-                const sizes = allowedLocalKeys.filter(([a]) => a === value).map(([, sz]) => sz)
-                setCreateFormKeySize(sizes.includes(DEFAULT_KEY_SIZE[value])
-                  ? DEFAULT_KEY_SIZE[value] : sizes[0] || DEFAULT_KEY_SIZE[value])
-              }}
-            />
-            <Select
-              label={t('common.keySize')}
-              options={(createFormKeyAlgo === 'ECDSA'
-                ? groupedOptions(EC_CA_ALGORITHMS, t, k => k.display, k => k.ca[1])
-                : [
-                  { value: '2048', label: '2048 bits' },
-                  { value: '3072', label: '3072 bits' },
-                  { value: '4096', label: '4096 bits' }
-                ]).filter(o => noKeyAllowed || allowedLocalKeys.some(([a, sz]) => a === createFormKeyAlgo && sz === o.value))}
-              value={createFormKeySize}
-              onChange={(value) => setCreateFormKeySize(value)}
-            />
-            <Select
-              label={t('common.signatureAlgorithm')}
-              options={[
-                ...(noDigestAllowed ? [] : [{ value: 'auto', label: t('cas.create.digestAuto') }]),
-                ...allowedDigestChoices.map(d => ({ value: d, label: d.toUpperCase().replace('SHA', 'SHA-') })),
-              ]}
-              value={createFormDigest}
-              onChange={(value) => setCreateFormDigest(value)}
-              helperText={
-                createFormDigest === 'auto' && autoDigest
-                  ? t('cas.create.digestAutoHint', { digest: autoDigest.toUpperCase() })
-                  : undefined
-              }
-            />
-          </div>
-          {noKeyAllowed && (
-            <p className="text-xs text-status-danger" role="alert">{t('cas.create.noKeyTypeAllowedByPolicy')}</p>
-          )}
-        </div>
-        )}
-        {noSchemeAllowed && (
-          <p className="text-xs text-status-danger" role="alert">{t('cas.create.noSchemeAllowedByProfile')}</p>
-        )}
-        {noDigestAllowed && (
-          <p className="text-xs text-status-danger" role="alert">{t('cas.create.noDigestAllowedByPolicy')}</p>
-        )}
-        {createFormType !== 'external' && <BrainpoolNotice label={horizonLabel} />}
-        {pastProfileHorizon && (
-          <div className="px-3 py-2 rounded-lg border border-status-warning bg-status-warning-op10 text-xs text-status-warning">
-            {t('cas.create.profileHorizon', { key: horizonLabel, date: profileHorizon })}
-          </div>
-        )}
-        {rsa2048PastHorizon && (
-          <div className="px-3 py-2 rounded-lg border border-status-warning bg-status-warning-op10 text-xs text-status-warning">
-            {t('cas.create.rsa2048Horizon')}
-          </div>
-        )}
-
-        {keyStorage === 'hsm' && (
-        <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-text-primary">{t('cas.keyConfiguration')}</h3>
-          {!hsmLoading && hsmProviders.length === 0 ? (
-            <div className="px-3 py-2 rounded-lg border border-status-warning bg-status-warning-op10 text-xs text-status-warning">
-              {t('cas.create.hsmNoProviders')}
-            </div>
-          ) : (
-            <>
-              <Select
-                label={t('cas.create.hsmProvider')}
-                options={hsmProviders.map(p => ({
-                  value: p.id.toString(),
-                  label: `${p.name} (${p.provider_type})`
-                }))}
-                value={createFormHsmProviderId}
-                onChange={(v) => { setCreateFormHsmProviderId(v); setCreateFormHsmKeyId('') }}
-                required
-              />
-              <div>
-                <label className="block text-xs font-medium text-text-secondary mb-1.5">
-                  {t('cas.create.hsmKeyMode')}
-                </label>
-                <div className="flex gap-2">
-                  <label className={cn(
-                    'flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer transition-all',
-                    createFormHsmKeyMode === 'generate'
-                      ? 'border-accent-primary bg-accent-primary-op10 text-accent-primary font-semibold'
-                      : 'border-border hover:border-border-hover text-text-secondary'
-                  )}>
-                    <input
-                      type="radio"
-                      name="hsmKeyMode"
-                      value="generate"
-                      className="sr-only"
-                      checked={createFormHsmKeyMode === 'generate'}
-                      onChange={() => setCreateFormHsmKeyMode('generate')}
-                    />
-                    {t('cas.create.hsmKeyModeGenerate')}
-                  </label>
-                  <label className={cn(
-                    'flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer transition-all',
-                    createFormHsmKeyMode === 'existing'
-                      ? 'border-accent-primary bg-accent-primary-op10 text-accent-primary font-semibold'
-                      : 'border-border hover:border-border-hover text-text-secondary'
-                  )}>
-                    <input
-                      type="radio"
-                      name="hsmKeyMode"
-                      value="existing"
-                      className="sr-only"
-                      checked={createFormHsmKeyMode === 'existing'}
-                      onChange={() => setCreateFormHsmKeyMode('existing')}
-                    />
-                    {t('cas.create.hsmKeyModeExisting')}
-                  </label>
-                </div>
-              </div>
-
-              {createFormHsmKeyMode === 'generate' && (
-                <div className="grid grid-cols-2 gap-4">
-                  <Input
-                    label={t('cas.create.hsmKeyLabel')}
-                    value={createFormHsmKeyLabel}
-                    onChange={(e) => setCreateFormHsmKeyLabel(e.target.value)}
-                    placeholder="ca-signing-key-1"
-                    helperText={t('cas.create.hsmKeyLabelHelp')}
-                    required
-                  />
-                  <Select
-                    label={t('cas.create.hsmKeyAlgorithm')}
-                    options={groupedOptions(hsmAlgorithms, t, a => a.label)}
-                    value={createFormHsmKeyAlgorithm}
-                    onChange={(v) => setCreateFormHsmKeyAlgorithm(v)}
-                  />
-                </div>
-              )}
-              {createFormHsmKeyMode === 'generate' && hsmAlgorithmOptions.length === 0 && (
-                <p className="text-xs text-status-danger" role="alert">{t('cas.create.noKeyTypeAllowedByPolicy')}</p>
-              )}
-
-              {createFormHsmKeyMode === 'existing' && (
-                createFormHsmProviderId && hsmKeys.length === 0 ? (
-                  <div className="px-3 py-2 rounded-lg border border-status-warning bg-status-warning-op10 text-xs text-status-warning">
-                    {t('cas.create.hsmNoUnusedKeys')}
-                  </div>
-                ) : (
-                  <Select
-                    label={t('cas.create.hsmExistingKey')}
-                    options={hsmKeys.map(k => ({
-                      value: k.id.toString(),
-                      label: `${k.label} (${k.algorithm})`
-                    }))}
-                    value={createFormHsmKeyId}
-                    onChange={(v) => setCreateFormHsmKeyId(v)}
-                    required
-                  />
-                )
-              )}
-            </>
-          )}
-        </div>
-        )}
-
-        {keyIsRsa && (
-          <Select
-            label={t('cas.signatureScheme')}
-            options={schemeChoices.map(v => ({
-              value: v, label: t(v === 'pss' ? 'cas.signatureSchemePss' : 'cas.signatureSchemePkcs1v15'),
-            }))}
-            value={createFormSignatureScheme}
-            onChange={(value) => setCreateFormSignatureScheme(value)}
-            helperText={pssAvailable ? t('cas.signatureSchemeHelp') : t('cas.signatureSchemeHsmUnsupported')}
-          />
-        )}
-
-        {createFormType !== 'external' && (
-          <div className="space-y-4">
-            <Select
-              label={t('common.validityPeriod')}
-              options={[
-                ...VALIDITY_YEAR_PRESETS.map(years => ({
-                  value: String(years), label: t('cas.yearsValidity', { count: years }),
-                })),
-                { value: CUSTOM_VALIDITY, label: t('cas.customValidityDays') },
-              ]}
-              value={createFormValidity}
-              onChange={(value) => setCreateFormValidity(value)}
-            />
-            {createFormValidity === CUSTOM_VALIDITY && (
-              <Input
-                name="validityDays"
-                type="number"
-                min={1}
-                max={MAX_CA_VALIDITY_DAYS}
-                required
-                label={t('cas.validityDays')}
-                value={createFormValidityDays}
-                onChange={(e) => setCreateFormValidityDays(e.target.value)}
-                helperText={t('cas.validityDaysHelp', { max: MAX_CA_VALIDITY_DAYS })}
-              />
-            )}
-          </div>
-        )}
-
-        <div className="space-y-4">
-          <h3 className="text-sm font-semibold text-text-primary">{t('cas.caType')}</h3>
-          <Select
-            label={t('common.type')}
-            options={[
-              { value: 'root', label: t('cas.rootCASelfSigned') },
-              { value: 'intermediate', label: t('cas.intermediateCASigned') },
-              { value: 'external', label: t('cas.externalCASigned') }
-            ]}
-            value={createFormType}
-            onChange={(value) => setCreateFormType(value)}
-          />
-          {createFormType === 'external' && (
-            <p className="text-xs text-text-secondary">{t('cas.create.externalHint')}</p>
-          )}
-          {createFormType === 'intermediate' && (
-            <Select
-              label={t('cas.parentCA')}
-              options={signingCas(cas).map(ca => ({
-                value: ca.id.toString(),
-                label: ca.name || ca.descr || ca.common_name
-              }))}
-              value={createFormParentCAId}
-              onChange={(value) => setCreateFormParentCAId(value)}
-              required
-            />
-          )}
-        </div>
-
-        {/* Certificate profile (RFC 5280 Key Usage / EKU) */}
-        <div className="space-y-4">
-          <button
-            type="button"
-            className="flex items-center gap-2 text-sm font-semibold text-text-secondary hover:text-text-primary transition-colors"
-            onClick={() => setShowCertProfile(!showCertProfile)}
-          >
-            {showCertProfile ? <CaretDown size={14} /> : <CaretRight size={14} />}
-            {t('cas.create.certificateProfile')}
-          </button>
-          {showCertProfile && (
-            <div className="space-y-4 pl-2 border-l-2 border-border">
-              <p className="text-xs text-text-secondary">{t('cas.create.certificateProfileHelp')}</p>
-              <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-text-secondary">{t('common.keyUsage')}</legend>
-                {CA_KU_OPTIONS.map((ku) => (
-                  <label key={ku} className="flex items-center gap-2 text-sm text-text-primary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="rounded border-border"
-                      checked={createFormKeyUsage.includes(ku)}
-                      onChange={(e) => {
-                        setCreateFormKeyUsage((prev) => {
-                          if (e.target.checked) {
-                            return prev.includes(ku) ? prev : [...prev, ku]
-                          }
-                          return prev.filter((x) => x !== ku)
-                        })
-                      }}
-                    />
-                    {ku}
-                  </label>
-                ))}
-              </fieldset>
-              {createFormType === 'intermediate' && (
-                <label className="flex items-center gap-2 text-sm text-text-primary cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="rounded border-border"
-                    checked={createFormEkuServerAuth}
-                    onChange={(e) => setCreateFormEkuServerAuth(e.target.checked)}
-                  />
-                  {t('cas.create.ekuServerAuth')}
-                </label>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Advanced Constraints (RFC 5280) */}
-        <div className="space-y-4">
-          <button
-            type="button"
-            className="flex items-center gap-2 text-sm font-semibold text-text-secondary hover:text-text-primary transition-colors"
-            onClick={() => setShowAdvanced(!showAdvanced)}
-          >
-            {showAdvanced ? <CaretDown size={14} /> : <CaretRight size={14} />}
-            {t('cas.advancedConstraints')}
-          </button>
-          {showAdvanced && (
-            <div className="space-y-4 pl-2 border-l-2 border-border">
-              <Input
-                label={t('cas.pathLength')}
-                type="number"
-                min="0"
-                value={createFormPathLength}
-                onChange={(e) => setCreateFormPathLength(e.target.value)}
-                placeholder={t('cas.pathLengthPlaceholder')}
-              />
-              {createFormType === 'external' ? (
-                <p className="text-xs text-text-tertiary">{t('cas.nameConstraintsExternalNote')}</p>
-              ) : (
+    <AtelierDialog title={t('cas.create.title')} onClose={onClose} testId="create-ca-dialog">
+      <form id="create-ca-form" onSubmit={handleCreateCA}>
+        <PrefillFromFile kind="ca" onRead={onPrefillFile} />
+        {dup && (
+          <div className="notice" role="note" data-testid="duplicate-ca-note">
+            <Icon name="help" />
+            <span>
+              {dup.duplicate.file ? t('cas.duplicate.fromFile', { file: dup.duplicate.file }) : t('cas.duplicate.intro')} {t('cas.duplicate.cnWhy')}
+              {dupNotes.length > 0 && (
                 <>
-                  <NameConstraintRows
-                    label={t('cas.nameConstraintsPermitted')}
-                    hint={t('cas.nameConstraintsPermittedHint')}
-                    addLabel={t('cas.nameConstraintAddPermitted')}
-                    rows={createFormNCPermitted}
-                    onChange={setCreateFormNCPermitted}
-                  />
-                  <NameConstraintRows
-                    label={t('cas.nameConstraintsExcluded')}
-                    hint={t('cas.nameConstraintsExcludedHint')}
-                    addLabel={t('cas.nameConstraintAddExcluded')}
-                    rows={createFormNCExcluded}
-                    onChange={setCreateFormNCExcluded}
-                  />
+                  {' '}{t('certificates.duplicate.notCopied')}
+                  <ul className="duplicate-notes">{dupNotes.map((n) => <li key={noteId(n)}>{t(n.key, n.params)}</li>)}</ul>
                 </>
               )}
-              <label className="flex items-start gap-2 text-sm text-text-secondary cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={createFormNamedUrls}
-                  onChange={(e) => setCreateFormNamedUrls(e.target.checked)}
-                />
-                <span>
-                  {t('cas.namedUrls')}
-                  <span className="block text-xs text-text-tertiary">{t('cas.namedUrlsHint')}</span>
-                </span>
-              </label>
-            </div>
-          )}
-        </div>
+              {keptList.length > 0 && createFormType !== 'external' && (
+                <span className="duplicate-kept">{t('cas.duplicate.kept', { list: keptList.join(', ') })}</span>
+              )}
+            </span>
+          </div>
+        )}
+        <div className="form-fields">
+          {field('ca-type', t('common.type'), select('ca-type', createFormType, setCreateFormType, [
+            { value: 'root', label: t('cas.rootCASelfSigned') },
+            { value: 'intermediate', label: t('cas.intermediateCASigned') },
+            { value: 'external', label: t('cas.externalCASigned') },
+          ]), { text: createFormType === 'external' ? t('cas.create.externalHint') : undefined })}
+          {createFormType === 'intermediate' && field('ca-parent', t('cas.parentCA'), select('ca-parent', createFormParentCAId, setCreateFormParentCAId,
+            withLevels(t, cas, signingCas(cas), (c) => c.name || c.descr || c.common_name).map((ca) => ({ value: ca.id.toString(), label: ca.levelLabel })), { required: true, 'aria-describedby': parentHint ? 'hint-ca-parent' : undefined }),
+          { text: parentHint })}
 
-        <div className="flex justify-end gap-2 pt-4 border-t border-border">
-          <Button type="button" variant="secondary" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            type="submit"
+          <div className={dup ? 'field full duplicate-cn' : 'field full'}>
+            <label htmlFor="ca-cn">{dnLabel(t, 'commonName')}</label>
+            <input id="ca-cn" name="commonName" placeholder={t('cas.cnPlaceholder')} required maxLength={64} autoComplete="off"
+              defaultValue={subject.cn || ''} {...(dup && { 'data-autofocus': '', 'aria-describedby': 'hint-ca-cn' })} />
+            {dup && <small id="hint-ca-cn" className="warn">{t('cas.duplicate.cnHint')}</small>}
+          </div>
+          {field('ca-country', dnLabel(t, 'country'), <input id="ca-country" name="country" placeholder={t('common.countryPlaceholder')} maxLength={2} autoComplete="off" defaultValue={subject.country || ''} />)}
+          {field('ca-state', dnLabel(t, 'state'), <input id="ca-state" name="state" placeholder={t('common.statePlaceholder')} autoComplete="off" defaultValue={subject.state || ''} />)}
+          {field('ca-locality', dnLabel(t, 'locality'), <input id="ca-locality" name="locality" placeholder={t('cas.localityPlaceholder')} autoComplete="off" defaultValue={subject.locality || ''} />)}
+          {field('ca-organization', dnLabel(t, 'organization'), <input id="ca-organization" name="organization" placeholder={t('cas.orgPlaceholder')} autoComplete="off" defaultValue={subject.organization || ''} />)}
+          {field('ca-ou', dnLabel(t, 'orgUnit'), <input id="ca-ou" name="organizationalUnit" placeholder={t('csrs.departmentPlaceholder')} autoComplete="off" defaultValue={subject.organizational_unit || ''} />)}
+          {field('ca-description', t('cas.label.displayName'), <input id="ca-description" name="description" placeholder={t('cas.label.displayNamePlaceholder')} maxLength={255} autoComplete="off" />)}
+
+          {field('ca-profile', t('cas.complianceProfile'), select('ca-profile', profileName, (v) => setCreateFormProfile(v), [
+            { value: '', label: t('cas.complianceProfileNone') },
+            ...COMPLIANCE_PROFILE_NAMES.map((n) => ({ value: n, label: profiles[n] ? `${profiles[n].title} (${profiles[n].reference})` : n })),
+          ], { 'aria-describedby': 'hint-ca-profile' }), { full: true, text: profileHint })}
+          {requireHsm && warn(t('cas.create.profileRequiresHsm'))}
+
+          {createFormType === 'root' && checkHint('ca-cabf', t('cas.cabf.createRoot'), t('cas.cabf.createRootHint'), (described) => (
+            <input type="checkbox" checked={createFormCabf} onChange={(e) => setCreateFormCabf(e.target.checked)} data-testid="ca-cabf" aria-describedby={described} />
+          ))}
+          {cabfInherited && (
+            <p className="notice" role="note" data-testid="cabf-inherited">
+              <Icon name="shield" /><span>{t('cas.cabf.inherited', { name: parentCa.name || parentCa.descr || parentCa.common_name || '' })}</span>
+            </p>
+          )}
+          {!!parentCa?.cabf_mode && !tlsSubordinate && (
+            <p className="notice" role="note" data-testid="cabf-out-of-scope">
+              <Icon name="help" /><span>{t('cas.cabf.outOfScope', { name: parentCa.name || parentCa.descr || parentCa.common_name || '' })}</span>
+            </p>
+          )}
+          {cabfOn && field('ca-cabf-type', t('cas.cabf.validationType'), select('ca-cabf-type', createFormCabfType, setCreateFormCabfType,
+            VALIDATION_TYPES.map((v) => ({ value: v, label: t(`templates.validation.types.${v}`) })),
+            { 'aria-describedby': 'hint-ca-cabf-type' }), { full: true, text: t('cas.cabf.validationTypeHint') })}
+
+          <fieldset className="field full">
+            <legend>{t('cas.create.keyStorage')}</legend>
+            <div className="choice-grid">
+              {radio('keyStorage', 'local', keyStorage, setCreateFormKeyStorage, t('cas.create.keyStorageLocal'), { disabled: requireHsm })}
+              {radio('keyStorage', 'hsm', keyStorage, setCreateFormKeyStorage, t('cas.create.keyStorageHsm'), { disabled: hsmDenied })}
+            </div>
+            {hsmDenied && <small>{t('cas.create.hsmNeedsRead')}</small>}
+          </fieldset>
+
+          {keyStorage === 'local' && (
+            <>
+              {field('ca-key-algo', t('common.keyAlgorithm'), select('ca-key-algo', createFormKeyAlgo, (value) => {
+                setCreateFormKeyAlgo(value)
+                const sizes = allowedLocalKeys.filter(([a]) => a === value).map(([, sz]) => sz)
+                const preferred = defaultKeyChoice('ca', value, CA_DEFAULT_LABELS)?.[1]
+                setCreateFormKeySize(sizes.includes(preferred) ? preferred : sizes[0] || preferred)
+              }, CA_FAMILY_OPTIONS.filter((o) => noKeyAllowed || allowedLocalKeys.some(([a]) => a === o.value))))}
+              {field('ca-key-size', t('common.keySize'), select('ca-key-size', createFormKeySize, (value) => setCreateFormKeySize(value),
+                groupedOptions(
+                  KEY_ALGORITHMS.filter((k) => k.ca && k.ca[0] === createFormKeyAlgo), t,
+                  (k) => algorithmName(k, t, 'sizeKey'), (k) => k.ca[1],
+                ).filter((o) => noKeyAllowed || allowedLocalKeys.some(([a, sz]) => a === createFormKeyAlgo && sz === o.value))))}
+              {keyHasDigest && field('ca-digest', t('common.signatureAlgorithm'), select('ca-digest', createFormDigest, (value) => { digestPicked.current = true; setCreateFormDigest(value) }, [
+                ...(noDigestAllowed ? [] : [{ value: 'auto', label: t('cas.create.digestAuto') }]),
+                ...allowedDigestChoices.map((d) => ({ value: d, label: d.toUpperCase().replace('SHA', 'SHA-') })),
+              ]), { text: createFormDigest === 'auto' && autoDigest ? t('cas.create.digestAutoHint', { digest: autoDigest.toUpperCase() }) : undefined })}
+              {noKeyAllowed && refuse(t('cas.create.noKeyTypeAllowedByPolicy'))}
+            </>
+          )}
+          {noSchemeAllowed && refuse(t('cas.create.noSchemeAllowedByProfile'))}
+          {noDigestAllowed && refuse(t('cas.create.noDigestAllowedByPolicy'))}
+          {createFormType !== 'external' && isBrainpool(horizonLabel) && warn(t('common.keyGroups.brainpoolWarning'))}
+          {pastProfileHorizon && warn(t('cas.create.profileHorizon', { key: horizonLabel, date: profileHorizon }), undefined)}
+          {rsa2048PastHorizon && warn(t('cas.create.rsa2048Horizon'), undefined)}
+
+          {keyStorage === 'hsm' && (
+            !hsmLoading && hsmProviders.length === 0 ? warn(t('cas.create.hsmNoProviders'), undefined) : (
+              <>
+                {field('ca-hsm-provider', t('cas.create.hsmProvider'), select('ca-hsm-provider', createFormHsmProviderId,
+                  (v) => { setCreateFormHsmProviderId(v); setCreateFormHsmKeyId('') },
+                  hsmProviders.map((p) => ({ value: p.id.toString(), label: `${p.name} (${p.provider_type})` })), { required: true }))}
+                <fieldset className="field">
+                  <legend>{t('cas.create.hsmKeyMode')}</legend>
+                  <div className="choice-grid">
+                    {radio('hsmKeyMode', 'generate', createFormHsmKeyMode, setCreateFormHsmKeyMode, t('cas.create.hsmKeyModeGenerate'))}
+                    {radio('hsmKeyMode', 'existing', createFormHsmKeyMode, setCreateFormHsmKeyMode, t('cas.create.hsmKeyModeExisting'))}
+                  </div>
+                </fieldset>
+                {createFormHsmKeyMode === 'generate' && (
+                  <>
+                    {field('ca-hsm-label', t('cas.create.hsmKeyLabel'), <input id="ca-hsm-label" value={createFormHsmKeyLabel} required placeholder="ca-signing-key-1"
+                      aria-describedby="hint-ca-hsm-label" onChange={(e) => setCreateFormHsmKeyLabel(e.target.value)} />, { text: t('cas.create.hsmKeyLabelHelp') })}
+                    {field('ca-hsm-algo', t('cas.create.hsmKeyAlgorithm'), select('ca-hsm-algo', createFormHsmKeyAlgorithm, (v) => setCreateFormHsmKeyAlgorithm(v),
+                      groupedOptions(hsmAlgorithms, t, (a) => a.label)))}
+                    {isUntestedOn(createFormHsmKeyAlgorithm, hsmProviderType) && warn(t('hsm.mldsaUntestedGoogleKms'))}
+                    {hsmAlgorithmOptions.length === 0 && refuse(t('cas.create.noKeyTypeAllowedByPolicy'))}
+                  </>
+                )}
+                {createFormHsmKeyMode === 'existing' && (
+                  createFormHsmProviderId && usableHsmKeys.length === 0 ? warn(t('cas.create.hsmNoUnusedKeys'), undefined)
+                    : field('ca-hsm-key', t('cas.create.hsmExistingKey'), select('ca-hsm-key', createFormHsmKeyId, (v) => setCreateFormHsmKeyId(v),
+                      usableHsmKeys.map((k) => ({ value: k.id.toString(), label: `${k.label} (${k.algorithm})` })), { required: true }))
+                )}
+              </>
+            )
+          )}
+          {keyStorage === 'hsm' && hsmRefusal && refuse(hsmRefusal)}
+
+          {keyIsRsa && field('ca-scheme', t('cas.signatureScheme'), select('ca-scheme', createFormSignatureScheme, (value) => setCreateFormSignatureScheme(value),
+            schemeChoices.map((v) => ({ value: v, label: t(v === 'pss' ? 'cas.signatureSchemePss' : 'cas.signatureSchemePkcs1v15') })),
+            { 'aria-describedby': 'hint-ca-scheme' }), { text: pssAvailable ? t('cas.signatureSchemeHelp') : t('cas.signatureSchemeHsmUnsupported') })}
+
+          {createFormType !== 'external' && (
+            <>
+              {field('ca-validity', t('common.validityPeriod'), select('ca-validity', createFormValidity, (value) => setCreateFormValidity(value), [
+                ...VALIDITY_YEAR_PRESETS.map((years) => ({ value: String(years), label: t('cas.yearsValidity', { count: years }) })),
+                { value: CUSTOM_VALIDITY, label: t('cas.customValidityDays') },
+              ]))}
+              {createFormValidity === CUSTOM_VALIDITY && field('ca-validity-days', t('cas.validityDays'),
+                <>
+                  <input id="ca-validity-days" name="validityDays" type="number" min={1} max={MAX_CA_VALIDITY_DAYS} required value={createFormValidityDays}
+                    aria-describedby={['hint-ca-validity-days', validityHintId(createFormValidityDays, 'approx-ca-validity-days')].filter(Boolean).join(' ')} onChange={(e) => setCreateFormValidityDays(e.target.value)} />
+                  <ValidityDaysHint id="approx-ca-validity-days" days={createFormValidityDays} />
+                </>,
+                { text: t('cas.validityDaysHelp', { max: MAX_CA_VALIDITY_DAYS }) })}
+            </>
+          )}
+
+          {/* Certificate profile (RFC 5280 Key Usage / EKU), folded as the issue form's « Avancé » */}
+          <div className="field full advanced">
+            {foldHead(toggle('ca-cert-profile', showCertProfile, () => setShowCertProfile(!showCertProfile), t('cas.create.certificateProfile')),
+              'ca-cert-profile', t('cas.create.certificateProfile'), t('cas.create.certificateProfileHelp'))}
+            <div className="advanced-panel" id="ca-cert-profile" hidden={!showCertProfile}>
+              {showCertProfile && (
+                <>
+                  {!hintAsTip(t('cas.create.certificateProfileHelp')) && <p className="field full small muted">{t('cas.create.certificateProfileHelp')}</p>}
+                  <fieldset className="field full eku-list">
+                    <legend>{t('common.keyUsage')}</legend>
+                    {CA_KU_OPTIONS.map((ku) => (
+                      <label key={ku} className="checkbox-line">
+                        <input type="checkbox" checked={createFormKeyUsage.includes(ku)} onChange={(e) => {
+                          setCreateFormKeyUsage((prev) => (e.target.checked ? (prev.includes(ku) ? prev : [...prev, ku]) : prev.filter((x) => x !== ku)))
+                        }} />
+                        {ku}
+                      </label>
+                    ))}
+                  </fieldset>
+                  {createFormType === 'intermediate' && (
+                    <label className="checkbox-line field full">
+                      <input type="checkbox" checked={createFormEkuServerAuth} onChange={(e) => setCreateFormEkuServerAuth(e.target.checked)} />
+                      {t('cas.create.ekuServerAuth')}
+                    </label>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Advanced constraints (RFC 5280) */}
+          <div className="field full advanced">
+            {toggle('ca-constraints', showAdvanced, () => setShowAdvanced(!showAdvanced), t('cas.advancedConstraints'))}
+            <div className="advanced-panel" id="ca-constraints" hidden={!showAdvanced}>
+              {showAdvanced && (
+                <>
+                  {field('ca-pathlen', t('cas.pathLength'), <input id="ca-pathlen" type="number" min="0" value={createFormPathLength}
+                    placeholder={t('cas.pathLengthPlaceholder')} onChange={(e) => setCreateFormPathLength(e.target.value)} />)}
+                  {createFormType === 'external' ? (
+                    <p className="field full small muted">{t('cas.nameConstraintsExternalNote')}</p>
+                  ) : (
+                    <>
+                      <NameConstraintRows id="nc-permitted" label={t('cas.nameConstraintsPermitted')} hint={t('cas.nameConstraintsPermittedHint')}
+                        addLabel={t('cas.nameConstraintAddPermitted')} rows={createFormNCPermitted} onChange={setCreateFormNCPermitted} />
+                      <NameConstraintRows id="nc-excluded" label={t('cas.nameConstraintsExcluded')} hint={t('cas.nameConstraintsExcludedHint')}
+                        addLabel={t('cas.nameConstraintAddExcluded')} rows={createFormNCExcluded} onChange={setCreateFormNCExcluded} />
+                    </>
+                  )}
+                  {/* It cannot be undone once enabled: that stays in view */}
+                  {checkHint('ca-named-urls', t('cas.namedUrls'), t('cas.namedUrlsHint'), (described) => (
+                    <input type="checkbox" checked={createFormNamedUrls} onChange={(e) => setCreateFormNamedUrls(e.target.checked)} aria-describedby={described} />
+                  ), 'inline')}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        {cabfRefusal && <CabfRefusal refusal={cabfRefusal} t={t} />}
+        <div className="modal-actions">
+          <button type="button" className="btn" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn primary" data-write=""
             disabled={
-              creating || policyBlocksCreate || (
-              keyStorage === 'hsm' && (
-                hsmProviders.length === 0 ||
-                (createFormHsmKeyMode === 'existing' && !!createFormHsmProviderId && hsmKeys.length === 0)
+              creating || policyBlocksCreate || missingParent || (
+                keyStorage === 'hsm' && (
+                  hsmProviders.length === 0
+                  || (createFormHsmKeyMode === 'existing' && !!createFormHsmProviderId && usableHsmKeys.length === 0)
+                )
               )
-              )
-            }
-          >
+            }>
             {creating ? t('common.creating') : t('common.createCA')}
-          </Button>
+          </button>
         </div>
       </form>
-    </Modal>
+    </AtelierDialog>
   )
 }

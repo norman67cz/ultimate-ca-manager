@@ -221,6 +221,17 @@ class TestInPlace:
         assert result['new_serial'] == after['serial'] and result['rekeyed'] is True
         assert result['ca_id'] == ca['id'] and result['notices'] == []
 
+    def test_the_superseded_serial_keeps_the_old_key_digest(self, app, leaf):
+        from utils.spki_digest import certificate_key_sha256
+        cid = leaf()
+        before = _state(app, cid)
+        _renew(app, cid)
+        after = _state(app, cid)
+        with app.app_context():
+            record = RevokedSerial.query.filter_by(certificate_id=cid).one()
+            assert record.public_key_sha256 == certificate_key_sha256(before['crt'])
+            assert record.public_key_sha256 != certificate_key_sha256(after['crt'])
+
     def test_second_renewal_records_the_intermediate_serial(self, app, leaf):
         cid = leaf()
         first = _state(app, cid)['serial']
@@ -234,20 +245,26 @@ class TestInPlace:
         assert recorded == sorted([first, middle]) and first != middle
 
     def test_an_existing_record_for_the_serial_is_updated_not_duplicated(self, app, ca, leaf):
+        """Non-regression, passes with and without the fix: on the record alone, as a renewal
+        never meets a record of its own serial (it is refused)."""
+        from services.cert.renewal import _record_superseded
         cid = leaf()
         before = _state(app, cid)
         with app.app_context():
             refid = db.session.get(CA, ca['id']).refid
             db.session.add(RevokedSerial(caref=refid, serial_number=before['serial'],
-                                         revoke_reason='unspecified', certificate_id=None,
+                                         revoke_reason='certificateHold', certificate_id=None,
                                          valid_to=datetime(2001, 1, 1)))
             db.session.commit()
-        _renew(app, cid)
-        with app.app_context():
+            _record_superseded(cid, db.session.get(CA, ca['id']), before['serial'], before['valid_to'],
+                               datetime(2026, 1, 1))
+            db.session.commit()
             records = RevokedSerial.query.filter_by(caref=refid, serial_number=before['serial']).all()
             assert len(records) == 1
             assert records[0].revoke_reason == 'superseded' and records[0].certificate_id == cid
             assert records[0].valid_to == before['valid_to']
+            db.session.delete(records[0])
+            db.session.commit()
 
     def test_columns_follow_the_new_certificate(self, app, ca, leaf):
         from utils.upn_san import build_upn_other_name
@@ -278,13 +295,13 @@ class TestInPlace:
             assert json.loads(row.san_upn) == ['svc@corp.test']
             assert (row.revoked, row.revoked_at, row.revoke_reason, row.invalidity_at, row.archived) == \
                 (False, None, None, None, False)
-            assert row.serial_number == format(cert.serial_number, 'x')
+            assert row.serial_number == str(cert.serial_number)
             assert row.issuer == ca_cert.subject.rfc4514_string()
             ski = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest
             assert ski == x509.SubjectKeyIdentifier.from_public_key(cert.public_key()).digest
-            assert row.ski == ski.hex(':')
+            assert row.ski == ski.hex(':').upper()  # as the crt listener and CA.ski store it
             issuer_ski = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest
-            assert row.aki == issuer_ski.hex(':')
+            assert row.aki == issuer_ski.hex(':').upper()
             assert row.valid_from == cert.not_valid_before_utc.replace(tzinfo=None)
             assert row.valid_to == cert.not_valid_after_utc.replace(tzinfo=None)
 
@@ -403,12 +420,14 @@ class TestDuration:
             cert = _x509(db.session.get(Certificate, other))
             assert 89 < (cert.not_valid_after_utc - _now()).total_seconds() / 86400 <= 90.01
 
-    def test_less_than_a_day_renews_for_the_default_year(self, app, leaf):
+    def test_less_than_a_day_renews_for_its_own_duration(self, app, leaf):
+        """Its span less the 15 min backdating a renewal adds again (#477), not a year."""
         cid = leaf(lifetime=timedelta(hours=6), issued_days_ago=0)
         _renew(app, cid)
         with app.app_context():
             cert = _x509(db.session.get(Certificate, cid))
-            assert 364 < (cert.not_valid_after_utc - _now()).total_seconds() / 86400 <= 365.01
+            left = (cert.not_valid_after_utc - _now()).total_seconds()
+            assert abs(left - (6 * 3600 - 15 * 60)) <= 2
 
     def test_bounded_by_the_shared_ceiling(self, app, ca, leaf):
         _install_ca_cert(app, ca['id'], not_before=_now() - timedelta(days=1),
@@ -456,6 +475,43 @@ class TestRefusals:
             err = _refusal(app, cid)
             assert err.status == 409 and 'revoked' in err.message
             assert _state(app, cid) == before
+
+    def test_a_row_archived_since_the_caller_read_it_is_refused(self, app, leaf):
+        cid = leaf()
+        before = _state(app, cid)
+        with app.app_context():
+            from sqlalchemy import update
+            row = db.session.get(Certificate, cid)
+            assert not row.archived
+            # Archived by another renewal behind the caller's back
+            db.session.execute(update(Certificate).where(Certificate.id == cid)
+                               .values(archived=True).execution_options(synchronize_session=False))
+            with pytest.raises(RenewalError) as exc:
+                renew_certificate_in_place(row, username='admin')
+        assert exc.value.status == 409 and 'renewed by another request' in exc.value.message
+        assert _state(app, cid) == before
+
+    def test_a_protocol_renewal_of_a_row_renewed_in_place_since_its_lookup_is_refused(
+            self, app, ca, leaf):
+        from services.ca import CAService
+        from services.ca.ca_signing import AlreadySuperseded
+        cid = leaf()
+        with app.app_context():
+            row = db.session.get(Certificate, cid)
+            presented = _x509(row)
+            renew_certificate_in_place(row, username='admin')  # the row now holds another serial
+            renewed = row.serial_number
+            csr = (x509.CertificateSigningRequestBuilder()
+                   .subject_name(presented.subject)
+                   .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256()))
+            with pytest.raises(AlreadySuperseded):
+                CAService.sign_csr_from_crypto(db.session.get(CA, ca['id']), csr, validity_days=30,
+                                               source='test-renewal', renewal_of=presented,
+                                               supersedes=row)
+            db.session.expire_all()
+            row = db.session.get(Certificate, cid)
+            assert (row.serial_number, bool(row.archived)) == (renewed, False)
+            assert Certificate.query.filter_by(caref=ca['refid']).count() == 1
 
     def test_preconditions_in_order(self, app, leaf):
         cid = leaf()
@@ -841,14 +897,16 @@ class TestEffects:
 
         def broken(*_a, **_k):
             raise RuntimeError('database is locked')
-        monkeypatch.setattr(gate, 'resolve_moot_requests', broken)
-        monkeypatch.setattr(OCSPService, 'responder_cas_for_certificate', staticmethod(broken))
-        monkeypatch.setattr(OCSPService, 'invalidate_cached_responses', staticmethod(broken))
         events = []
-        monkeypatch.setattr(webhooks, 'emit_cert_renewed', lambda *a, **k: events.append(1))
         cid = leaf()
         seen = _audit_ids(app, cid)
-        _renew(app, cid)
+        # undone before the CA fixture's teardown, which deletes the CA through the same functions
+        with monkeypatch.context() as m:
+            m.setattr(gate, 'resolve_moot_requests', broken)
+            m.setattr(OCSPService, 'responder_cas_for_certificate', staticmethod(broken))
+            m.setattr(OCSPService, 'invalidate_cached_responses', staticmethod(broken))
+            m.setattr(webhooks, 'emit_cert_renewed', lambda *a, **k: events.append(1))
+            _renew(app, cid)
         assert len(_audit_ids(app, cid) - seen) == 1
         assert events == [1] and _state(app, cid)['renewed_times'] == 1
 

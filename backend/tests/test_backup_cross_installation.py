@@ -38,6 +38,7 @@ the archive holds nothing but the rows these tests write and the shared
 database is never touched -- which matters, because every other file of this
 worker reads it.
 """
+import json
 import base64
 import os
 from contextlib import contextmanager
@@ -250,6 +251,8 @@ SECRET_VALUES = {
     ('acme_eab_credentials', 'hmac_key_b64'): 'eGluc3QtZWFiLWhtYWMta2V5',
     ('acme_client_accounts', 'account_key'): 'xinst-acme-client-account-key',
     ('acme_client_accounts', 'eab_hmac_key'): 'xinst-acme-client-eab-key',
+    # Standard base64 of bytes(range(32)): what a TSIG key file holds.
+    ('acme_dns_update_keys', 'secret'): 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
     ('microsoft_cas', 'password'): 'xinst-msca-password',
     ('microsoft_cas', 'winrm_password'): 'xinst-winrm-password',
     ('microsoft_cas', 'client_key_pem'): (
@@ -258,9 +261,15 @@ SECRET_VALUES = {
     ('scep_profiles', 'challenge_password'): 'xinst-scep-challenge',
     ('intune_apps', 'client_secret'): 'xinst-intune-secret',
     ('ad_connector', 'bind_password'): 'xinst-ad-bind-password',
+    # Base64 of the keytab bytes, as the profile keeps it under the master key
+    ('windows_enrollment_profiles', 'keytab'): 'eGluc3Qta2V5dGFi',
     ('webhook_endpoints', 'secret'): 'xinst-webhook-secret',
     ('webhook_endpoints', 'auth_token'): 'xinst-webhook-auth-token',
     ('deploy_targets', 'private_key'): 'xinst-deploy-private-key',
+    ('deploy_targets', 'http_headers'): '{"Authorization": "Bearer xinst-deploy-http"}',
+    ('acme_client_orders', 'pending_key'): (
+        '-----BEGIN PRIVATE KEY-----\nxinst-pending-key\n'
+        '-----END PRIVATE KEY-----\n'),
 }
 
 # The row each section's secrets were written on, as this installation names
@@ -273,13 +282,22 @@ SECRET_ROW = {
     'dns_providers': {'name': 'xinst-dns-b'},
     'acme_eab_credentials': {'kid': 'xinst-eab-kid'},
     'acme_client_accounts': {'label': 'xinst-client-b'},
+    'acme_dns_update_keys': {'name': 'xinst-tsig.'},
     'microsoft_cas': {'name': 'xinst-msca-b'},
     'intune_apps': {'name': 'xinst-intune'},
     'scep_profiles': {'name': 'xinst-scep'},
     'ad_connector': {},
+    'windows_enrollment_profiles': {'name': 'xinst-windows'},
     'webhook_endpoints': {'name': 'xinst-webhook'},
     'deploy_targets': {'name': 'xinst-deploy-b'},
+    'acme_client_orders': {'order_url': 'https://acme-b.example.test/order/1'},
 }
+# A secret held on another row of its section: an HTTP target has no SSH key.
+SECRET_ROW_OF = {('deploy_targets', 'http_headers'): {'name': 'xinst-deploy-http'}}
+
+
+def _secret_row(section_name, column):
+    return SECRET_ROW_OF.get((section_name, column), SECRET_ROW[section_name])
 
 
 def _secret_attribute(model, column):
@@ -307,6 +325,8 @@ def _has_encrypting_property(model, column):
 WRAPPED_WITH_THE_MASTER_KEY = {
     ('acme_client_accounts', 'account_key'),
     ('acme_client_accounts', 'eab_hmac_key'),
+    ('deploy_targets', 'http_headers'),
+    ('windows_enrollment_profiles', 'keytab'),
 }
 
 
@@ -325,6 +345,8 @@ def _write_secret(row, section_name, column, value):
     model = type(row)
     if _has_encrypting_property(model, column):
         setattr(row, column, value)          # the property encrypts, its way
+    elif (section_name, column) == ('hsm_providers', 'config'):
+        row.set_config(json.loads(value))    # each sensitive value on its own
     elif (section_name, column) in WRAPPED_WITH_THE_MASTER_KEY:
         setattr(row, _secret_attribute(model, column), encrypt_text(value))
     else:
@@ -356,6 +378,8 @@ def _readable_secret(row, column, section_name=None):
              if section_name else None)
     if layer == 'master':
         return decrypt_text(stored) if stored else stored
+    if layer == 'fields':
+        return json.dumps(row.get_config())
     return decrypt_if_needed(stored)
 
 
@@ -402,8 +426,9 @@ def _seed_source():
                      template_type='server', extensions_template='{}')
                  for suffix in 'ab']
 
+    # One provider per type (uq_pro_sso_providers_provider_type)
     providers = [add('sso_providers', name=f'xinst-sso-{suffix}',
-                     provider_type='oauth2') for suffix in 'ab']
+                     provider_type=kind) for suffix, kind in (('a', 'saml'), ('b', 'oauth2'))]
     for column in ('oauth2_client_secret', 'ldap_bind_password'):
         secret(providers[1], 'sso_providers', column)
 
@@ -421,7 +446,6 @@ def _seed_source():
                  email=f'xinst-{suffix}@example.test', password_hash='x' * 32,
                  role='operator', active=True) for suffix in 'ab']
     users[1].custom_role_id = roles[1].id
-    users[1].sso_provider_id = providers[1].id
     # A role built on another role, and a provider recording who added it:
     # two numbers that named a different row on every other installation.
     roles[1].inherits_from = roles[0].id
@@ -461,12 +485,21 @@ def _seed_source():
         keys[refid], issued[refid] = key, certificate
     leaves[1].template_id = templates[1].id
     leaves[1].owner_group_id = groups[1].id
+    leaves[0].related_certificate_id = leaves[1].id     # a hybrid pair
     db.session.flush()
 
     # -- the rows that point at them ---------------------------------------
     add('role_permissions', role_id=roles[1].id, permission='read:certificates')
     add('ca_template_pins', ca_id=authorities[1].id, template_id=templates[1].id)
+    add('custom_role_ca_scopes', role_id=roles[1].id, ca_id=authorities[1].id)
+    add('group_ca_scopes', group_id=groups[1].id, ca_id=authorities[1].id)
+    cross = add('ca_cross_certificates', ca_id=authorities[1].id, crt='xinst-cross-crt',
+        fingerprint_sha256='xinst-cross-fingerprint', issuer_caref='xinst-ca-a')
+    add('ca_previous_certificates', ca_id=authorities[1].id, crt='xinst-previous-crt',
+        fingerprint_sha256='xinst-previous-fingerprint', serial_number='0', replaced_at=now)
     add('group_members', group_id=groups[1].id, user_id=users[1].id, role='member')
+    add('user_sso_identities', user_id=users[1].id, provider_id=providers[1].id,
+        external_id='xinst-sub')
     add('api_keys', user_id=users[1].id, key_hash='xinst-api-key-hash',
         name='xinst-api-key', permissions='[]')
     add('auth_certificates', user_id=users[1].id, cert_serial='xinst-auth-serial',
@@ -477,6 +510,9 @@ def _seed_source():
     add('revoked_serials', caref='xinst-ca-b', serial_number='xinst-revoked-serial',
         certificate_id=leaves[1].id, valid_to=now + timedelta(days=30),
         revoked_at=now)
+    add('compromised_keys', public_key_sha256='c0' * 32, revoked_at=now, source='acme_client',
+        cert_refid='xinst-gone-cert', subject='CN=xinst-gone.example.test')
+    add('generated_keys', public_key_sha256='d0' * 32)
 
     policies = [add('certificate_policies', name=f'xinst-policy-{suffix}')
                 for suffix in 'ab']
@@ -491,7 +527,7 @@ def _seed_source():
     # its required columns were set. The restorer builds the row whole now.
     add('approval_requests', certificate_id=leaves[1].id,
         requester_id=users[1].id, request_type='issue', status='pending',
-        policy_id=policies[1].id, created_at=now)
+        policy_id=policies[1].id, created_at=now, ca_id=authorities[1].id)
 
     dns_providers = [add('dns_providers', name=f'xinst-dns-{suffix}',
                          provider_type='cloudflare') for suffix in 'ab']
@@ -540,13 +576,29 @@ def _seed_source():
         secret(client_accounts[1], 'acme_client_accounts', column)
     db.session.flush()
 
-    add('acme_client_orders', order_url='https://acme-b.example.test/order/1',
+    # A TSIG key of the DNS UPDATE listener: bound to a proxy account and to
+    # the EAB credential, and recording the user who made it.
+    tsig = add('acme_dns_update_keys', name='xinst-tsig.', algorithm='hmac-sha256',
+               status='active', acme_client_account_id=client_accounts[1].id,
+               eab_credential_id=eab.id, eab_bound=True,
+               created_by_user_id=users[1].id)
+    secret(tsig, 'acme_dns_update_keys', 'secret')
+    db.session.flush()
+
+    renewed = [add('acme_client_orders', order_url=f'https://acme-b.example.test/order/0{suffix}',
+                   domains='["xinst-order.example.test"]', environment='production',
+                   status='issued', created_at=now - timedelta(days=index + 1))
+               for index, suffix in enumerate('ab')]
+    db.session.flush()
+    order = add('acme_client_orders', order_url='https://acme-b.example.test/order/1',
+        renewal_of_order_id=renewed[1].id,
         domains='["xinst-order.example.test"]', challenge_type='http-01',
         environment='production', key_source='generate', status='valid',
         account_id=acme_accounts[1].account_id,
         acme_client_account_id=client_accounts[1].id,
         dns_provider_id=dns_providers[1].id,
         certificate_id=leaves[1].id, source_certificate_id=leaves[0].id)
+    secret(order, 'acme_client_orders', 'pending_key')
 
     ssh_authorities = [
         add('ssh_cas', refid=f'xinst-sshca-{suffix}',
@@ -556,6 +608,11 @@ def _seed_source():
             key_type='ed25519', fingerprint=f'SHA256:xinst{suffix}')
         for suffix in 'ab']
     ssh_authorities[1].owner_group_id = groups[1].id
+    # An authority whose private key never left the token: only its hsm_keys
+    # link travels, and the restore must point it at the row of the new install
+    ssh_authorities[0].key_source = 'hsm'
+    ssh_authorities[0].private_key = ''
+    ssh_authorities[0].hsm_key_id = hsm_keys[0].id
     db.session.flush()
 
     add('ssh_certificates', refid='xinst-sshcert', ssh_ca_id=ssh_authorities[1].id,
@@ -564,6 +621,11 @@ def _seed_source():
         serial=17, valid_from=now, valid_to=now + timedelta(days=30),
         key_type='ed25519', fingerprint='SHA256:xinstcert',
         owner_group_id=groups[1].id)
+    db.session.flush()
+    ssh_certificate = _model('ssh_certificates').query.filter_by(refid='xinst-sshcert').one()
+    add('ssh_hosts', refid='xinst-sshhost', ssh_ca_id=ssh_authorities[1].id, name='xinst.example.test',
+        principals='["xinst.example.test"]', public_key='ssh-ed25519 AAAA xinst', key_type='ed25519',
+        fingerprint='SHA256:xinsthost', certificate_id=ssh_certificate.id, enrolled_at=now)
 
     microsoft = [add('microsoft_cas', name=f'xinst-msca-{suffix}',
                      server=f'ca-{suffix}.example.test') for suffix in 'ab']
@@ -583,15 +645,24 @@ def _seed_source():
                ca_refid='xinst-ca-b', template_id=templates[1].id,
                intune_enabled=True, intune_app_id=intune.id)
     secret(scep, 'scep_profiles', 'challenge_password')
+    add('scep_requests', transaction_id='xinst-scep-tx', ca_refid='xinst-ca-b', csr='x',
+        profile_id=scep.id)
+    add('scep_ra_certs', profile_id=scep.id, certificate_id=leaves[1].id, role='current',
+        serial_number=str(issued['xinst-cert-b'].serial_number), issuer_fingerprint='xinst-ra-ca')
 
     deploy_targets = [add('deploy_targets', name=f'xinst-deploy-{suffix}',
                           host=f'deploy-{suffix}.example.test', username='ucm',
                           private_key='x') for suffix in 'ab']
     secret(deploy_targets[1], 'deploy_targets', 'private_key')
+    http_target = add('deploy_targets', name='xinst-deploy-http', kind='http',
+                      host='api.example.test', port=443, url='https://api.example.test/certs',
+                      body_template='{"cert": {{cert_pem|json}}}', username='', private_key='')
+    secret(http_target, 'deploy_targets', 'http_headers')
     db.session.flush()
 
     add('deploy_bindings', target_id=deploy_targets[1].id,
-        certificate_id=leaves[1].id)
+        certificate_id=leaves[1].id, chain_variant=f'cross:{cross.id}',
+        attention_reason='successor_without_key', attention_successor_id=leaves[0].id)
     add('crl_deploy_bindings', target_id=deploy_targets[1].id,
         ca_id=authorities[1].id, crl_path='/etc/ucm/xinst.crl',
         format='pem', include_parent_crls=True,
@@ -607,8 +678,8 @@ def _seed_source():
         scan_profile_id=scan_profiles[1].id, ucm_certificate_id=leaves[1].id)
 
     add('key_recovery_requests', cert_id=leaves[1].id, cert_refid='xinst-cert-b',
-        reason='xinst', requested_by='xinst-user-b', requested_at=now,
-        status='pending')
+        reason='xinst', requested_by='xinst-user-b', requested_by_id=users[1].id,
+        decided_by_id=users[1].id, requested_at=now, status='pending')
 
     # -- the sections that carry only secrets -------------------------------
     smtp = add('smtp_config', smtp_host='smtp.example.test', smtp_port=587,
@@ -620,6 +691,13 @@ def _seed_source():
     connector = add('ad_connector', enabled=False, server='ad.example.test',
                     bind_dn='CN=ucm', base_dn='DC=example,DC=test')
     secret(connector, 'ad_connector', 'bind_password')
+    db.session.flush()
+    windows = add('windows_enrollment_profiles', name='xinst-windows', realm='XINST.TEST',
+                  is_default=True, connector_id=connector.id, issuing_ca_refid='xinst-ca-b')
+    secret(windows, 'windows_enrollment_profiles', 'keytab')
+    db.session.flush()
+    add('windows_profile_templates', profile_id=windows.id, template_id=templates[1].id)
+    leaves[1].windows_profile_id = windows.id
 
     endpoint = add('webhook_endpoints', name='xinst-webhook',
                    url='https://hook.example.test/xinst', auth_type='bearer')
@@ -632,7 +710,7 @@ def _seed_source():
     # target can be shown to hold something else.
     stored = {}
     for (section_name, column) in SECRET_VALUES:
-        row = _model(section_name).query.filter_by(**SECRET_ROW[section_name]).one()
+        row = _model(section_name).query.filter_by(**_secret_row(section_name, column)).one()
         stored[(section_name, column)] = _stored_secret(row, column)
 
     return {
@@ -695,24 +773,26 @@ RESTORABLE_SECTIONS = tuple(
     name for name in (
         'users', 'groups', 'custom_roles', 'sso_providers',
         'certificate_templates', 'certificate_authorities', 'certificates',
-        'revoked_serials', 'hsm_providers', 'hsm_keys', 'api_keys',
+        'revoked_serials', 'compromised_keys', 'generated_keys', 'hsm_providers', 'hsm_keys', 'api_keys',
         'auth_certificates', 'certificate_policies', 'approval_requests',
         'dns_providers', 'acme_accounts', 'acme_eab_credentials',
         'acme_domains', 'acme_local_domains', 'acme_client_accounts',
-        'acme_client_orders',
-        'ssh_cas', 'ssh_certificates', 'microsoft_cas', 'msca_requests',
-        'scep_profiles', 'deploy_targets', 'scan_profiles', 'scan_runs',
+        'acme_client_orders', 'acme_dns_update_keys',
+        'ssh_cas', 'ssh_certificates', 'ssh_hosts', 'microsoft_cas', 'msca_requests',
+        'scep_profiles', 'scep_ra_certs', 'scep_requests', 'deploy_targets', 'scan_profiles', 'scan_runs',
         'intune_apps',
         'discovered_certificates', 'smtp_config', 'ad_connector',
+        'windows_enrollment_profiles', 'windows_profile_templates',
         'webhook_endpoints',
         # These six used to abort the restore outright: their references
         # point at rows the same restore creates, and the plan was indexed
         # before the first write. `apply_section` now rebuilds the index of
         # the sections it points at, so they are ordinary sections of the
         # round trip like any other.
-        'role_permissions', 'group_members', 'webauthn_credentials',
+        'role_permissions', 'group_members', 'user_sso_identities', 'webauthn_credentials',
         'deploy_bindings', 'crl_deploy_bindings', 'ca_template_pins',
-        'key_recovery_requests',
+        'ca_cross_certificates', 'ca_previous_certificates',
+        'key_recovery_requests', 'custom_role_ca_scopes', 'group_ca_scopes',
     ) if name not in ABORTS_THE_RESTORE
 )
 
@@ -998,6 +1078,24 @@ def _declared_references():
             for column in section.references}
 
 
+def _assert_binding_follows_its_cross_certificate(app, restored):
+    from models.ca_cross_certificate import CACrossCertificate
+    from models.deploy import DeployBinding
+    with restored.open(app):
+        landed = CACrossCertificate.query.filter_by(
+            fingerprint_sha256='xinst-cross-fingerprint').one()
+        assert DeployBinding.query.one().chain_variant == f'cross:{landed.id}'
+
+
+def _assert_ssh_ca_on_its_hsm_key(app, restored):
+    """Checked by name: the manifest-driven loop loses the case with the reference itself."""
+    from models.ssh import SSHCertificateAuthority
+    with restored.open(app):
+        ca = SSHCertificateAuthority.query.filter_by(refid='xinst-sshca-a').one()
+        assert ca.key_source == 'hsm' and ca.private_key == ''
+        assert ca.hsm_key is not None and ca.hsm_key.key_identifier == 'xinst-key-a'
+
+
 class TestEveryReferenceLandsOnTheRowTheArchiveNames:
     """The restore used to write the source's numbers into the target."""
 
@@ -1009,6 +1107,47 @@ class TestEveryReferenceLandsOnTheRowTheArchiveNames:
     def test_on_postgresql(self, app, restored_on_postgresql):
         with restored_on_postgresql.open(app):
             _assert_every_reference_landed(restored_on_postgresql)
+
+    def test_a_hybrid_partner_is_the_certificate_the_archive_paired(self, app, restored_on_sqlite):
+        """Checked by name: an undeclared link is not one the loop above looks at."""
+        from models import Certificate
+        with restored_on_sqlite.open(app):
+            restored = Certificate.query.filter_by(refid='xinst-cert-a').one()
+            partner = db.session.get(Certificate, restored.related_certificate_id)
+            assert partner is not None and partner.refid == 'xinst-cert-b'
+
+    def test_a_scep_request_names_the_profile_the_archive_names(self, app, restored_on_sqlite):
+        from models.scep import ScepProfile, SCEPRequest
+        with restored_on_sqlite.open(app):
+            request = SCEPRequest.query.filter_by(transaction_id='xinst-scep-tx').one()
+            assert db.session.get(ScepProfile, request.profile_id).name == 'xinst-scep'
+
+    def test_the_ra_of_a_scep_profile_is_the_certificate_the_archive_names(self, app, restored_on_sqlite):
+        from models import Certificate
+        from models.scep import ScepProfile
+        from models.scep_ra_cert import ScepRaCert
+        with restored_on_sqlite.open(app):
+            (link,) = ScepRaCert.query.all()
+            assert db.session.get(ScepProfile, link.profile_id).name == 'xinst-scep'
+            assert db.session.get(Certificate, link.certificate_id).refid == 'xinst-cert-b'
+            assert (link.role, link.issuer_fingerprint) == ('current', 'xinst-ra-ca')
+
+    def test_an_hsm_ssh_ca_lands_on_the_key_the_archive_names_on_sqlite(self, app, restored_on_sqlite):
+        _assert_ssh_ca_on_its_hsm_key(app, restored_on_sqlite)
+
+    @_needs_pg
+    def test_an_hsm_ssh_ca_lands_on_the_key_the_archive_names_on_postgresql(
+            self, app, restored_on_postgresql):
+        _assert_ssh_ca_on_its_hsm_key(app, restored_on_postgresql)
+
+    def test_a_binding_pinned_to_a_cross_certificate_follows_it_on_sqlite(
+            self, app, restored_on_sqlite):
+        _assert_binding_follows_its_cross_certificate(app, restored_on_sqlite)
+
+    @_needs_pg
+    def test_a_binding_pinned_to_a_cross_certificate_follows_it_on_postgresql(
+            self, app, restored_on_postgresql):
+        _assert_binding_follows_its_cross_certificate(app, restored_on_postgresql)
 
     def test_the_target_numbered_its_own_rows(self, app, restored_on_sqlite):
         """Nothing here may carry a primary key from the source's range.
@@ -1191,7 +1330,7 @@ class TestWhatARestoreUsedToDropWithoutSayingSo:
 
     @pytest.mark.parametrize('section_name',
                              ['msca_requests', 'scan_runs',
-                              'discovered_certificates'])
+                              'discovered_certificates', 'compromised_keys', 'generated_keys'])
     def test_the_section_is_restored_and_not_merely_announced(
             self, app, restored_on_sqlite, section_name):
         assert len(restored_on_sqlite.archived(section_name)) == 1, \
@@ -1249,10 +1388,8 @@ class TestNothingAbortsARestoreAnyMore:
 #                         database key;
 #   'the clear'           held readable in the column, which for some of them
 #                         is where the application reads it from
-#                         (`pyotp.TOTP(user.totp_secret)`,
-#                         `json.loads(provider.config)`): putting a ciphertext
-#                         there would restore an account whose MFA can no
-#                         longer be verified;
+#                         (`json.loads(provider.config)`, the hashes of the
+#                         backup codes);
 #   'nothing'             not restored at all: the section's restorer writes a
 #                         hand-picked list of columns and this is not on it.
 #
@@ -1263,8 +1400,10 @@ class TestNothingAbortsARestoreAnyMore:
 AT_REST_AFTER_A_RESTORE = {
     # Put back under the target's database key, as the design intends.
     ('acme_eab_credentials', 'hmac_key_b64'): 'database key',
+    ('acme_dns_update_keys', 'secret'): 'database key',
     ('ad_connector', 'bind_password'): 'database key',
     ('dns_providers', 'credentials'): 'database key',
+    ('windows_enrollment_profiles', 'keytab'): 'key-encryption key',
     ('microsoft_cas', 'password'): 'database key',
 
     # Put back under the target's database key now that their restorers go
@@ -1280,14 +1419,12 @@ AT_REST_AFTER_A_RESTORE = {
     ('smtp_config', 'smtp_oauth_client_secret'): 'database key',
     ('smtp_config', 'smtp_oauth_refresh_token'): 'database key',
 
-    # Readable in the column, which is where the application reads them: the
-    # MFA secret is handed straight to pyotp, the HSM configuration straight
-    # to json.loads. The restore puts back what the source held.
+    # A property over the column since 3.5: back under the target's database key
+    ('users', 'totp_secret'): 'database key',
+    # Argon2 hashes, already one-way: the restore puts back what the source held.
     ('users', 'backup_codes'): 'the clear',
-    ('users', 'totp_secret'): 'the clear',
 
-    # Readable in the column, which is where the application reads it: the
-    # HSM configuration goes straight to json.loads.
+    # A JSON object in the clear, its sensitive values each under the database key.
     ('hsm_providers', 'config'): 'the clear',
 
     # Plain columns, so no property re-encrypted them, and the restore wrote
@@ -1298,17 +1435,13 @@ AT_REST_AFTER_A_RESTORE = {
     # the layer each column is kept under and the restore puts them back
     # under it.
     ('deploy_targets', 'private_key'): 'key-encryption key',
+    ('deploy_targets', 'http_headers'): 'key-encryption key',
     ('scep_profiles', 'challenge_password'): 'key-encryption key',
     ('intune_apps', 'client_secret'): 'database key',
     ('webhook_endpoints', 'secret'): 'database key',
-
-    # Never written by the restore at all:
-    #  - _restore_microsoft_cas writes a hand-picked list of columns;
-    #  - webhook_endpoints.auth_token is applied by the manifest-driven path,
-    #    which drops it before it reaches the branch that writes secrets:
-    #    the column is named `_auth_token`, so `columns.get('auth_token')` is
-    #    None and the row is skipped as "a column this version does not have".
-    ('webhook_endpoints', 'auth_token'): 'nothing',
+    # A property over `_auth_token`: dropped as "a column this version does not
+    # have" until the restore wrote secrets through their property
+    ('webhook_endpoints', 'auth_token'): 'database key',
 
     # Both arrived as the source's own ciphertext until the export learned to
     # read the key-encryption layer as well: the product writes them through
@@ -1319,6 +1452,8 @@ AT_REST_AFTER_A_RESTORE = {
     # product writes it with.
     ('acme_client_accounts', 'account_key'): 'key-encryption key',
     ('acme_client_accounts', 'eab_hmac_key'): 'key-encryption key',
+    # Key material like a certificate's: under the target's master key
+    ('acme_client_orders', 'pending_key'): 'key-encryption key',
 }
 
 # Secrets the archive carried as the source's own ciphertext: the export
@@ -1364,7 +1499,7 @@ def secrets_on_the_target(app, restored_on_sqlite):
     with restored_on_sqlite.open(app):
         for section_name, column in _secrets_under_test():
             row = _model(section_name).query.filter_by(
-                **SECRET_ROW[section_name]).one()
+                **_secret_row(section_name, column)).one()
             stored = _stored_secret(row, column)
             measured[(section_name, column)] = {
                 'stored': stored,
@@ -1387,7 +1522,7 @@ class TestEverySecretSurvivesAChangeOfDatabaseKey:
         carried_as_ciphertext = []
         for section_name, column in _secrets_under_test():
             row = restored_on_sqlite.archived_row(
-                section_name, **SECRET_ROW[section_name])
+                section_name, **_secret_row(section_name, column))
             if row.get(column) != SECRET_VALUES[(section_name, column)]:
                 carried_as_ciphertext.append((section_name, column))
         assert set(carried_as_ciphertext) == CARRIED_AS_SOURCE_CIPHERTEXT, (

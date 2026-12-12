@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from cryptography.hazmat.primitives.asymmetric import rsa
-
 import compliance_profiles
 from models import (CA, Certificate, CertificatePolicy, CertificateTemplate, SystemConfig)
 from services import compliance_signer
@@ -31,7 +29,6 @@ from utils.datetime_utils import utc_now
 DETECTORS: List[Detector] = []
 
 REFUSE, ADVISE = 'refuse', 'advise'
-_SCHEME_BY_STORED = {'pkcs1v15': 'rsa_pkcs1v15', 'pss': 'rsa_pss'}
 
 
 # --- context ----------------------------------------------------------------
@@ -78,6 +75,12 @@ class Context:
         if allowed and label not in allowed:
             return REFUSE
         return ADVISE if advised and label not in advised else None
+
+    def standalone_key_grade(self, label: Optional[str]) -> Optional[str]:
+        """``key_grade`` of a key no pair can hold (a CA, a template, a signer)."""
+        if label and self.rules.get('pq_standalone') is True and key_algorithms.is_post_quantum(label):
+            return REFUSE
+        return self.key_grade(label)
 
     def set_grade(self, rule: str, value: str, normalize=str) -> Optional[str]:
         """REFUSE / ADVISE of *value* against a list rule such as ``allowed_signature_schemes``."""
@@ -177,7 +180,7 @@ def _ca_name(ca, detail=None):
         'key cannot be converted.',
         'Certificate authorities whose key type the profile does not recommend')
 def _ca_key_type(ctx):
-    return [(ctx.key_grade(label), _ca_name(ca, label))
+    return [(ctx.standalone_key_grade(label), _ca_name(ca, label))
             for ca, _cert, label in _signing_cas(ctx) if not _is_edwards(label)]
 
 
@@ -193,15 +196,14 @@ def _ca_eddsa(ctx):
 
 @graded('ca.signature_scheme',
         'Certificate authorities whose signature scheme the profile does not allow',
-        'Switch the authority to RSA-PSS in its settings, or create an authority with an allowed scheme.',
+        'Create an authority with an allowed scheme and move issuance to it; an RSA authority can instead switch to RSA-PSS in its settings.',
         'Certificate authorities whose signature scheme the profile does not recommend')
 def _ca_scheme(ctx):
     found = []
     for ca, cert, label in _signing_cas(ctx):
         if _is_edwards(label):
             continue
-        is_rsa = isinstance(cert.public_key(), rsa.RSAPublicKey)
-        scheme = _SCHEME_BY_STORED.get(ca.signature_scheme or 'pkcs1v15', 'rsa_pkcs1v15') if is_rsa else 'ecdsa'
+        scheme = compliance_signer.scheme_for(cert.public_key(), ca.signature_scheme) or 'unknown'
         found.append((ctx.set_grade('allowed_signature_schemes', scheme), _ca_name(ca, scheme)))
     return found
 
@@ -261,6 +263,25 @@ DETECTORS.append(Detector(
     _ca_hsm_certification))
 
 
+def _ca_serial(ctx):
+    """CAs whose certificate serial is zero or negative: RFC 5280 §4.1.2.2, whatever the profile."""
+    cas = [ctx.ca] if ctx.ca is not None else CA.query.order_by(CA.id).all()
+    found = []
+    for ca in cas:
+        serial = ca.certificate_serial
+        if serial is not None and serial <= 0:
+            remedy = 'reissue it with the same key' if ca.is_root else 'have its parent CA reissue it'
+            found.append(_ca_name(ca, f'serial {serial}, {remedy}'))
+    return found
+
+
+DETECTORS.append(Detector(
+    'ca.serial_positive', WARNING,
+    'Certificate authorities whose certificate has a serial number that is not positive (RFC 5280 §4.1.2.2)',
+    'Reissue a root with the same key from its detail page; an intermediate must be reissued by its parent CA.',
+    _ca_serial))
+
+
 # --- certificates -------------------------------------------------------------
 
 @graded('certificates.key_horizon',
@@ -303,7 +324,7 @@ def _active_templates():
         'Change the key type of these templates to one the profile allows.',
         'Active templates whose key type the profile does not recommend')
 def _templates_key(ctx):
-    return [(ctx.key_grade(_normalize_key_type_label(r.key_type) or str(r.key_type).upper()),
+    return [(ctx.standalone_key_grade(_normalize_key_type_label(r.key_type) or str(r.key_type).upper()),
              _named(r.name, r.id, r.key_type)) for r in _active_templates() if r.key_type]
 
 
@@ -408,7 +429,7 @@ def _ocsp_responders(ctx):
         if ctx.ca is not None and row.key != f'{RESPONDER_KEY_PREFIX}{ctx.ca.id}':
             continue
         label = stored_label(cert.key_algo, cert.crt)
-        found.append((ctx.key_grade(label), _named(cert.descr or cert.subject_cn, cert.id, label)))
+        found.append((ctx.standalone_key_grade(label), _named(cert.descr or cert.subject_cn, cert.id, label)))
     return found
 
 
@@ -425,7 +446,7 @@ def _tsa_signer(ctx):
         if ctx.ca is not None and cert.caref != ctx.ca.refid:
             continue
         label = stored_label(cert.key_algo, cert.crt)
-        grades = [(ctx.key_grade(label), label)]
+        grades = [(ctx.standalone_key_grade(label), label)]
         for rules, grade in ((ctx.rules, REFUSE), (ctx.advisories, ADVISE)):
             wanted = _label_set(rules.get('tsa_signer_key_types'))
             if wanted and label not in wanted:

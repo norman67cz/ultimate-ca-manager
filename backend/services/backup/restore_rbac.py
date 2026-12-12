@@ -12,15 +12,106 @@ sections declares one, so nothing is ever resolved and an empty plan answers
 everything `apply_columns` asks; the parameter is there so the restore can
 hand its own down the day one of them does.
 """
+import json
 import logging
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
+from auth.permissions import PERMISSIONS_REVISION, with_ssh_ca_scopes
 from models import db
 
 from .restore import RestorePlan
 from .restore.apply import apply_columns
 
 logger = logging.getLogger(__name__)
+
+# Sections whose rows carry a `permissions` list (JSON text for API keys).
+_PERMISSION_SECTIONS = ('groups', 'custom_roles', 'api_keys')
+
+
+def upgrade_archived_permissions(backup_data: Dict[str, Any]) -> int:
+    """Grant an older archive's SSH scopes their ssh_cas twin, as migration 116 did.
+
+    Returns the number of rows widened; a current archive is left as it is.
+    """
+    metadata = backup_data.get('metadata')
+    revision = metadata.get('permissions_revision', 0) if isinstance(metadata, dict) else 0
+    if isinstance(revision, int) and not isinstance(revision, bool) and revision >= PERMISSIONS_REVISION:
+        return 0
+    widened = 0
+    for section in _PERMISSION_SECTIONS:
+        for row in backup_data.get(section) or []:
+            raw = row.get('permissions') if isinstance(row, dict) else None
+            try:
+                perms = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                continue
+            if not isinstance(perms, list):
+                continue
+            upgraded = with_ssh_ca_scopes(perms)
+            if any(p not in perms for p in upgraded):
+                row['permissions'] = json.dumps(upgraded) if isinstance(raw, str) else upgraded
+                widened += 1
+    return widened
+
+
+def _restore_nested_member(group, member: Any, plan) -> None:
+    """A membership an older archive nests in its group names its user by number alone: listed, not placed."""
+    member = member if isinstance(member, dict) else {}
+    plan.left_out.append(
+        f"groups {group.name}: the member user number {member.get('user_id')!r} was left out, "
+        "an archive older than 2.230 names it by a number from another database")
+    logger.warning("Restore: %s", plan.left_out[-1])
+
+
+def restore_nested_webauthn(backup_data: Dict[str, Any], plan) -> int:
+    """WebAuthn keys an older archive nests in their user. Returns the number applied."""
+    import base64
+    import binascii
+
+    from models import User
+    from models.webauthn import WebAuthnCredential
+
+    if 'webauthn_credentials' in backup_data:
+        return 0    # the flat section is the one to apply
+    applied = 0
+    for user_data in backup_data.get('users') or []:
+        nested = user_data.get('webauthn_credentials') if isinstance(user_data, dict) else None
+        if not nested:
+            continue
+        user = User.query.filter_by(username=user_data.get('username')).first()
+        for position, credential in enumerate(nested):
+            where = f"users {user_data.get('username')}: WebAuthn key {position}"
+            try:
+                credential_id = base64.b64decode(credential.get('credential_id') or '', validate=True)
+                public_key = base64.b64decode(credential.get('public_key') or '', validate=True)
+            except (AttributeError, binascii.Error, ValueError):
+                credential_id = public_key = b''
+            if user is None or not credential_id or not public_key:
+                plan.left_out.append(f"{where} was left out: it cannot be read")
+                logger.warning("Restore: %s", plan.left_out[-1])
+                continue
+            row = WebAuthnCredential.query.filter_by(credential_id=credential_id).first()
+            if row is not None and row.user_id != user.id:
+                plan.left_out.append(f"{where} was left out: another account holds it here")
+                logger.warning("Restore: %s", plan.left_out[-1])
+                continue
+            if row is None:
+                row = WebAuthnCredential(user_id=user.id, credential_id=credential_id,
+                                         public_key=public_key)
+                db.session.add(row)
+            row.public_key = public_key
+            row.sign_count = int(credential.get('sign_count') or 0)
+            row.name = credential.get('name')
+            row.aaguid = credential.get('aaguid')
+            applied += 1
+    return applied
+
+
+def _drop_target_scope(holder, scope_model, column, archived) -> None:
+    """The archive's scope replaces the one a merged role or group holds here, never joins it
+    (#464): its CA rows go, and its limited permissions are the archive's (none before 3.5)."""
+    scope_model.query.filter(getattr(scope_model, column) == holder.id).delete(synchronize_session=False)
+    holder.scoped_permissions = archived.get('scoped_permissions')
 
 
 class RestoreRbacMixin:
@@ -33,29 +124,30 @@ class RestoreRbacMixin:
         written before it existed. They stay hand-written here so such an
         archive still restores its memberships; a current archive carries the
         flat section and the manifest-driven pass applies it.
+
+        A member is found by its username. One named by the source's user
+        number alone is left out with a warning: that number is another
+        account's here.
         """
-        from models.group import Group, GroupMember
+        from models.ca_scope import GroupCAScope
+        from models.group import Group
         plan = plan if plan is not None else RestorePlan()
+        nested = 'group_members' not in backup_data
         for grp_data in backup_data.get('groups', []):
             group = Group.query.filter_by(name=grp_data['name']).first()
             created = group is None
             if created:
                 group = Group(name=grp_data['name'])
                 db.session.add(group)
+            else:
+                _drop_target_scope(group, GroupCAScope, 'group_id', grp_data)
             apply_columns(group, 'groups', grp_data, plan)
             if created:
                 db.session.flush()   # the members below need the group's id
 
-            # Restore members
-            for m_data in grp_data.get('members', []):
-                existing_m = GroupMember.query.filter_by(
-                    group_id=group.id, user_id=m_data['user_id']
-                ).first()
-                if not existing_m:
-                    db.session.add(GroupMember(
-                        group_id=group.id,
-                        user_id=m_data['user_id'],
-                    ))
+            if nested:
+                for m_data in grp_data.get('members') or []:
+                    _restore_nested_member(group, m_data, plan)
             results['groups'] += 1
 
     def _restore_custom_roles(self, backup_data: Dict, results: Dict,
@@ -68,6 +160,7 @@ class RestoreRbacMixin:
         before the first one is written, since a role may inherit from one
         the restore is creating a few rows earlier.
         """
+        from models.ca_scope import CustomRoleCAScope
         from models.rbac import CustomRole
         from .restore_extended import reindex_reference_targets
 
@@ -77,6 +170,8 @@ class RestoreRbacMixin:
             if role is None:
                 role = CustomRole(name=role_data['name'])   # NOT NULL
                 db.session.add(role)
+            else:
+                _drop_target_scope(role, CustomRoleCAScope, 'role_id', role_data)
             apply_columns(role, 'custom_roles', role_data, plan)
             results['custom_roles'] += 1
         # The roles now exist, so a role built on one of them can be placed.
@@ -120,8 +215,14 @@ class RestoreRbacMixin:
         archive's PEM: a row describing a certificate it was not.
         """
         from models.truststore import TrustedCertificate
+        from utils.trust_pem import first_fingerprint, removal_warning, stored_without_key
         plan = plan if plan is not None else RestorePlan()
+        removed = results.setdefault('truststore_private_keys_removed', [])
         for tc_data in backup_data.get('trusted_certificates', []):
+            # An archive of 2.x or of a row written directly may carry a key: never restored
+            pem, keyed = stored_without_key(tc_data.get('certificate_pem'))
+            if keyed:
+                tc_data = {**tc_data, 'certificate_pem': pem}
             trusted = TrustedCertificate.query.filter_by(
                 fingerprint_sha256=tc_data['fingerprint_sha256']
             ).first()
@@ -134,3 +235,8 @@ class RestoreRbacMixin:
                 db.session.add(trusted)
             apply_columns(trusted, 'trusted_certificates', tc_data, plan)
             results['trusted_certificates'] += 1
+            if keyed:
+                db.session.flush()
+                fingerprint = first_fingerprint(pem) or trusted.fingerprint_sha256
+                removed.append({'id': trusted.id, 'name': trusted.name, 'fingerprint_sha256': fingerprint})
+                plan.warnings.append(removal_warning(trusted.id, trusted.name, fingerprint))

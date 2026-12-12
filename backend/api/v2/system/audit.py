@@ -5,13 +5,14 @@ System Audit Operations
 from . import bp
 from flask import request, current_app
 from auth.unified import require_auth
-from utils.response import success_response, error_response
+from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.db_transaction import safe_commit
 from models import db
 from services.audit_service import AuditService
 from services.retention_service import (
     RetentionPolicy, RetentionSettingError, cleanup_audit_logs as do_cleanup)
 from services.syslog_service import syslog_forwarder
+from services.audit.staging import forward_to_syslog, syslog_copy
 from api.v2.settings import set_config
 import logging
 
@@ -98,7 +99,8 @@ def update_syslog_config():
             'octet' if protocol == 'tcp' and tls else 'line'
         )
         framing = framing.lower() if isinstance(framing, str) else ''
-        categories = data.get('categories', list(syslog_forwarder.ALL_CATEGORIES))
+        # No box checked forwards everything: save and show it as every box
+        categories = data.get('categories') or list(syslog_forwarder.ALL_CATEGORIES)
 
         if protocol not in ('udp', 'tcp'):
             return error_response("Protocol must be 'udp' or 'tcp'", 400)
@@ -117,22 +119,34 @@ def update_syslog_config():
         set_config('syslog_tls', str(tls).lower())
         set_config('syslog_tls_verify', str(tls_verify).lower())
         set_config('syslog_framing', framing)
-        set_config('syslog_categories', ','.join(categories) if categories else '')
+        set_config('syslog_categories', ','.join(categories))
+        from services.cluster_commands import RELOAD_SYSLOG, emit
+        emit(RELOAD_SYSLOG)  # same transaction: the other nodes reload only a committed config
         ok, err = safe_commit(logger, "Failed to update syslog config")
         if not ok:
             return err
 
-        # Reconfigure forwarder
-        syslog_forwarder.configure(
-            enabled=enabled, host=host, port=port,
-            protocol=protocol, tls=tls, tls_verify=tls_verify,
-            framing=framing, categories=categories
+        # Logged as settings (never filtered) and before reconfiguring, so the
+        # collector that is being narrowed or turned off still hears of it
+        old = syslog_forwarder.config
+        syslog_forwarder.postpone_reload()
+        entry = AuditService.log_action(
+            action='syslog_config_updated',
+            resource_type='settings',
+            resource_name='syslog',
+            details=(f"Syslog {'enabled' if enabled else 'disabled'}: "
+                     f"{protocol.upper()}://{host}:{port}, categories {','.join(categories)} "
+                     f"(was {'enabled' if old['enabled'] else 'disabled'}: "
+                     f"{old['protocol'].upper()}://{old['host']}:{old['port']}, "
+                     f"categories {','.join(old['categories'])})"),
         )
 
-        AuditService.log_system(
-            'syslog_config_updated',
-            f"Syslog {'enabled' if enabled else 'disabled'}: {protocol.upper()}://{host}:{port}"
-        )
+        syslog_forwarder.load_from_db()
+        # A collector that was not the one being told also receives its own setup
+        new = syslog_forwarder.config
+        if entry is not None and enabled and any(
+                old[k] != new[k] for k in ('enabled', 'host', 'port', 'protocol', 'tls')):
+            forward_to_syslog(syslog_copy(entry))
 
         return success_response(
             message='Syslog configuration updated',
@@ -150,9 +164,8 @@ def test_syslog():
     try:
         result = syslog_forwarder.test_connection()
         if result['success']:
-            return success_response(message=result['message'])
-        else:
-            return error_response(result['error'], 400)
+            return test_passed_response(result['message'])
+        return test_verdict_response(result['error'], reason=result.get('reason', 'failed'))
     except Exception as e:
         logger.error(f"Syslog test failed: {e}")
         return error_response("Syslog test failed", 500)

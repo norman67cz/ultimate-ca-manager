@@ -35,18 +35,25 @@ _DEFAULT_LOCALHOSTS = frozenset({
     'ucm.example.com', 'ucm.local', 'test.local',
 })
 
+# Liveness and readiness probes: no request hook reads the database for them, so they
+# answer while it does not (docs/HA.md, When PostgreSQL is unavailable)
+PROBE_PATHS = frozenset({
+    '/health/live', '/api/health/live', '/api/v2/health/live',
+    '/health/ready', '/api/health/ready', '/api/v2/health/ready',
+})
 # Paths that skip canonical-admin redirect and strict host-role checks.
 _HEALTH_PATHS = frozenset({
     '/api/v2/health', '/api/health', '/health',
     '/metrics', '/api/v2/metrics',
     '/api/auth/verify', '/api/v2/auth/verify',
-})
+}) | PROBE_PATHS
 # Single source of truth for "this path belongs to a PKI protocol client, not
 # to the admin UI". app.py (http→https exemption, safe-mode allowlist),
 # security/csrf.py and api/ui_routes.py all derive their lists from here; each
 # used to carry its own copy, and they drifted.
 PROTOCOL_PREFIXES = (
-    '/cdp/', '/ca/', '/ocsp/', '/scep/', '/.well-known/', '/tsa/', '/ssh/setup/',
+    '/cdp/', '/ca/', '/ocsp/', '/scep/', '/.well-known/', '/tsa/', '/ssh/setup/', '/ssh/krl/',
+    '/ssh/enroll/', '/ssh/renew/',
     # XCEP/WSTEP (services/wstep/__init__.py, api/xcep_protocol.py): real
     # Windows SOAP clients don't follow POST redirects, so these must never
     # get caught by the canonical-host redirect the way admin UI paths do.
@@ -97,10 +104,11 @@ class ParsedPublicUrl:
 
 def _config_value(key: str, default: str = '') -> str:
     try:
-        row = SystemConfig.query.filter_by(key=key).first()
-        return (row.value or '').strip() if row else default
+        from utils.request_settings import setting_value
+        value = setting_value(key)
     except Exception:
         return default
+    return default if value is None else value.strip()
 
 
 def _https_port() -> int:
@@ -535,7 +543,10 @@ def get_acme_public_port() -> int:
 
 def get_admin_canonical_origin() -> Optional[str]:
     """Effective https://admin.example.com[:port] for redirects and GUI."""
-    raw = _config_value('base_url')
+    return _admin_canonical_origin_for(_config_value('base_url'))
+
+
+def _admin_canonical_origin_for(raw: str) -> Optional[str]:
     if raw:
         parsed = parse_public_url(raw, default_scheme='https')
         if parsed:
@@ -547,6 +558,17 @@ def get_admin_canonical_origin() -> Optional[str]:
     return _format_public_origin('https', host, _https_port())
 
 
+def _protocol_port_for_stored_url(raw: str) -> int:
+    """Port advertised for a stored Protocol Base URL (80 when the listener is off)."""
+    from protocol_http_server import get_http_protocol_port
+
+    http_port = get_http_protocol_port()
+    # Port 0 means the built-in listener is disabled (reverse proxy serves the
+    # protocol vhost), so there is no listen port to substitute: advertise the
+    # scheme default instead of ':0'.
+    return _effective_port_for_stored_url(raw, 'http', http_port if http_port > 0 else 80)
+
+
 def get_protocol_effective_url() -> Optional[str]:
     """Effective HTTP base URL for CDP/OCSP (honours HTTP_PROTOCOL_PORT / http_protocol_port)."""
     from protocol_http_server import get_http_protocol_port
@@ -556,8 +578,7 @@ def get_protocol_effective_url() -> Optional[str]:
     if raw:
         parsed = parse_public_url(raw, default_scheme='http')
         if parsed:
-            port = _effective_port_for_stored_url(raw, 'http', http_port)
-            return _format_public_origin('http', parsed.host, port)
+            return _format_public_origin('http', parsed.host, _protocol_port_for_stored_url(raw))
     admin_host = get_admin_public_host()
     if http_port > 0 and admin_host:
         return _format_public_origin('http', admin_host, http_port)
@@ -647,24 +668,83 @@ def host_is_ip(host: str) -> bool:
         return False
 
 
-def get_cors_origins() -> list[str]:
-    """Dynamic CORS allowlist: localhost + canonical admin origin."""
+_ORIGIN_HOST_RE = re.compile(r'^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$')
+
+
+def normalize_origin(raw) -> Optional[str]:
+    """RFC 6454 serialization of an explicit http(s) origin: scheme and host in lower case,
+    default port (443, 80) omitted; None for a wildcard, a pattern, a path or credentials."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().rstrip('/')
+    if not text or '*' in text:
+        return None
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname or ''
+    if (scheme not in ('http', 'https') or not host or parts.username is not None
+            or parts.password is not None or parts.path or parts.query or parts.fragment
+            or '?' in text or '#' in text):
+        return None
+    if ':' in host:
+        try:
+            host = f'[{ipaddress.IPv6Address(host).compressed}]'
+        except ValueError:
+            return None
+    elif not _ORIGIN_HOST_RE.match(host):
+        return None
+    if port == (443 if scheme == 'https' else 80):
+        port = None
+    return f'{scheme}://{host}' if port is None else f'{scheme}://{host}:{port}'
+
+
+def _live_origin_candidates() -> list:
+    """localhost, the admin base URL as written and as served, CORS_EXTRA_ORIGINS (#453).
+
+    base_url is read once; only an https:// base URL counts, the admin interface being HTTPS only.
+    """
     https_port = _https_port()
-    suffix = '' if https_port == 443 else f':{https_port}'
-    origins = [
-        f'https://localhost{suffix}',
-        f'https://127.0.0.1{suffix}',
-    ]
-    admin_origin = get_admin_canonical_origin()
-    if admin_origin:
-        origins.append(admin_origin.rstrip('/'))
-    extra = os.getenv('CORS_EXTRA_ORIGINS', '')
-    if extra:
-        for item in extra.split(','):
-            item = item.strip().rstrip('/')
-            if item and item not in origins:
-                origins.append(item)
+    candidates = [f'https://localhost:{https_port}', f'https://127.0.0.1:{https_port}']
+    raw = _config_value('base_url')
+    parsed = parse_public_url(raw, default_scheme='https')
+    if parsed and parsed.scheme == 'https':
+        candidates.append(parsed.normalized)
+    candidates.append(_admin_canonical_origin_for(raw))
+    candidates += os.getenv('CORS_EXTRA_ORIGINS', '').split(',')
+    return candidates
+
+
+def _serialized_origins(candidates, *, brackets: bool) -> list[str]:
+    origins = []
+    for candidate in candidates:
+        origin = normalize_origin(candidate)
+        if origin and (brackets or '[' not in origin) and origin not in origins:
+            origins.append(origin)
     return origins
+
+
+def get_cors_origins() -> list[str]:
+    """Origins the API's CORS answers, read live from the database (#453).
+
+    Never this host's start names, an origin taken from the request or the protocol base URL;
+    an IPv6 origin is left out, Flask-CORS reading its brackets as a pattern.
+    """
+    return _serialized_origins(_live_origin_candidates(), brackets=False)
+
+
+def get_websocket_origins() -> list[str]:
+    """Origins the Socket.IO channel accepts: the API's plus the start list (FQDN, short name,
+    $HOSTNAME) and IPv6 origins, compared literally (#453)."""
+    candidates = _live_origin_candidates()
+    try:
+        candidates += list(current_app.config.get('CORS_ORIGINS') or ())
+    except (RuntimeError, TypeError):
+        pass
+    return _serialized_origins(candidates, brackets=True)
 
 
 def env_locked_fields() -> dict[str, bool]:
@@ -953,11 +1033,9 @@ def run_preflight_checks() -> dict:
     if proto_raw:
         pp = parse_public_url(proto_raw, default_scheme='http')
         if pp:
-            from protocol_http_server import get_http_protocol_port
-            proto_port = _effective_port_for_stored_url(proto_raw, 'http', get_http_protocol_port())
+            proto_port = _protocol_port_for_stored_url(proto_raw)
             _check_dns('protocol', pp.host)
-            if proto_port > 0:
-                _check_http('protocol', pp.host, proto_port)
+            _check_http('protocol', pp.host, proto_port)
 
     for entry in results:
         entry.pop('_local_ips', None)

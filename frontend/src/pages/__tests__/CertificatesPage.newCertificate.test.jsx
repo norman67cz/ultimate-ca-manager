@@ -2,30 +2,36 @@
  * CertificatesPage: a certificate just issued is easy to find (#368).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, renderHook, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
-import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
+import { MemoryRouter, Routes, Route, useLocation } from 'react-router'
+
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  i18n: {
+    t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
+    i18n: { language: 'en', changeLanguage: () => {}, on: () => {}, off: () => {} },
+  },
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showInfo: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(false), showPrompt: () => Promise.resolve(null),
+  },
+}))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
-    i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
-  }),
+  useTranslation: () => stable.i18n,
   Trans: ({ children }) => children,
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
 let mockIsMobile = false
-const openWindow = vi.fn()
+const openEntity = vi.fn()
 const create = vi.fn()
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false), showPrompt: vi.fn().mockResolvedValue(null),
-  }),
+  useNotification: () => stable.notify,
   useMobile: () => ({ isMobile: mockIsMobile, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
-  useWindowManager: () => ({
-    openWindow, closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity, closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -60,8 +66,8 @@ vi.mock('../../services', () => ({
 
 // The form itself is not under test: a stub that submits what the real one would
 vi.mock('../certificates/IssueCertificateForm', () => ({
-  IssueCertificateForm: ({ onSubmit }) => (
-    <button type="button" onClick={() => onSubmit({ cn: 'new.example.com' })}>submit-issue</button>
+  IssueCertificateForm: ({ onSubmit, onSent }) => (
+    <button type="button" onClick={async () => onSent(await onSubmit({ cn: 'new.example.com' }))}>submit-issue</button>
   ),
 }))
 
@@ -73,7 +79,7 @@ vi.mock('../../components/SmartImport', () => ({
 }))
 
 import CertificatesPage from '../CertificatesPage'
-import { useCertificateColumns } from '../certificates/useCertificateColumns'
+import { certificateColumns } from '../certificates/certificateRows'
 
 const renderPage = () => render(
   <MemoryRouter><CertificatesPage /></MemoryRouter>
@@ -81,7 +87,7 @@ const renderPage = () => render(
 
 const issue = async () => {
   await waitFor(() => expect(getAll).toHaveBeenCalled())
-  fireEvent.click(screen.getAllByText('certificates.issueCertificate')[0])
+  fireEvent.click(screen.getByRole('button', { name: 'certificates.issue' }))
   fireEvent.click(await screen.findByText('submit-issue'))
   await waitFor(() => expect(create).toHaveBeenCalled())
 }
@@ -90,26 +96,42 @@ describe('CertificatesPage — finding a new certificate (#368)', () => {
   beforeEach(() => {
     window.localStorage.clear()
     mockIsMobile = false
-    openWindow.mockReset()
+    openEntity.mockReset()
     create.mockReset()
     getAll.mockReset()
     getAll.mockResolvedValue({ data: [], meta: { total: 0 } })
     importResult = null
   })
 
+  it('?action=create opens the issue form and leaves the address clean', async () => {
+    const Where = () => <p data-testid="where">{useLocation().pathname + useLocation().search}</p>
+    render(
+      <MemoryRouter initialEntries={['/certificates?action=create&status=valid']}><CertificatesPage /><Where /></MemoryRouter>
+    )
+    expect(await screen.findByText('submit-issue')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/certificates?status=valid'))
+  })
+
+  it('opens no form without the parameter', async () => {
+    renderPage()
+    await waitFor(() => expect(getAll).toHaveBeenCalled())
+    expect(screen.queryByText('submit-issue')).toBeNull()
+  })
+
   it('offers a sortable creation date column', () => {
-    const { result } = renderHook(() => useCertificateColumns((key) => key))
-    const column = result.current.find(col => col.key === 'created_at')
+    const column = certificateColumns((key) => key).find(col => col.id === 'created')
     expect(column).toBeDefined()
-    expect(column.sortable).toBe(true)
-    expect(column.header).toBe('common.created')
+    expect(column.sort).toBe('created')
+    expect(column.label).toBe('certificates.creationColumn')
   })
 
   it('opens the certificate it has just issued', async () => {
     create.mockResolvedValue({ data: { id: 99, cn: 'new.example.com' } })
     renderPage()
     await issue()
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('certificate', 99))
+    // The result screen first, then the certificate on demand
+    fireEvent.click(await screen.findByRole('button', { name: 'certificates.issueForm.resultViewCertificate' }))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 99))
   })
 
   it('opens nothing while the request waits for approval', async () => {
@@ -119,7 +141,7 @@ describe('CertificatesPage — finding a new certificate (#368)', () => {
     renderPage()
     await issue()
     await waitFor(() => expect(create).toHaveBeenCalled())
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 
   it('Smart Import of a single certificate opens it', async () => {
@@ -128,7 +150,7 @@ describe('CertificatesPage — finding a new certificate (#368)', () => {
     await waitFor(() => expect(getAll).toHaveBeenCalled())
     fireEvent.click(screen.getAllByText('common.import')[0])
     fireEvent.click(await screen.findByText('fire-import-complete'))
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('certificate', 13))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 13))
   })
 
   it('Smart Import of a single CA opens it', async () => {
@@ -137,7 +159,7 @@ describe('CertificatesPage — finding a new certificate (#368)', () => {
     await waitFor(() => expect(getAll).toHaveBeenCalled())
     fireEvent.click(screen.getAllByText('common.import')[0])
     fireEvent.click(await screen.findByText('fire-import-complete'))
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('ca', 21))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('ca', 21))
   })
 
   it('Smart Import of several objects opens nothing', async () => {
@@ -147,18 +169,21 @@ describe('CertificatesPage — finding a new certificate (#368)', () => {
     fireEvent.click(screen.getAllByText('common.import')[0])
     fireEvent.click(await screen.findByText('fire-import-complete'))
     await waitFor(() => expect(screen.queryByText('fire-import-complete')).not.toBeInTheDocument())
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 
   it('a deep link opens the certificate even when filters hide its row', async () => {
     // Mobile follows /certificates/:id after a creation made on another page
     mockIsMobile = true
-    getById.mockResolvedValue({ data: { id: 401, subject: 'CN=hidden' } })
     render(
       <MemoryRouter initialEntries={['/certificates/401']}>
-        <Routes><Route path="/certificates/:id" element={<CertificatesPage />} /></Routes>
+        <Routes>
+          <Route path="/certificates/:id" element={<CertificatesPage />} />
+          <Route path="/certificates" element={<CertificatesPage />} />
+        </Routes>
       </MemoryRouter>
     )
-    await waitFor(() => expect(getById).toHaveBeenCalledWith(401))
+    // The inspector, full screen on a phone, reads and shows it
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 401))
   })
 })

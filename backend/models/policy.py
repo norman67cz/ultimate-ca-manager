@@ -5,7 +5,7 @@ Defines certificate policies and approval workflows for compliance.
 from datetime import datetime
 from models import db
 import json
-from utils.datetime_utils import utc_now, utc_isoformat
+from utils.datetime_utils import utc_now, utc_isoformat, utc_iso_text
 
 # Operations a policy can govern
 OPERATIONS = ('issuance', 'renewal', 'revocation')
@@ -44,6 +44,7 @@ class CertificatePolicy(db.Model):
     # Rules (JSON)
     # Example: {
     #   "max_validity_days": 397,
+    #   "max_validity_seconds": 43200,   (#477: the lower of the two caps binds)
     #   "allowed_key_types": ["RSA-2048", "RSA-4096", "EC-P256"],
     #   "allowed_digests": ["sha256", "sha384"],
     #   "san_restrictions": {
@@ -139,13 +140,17 @@ class ApprovalRequest(db.Model):
     )
 
     id = db.Column(db.Integer, primary_key=True)
-    request_type = db.Column(db.String(50), nullable=False)  # certificate, csr, renewal, revocation, ca_revocation
+    # certificate, csr, renewal, revocation, ca_revocation, cross_revocation; the enrolment
+    # protocols' acme_order, est_enroll, scep_request, wstep_request (services/protocol_approval.py)
+    request_type = db.Column(db.String(50), nullable=False)
     
     # What needs approval (certificate ID, which can be a CSR or issued cert)
     certificate_id = db.Column(db.Integer, db.ForeignKey('certificates.id'), nullable=True)
     
     # Stored request data for deferred issuance (JSON)
     request_data = db.Column(db.Text)
+    # The CA stored_ca reads from request_data, kept for filtering by CA scope (step 184)
+    ca_id = db.Column(db.Integer, nullable=True, index=True)
     
     # Policy that triggered this
     policy_id = db.Column(db.Integer, db.ForeignKey('certificate_policies.id'), nullable=True)
@@ -186,7 +191,7 @@ class ApprovalRequest(db.Model):
             'username': username,
             'action': action,  # 'approve' or 'reject'
             'comment': comment,
-            'timestamp': utc_now().isoformat()
+            'timestamp': utc_isoformat(utc_now())
         })
         self.approvals = json.dumps(approvals)
         
@@ -212,7 +217,9 @@ class ApprovalRequest(db.Model):
             'requester_username': self.requester.username if self.requester else None,
             'requester_comment': self.requester_comment,
             'status': self.status,
-            'approvals': self.get_approvals(),
+            # A vote stored before its 'Z' was written is UTC all the same
+            'approvals': [{**v, 'timestamp': utc_iso_text(v['timestamp'])} if isinstance(v, dict) and v.get('timestamp')
+                          else v for v in self.get_approvals()],
             'required_approvals': self.required_approvals,
             'created_at': utc_isoformat(self.created_at),
             'expires_at': utc_isoformat(self.expires_at),
@@ -227,9 +234,13 @@ class ApprovalRequest(db.Model):
                     'ca_id': rd.get('ca_id'),
                     'cert_type': rd.get('cert_type'),
                     'validity_days': rd.get('validity_days'),
+                    # The exact duration asked when not whole days (#477), else None
+                    'validity_seconds': rd.get('validity_seconds'),
                     'csr_id': rd.get('csr_id'),
                     'certificate_id': rd.get('certificate_id'),
                     'extra_ekus': rd.get('extra_ekus') or [],
+                    # The key usage the approval will grant, as requested (#474)
+                    'key_usage': rd['key_usage'] if isinstance(rd.get('key_usage'), list) else [],
                     # Names the requester added to a CSR's own (#389)
                     'extra_san': [v for vs in rd['extra_san'].values() for v in vs]
                     if isinstance(rd.get('extra_san'), dict) else [],
@@ -237,8 +248,15 @@ class ApprovalRequest(db.Model):
                     'serial_number': rd.get('serial_number'),
                     'target_ca_id': rd.get('target_ca_id'),
                     'reason': rd.get('reason'),
+                    # A reason for a CA or cross-certificate already revoked, nothing revoked anew
+                    'reason_only': rd.get('reason_only') is True,
                     'invalidity_at': rd.get('invalidity_at'),
                     'trigger': rd.get('trigger'),
+                    # Enrolment protocols: who asked, through which protocol, with which CSR
+                    'protocol': rd.get('protocol'),
+                    'identity': rd.get('identity'),
+                    'operation': rd.get('operation'),
+                    'csr': rd.get('csr'),
                 }
                 if self.requester is None and rd.get('requested_by'):
                     result['requester_username'] = rd['requested_by']

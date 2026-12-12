@@ -7,7 +7,7 @@ import { render, screen, fireEvent } from '@testing-library/react'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key) => key,
+    t: (key, opts) => (opts?.key !== undefined ? `${key}:${opts.key}` : key),
     i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
   }),
   Trans: ({ children }) => children,
@@ -35,7 +35,7 @@ function Harness({ initial, onEmit, customRoles = ['Cert Ops', 'Helpdesk'] }) {
   )
 }
 
-const triggers = () => screen.getAllByRole('combobox').map(c => c.textContent)
+const triggers = () => screen.getAllByRole('combobox').map(c => c.selectedOptions[0]?.textContent)
 
 describe('serialization', () => {
   it('writes a plain string when only the base role is set', () => {
@@ -64,7 +64,7 @@ describe('RoleMappingEditor', () => {
 
   it('keeps showing a custom role that is no longer in the list', () => {
     render(<Harness initial={{ a: { role: null, custom_role: 'Gone' } }} />)
-    expect(triggers()).toEqual(['common.none', 'Gone'])
+    expect(triggers()).toEqual(['sso.ruleDefaultRole', 'Gone'])
   })
 
   it('keeps the string form when only the base role changes', () => {
@@ -86,5 +86,29 @@ describe('RoleMappingEditor', () => {
     render(<Harness initial={{}} onEmit={onEmit} />)
     fireEvent.click(screen.getByText('common.add'))
     expect(onEmit).toHaveBeenLastCalledWith({ '': '' })
+  })
+})
+
+describe('rows of one key', () => {
+  it('names the second row of a key, makes its form refuse to submit and keeps the first row', () => {
+    const onEmit = vi.fn()
+    render(
+      <form>
+        <Harness initial={{ staff: 'viewer' }} onEmit={onEmit} />
+      </form>
+    )
+    fireEvent.click(screen.getByText('common.add'))
+    const keys = () => screen.getAllByPlaceholderText('ext-group')
+    fireEvent.change(keys()[1], { target: { value: 'staff' } })
+
+    expect(screen.getAllByText('common.duplicateKey:staff')).toHaveLength(1)
+    expect(keys()[0].validity.valid).toBe(true)
+    expect(keys()[1].validationMessage).toBe('common.duplicateKey:staff')
+    expect(document.querySelector('form').checkValidity()).toBe(false)
+    expect(onEmit).toHaveBeenLastCalledWith({ staff: 'viewer' })
+
+    fireEvent.change(keys()[1], { target: { value: 'ops' } })
+    expect(screen.queryByText(/^common\.duplicateKey/)).toBeNull()
+    expect(document.querySelector('form').checkValidity()).toBe(true)
   })
 })

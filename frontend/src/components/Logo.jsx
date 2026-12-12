@@ -14,7 +14,7 @@ const sizes = {
   xl: 64,
 }
 
-function LogoIcon({ size = 32, className }) {
+export function LogoIcon({ size = 32, className }) {
   const uid = useId()
   const g1 = `ucm-g1-${uid}`
   const g2 = `ucm-g2-${uid}`
@@ -96,7 +96,7 @@ export function Logo({
           <div
             className="font-semibold uppercase"
             style={{
-              fontSize: '9px',
+              fontSize: '12px',
               letterSpacing: '2px',
               color: 'var(--text-tertiary)',
               marginTop: '2px'
@@ -125,7 +125,7 @@ export function Logo({
           <div
             className="font-semibold uppercase"
             style={{
-              fontSize: '9px',
+              fontSize: '12px',
               letterSpacing: '2px',
               color: 'var(--text-tertiary)',
               marginTop: '2px'

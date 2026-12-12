@@ -24,6 +24,8 @@ from services import compliance_signer
 from services.policy_service import PolicyEvaluationService, PolicyViolation, SystemPolicy
 from tests.conftest import get_json
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates', 'drop_new_config_rows')
+
 JSON = 'application/json'
 
 
@@ -167,6 +169,21 @@ class TestHsmAndTsa:
         assert not compliance_signer.softhsm_provider(provider('openbao', '/usr/lib/softhsm/libsofthsm2.so'))
         assert not compliance_signer.softhsm_provider(None)
 
+    @pytest.mark.parametrize('module,local', [
+        ('/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so', True),
+        ('/usr/lib/x86_64-linux-gnu/onepin-opensc-pkcs11.so', True),
+        ('/usr/lib/x86_64-linux-gnu/libykcs11.so', True),
+        ('/usr/local/lib/libykcs11.so.2', True),
+        ('/opt/vendor/libcs_pkcs11_R3.so', False),
+        ('/usr/lib/softhsm/libsofthsm2.so', False),
+    ])
+    def test_a_local_reader_is_told_by_a_named_module(self, module, local):
+        provider = SimpleNamespace(type='pkcs11', name='HSM', get_config=lambda: {'module_path': module})
+        assert compliance_signer.local_reader_provider(provider) is local
+        assert not compliance_signer.local_reader_provider(
+            SimpleNamespace(type='openbao', name='HSM', get_config=lambda: {'module_path': module}))
+        assert not compliance_signer.local_reader_provider(None)
+
     def test_a_key_row_that_cannot_be_read_is_not_an_hsm(self):
         assert compliance_signer.storage_for_hsm_key(None) == 'software'
         assert compliance_signer.storage_for_hsm_key(SimpleNamespace(provider=None)) == 'software'
@@ -219,6 +236,8 @@ class TestHsmAndTsa:
         rules = {'pq_standalone': True}
         v, _ = _enforce(rules, key_type='ML-DSA-65')
         assert len(v) == 1 and 'ML-DSA-65' in v[0]
+        for spelling in ('mldsa65', 'ml_dsa_65', 'ML DSA 65'):
+            assert len(_enforce(rules, key_type=spelling)[0]) == 1, spelling
         assert len(_enforce(rules, signer_scheme='ml_dsa')[0]) == 1
         assert _enforce(rules, key_type='ML-DSA-65', pq_hybrid=True)[0] == []
         assert _enforce({'pq_standalone': False}, key_type='ML-DSA-65')[0] == []
@@ -558,9 +577,9 @@ class TestTsaSigner:
             with app.app_context():
                 ca_refid = db.session.get(CA, ca['id']).refid
             r = auth_client.patch('/api/v2/tsa/config', content_type=JSON,
-                                  data=json.dumps({'ca_refid': ca_refid}))
+                                  data=json.dumps({'ca_refid': ca_refid, 'require_dedicated_cert': False}))
             assert r.status_code == 400 and 'EC signer' in r.get_json()['message'], r.get_json()
-            # Dropping the dedicated signer hands the tokens to the configured CA
+            # Dropping the dedicated signer hands the tokens to the configured CA (compatibility mode)
             with app.app_context():
                 for key, value in (('tsa_ca_refid', ca_refid), ('tsa_signer_cert_refid', refid)):
                     row = SystemConfig.query.filter_by(key=key).first() or SystemConfig(key=key)
@@ -568,7 +587,7 @@ class TestTsaSigner:
                     db.session.add(row)
                 db.session.commit()
             r = auth_client.patch('/api/v2/tsa/config', content_type=JSON,
-                                  data=json.dumps({'signer_cert_refid': ''}))
+                                  data=json.dumps({'signer_cert_refid': '', 'require_dedicated_cert': False}))
             assert r.status_code == 400 and 'EC signer' in r.get_json()['message'], r.get_json()
         finally:
             with app.app_context():
@@ -587,8 +606,8 @@ class TestScep:
         with app.app_context():
             svc = SCEPService(db.session.get(CA, ca['id']).refid, challenge_password='x')
             with pytest.raises(PolicyViolation, match='2030-12-31'):
-                svc._policy_validity(csr, _past_anssi_horizon())
-            assert svc._policy_validity(csr, _within_anssi_horizon()) == _within_anssi_horizon()
+                svc._policy_validity(csr, _past_anssi_horizon() * 86400)
+            assert svc._policy_validity(csr, _within_anssi_horizon() * 86400) == _within_anssi_horizon() * 86400
 
     def test_the_scep_request_is_refused_under_a_v15_signer(self, app, create_ca):
         from services.scep.scep_service import SCEPService
@@ -700,7 +719,6 @@ class TestLegacyPkcs12:
         assert r.status_code == 400 and 'bsi' in r.get_json()['message'], r.data[:200]
 
     def test_the_service_exports_refuse_legacy_under_a_profile(self, app, auth_client, create_ca):
-        from services.ca_service import CAService
         from services.cert_service import CertificateService
         ca = _new_ca(create_ca, app, 'P12 service CA', profile='anssi')
         r = _leaf(auth_client, ca['id'], 'p12.service.test')
@@ -710,7 +728,5 @@ class TestLegacyPkcs12:
             with pytest.raises(compliance_profiles.ProfileRestricted, match='anssi'):
                 CertificateService.export_certificate_with_options(
                     cert_id, 'pkcs12', password='Sup3r-secret-pw!', legacy=True)
-            with pytest.raises(compliance_profiles.ProfileRestricted, match='anssi'):
-                CAService.export_ca_with_options(ca['id'], 'pkcs12', password='Sup3r-secret-pw!', legacy=True)
             assert CertificateService.export_certificate_with_options(
                 cert_id, 'pkcs12', password='Sup3r-secret-pw!')

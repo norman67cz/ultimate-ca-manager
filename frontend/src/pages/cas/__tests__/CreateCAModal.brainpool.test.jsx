@@ -39,14 +39,6 @@ vi.mock('../../../components', () => ({
   Modal: ({ open, children }) => (open ? <div>{children}</div> : null),
   Button: ({ children, ...props }) => <button {...props}>{children}</button>,
   Input: ({ label, ...props }) => <input aria-label={label || props.name} {...props} />,
-  Select: ({ label, options = [], value, onChange, helperText }) => (
-    <>
-      <select aria-label={label} value={value ?? ''} onChange={(e) => onChange?.(e.target.value)}>
-        {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-      {helperText && <span>{helperText}</span>}
-    </>
-  ),
 }))
 
 import { CreateCAModal } from '../CreateCAModal'
@@ -102,6 +94,7 @@ describe('CreateCAModal Brainpool', () => {
       ['RSA-2048', 'RSA-3072', 'RSA-4096', 'EC-P256', 'EC-P384', 'EC-P521'])
     fireEvent.change(provider, { target: { value: '1' } })
     expect(optionValues('cas.create.hsmKeyAlgorithm')).toEqual(
-      ['RSA-2048', 'RSA-3072', 'RSA-4096', 'EC-P256', 'EC-P384', 'EC-P521', 'EC-BP256', 'EC-BP384', 'EC-BP512'])
+      ['RSA-2048', 'RSA-3072', 'RSA-4096', 'EC-P256', 'EC-P384', 'EC-P521', 'EC-BP256', 'EC-BP384', 'EC-BP512',
+        'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'])
   })
 })

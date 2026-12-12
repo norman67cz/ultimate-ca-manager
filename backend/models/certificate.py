@@ -2,7 +2,8 @@
 Certificate Model - Certificates and CSRs
 """
 import json
-from sqlalchemy import event
+from sqlalchemy import event, text
+from sqlalchemy.orm import validates
 
 from models import db
 from utils.datetime_utils import utc_now, utc_isoformat
@@ -11,11 +12,25 @@ from utils.datetime_utils import utc_now, utc_isoformat
 class Certificate(db.Model):
     """Certificate model"""
     __tablename__ = "certificates"
+    # RFC 5280 §4.1.2.2: one serial per issuing CA (upgrade step 142 on an upgraded 2.254 database)
+    __table_args__ = (
+        db.Index('uix_certificates_ca_serial', 'caref', 'serial_number', unique=True,
+                 sqlite_where=text("caref IS NOT NULL AND serial_number IS NOT NULL AND serial_number <> ''"),
+                 postgresql_where=text("caref IS NOT NULL AND serial_number IS NOT NULL AND serial_number <> ''")),
+        # Finds the certificates of a CA carrying a subject (migration 157)
+        db.Index('ix_certificates_caref_subject_key', 'caref', 'subject_key'),
+        # The work queue looks up a later certificate of the same CN in the same CA (migration 139)
+        db.Index('ix_certificates_caref_subject_cn', 'caref', 'subject_cn'),
+        # The list's validation type filter (upgrade step 187)
+        db.Index('ix_certificates_validation_type', 'validation_type'),
+    )
     
     id = db.Column(db.Integer, primary_key=True)
     refid = db.Column(db.String(36), unique=True, nullable=False, index=True)
     descr = db.Column(db.String(255), nullable=False)
-    caref = db.Column(db.String(36), db.ForeignKey("certificate_authorities.refid"))
+    # Plain text beside the display name (issue #454, upgrade step 175); NULL when there is none
+    comment = db.Column(db.Text, nullable=True)
+    caref = db.Column(db.String(36), db.ForeignKey("certificate_authorities.refid"), index=True)
     crt = db.Column(db.Text)  # Nullable - CSR doesn't have cert yet
     csr = db.Column(db.Text)  # Base64 encoded CSR
     prv = db.Column(db.Text)  # Base64 encoded private key
@@ -24,13 +39,23 @@ class Certificate(db.Model):
     cert_type = db.Column(db.String(50))  # client_cert, server_cert, combined_cert, ca_cert
     subject = db.Column(db.Text)
     subject_cn = db.Column(db.String(255))  # Extracted CN for sorting
+    # utils.dn_match.name_key of the certificate's subject, written with crt
+    subject_key = db.Column(db.String(64))
     issuer = db.Column(db.Text)
-    serial_number = db.Column(db.String(100))
+    serial_number = db.Column(db.String(100), index=True)
     aki = db.Column(db.String(200))  # Authority Key Identifier (hex, colon-separated)
     ski = db.Column(db.String(200))  # Subject Key Identifier (hex, colon-separated)
     valid_from = db.Column(db.DateTime)
-    valid_to = db.Column(db.DateTime)
+    valid_to = db.Column(db.DateTime, index=True)
     key_algo = db.Column(db.String(50))  # RSA 2048, EC P-256, etc. (for sorting)
+    # Written with key_algo whenever crt is set: the dashboard counts them without parsing PEM
+    key_bits = db.Column(db.Integer)  # RSA/DSA modulus or EC field size; NULL when the key has none
+    sig_hash = db.Column(db.String(20))  # 'sha256', 'sha1'; NULL when the scheme has no separate hash
+    # dv, ov, iv or ev from the certificate's own CA/B Forum policy OID, written with crt (#477);
+    # NULL for a CA, a certificate without one or with several, or one that cannot be read
+    validation_type = db.Column(db.String(2))
+    # Carries noRevAvail (RFC 9608, #477): no CRL or OCSP status is ever published for it
+    no_rev_avail = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     
     # Subject Alternative Names (SAN)
     san_dns = db.Column(db.Text)  # JSON array of DNS names
@@ -58,11 +83,11 @@ class Certificate(db.Model):
     
     # Metadata
     imported_from = db.Column(db.String(50))
-    created_at = db.Column(db.DateTime, default=utc_now)
+    created_at = db.Column(db.DateTime, default=utc_now, index=True)
     created_by = db.Column(db.String(80))
     
     # Last in-place renewal (naive UTC) and how many there were
-    renewed_at = db.Column(db.DateTime, nullable=True)
+    renewed_at = db.Column(db.DateTime, nullable=True, index=True)
     renewed_times = db.Column(db.Integer, nullable=False, default=0, server_default='0')
 
     # Source tracking (issuance origin). Known values:
@@ -73,6 +98,8 @@ class Certificate(db.Model):
     
     # Template reference (optional - null if created without template)
     template_id = db.Column(db.Integer, db.ForeignKey("certificate_templates.id"), nullable=True)
+    # Windows enrollment profile that issued it; no foreign key, like SCEPRequest.profile_id
+    windows_profile_id = db.Column(db.Integer, nullable=True, index=True)
 
     # Frozen at issuance (issue #258): JSON array of the fields where the
     # effective value diverged from the linked template's declared default
@@ -85,10 +112,33 @@ class Certificate(db.Model):
     # No access control reads it; kept for older databases and backups
     owner_group_id = db.Column(db.Integer, db.ForeignKey('groups.id'), nullable=True)
     owner_group = db.relationship('Group', backref='owned_certificates')
+
+    # RFC 9763: on B, the A its id-pe-relatedCert names; on A, B once the pair is mutual
+    related_certificate_id = db.Column(db.Integer, nullable=True, index=True)
+    hybrid_role = db.Column(db.String(16), nullable=True)  # 'classical' or 'pq'
+    # Who the subject was certified to (services.cert.unique_subject): 'acme:<account>',
+    # 'sid:<SID>', 'user:<id>', or 'cert:<refid>' of the certificate this one renews
+    subject_holder = db.Column(db.String(100), nullable=True)
     
     # Relationships
     ca = db.relationship("CA", back_populates="certificates")
     template = db.relationship("CertificateTemplate", foreign_keys=[template_id])
+
+    DUPLICATE_SERIAL = "already stored under this CA"
+
+    @validates('serial_number')
+    def _canonical_serial_number(self, key, value):
+        # One stored spelling per serial (utils/serial_format.py), or the unique index misses twins
+        from utils.serial_format import canonical_stored_serial
+        return canonical_stored_serial(value, self.crt)
+
+    @classmethod
+    def stored_under(cls, caref, serial_number):
+        """The row uix_certificates_ca_serial would collide with, or None."""
+        from utils.serial_format import canonical_serial
+        if not caref or not serial_number:
+            return None
+        return cls.query.filter_by(caref=caref, serial_number=canonical_serial(serial_number)).first()
     
     @property
     def template_overrides_list(self) -> list:
@@ -162,39 +212,36 @@ class Certificate(db.Model):
         except Exception:
             return []
             
+    def _crt_or_csr(self):
+        """The certificate, else the request, parsed; None when the row has neither."""
+        import base64
+        from cryptography import x509
+        if self.crt:
+            return x509.load_pem_x509_certificate(base64.b64decode(self.crt))
+        if self.csr:
+            return x509.load_pem_x509_csr(base64.b64decode(self.csr))
+        return None
+
+    @property
+    def key_facts(self) -> dict:
+        """key_type, key_algorithm, key_size, security_level, post_quantum, verifiable."""
+        from utils.key_facts import UNREADABLE, key_facts
+        try:
+            obj = self._crt_or_csr()
+            return key_facts(obj) if obj is not None else dict(UNREADABLE)
+        except Exception:
+            return dict(UNREADABLE)
+
     @property
     def key_type(self) -> str:
-        """Parse key type from certificate or CSR"""
-        try:
-            from cryptography import x509
-            from cryptography.hazmat.backends import default_backend
-            import base64
-            
-            # Try parsing CRT first
-            if self.crt:
-                pem_data = base64.b64decode(self.crt).decode('utf-8')
-                obj = x509.load_pem_x509_certificate(pem_data.encode(), default_backend())
-            # Then try parsing CSR
-            elif self.csr:
-                pem_data = base64.b64decode(self.csr).decode('utf-8')
-                obj = x509.load_pem_x509_csr(pem_data.encode(), default_backend())
-            else:
-                return "N/A"
+        """Key type of the certificate or CSR: 'RSA 2048', 'ML-DSA-65', 'N/A'."""
+        return self.key_facts['key_type']
 
-            from utils.foreign_algorithms import key_type_label
-            foreign = key_type_label(obj)
-            if foreign:
-                return foreign
-            public_key = obj.public_key()
-            from utils.key_algorithms import key_algo_for_public_key
-            return key_algo_for_public_key(public_key)
-        except Exception:
-            return "N/A"
-    
     @property
     def common_name(self) -> str:
-        """Extract Common Name from subject, or fallback to first SAN DNS"""
-        cn = self._extract_dn_field('CN')
+        """The first CN of the stored subject (escapes honoured), else the first SAN DNS"""
+        from utils.dn_parse import stored_dn_common_name
+        cn = stored_dn_common_name(self.subject)
         if cn:
             return cn
         # Fallback: use first SAN DNS if available
@@ -225,7 +272,8 @@ class Certificate(db.Model):
         """Extract issuer Common Name"""
         if not self.issuer:
             return ""
-        cn = self._extract_dn_field('CN', self.issuer)
+        from utils.dn_parse import stored_dn_common_name
+        cn = stored_dn_common_name(self.issuer)
         return cn if cn else self.issuer
     
     @property
@@ -268,77 +316,38 @@ class Certificate(db.Model):
             dn_string = self.subject
         if not dn_string:
             return ""
-        prefixes = [f'{field}=']
+        from utils.dn_parse import stored_dn_attribute
+        names = [field]
         alias = self._DN_FIELD_ALIASES.get(field)
         if alias:
-            prefixes.append(f'{alias}=')
+            names.append(alias)
         for short, long in self._DN_FIELD_ALIASES.items():
             if field == long:
-                prefixes.append(f'{short}=')
+                names.append(short)
                 break
-        for part in dn_string.split(','):
-            part = part.strip()
-            for prefix in prefixes:
-                if part.startswith(prefix):
-                    return part[len(prefix):]
-        return ""
+        # Escapes honoured; of several values, the first in the stored string
+        return stored_dn_attribute(dn_string, names) or ""
     
     @property
     def key_algorithm(self) -> str:
-        """Get key algorithm name (RSA, EC, etc.)"""
-        key_info = self.key_type
-        if key_info and key_info != "N/A":
-            return key_info.split()[0]  # "RSA 2048" -> "RSA"
-        return "Unknown"
-    
+        """Key algorithm: 'RSA', 'EC', 'ML-DSA-65' (a post-quantum label is whole)."""
+        return self.key_facts['key_algorithm']
+
     @property
-    def key_size(self) -> int:
-        """Get key size in bits"""
-        key_info = self.key_type
-        if key_info and key_info != "N/A":
-            parts = key_info.split()
-            if len(parts) >= 2:
-                try:
-                    return int(parts[1])
-                except ValueError:
-                    pass
-        return 0
-    
+    def key_size(self):
+        """Key size in bits, 0 when unknown, None for a post-quantum key."""
+        return self.key_facts['key_size']
+
     @property
     def signature_algorithm(self) -> str:
-        """Get signature algorithm from certificate"""
+        """Signature algorithm of the certificate, else of the request."""
         try:
-            from cryptography import x509
-            from cryptography.hazmat.backends import default_backend
-            from cryptography.x509.oid import SignatureAlgorithmOID
-            import base64
-            
-            if not self.crt:
-                return "N/A"
-            
-            pem_data = base64.b64decode(self.crt).decode('utf-8')
-            cert = x509.load_pem_x509_certificate(pem_data.encode(), default_backend())
-            
-            # Get signature algorithm
-            sig_oid = cert.signature_algorithm_oid
-            if sig_oid == SignatureAlgorithmOID.RSASSA_PSS:
-                from utils.signature_label import signature_algorithm_label
-                return signature_algorithm_label(cert)
-            # Map common OIDs to friendly names
-            sig_map = {
-                '1.2.840.113549.1.1.11': 'SHA256-RSA',
-                '1.2.840.113549.1.1.12': 'SHA384-RSA',
-                '1.2.840.113549.1.1.13': 'SHA512-RSA',
-                '1.2.840.113549.1.1.5': 'SHA1-RSA',
-                '1.2.840.10045.4.3.2': 'ECDSA-SHA256',
-                '1.2.840.10045.4.3.3': 'ECDSA-SHA384',
-                '1.2.840.10045.4.3.4': 'ECDSA-SHA512',
-            }
-            from utils.foreign_algorithms import signature_label
-            return sig_map.get(sig_oid.dotted_string) or signature_label(sig_oid)
+            from utils.signature_label import signature_display_name
+            obj = self._crt_or_csr()
+            return signature_display_name(obj) if obj is not None else "N/A"
         except Exception:
             return "N/A"
-    
+
     @property
     def thumbprint_sha1(self) -> str:
         """Get SHA1 thumbprint/fingerprint"""
@@ -416,8 +425,17 @@ class Certificate(db.Model):
             return ""
         return self.valid_to.strftime("%Y-%m-%d %H:%M:%S UTC")
     
-    def to_dict(self, include_private=False):
-        """Convert to dictionary"""
+    def _windows_profile_name(self, names):
+        if self.windows_profile_id is None:
+            return None
+        if names is not None:
+            return names.get(self.windows_profile_id)
+        from models.windows_profile import WindowsEnrollmentProfile
+        profile = db.session.get(WindowsEnrollmentProfile, self.windows_profile_id)
+        return profile.name if profile else None
+
+    def to_dict(self, include_private=False, windows_profile_names=None):
+        """Convert to dictionary; a list passes ``windows_profile_names`` (id to name) read once"""
         from datetime import datetime, timedelta
         
         # Calculate status
@@ -429,13 +447,17 @@ class Certificate(db.Model):
             if self.valid_to < now:
                 status = "expired"
             elif self.valid_to < now + timedelta(days=30):
-                status = "expiring"
+                # A short-lived certificate is expiring in its last third only
+                from utils.cert_status import is_short_lived_early
+                status = "valid" if is_short_lived_early(self.valid_from, self.valid_to, now) else "expiring"
         
         san_entries = self.san_entries
+        key_facts = self.key_facts
         data = {
             "id": self.id,
             "refid": self.refid,
             "descr": self.descr,
+            "comment": self.comment or "",
             "caref": self.caref,
             "cert_type": self.cert_type,
             "subject": self.subject,
@@ -481,10 +503,15 @@ class Certificate(db.Model):
             "not_valid_after": self.not_valid_after,
             "status": status,
             # Key and signature info
-            "key_type": self.key_type,
+            "key_type": key_facts['key_type'],
             "key_algo": self.key_algo,  # Stored value for sorting
-            "key_algorithm": self.key_algorithm,
-            "key_size": self.key_size,
+            "validation_type": self.validation_type,
+            "no_rev_avail": bool(self.no_rev_avail),
+            "key_algorithm": key_facts['key_algorithm'],
+            "key_size": key_facts['key_size'],
+            "security_level": key_facts['security_level'],
+            "post_quantum": key_facts['post_quantum'],
+            "verifiable": key_facts['verifiable'],
             "signature_algorithm": self.signature_algorithm,
             # Thumbprints
             "thumbprint_sha1": self.thumbprint_sha1,
@@ -499,6 +526,12 @@ class Certificate(db.Model):
             "template_id": self.template_id,
             "template_name": self.template.name if self.template_id and self.template else None,
             "template_overrides": self.template_overrides_list,
+            # Windows enrollment profile that issued it; the name is null once the profile is gone
+            "windows_profile_id": self.windows_profile_id,
+            "windows_profile_name": self._windows_profile_name(windows_profile_names),
+            # Related certificate pair (RFC 9763)
+            "related_certificate_id": self.related_certificate_id,
+            "hybrid_role": self.hybrid_role,
             # PEM for display/copy
             "pem": self._decode_pem(self.crt),
         }
@@ -519,25 +552,86 @@ class Certificate(db.Model):
             return None
 
 
-def key_algo_from_crt(crt):
-    """The ``key_algo`` spelling for a stored certificate (base64 of PEM), None if unreadable."""
-    import base64
-    from cryptography import x509
+def key_algo_for_certificate(cert):
+    """The ``key_algo`` spelling of a parsed certificate, whatever pyca can load of its key."""
     from utils.key_algorithms import key_algo_for_public_key
     from utils.foreign_algorithms import describe_public_key
+    foreign = describe_public_key(cert)
+    if foreign:
+        return foreign['label'][:50]
+    return key_algo_for_public_key(cert.public_key())
+
+
+def key_bits_for_certificate(cert):
+    """Modulus or field size of the certificate's key; None when the key has no size."""
+    from utils.foreign_algorithms import describe_public_key
+    foreign = describe_public_key(cert)
+    if foreign:
+        return foreign['key_size'] or None
+    return getattr(cert.public_key(), 'key_size', None)
+
+
+def sig_hash_for_certificate(cert):
+    """Lowercase name of the hash the issuer signed with ('sha256'), None when the scheme has none."""
     try:
-        cert = x509.load_pem_x509_certificate(base64.b64decode(crt))
-        foreign = describe_public_key(cert)
-        if foreign:
-            return foreign['label'][:50]
-        return key_algo_for_public_key(cert.public_key())
+        algorithm = cert.signature_hash_algorithm
     except Exception:
         return None
+    return algorithm.name.lower()[:20] if algorithm is not None else None
+
+
+def _clear_crt_facts(target):
+    # Read from crt alone: without a readable crt they no longer describe the row
+    target.key_bits = target.sig_hash = target.validation_type = None
+    target.no_rev_avail = False
 
 
 @event.listens_for(Certificate.crt, 'set')
-def _key_algo_follows_crt(target, value, oldvalue, initiator):
-    # Every issuance path sets crt; key_algo (sorting, compliance) follows it
-    if value:
-        target.key_algo = key_algo_from_crt(value) or target.key_algo
+def _key_fields_follow_crt(target, value, oldvalue, initiator):
+    # Every issuance path sets crt; key_algo, key_bits, sig_hash (sorting, compliance), validation_type,
+    # subject_key (subject uniqueness) and the AKI/SKI columns (ACME ARI, chain lookups) follow it
+    if not value:
+        _clear_crt_facts(target)
+        return
+    import base64
+    from cryptography import x509
+    from utils.cert_issuer import authority_key_identifier_hex
+    try:
+        cert = x509.load_pem_x509_certificate(base64.b64decode(value))
+    except Exception:
+        _clear_crt_facts(target)
+        return
+    from utils.serial_format import serial_readings
+    if target.serial_number and cert.serial_number in serial_readings(target.serial_number):
+        target.serial_number = str(cert.serial_number)  # set before crt: the certificate settles it
+    try:
+        target.key_algo = key_algo_for_certificate(cert) or target.key_algo
+        target.key_bits = key_bits_for_certificate(cert)
+    except Exception:
+        pass
+    target.sig_hash = sig_hash_for_certificate(cert)
+    try:
+        from utils.qc_statements import certificate_validation_type
+        target.validation_type = certificate_validation_type(cert)
+    except Exception:
+        target.validation_type = None
+    try:
+        from utils.ca_pointer_extensions import carries_no_rev_avail
+        target.no_rev_avail = carries_no_rev_avail(cert)  # RFC 9608: no CRL ever lists it
+    except Exception:
+        target.no_rev_avail = False
+    try:
+        # Inside the guard: a certificate is stored even when its subject cannot be keyed
+        from utils.dn_match import name_key
+        target.subject_key = name_key(cert.subject)
+    except Exception:
+        target.subject_key = None
+    try:
+        target.aki = authority_key_identifier_hex(cert)
+        target.ski = cert.extensions.get_extension_for_class(
+            x509.SubjectKeyIdentifier).value.key_identifier.hex(':').upper()
+    except x509.ExtensionNotFound:
+        target.ski = None
+    except Exception:
+        pass  # extensions pyca cannot parse: the backfill leaves them unset too
 

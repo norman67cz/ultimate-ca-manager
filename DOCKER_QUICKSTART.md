@@ -8,6 +8,7 @@ docker run -d --restart=unless-stopped \
   -p 8443:8443 \
   -p 8080:8080 \
   -v ucm-data:/opt/ucm/data \
+  -v ucm-config:/etc/ucm \
   neyslim/ultimate-ca-manager:latest
 ```
 
@@ -21,9 +22,9 @@ docker pull ghcr.io/neyslim/ultimate-ca-manager:latest
 
 - **URL:** https://localhost:8443
 - **Username:** admin
-- **Password:** changeme123
+- **Password:** generated at first start, read it with `docker exec <container> cat /opt/ucm/data/initial-admin-password`
 
-Change the password immediately after first login.
+The first login must change it, which removes the file. To choose it instead, pass a secret file with `INITIAL_ADMIN_PASSWORD_FILE` (see [First access](docs/installation/README.md#first-access)).
 
 ## Docker Compose
 
@@ -65,14 +66,14 @@ All data is stored in `/opt/ucm/data/`:
 
 Mount this directory as a Docker volume to persist data across container restarts.
 
-`/etc/ucm/` holds `master.key`, which decrypts every private key stored in the database. Mount it as a volume too: without one, recreating the container loses the key.
+`/etc/ucm/` holds `master.key`, which decrypts every private key stored in the database, and `secret.key`, the session key generated when `UCM_SECRET_KEY` is not set. Mount it as a volume too: without one, recreating the container loses the keys.
 
 ## Backup
 
 ```bash
 docker stop ucm
-docker run --rm -v ucm-data:/data -v $(pwd):/backup \
-  alpine tar czf /backup/ucm-backup.tar.gz -C /data .
+docker run --rm -v ucm-data:/data -v ucm-config:/config -v $(pwd):/backup \
+  alpine tar czf /backup/ucm-backup.tar.gz -C / data config
 docker start ucm
 ```
 
@@ -86,8 +87,11 @@ docker run -d --restart=unless-stopped \
   -p 8443:8443 \
   -p 8080:8080 \
   -v ucm-data:/opt/ucm/data \
+  -v ucm-config:/etc/ucm \
   neyslim/ultimate-ca-manager:latest
 ```
+
+`/etc/ucm` holds `master.key`. If the old container ran without a volume there, copy the key out before `docker rm` (`docker cp ucm:/etc/ucm/master.key ./master.key`) and into the new container afterwards.
 
 ## Documentation
 

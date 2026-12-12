@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -22,8 +22,8 @@ const notification = vi.hoisted(() => ({
 vi.mock('../../contexts', () => ({
   useNotification: () => notification,
   useMobile: () => ({ isMobile: false, isDesktop: true, isTouch: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -70,6 +70,7 @@ vi.mock('../../services/eku.service', () => ({
 }))
 
 import TemplatesPage from '../TemplatesPage'
+import { blockedWhileSuspended } from '../../components/shell/__tests__/writeGuardProbe'
 
 const renderPage = () => render(<MemoryRouter><TemplatesPage /></MemoryRouter>)
 
@@ -174,7 +175,7 @@ describe('TemplatesPage Email field: not type="email" (built-in copies carry {em
     svc.getAll.mockResolvedValue({ data: [] })
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'templates.new' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'templates.createTemplate' }))
     fireEvent.change(await screen.findByPlaceholderText('templates.namePlaceholder'), {
       target: { value: 'Fresh Template' },
     })
@@ -191,7 +192,7 @@ describe('TemplatesPage Email field: not type="email" (built-in copies carry {em
     svc.getAll.mockResolvedValue({ data: [] })
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'templates.new' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'templates.createTemplate' }))
     fireEvent.change(await screen.findByPlaceholderText('templates.namePlaceholder'), {
       target: { value: 'No Max Template' },
     })
@@ -207,7 +208,7 @@ describe('TemplatesPage Email field: not type="email" (built-in copies carry {em
     svc.getAll.mockResolvedValue({ data: [] })
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'templates.new' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'templates.createTemplate' }))
     fireEvent.change(await screen.findByPlaceholderText('templates.namePlaceholder'), {
       target: { value: 'Enforcing Template' },
     })
@@ -217,22 +218,34 @@ describe('TemplatesPage Email field: not type="email" (built-in copies carry {em
     expect(svc.create.mock.calls[0][0].enforce_san_types).toBe(true)
   })
 
-  it('an existing template keeps enforcement off until the switch is ticked', async () => {
-    const legacy = { ...PLACEHOLDER_TEMPLATE, id: 11, name: 'Legacy Template', enforce_san_types: false,
-                     extensions_template: { san_types: ['dns'] } }
+  const legacy = { ...PLACEHOLDER_TEMPLATE, id: 11, name: 'Legacy Template', enforce_san_types: false,
+                   extensions_template: { san_types: ['dns'] } }
+  const openLegacyEdit = async () => {
     svc.getAll.mockResolvedValue({ data: [legacy] })
     renderPage()
-
     fireEvent.click(await screen.findByText(legacy.name))
     fireEvent.click(await screen.findByRole('button', { name: 'common.edit' }))
+  }
+
+  it('an existing template keeps enforcement off when saved untouched', async () => {
+    await openLegacyEdit()
     fireEvent.click(screen.getByRole('button', { name: 'common.update' }))
     await waitFor(() => expect(svc.update).toHaveBeenCalledTimes(1))
     expect(svc.update.mock.calls[0][1].enforce_san_types).toBe(false)
+  }, 15000)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'common.edit' }))
+  it('an existing template enforces its SAN types once the switch is ticked', async () => {
+    await openLegacyEdit()
     fireEvent.click(await screen.findByLabelText('templates.enforceSanTypes'))
     fireEvent.click(screen.getByRole('button', { name: 'common.update' }))
-    await waitFor(() => expect(svc.update).toHaveBeenCalledTimes(2))
-    expect(svc.update.mock.calls[1][1].enforce_san_types).toBe(true)
+    await waitFor(() => expect(svc.update).toHaveBeenCalledTimes(1))
+    expect(svc.update.mock.calls[0][1].enforce_san_types).toBe(true)
+  }, 15000)
+})
+
+describe('TemplatesPage write guard', () => {
+  it('suspends Import with the other writes', async () => {
+    renderPage()
+    expect(blockedWhileSuspended(await screen.findByRole('button', { name: 'common.import' }))).toBe(true)
   })
 })

@@ -3,10 +3,9 @@
  *
  * (a) SSHCertificatesPage listened for `detail.type === 'ssh-certificate'`.
  *     That string exists nowhere else in the repo: the only types dispatched
- *     are `certificate`, `ca`, `truststore` and `user_certificate`, all from
- *     the floating detail window and the CA modals — and SSH certificates are
- *     never opened in a floating window (no openWindow('ssh-certificate', ...),
- *     no entry in FloatingDetailWindow's DetailContent). The listener could
+ *     are `certificate`, `ca`, `truststore` and `user_certificate`, from the
+ *     detail views and the CA modals, and SSH certificates were never opened in
+ *     a detail window (no openEntity('ssh-certificate', ...)). The listener could
  *     never fire, and repointing it at `certificate` would reload the SSH list
  *     on unrelated X.509 events.
  *
@@ -21,7 +20,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor, act } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
@@ -51,17 +50,17 @@ const mobile = {
   screenWidth: 1280, sidebarOpen: true, setSidebarOpen: vi.fn(),
 }
 const windowManager = {
-  openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
   prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
 }
 
 vi.mock('../../contexts', () => ({
   useNotification: () => notification,
   useMobile: () => mobile,
-  useWindowManager: () => windowManager,
+  useInspector: () => windowManager,
 }))
 vi.mock('../../contexts/MobileContext', () => ({ useMobile: () => mobile }))
-vi.mock('../../contexts/WindowManagerContext', () => ({ useWindowManager: () => windowManager }))
+vi.mock('../../contexts/InspectorContext', () => ({ useInspector: () => windowManager }))
 
 const permission = {
   canWrite: () => true, canDelete: () => true, hasPermission: () => true, canRead: () => true,
@@ -92,9 +91,12 @@ vi.mock('../../services', () => ({
   casService: {
     getAll: (...a) => casGetAll(...a),
     getChainRepairStatus: vi.fn().mockResolvedValue({ data: null }),
+    getCrossFindings: vi.fn().mockResolvedValue({ data: { findings: [] } }),
     getById: vi.fn().mockResolvedValue({ data: {} }),
     export: vi.fn(),
   },
+  crlService: { getOcspStatus: vi.fn().mockResolvedValue({ data: null }), getForCA: vi.fn().mockResolvedValue({ data: null }) },
+  certificatesService: { getAll: vi.fn().mockResolvedValue({ data: [], meta: { total: 0 } }) },
   truststoreService: {
     getAll: (...a) => trustGetAll(...a),
     getStats: vi.fn().mockResolvedValue({ data: { total: 0, root_ca: 0, intermediate_ca: 0, expired: 0, valid: 0 } }),

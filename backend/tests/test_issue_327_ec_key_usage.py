@@ -11,11 +11,12 @@ leaf path now routes its KeyUsage through ``utils.leaf_key_usage``:
   and SCEP all drop keyEncipherment / dataEncipherment on a non-RSA key;
 * an S/MIME (emailProtection) leaf on an EC key keeps its encryption intent
   as keyAgreement, the bit ECDH-based CMS encryption needs;
-* RSA leaves are untouched.
+* RSA leaves keep their bits but keyAgreement and its modifiers (RFC 3279 §2.3.1).
 """
 import base64
 import json
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
@@ -26,6 +27,16 @@ from models import db, CA, Certificate
 from tests.conftest import get_json
 from tests.test_scep_rfc8894_operations import _load_ca_material
 from utils.leaf_key_usage import constrain_builder_key_usage, key_usage_for_key
+from tests.fixtures.templates import templates_created_here_removed
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates', 'drop_new_config_rows')
+
+
+@pytest.fixture(autouse=True, scope='module')
+def _templates_stay_in_this_module(app):
+    with templates_created_here_removed(app):
+        yield
+
 
 CONTENT_JSON = 'application/json'
 
@@ -78,6 +89,14 @@ class TestKeyUsageForKey:
         key = rsa.generate_private_key(65537, 2048, default_backend())
         usage = _usage(digital_signature=True, key_encipherment=True)
         assert key_usage_for_key(key.public_key(), usage) is usage
+
+    def test_rsa_loses_key_agreement_and_its_modifiers(self):
+        # RFC 3279 §2.3.1: no keyAgreement on an RSA key; encipherOnly goes with it
+        key = rsa.generate_private_key(65537, 2048, default_backend())
+        both = _usage(key_encipherment=True, key_agreement=True, decipher_only=True)
+        assert _ku(key_usage_for_key(key.public_key(), both)) == {'key_encipherment'}
+        alone = _usage(key_agreement=True, encipher_only=True)
+        assert _ku(key_usage_for_key(key.public_key(), alone)) == {'digital_signature'}
 
     def test_ec_server_keeps_signature_only(self):
         key = ec.generate_private_key(ec.SECP256R1(), default_backend())

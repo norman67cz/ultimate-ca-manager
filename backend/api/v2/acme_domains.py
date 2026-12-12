@@ -7,8 +7,10 @@ import json
 import logging
 from flask import Blueprint, request, g
 from auth.unified import require_auth
-from utils.response import success_response, error_response
+from utils.response import (success_response, error_response, test_passed_response, test_verdict_response,
+                            connection_failure_reason)
 from utils.db_transaction import safe_commit
+from utils.encryption import SecretUnreadable
 from models import db, AcmeDomain, DnsProvider, CA
 from services.acme import domain_match
 from utils.san_parse import strip_wildcard
@@ -22,6 +24,12 @@ bp = Blueprint('acme_domains', __name__)
 # =============================================================================
 # Domain CRUD
 # =============================================================================
+
+def _invalidate_zone_index():
+    """The DNS UPDATE listener must see ACME Domains changes at once."""
+    from services.acme.dns_update.zones import zone_index
+    zone_index.invalidate()
+
 
 @bp.route('/api/v2/acme/domains', methods=['GET'])
 @require_auth(['read:acme'])
@@ -99,6 +107,7 @@ def create_domain():
     ok, _err = safe_commit(logger, "Failed to create ACME domain")
     if not ok:
         return _err
+    _invalidate_zone_index()
     
     AuditService.log_action(
         action='acme_domain_create',
@@ -155,6 +164,7 @@ def update_domain(domain_id):
     ok, _err = safe_commit(logger, "Failed to update ACME domain")
     if not ok:
         return _err
+    _invalidate_zone_index()
     
     AuditService.log_action(
         action='acme_domain_update',
@@ -183,6 +193,7 @@ def delete_domain(domain_id):
         ok, err = safe_commit(logger, 'Failed to delete domain')
         if not ok:
             return err
+        _invalidate_zone_index()
 
         AuditService.log_action(
             action='acme_domain_delete',
@@ -271,42 +282,38 @@ def test_domain_access():
     
     # Test by creating/deleting a TXT record
     try:
-        from services.acme.dns_providers import create_provider
-        import json as _json
-        
-        creds_raw = provider.credentials or '{}'
-        credentials = _json.loads(creds_raw) if isinstance(creds_raw, str) else creds_raw
+        from services.acme.dns_providers import create_provider, saved_credentials
+
+        credentials = saved_credentials(provider)
         dns_client = create_provider(provider.provider_type, credentials)
         base_domain = strip_wildcard(domain)
         test_record = f"_acme-test"
         test_value = "ucm-dns-test-record"
         
-        # Create test record
-        dns_client.create_txt_record(base_domain, test_record, test_value)
-        
+        # The provider answers (ok, why): a refused record is a failed test, not a pass
+        created, why = dns_client.create_txt_record(base_domain, test_record, test_value)
+        if not created:
+            return test_verdict_response(f'Could not create the test record: {why}')
+
         # Wait a moment
         import time
         time.sleep(2)
-        
-        # Delete test record
-        dns_client.delete_txt_record(base_domain, test_record)
-        
-        return success_response(
-            data={
-                'domain': domain,
-                'provider': provider.name,
-                'test_record': test_record,
-                'success': True
-            },
-            message=f'DNS access test successful for {domain} via {provider.name}'
-        )
-        
+
+        deleted, why = dns_client.delete_txt_record(base_domain, test_record, test_value)
+        if not deleted:
+            return test_verdict_response(f'Could not delete the test record: {why}')
+
+        return test_passed_response(
+            f'DNS access test successful for {domain} via {provider.name}',
+            data={'domain': domain, 'provider': provider.name, 'test_record': test_record})
+
+    except SecretUnreadable as e:
+        return test_verdict_response(str(e), reason='secret_unreadable')
     except Exception as e:
         logger.error(f"DNS access test failed for domain {domain}: {e}", exc_info=True)
-        return error_response(
+        return test_verdict_response(
             'DNS access test failed. Check DNS provider credentials and network connectivity.',
-            400
-        )
+            reason=connection_failure_reason(e))
 
 
 # =============================================================================

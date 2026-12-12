@@ -36,6 +36,7 @@ import base64
 import json
 from collections import defaultdict
 from datetime import datetime
+from tests.seeded_rows import delete_client_accounts, ensure_acme_account
 
 import pytest
 from sqlalchemy import inspect as sa_inspect
@@ -46,7 +47,7 @@ from services.backup import manifest
 from services.backup.export_generic import (
     REFERENCE_SUFFIX, IdentityIndex, export_section, load_model)
 from services.backup.restore import RestorePlan, single_transaction
-from services.backup.restore.plan import RestoreValidationError
+from services.backup.restore.plan import RestoreValidationError, _identified_by_a_reference
 # One round trip needs a second installation: its database, and the two keys
 # it reads it with. That machinery belongs to the cross-installation file,
 # which is where it is exercised for every section.
@@ -210,11 +211,17 @@ def _seed():
         targets='["10.0.0.0/30"]', ports='[443, 8443]', timeout=9,
         max_workers=3, resolve_dns=True))
 
-    db.session.add(HsmKey(
+    token_key = HsmKey(
         provider_id=hsm_providers[1].id,
         key_identifier=IDENTITIES['hsm_keys']['key_identifier'],
         label=f'{MARK} key', algorithm='rsa', key_type='rsa', purpose='sign',
-        public_key_pem=f'{MARK}-public-key', extra_data='{}'))
+        public_key_pem=f'{MARK}-public-key', extra_data='{}')
+    db.session.add(token_key)
+    # A second key, for the SSH CA's link to drift to
+    db.session.add(HsmKey(
+        provider_id=hsm_providers[1].id, key_identifier=f'{MARK}-hsm-key-other',
+        label=f'{MARK} key other', algorithm='rsa', key_type='rsa',
+        purpose='sign', public_key_pem=f'{MARK}-public-key-other', extra_data='{}'))
 
     db.session.add(CertificatePolicy(
         name=IDENTITIES['certificate_policies']['name'],
@@ -223,11 +230,15 @@ def _seed():
         approval_group_id=groups[1].id, rules='{"max_days": 90}',
         requires_approval=True, min_approvers=2, priority=42))
 
+    # A second one, for the approval's link to drift to
+    db.session.add(CertificatePolicy(
+        name=f'{MARK}-policy-other', policy_type='issuance', rules='{}'))
+
     db.session.flush()          # the approval below points at the policy
     policy = CertificatePolicy.query.filter_by(
         name=IDENTITIES['certificate_policies']['name']).one()
     db.session.add(ApprovalRequest(
-        request_type='certificate', certificate_id=certificates[1].id,
+        request_type='certificate', certificate_id=certificates[1].id, ca_id=authorities[1].id,
         policy_id=policy.id, requester_id=users[1].id,
         requester_comment=f'{MARK} please', status='pending',
         required_approvals=2, created_at=SEEDED_AT))
@@ -245,14 +256,25 @@ def _seed():
     # The account at the external authority the order was placed with. The
     # order's link to it is a number, so it only proves anything once there is
     # an account here whose own number is not the one the archive carries.
-    client_account = AcmeClientAccount(
-        directory_url=f'https://acme.example.test/{MARK}/directory',
-        label=f'{MARK} client account', email=f'{MARK}-client@example.test',
-        account_key_algorithm='ES256')
-    db.session.add(client_account)
+    # Two of each, so a drift of the order's links has another row to point at
+    client_account, _ = pair(lambda s: AcmeClientAccount(
+        directory_url=f'https://acme.example.test/{MARK}/directory-{s}',
+        label=f'{MARK} client account {s}', email=f'{MARK}-client@example.test',
+        account_key_algorithm='ES256'))
+
+    # Two orders a renewal could belong to; the seeded one renews the second
+    parents = [AcmeClientOrder(
+        order_url=f'https://acme.example.test/{MARK}/parent-{suffix}',
+        domains=f'["{MARK}-order.example.test"]', environment='production',
+        status='issued', created_at=datetime(2026, 1, 1, 0, 0, index))
+        for index, suffix in enumerate('ab')]
+    db.session.add_all(parents)
     db.session.flush()
 
+    ensure_acme_account(f'{MARK}-acme-account')
+    ensure_acme_account(f'{MARK}-acme-account-b')
     db.session.add(AcmeClientOrder(
+        renewal_of_order_id=parents[1].id,
         order_url=IDENTITIES['acme_client_orders']['order_url'],
         domains=f'["{MARK}-order.example.test"]', challenge_type='dns-01',
         environment='production', key_source='generate', status='valid',
@@ -274,6 +296,11 @@ def _seed():
         key_type='ed25519', fingerprint=f'SHA256:{MARK}cert', source='web'))
 
     ssh_authorities[1].owner_group_id = groups[1].id
+    # An authority whose private key never left the token: the only key link it
+    # carries is the hsm_keys one
+    ssh_authorities[1].key_source = 'hsm'
+    ssh_authorities[1].private_key = ''
+    ssh_authorities[1].hsm_key_id = token_key.id
     db.session.commit()
 
     return {'groups': groups, 'templates': templates, 'users': users,
@@ -310,9 +337,8 @@ def _unseed():
     AcmeClientOrder.query.filter(
         AcmeClientOrder.order_url.like(f'%{MARK}%')).delete(
             synchronize_session=False)
-    AcmeClientAccount.query.filter(
-        AcmeClientAccount.label.like(f'{MARK}%')).delete(
-            synchronize_session=False)
+    delete_client_accounts(AcmeClientAccount.query.filter(
+        AcmeClientAccount.label.like(f'{MARK}%')), synchronize_session=False)
     for model, column in (
             (ApprovalRequest, ApprovalRequest.requester_comment),
             (AcmeDomain, AcmeDomain.domain),
@@ -367,6 +393,24 @@ def _archived(section_name):
         f"this file writes exactly one {section_name} row and the archive "
         f"carries {len(rows)}")
     return json.loads(json.dumps(rows, default=str))
+
+
+def _archived_with_targets(section_name):
+    """The archive for one section, plus the archived rows its references name.
+
+    A section identified by what it points at -- an HSM key is its provider and
+    its key identifier -- can only be resolved from the identity that row itself
+    carries: the provider number beside the link is the source's, and only the
+    archived HSM key says which provider that number was. An archive without it
+    carries a link nothing here can be matched to, which is why a real backup
+    writes the referenced sections as well as the referencing one.
+    """
+    payload = {section_name: _archived(section_name)}
+    for target in _section(section_name).references.values():
+        if target not in payload and target in IDENTITIES \
+                and _identified_by_a_reference(_section(target)):
+            payload[target] = _archived(target)
+    return payload
 
 
 def _serialised(value):
@@ -484,6 +528,15 @@ def _drift(section_name):
 
 def _drifted(column, current):
     kind = column.type
+    if column.foreign_keys:
+        # Another row of the referenced table: PostgreSQL enforces the key
+        target = next(iter(column.foreign_keys)).column
+        query = db.session.query(target)
+        if current is not None:
+            query = query.filter(target != current)
+        other = query.order_by(target).first()
+        assert other is not None, f'{column} has no other row to drift to: seed one'
+        return other[0]
     if isinstance(kind, Boolean):
         return not bool(current)
     if isinstance(kind, (DateTime, Date)):
@@ -494,12 +547,17 @@ def _drifted(column, current):
         return float(current or 0) + 7
     if isinstance(kind, LargeBinary):
         return b'drifted'
-    return f'drifted-{column.key}'
+    length = getattr(kind, 'length', None)
+    return f'drifted-{column.key}'[:length] if length else f'drifted-{column.key}'
 
 
 # ---------------------------------------------------------------------------
 # Every column the archive carries
 # ---------------------------------------------------------------------------
+
+
+# A serial this CA gave out here stays given out (PROTOCOL.krl): a restore never lowers the counter
+NEVER_LOWERED = {('ssh_cas', 'serial_counter')}
 
 
 class TestARowAlreadyHereGoesBackToTheArchive:
@@ -511,9 +569,12 @@ class TestARowAlreadyHereGoesBackToTheArchive:
     def test_every_column_the_manifest_carries_is_restored(
             self, app, seeded, section_name):
         with app.app_context():
-            archived = _archived(section_name)[0]
+            payload = _archived_with_targets(section_name)
+            archived = payload[section_name][0]
             _drift(section_name)
-            _restore({section_name: [archived]}, section_name)
+            held = {column: getattr(_row(section_name), column)
+                    for name, column in NEVER_LOWERED if name == section_name}
+            _restore(payload, section_name)
 
             section = _section(section_name)
             row = _row(section_name)
@@ -523,6 +584,8 @@ class TestARowAlreadyHereGoesBackToTheArchive:
                 expected = archived[column]
                 if column not in section.secrets:
                     expected = _as_column_value(model, column, expected)
+                if column in held:
+                    expected = max(expected, held[column])
                 found = _value_here(row, section, column)
                 if found != expected:
                     wrong.append(f'{column}: {found!r} instead of {expected!r}')
@@ -542,10 +605,11 @@ class TestARowAlreadyHereGoesBackToTheArchive:
         wholesale would write.
         """
         with app.app_context():
-            archived = dict(_archived(section_name)[0], id=SOURCE_ID)
+            payload = _archived_with_targets(section_name)
+            archived = dict(payload[section_name][0], id=SOURCE_ID)
             before = _row(section_name).id
             assert before != SOURCE_ID, 'the test would prove nothing'
-            _restore({section_name: [archived]}, section_name)
+            _restore(payload, section_name)
 
             row = _row(section_name)
             assert row.id == before, (
@@ -664,7 +728,8 @@ class TestAReferenceLandsOnTheRowTheArchiveNames:
     def test_the_source_s_number_is_not_what_is_written(
             self, app, seeded, section_name, column):
         with app.app_context():
-            archived = _archived(section_name)[0]
+            payload = _archived_with_targets(section_name)
+            archived = payload[section_name][0]
             here = archived[column]
             assert here is not None, (
                 f'the seeded {section_name} row must carry {column}')
@@ -675,7 +740,7 @@ class TestAReferenceLandsOnTheRowTheArchiveNames:
             # The same row, as an installation that numbered it differently
             # would have written it.
             archived[column] = SOURCE_ID
-            _restore({section_name: [archived]}, section_name)
+            _restore(payload, section_name)
 
             row = _row(section_name)
             landed = getattr(row, _attribute_of(type(row), column))

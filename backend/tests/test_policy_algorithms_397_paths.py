@@ -21,6 +21,8 @@ from tests.test_scep_rfc8894_operations import (
     _load_ca_material, _response_attributes,
 )
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 CHALLENGE = 'policy paths horse battery'
 
 
@@ -147,16 +149,16 @@ class TestWstep:
             with app.app_context():
                 ca = db.session.get(CA, ca_data['id'])
                 assert wstep_service._match_template(
-                    ca, _wstep_csr(_rsa(2048), 'probe.policy.test')).id == tid
+                    ca, _wstep_csr(_rsa(2048), 'probe.policy.test'), profile=None)[0].id == tid
                 cert_pem, err = wstep_service.issue(
                     ca, _wstep_csr(_rsa(2048), 'wstep-weak.policy.test')
-                    .public_bytes(serialization.Encoding.DER), validity_days=30)
+                    .public_bytes(serialization.Encoding.DER), validity_days=30, profile=None)
                 assert cert_pem is None
                 assert err and err.startswith('Policy violation') and 'RSA-2048' in err
 
                 cert_pem, err = wstep_service.issue(
                     ca, _wstep_csr(_rsa(3072), 'wstep-ok.policy.test')
-                    .public_bytes(serialization.Encoding.DER), validity_days=30)
+                    .public_bytes(serialization.Encoding.DER), validity_days=30, profile=None)
                 assert err is None, err
                 assert x509.load_pem_x509_certificate(cert_pem.encode()).public_key().key_size == 3072
         finally:
@@ -224,7 +226,7 @@ class TestApproval:
             _cleanup(app, ca_data['id'], policy_ids=[pid, gate_a, gate_b],
                      template_ids=[tid], cert_ids=[weak_id, ok_id])
 
-    def test_issuing_a_request_checks_the_template_digest(self, app, create_ca):
+    def test_issuing_a_request_yields_the_template_digest(self, app, create_ca):
         from api.v2.policies import _issue_approved_certificate
         ca_data = create_ca(cn='Algo approval digest CA')
         with app.app_context():
@@ -234,19 +236,13 @@ class TestApproval:
                                      'cert_type': 'server', 'template_id': tid})
         try:
             with app.app_context():
-                with pytest.raises(PolicyViolation, match='SHA256'):
-                    _issue_approved_certificate(db.session.get(ApprovalRequest, ap_id))
-                db.session.rollback()
-                assert Certificate.query.filter_by(
-                    caref=db.session.get(CA, ca_data['id']).refid).count() == 0
-
-                # The same request passes once the template digest is allowed
-                db.session.get(CertificateTemplate, tid).digest = 'sha384'
-                db.session.commit()
+                # The template's SHA-256 is a preference: it yields to the policy (#397 follow-up)
                 result = _issue_approved_certificate(db.session.get(ApprovalRequest, ap_id))
                 db.session.commit()
                 row = db.session.get(Certificate, result['id'])
                 cert = x509.load_pem_x509_certificate(base64.b64decode(row.crt))
                 assert cert.signature_hash_algorithm.name == 'sha384'
+                assert any(n.startswith('Signature digest SHA256 replaced by SHA384 by policy "algo-appr-digest')
+                           for n in result['notices'])
         finally:
             _cleanup(app, ca_data['id'], policy_ids=[pid, gate], template_ids=[tid])

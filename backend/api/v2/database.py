@@ -14,11 +14,13 @@ same proof the native path acted on, so that the manual step is taken on
 evidence rather than on trust.
 """
 
-from flask import Blueprint, request
+from flask import Blueprint, g, request
 import logging
 
+from auth.session_reverify import confirm_account_holder
 from auth.unified import require_auth
-from utils.response import success_response, error_response
+from utils.ha import reject_in_ha
+from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from services import database_admin_service as svc
 from services.database_admin.lock import (
     MigrationBusyError,
@@ -27,7 +29,7 @@ from services.database_admin.lock import (
     pending_switch_refusal,
 )
 from services.audit_service import AuditService
-from config.settings import is_docker, restart_ucm_service
+from config.settings import Config, is_docker, restart_ucm_service
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,12 @@ def _refuse_if_switch_pending():
     """
     refusal = pending_switch_refusal()
     return error_response(refusal, 409) if refusal else None
+
+
+def _confirm_holder():
+    """Switch and migrate ask the session for its password or code again. Called after the
+    cheap refusals and before the lock, as an authenticator code is spent by the check."""
+    return confirm_account_holder(g.current_user, request.get_json(silent=True))
 
 
 def _safe_uri(database_url: str) -> str:
@@ -115,7 +123,7 @@ def get_status():
 
 
 @bp.route('/api/v2/database/test', methods=['POST'])
-@require_auth(['admin:settings'])
+@require_auth(['admin:settings'], session_only=True)
 def test_connection():
     """Validate a DATABASE_URL by opening a test connection."""
     try:
@@ -123,17 +131,26 @@ def test_connection():
         database_url = data.get('database_url', '').strip()
         if not database_url:
             return error_response('database_url is required', 400)
+        # A scheme UCM cannot run on is a refused body, not a failed connection
+        from urllib.parse import urlparse
+        from services.database_admin.status import SUPPORTED_SCHEMES
+        scheme = urlparse(database_url).scheme
+        if scheme not in SUPPORTED_SCHEMES:
+            return error_response(f'Unsupported scheme: {scheme}', 400)
 
         ok, msg = svc.test_connection(database_url)
         msg = svc._redact_uri(msg)
-        return success_response(data={'success': ok, 'message': msg})
+        if ok:
+            return test_passed_response(msg or 'Connection successful')
+        return test_verdict_response(msg)
     except Exception as e:
         logger.error(f"Test connection failed: {e}")
         return error_response('Test failed', 500)
 
 
 @bp.route('/api/v2/database/switch', methods=['POST'])
-@require_auth(['admin:settings'])
+@require_auth(['admin:settings'], session_only=True)
+@reject_in_ha()
 def switch_backend():
     """
     Switch database backend WITHOUT migrating data.
@@ -142,9 +159,15 @@ def switch_backend():
     """
     if is_docker():
         return error_response(
-            'Switching DB in Docker is not supported. Set DATABASE_URL env var on the container.',
+            'Switching the database is not available in a container (Docker, Kubernetes). '
+            'Set the DATABASE_URL environment variable of the container.',
             400
         )
+    refused = _refuse_if_switch_pending()
+    if refused is None:
+        refused = _confirm_holder()
+    if refused is not None:
+        return refused
 
     try:
         with database_migration_lock(purpose='the backend switch'):
@@ -176,16 +199,31 @@ def _switch_backend():
         # this, the new DB has no users and the operator is locked out.
         ok_boot, boot_msg, boot_stats = svc.bootstrap_auth_to_target(database_url)
         if not ok_boot:
-            reset = (
-                ' The target now carries a schema; reset it before retrying.'
-                if boot_stats.get('target_written') else ''
-            )
+            # A transient failure is retried as it is, before or after the target was written. A
+            # step cut short otherwise resumes once its cause is corrected; accounts that failed
+            # their verification are emptied, copied and verified again; a refused plan stays refused.
+            advice, status = '', _refusal_status(boot_stats)
+            if boot_stats.get('transient'):
+                again = ('resumes the switch' if boot_stats.get('target_written')
+                         else 'starts it again')
+                advice = f' A transient failure stopped it: retrying on the same target {again}.'
+                status = 503
+            elif boot_stats.get('target_written') and boot_stats.get('refusal') != 'preflight':
+                if boot_stats.get('refusal') == 'verification':
+                    advice = ' The copy on the target failed its verification; retrying copies the accounts again.'
+                else:
+                    advice = ' Correct the cause above, then retry: the switch resumes on the same target.'
             return error_response(
                 'Pre-flight bootstrap failed, so the backend was not '
-                f'switched. {svc._redact_uri(boot_msg)}{reset}',
-                _refusal_status(boot_stats),
+                f'switched. {svc._redact_uri(boot_msg)}{advice}',
+                status,
             )
     else:
+        # The file DATABASE_PATH names may be left by an older release: the start must accept it
+        refusal = svc.start_refusal(f'sqlite:///{Config.DATABASE_PATH}')
+        if refusal:
+            return error_response(
+                f'The backend was not switched back to SQLite. {refusal}', 409)
         boot_msg = 'Reverting to SQLite default, no bootstrap needed'
         boot_stats = {}
 
@@ -247,7 +285,8 @@ def _undo_configuration(env_backup, reason: str, summary: str):
 
 
 @bp.route('/api/v2/database/migrate', methods=['POST'])
-@require_auth(['admin:settings'])
+@require_auth(['admin:settings'], session_only=True)
+@reject_in_ha()
 def migrate_data():
     """
     Migrate all data from current backend → target_url.
@@ -255,6 +294,17 @@ def migrate_data():
     Docker:  only migrates data; admin must update env var + restart container manually.
     On failure: target left as-is, source untouched, no persist.
     """
+    refused = _refuse_if_switch_pending()
+    if refused is not None:
+        return refused
+    data = request.get_json(silent=True)
+    database_url = data.get('database_url') if isinstance(data, dict) else None
+    if not isinstance(database_url, str) or not database_url.strip():
+        return error_response('database_url is required', 400)
+    refused = _confirm_holder()
+    if refused is not None:
+        return refused
+
     try:
         with database_migration_lock(purpose='the migration'):
             return _migrate_data()
@@ -307,8 +357,8 @@ def _migrate_data():
             'restart_initiated': False,
             'docker': True,
             'next_step': (
-                'Data migrated and verified. Now update your container with '
-                '-e DATABASE_URL=<target_url> and restart it to use the new backend.'
+                'Data migrated and verified. Now set the DATABASE_URL environment variable of '
+                'the container to the target URL and restart it to use the new backend.'
             ),
         }, message='Data migrated and verified. Update container env var and restart manually.')
 

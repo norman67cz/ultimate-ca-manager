@@ -5,6 +5,7 @@ frontend/dist/
 frontend/.vite/
 frontend/coverage/
 frontend/*.local
+frontend/bundle-modules.json
 
 # Python
 __pycache__/
@@ -64,6 +65,7 @@ backend/data/*.pem
 *.csr
 *.p12
 *.pfx
+!backend/tests/fixtures/pqc/*.p12
 
 # Build artifacts
 *.deb
@@ -105,6 +107,7 @@ logs/
 /migrate_*.py
 data/
 !frontend/src/data/
+!backend/tests/data/
 CLAUDE.md
 backend/static/
 SECURITY_AUDIT.md
@@ -113,3 +116,5 @@ SECURITY_AUDIT.md
 .env.lab
 .env*.local
 CHANGELOG.md.tmp
+# pytest-testmon database (local iteration only)
+.testmondata

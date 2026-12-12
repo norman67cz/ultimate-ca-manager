@@ -3,8 +3,8 @@
  * 
  * Breakpoints:
  * - Mobile: < 640px (phones)
- * - Tablet: 640px - 899px (tablets, small windows)
- * - Desktop: >= 900px (laptops, desktops)
+ * - Tablet: 640px - 800px (tablets, small windows)
+ * - Desktop: wider than 800px, `not all and (max-width: 800px)` (laptops, desktops)
  * - Large: >= 1280px (large monitors)
  * 
  * Touch detection for input method
@@ -18,7 +18,7 @@ const MobileContext = createContext(null)
 const BREAKPOINTS = {
   sm: 640,   // Mobile threshold
   md: 768,   // Tailwind md
-  lg: 900,   // Desktop threshold (lowered from 1024)
+  lg: 801,   // Desktop from 801 px: the mockup and the CSS switch at max-width 800px
   xl: 1280,
   '2xl': 1536
 }
@@ -26,10 +26,15 @@ const BREAKPOINTS = {
 // LocalStorage key for force desktop preference
 const FORCE_DESKTOP_KEY = 'ucm-force-desktop-mode'
 
+// The stylesheets' own query for the wide layout: innerWidth is rounded and reads 800 for a window 800.5 px wide
+const WIDE = 'not all and (max-width: 800px)'
+const isWide = (width) => width >= BREAKPOINTS.lg || Boolean(window.matchMedia?.(WIDE).matches)
+
 export function MobileProvider({ children }) {
   const [screenSize, setScreenSize] = useState({
     width: typeof window !== 'undefined' ? window.innerWidth : 1024,
-    height: typeof window !== 'undefined' ? window.innerHeight : 768
+    height: typeof window !== 'undefined' ? window.innerHeight : 768,
+    wide: typeof window !== 'undefined' ? isWide(window.innerWidth) : true
   })
   const [isTouch, setIsTouch] = useState(false)
   const [explorerOpen, setExplorerOpen] = useState(false)
@@ -75,10 +80,11 @@ export function MobileProvider({ children }) {
     const handleResize = () => {
       const width = window.innerWidth
       const height = window.innerHeight
-      setScreenSize({ width, height })
+      const wide = isWide(width)
+      setScreenSize({ width, height, wide })
       
       // Auto-close explorer when switching to desktop
-      if (width >= BREAKPOINTS.lg || forceDesktop) {
+      if (wide || forceDesktop) {
         setExplorerOpen(false)
       }
     }
@@ -89,9 +95,9 @@ export function MobileProvider({ children }) {
   }, [forceDesktop])
 
   // Computed values - forceDesktop overrides responsive behavior
-  const isMobile = forceDesktop ? false : screenSize.width < BREAKPOINTS.lg  // < 900px
-  const isTablet = forceDesktop ? false : screenSize.width >= BREAKPOINTS.sm && screenSize.width < BREAKPOINTS.lg  // 640-899px
-  const isDesktop = forceDesktop ? true : screenSize.width >= BREAKPOINTS.lg  // >= 900px
+  const isMobile = forceDesktop ? false : !screenSize.wide  // <= 800px
+  const isTablet = forceDesktop ? false : screenSize.width >= BREAKPOINTS.sm && !screenSize.wide  // 640-800px
+  const isDesktop = forceDesktop ? true : screenSize.wide  // > 800px
   const isLargeScreen = screenSize.width >= BREAKPOINTS.xl  // >= 1280px
   const isExtraLarge = screenSize.width >= BREAKPOINTS['2xl']  // >= 1536px
 
@@ -122,9 +128,9 @@ export function MobileProvider({ children }) {
     screenHeight: screenSize.height,
     
     // Device type flags
-    isMobile,       // < 900px (phones + tablets) - unless forceDesktop
-    isTablet,       // 640px - 899px - unless forceDesktop
-    isDesktop,      // >= 900px OR forceDesktop
+    isMobile,       // <= 800px (phones + tablets) - unless forceDesktop
+    isTablet,       // 640px - 800px - unless forceDesktop
+    isDesktop,      // wider than 800px OR forceDesktop
     isLargeScreen,  // >= 1280px
     isExtraLarge,   // >= 1536px
     isTouch,        // Touch-capable device

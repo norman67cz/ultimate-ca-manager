@@ -5,6 +5,8 @@ Two views coexist, on purpose:
 - The certificates page **partitions**: valid, expiring, expired, revoked,
   no overlap. Every card is a filter, so a count and the list behind it have
   to agree exactly (``api/v2/certificates/stats.py`` and ``cert_list.py``).
+  The page and the dashboard add a fifth bucket, chain_revoked, and read valid
+  and expiring outside a revoked chain (``services/cert/chain_revocation``).
 - The Prometheus metrics report the **lifecycle state**, valid, expired or
   revoked, and publish "expiring within N days" as a window over the valid
   ones: a certificate about to expire is still valid, which is what an
@@ -18,7 +20,7 @@ against the pending figure shown next to it.
 """
 from datetime import timedelta
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, false, func, or_, select
 
 from models import Certificate
 from utils.datetime_utils import utc_now
@@ -56,9 +58,11 @@ CERTIFICATE_STATUS_FILTERS = (
 
 # No orphan or archived here: a user certificate's row is its authentication
 # certificate, and neither state is computed for it.
-USER_CERTIFICATE_STATUS_FILTERS = ('valid', 'expiring', 'expired', 'revoked')
+USER_CERTIFICATE_STATUS_FILTERS = ('valid', 'expiring', 'expired', 'revoked', 'chain_revoked')
 
 SSH_CERTIFICATE_STATUS_FILTERS = ('valid', 'expiring', 'expired', 'revoked')
+
+SCEP_REQUEST_STATUS_FILTERS = ('pending', 'approved', 'rejected')
 
 
 def normalize_status_filters(values, vocabulary):
@@ -117,29 +121,64 @@ def holds_request(model=None):
     return and_(model.csr.isnot(None), model.csr != '')
 
 
-def pending_requests(query=None):
+def _in_scope(scope):
+    """Condition of a ``scope=`` value (auth.ca_scope: ``ALL`` or a set of CA ids) on the CA."""
+    from auth.ca_scope import scope_condition
+    return scope_condition(scope)
+
+
+def pending_condition(*, scope, owner=None):
+    """Condition of :func:`pending_requests`: a limited ``scope`` keeps the requests ``owner`` created."""
+    from auth.ca_scope import ALL
+    pending = and_(holds_request(), awaits_certificate())
+    if scope is ALL:
+        return pending
+    _in_scope(scope)  # a value of any other kind is refused here too
+    if not scope or not owner:
+        return false()
+    return and_(pending, Certificate.created_by == owner)
+
+
+def pending_requests(query=None, *, scope, owner=None):
     """Rows holding a request and still waiting for their certificate.
 
     The exact complement of :func:`issued_certificates` among the rows that
-    carry a request, so the two lists partition the records.
+    carry a request, so the two lists partition the records. ``scope`` is
+    required (``ALL`` for code acting for no user): a pending request has no
+    CA yet, so a limited scope keeps the requests ``owner`` created.
     """
     query = query if query is not None else Certificate.query
-    return query.filter(holds_request(), awaits_certificate())
+    return query.filter(pending_condition(scope=scope, owner=owner))
 
 
-def signed_requests(query=None):
-    """Rows whose request has received its certificate."""
+def signed_requests(query=None, *, scope):
+    """Rows whose request has received its certificate, signed by a CA of ``scope``."""
     query = query if query is not None else Certificate.query
-    return query.filter(holds_request(), holds_certificate())
+    return query.filter(holds_request(), issued_condition(scope=scope))
 
 
-def issued_certificates(query=None, include_archived: bool = True):
-    """Rows that hold a certificate, excluding CSR-only records."""
+def issued_condition(*, scope):
+    """Condition of :func:`issued_certificates` (archived ones included)."""
+    return and_(holds_certificate(), _in_scope(scope))
+
+
+def issued_certificates(query=None, include_archived: bool = True, *, scope):
+    """Rows that hold a certificate, excluding CSR-only records, issued by a CA of ``scope``
+    (required: ``ALL`` for code acting for no user, ``scope_of(permission)`` for a route)."""
     query = query if query is not None else Certificate.query
-    query = query.filter(holds_certificate())
+    query = query.filter(issued_condition(scope=scope))
     if not include_archived:
         query = query.filter(Certificate.archived == False)  # noqa: E712
     return query
+
+
+def count_rows(conditions, model=Certificate):
+    """``{name: rows of *model* matching its condition}`` in one statement: each figure is the
+    ``count()`` of a filter on that condition, a NULL test counting nothing as there."""
+    from models import db
+    sums = [func.coalesce(func.sum(case((cond, 1), else_=0)), 0) for cond in conditions.values()]
+    row = db.session.execute(select(*sums).select_from(model)).one()
+    return dict(zip(conditions, (int(n) for n in row), strict=True))
 
 
 def revoked_condition():
@@ -156,22 +195,58 @@ def expired_condition(now=None):
     )
 
 
+def _seconds_between(later, earlier):
+    """``later - earlier`` in seconds, on the engine of the session (SQLite or PostgreSQL)."""
+    from models import db
+    if db.session.get_bind().dialect.name == 'sqlite':
+        return (func.julianday(later) - func.julianday(earlier)) * 86400
+    return func.extract('epoch', later - earlier)
+
+
+def short_lived_condition():
+    """A short-lived certificate: notBefore to notAfter inclusive, 7 days or less. Never NULL."""
+    from utils.validity import SHORT_LIVED_MAX_SECONDS
+    lifetime = _seconds_between(Certificate.valid_to, Certificate.valid_from)
+    return and_(Certificate.valid_from.isnot(None), Certificate.valid_to.isnot(None),
+                # Half a second of slack: SQLite's julianday is a float
+                lifetime < SHORT_LIVED_MAX_SECONDS - 0.5)
+
+
+def short_lived_early_condition(now):
+    """A short-lived (#477) certificate before the last third of its life, which is
+    not « expiring » yet. Never NULL."""
+    from sqlalchemy import DateTime, literal
+    lifetime = _seconds_between(Certificate.valid_to, Certificate.valid_from)
+    left = _seconds_between(Certificate.valid_to, literal(now, DateTime))
+    return and_(short_lived_condition(), left * 3 > lifetime)
+
+
+def is_short_lived_early(valid_from, valid_to, now) -> bool:
+    """short_lived_early_condition for one row, in Python (the row's status)."""
+    from utils.validity import SHORT_LIVED_MAX_SECONDS
+    if valid_from is None or valid_to is None:
+        return False
+    lifetime = (valid_to - valid_from).total_seconds()
+    return lifetime < SHORT_LIVED_MAX_SECONDS - 0.5 and (valid_to - now).total_seconds() * 3 > lifetime
+
+
 def expiring_condition(now=None, days: int = EXPIRY_WINDOW_DAYS):
-    """Inside the window and not yet expired."""
+    """Inside the window and not yet expired; a short-lived certificate in its last third only."""
     now = now or utc_now()
     return and_(
         Certificate.revoked == False,  # noqa: E712
         Certificate.valid_to.isnot(None),
         Certificate.valid_to > now,
         Certificate.valid_to <= now + timedelta(days=days),
+        ~short_lived_early_condition(now),
     )
 
 
 def valid_condition(now=None, days: int = EXPIRY_WINDOW_DAYS, exclude_expiring: bool = True):
     """Usable today.
 
-    With ``exclude_expiring`` the four buckets partition, as the certificates
-    page needs; without it the answer is the lifecycle state, where a
+    With ``exclude_expiring`` the four buckets partition (five on the page and
+    the dashboard, which add chain_revoked: ``sound_valid_condition``); without it the answer is the lifecycle state, where a
     certificate inside the expiry window is still valid.
 
     A certificate with no expiry date reads as valid on its row, so it counts
@@ -179,9 +254,13 @@ def valid_condition(now=None, days: int = EXPIRY_WINDOW_DAYS, exclude_expiring: 
     """
     now = now or utc_now()
     floor = now + timedelta(days=days) if exclude_expiring else now
+    beyond = [Certificate.valid_to.is_(None), Certificate.valid_to > floor]
+    if exclude_expiring:
+        # Inside the window, a short-lived certificate before its last third stays valid
+        beyond.append(and_(Certificate.valid_to > now, short_lived_early_condition(now)))
     return and_(
         Certificate.revoked == False,  # noqa: E712
-        or_(Certificate.valid_to.is_(None), Certificate.valid_to > floor),
+        or_(*beyond),
     )
 
 

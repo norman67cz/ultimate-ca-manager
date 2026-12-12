@@ -1,62 +1,51 @@
 /**
- * Settings Page - Horizontal tabs for desktop, scrollable for mobile
- * Uses DetailCard design system
+ * Settings page, on the mockup's sectioned form (settingsView()): the table of contents, the
+ * stacked section frames, then the save bar.
  */
-import { useState, useEffect } from 'react'
+import { withoutAdminOnly } from './settings/adminOnlySettings'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSearchParams } from 'react-router-dom'
-import ReactMarkdown from 'react-markdown'
-import { 
-  Gear, EnvelopeSimple, ShieldCheck, Database, ListBullets, FloppyDisk, 
-  Envelope, Download, Trash, HardDrives, Lock, Key, Palette, Sun, Moon, Desktop, Info,
-  Timer, Clock, WarningCircle, UploadSimple, Certificate, Eye, ArrowsClockwise, Rocket,
-  Plus, PencilSimple, TestTube, Lightning, Globe, Shield, CheckCircle, XCircle, MagnifyingGlass,
-  Bell, Copy, Power, ArrowClockwise, LockKey, Warning, User, GithubLogo,
-  Plugs, UsersThree, UserPlus, TreeStructure, CaretDown, Play,
-  WindowsLogo, ClockClockwise, IdentificationBadge, CloudArrowUp
-} from '@phosphor-icons/react'
-import {
-  ResponsiveLayout,
-  Button, Input, Select, Badge, Textarea, Card, EmptyState, ConfirmModal,
-  LoadingSpinner, FileUpload, Modal, HelpCard, Logo, ExperimentalBadge,
-  DetailHeader, DetailSection, DetailGrid, DetailField, DetailContent,
-  CompactSection,
-  UpdateChecker, ServiceReconnectOverlay
-} from '../components'
+import { useSearchParams } from 'react-router'
+import { useSortParam } from '../components/atelier/useSortParam'
+import { ListBullets, HardDrives, Lock, Palette, Info, Timer, Certificate, Eye, Rocket, Bell, UsersThree, WindowsLogo, ClockClockwise, IdentificationBadge, CloudArrowUp, SlidersHorizontal, PaperPlaneTilt, Archive } from '@phosphor-icons/react'
+import { ServiceReconnectOverlay } from '../components'
 import { SmartImportModal } from '../components/SmartImport'
 import CertificatePickerModal from '../components/CertificatePickerModal'
-import CertificateInput from '../components/CertificateInput'
-import LanguageSelector from '../components/ui/LanguageSelector'
-import { settingsService, systemService, casService, ssoService, mtlsService, mscaService, adConnectorService } from '../services'
+import { settingsService, systemService, casService, ssoService, mtlsService, mscaService, auditService } from '../services'
+import { holdSignOut } from '../services/apiClient'
+import { ssoTestPassed } from './settings/sso/ssoTestVerdict'
+import { useInFlight } from '../hooks/useInFlight'
 import { useAuth, useNotification, useMobile } from '../contexts'
-import { useServiceReconnect } from '../hooks'
-import { usePermission } from '../hooks'
-import { formatDate , downloadBlob} from '../lib/utils'
 import { useTheme } from '../contexts/ThemeContext'
-import { ToggleSwitch } from '../components/ui/ToggleSwitch'
-import TagsInput from '../components/ui/TagsInput'
-import EmailTemplateWindow from '../components/EmailTemplateWindow'
-import DatabaseBackendSection from './settings/DatabaseBackendSection'
-import ServiceStatusWidget from './settings/ServiceStatusWidget'
+import { useServiceReconnect } from '../hooks'
+import { usePermission, useJob, isTransientError, jobPercent } from '../hooks'
+import { acceptedJob } from '../services/jobs.service'
+import { formatDate, downloadBlob } from '../lib/utils'
 import AboutSection from './settings/AboutSection'
+import { expiryCheckOutcome } from './settings/expiryCheck'
 import { addCtLogUrl, removeCtLogUrl } from './settings/ctLogUrls'
 import AppearanceSettings from './settings/AppearanceSettings'
-import CopyableUrl from './settings/CopyableUrl'
-import MappingEditor from './settings/MappingEditor'
 import SsoProviderForm from './settings/SsoProviderForm'
 import WebhookForm from './settings/WebhookForm'
 import MscaConnectionForm from './settings/MscaConnectionForm'
 import MscaCaControlModal from '../components/MscaCaControlModal'
+import { Modal as AtlModal, ConfirmModal as AtlConfirmModal } from '../components/atelier/Form'
 import AdConnectorSection from './settings/AdConnectorSection'
 import XcepWstepSection from './settings/XcepWstepSection'
-import AdConnectorForm from './settings/AdConnectorForm'
 import GeneralSection from './settings/GeneralSection'
 import EmailSection from './settings/EmailSection'
 import SecuritySection from './settings/SecuritySection'
 import SsoSection from './settings/SsoSection'
 import BackupSection from './settings/BackupSection'
+import { ceilingNotice } from './settings/backupCeiling'
+import RestoreReport from './settings/RestoreReport'
+import { BackupDialog, RestoreDialog } from './settings/BackupDialogs'
+import { EnableEncryptionDialog, MasterKeyBackupDialog } from './settings/EncryptionDialogs'
+import { loginUrl } from '../navigation/safeNext'
+import { useRestoreJob, UNCANCELLABLE_PHASES } from './settings/useRestoreJob'
 import AuditSection from './settings/AuditSection'
 import DatabaseSection from './settings/DatabaseSection'
+import { afterDatabaseReset } from './settings/databaseReset'
 import HttpsSection from './settings/HttpsSection'
 import UpdatesSection from './settings/UpdatesSection'
 import DeploySection from './settings/DeploySection'
@@ -69,41 +58,89 @@ import { setAppTimezone } from '../stores/timezoneStore'
 import { setDateFormat, setShowTime } from '../stores/dateFormatStore'
 import { reportSilentFailure } from '../lib/silentFailure'
 import { autoRenewalWaitingMessage } from '../lib/autoRenewalWaiting'
-import { secretRequiredForTarget, smtpSecretTargets } from '../lib/secretTarget'
+import { secretRequiredForTarget, smtpSecretTargets, smtpSentProvider } from '../lib/secretTarget'
+import { SavePartsContext, useSavePartsRegistry, changedKeys, useUnloadGuard, keptPartSections } from '../hooks/useSaveParts'
+import { useSectionActivation } from './settings/sectionActivation'
+import SectionBody from './settings/SectionBody'
+import { usePhoneWidth } from '../hooks/useMediaQuery'
+import { keepDraft, readDraft } from '../lib/draftMemory'
+import { Zone, PageHead, Pill, SkeletonPanel, jumpTo, holdSection } from '../components/atelier'
+import { SettingsLayout, SettingsToc, SettingsJump, SettingsFrame, SettingsSaveBar } from '../components/atelier/SettingsView'
+import { useSaveBarFocus } from '../hooks/useSaveBarFocus'
+import { DockSlot, DockSlotProvider } from './protocols/dockSlot'
+import SettingsHistory from './settings/SettingsHistory'
+import { fieldProblems, fieldSection } from './settings/fieldChecks'
+import { changedLabels } from './settings/fieldLabels'
 
-// Settings categories with colors for visual distinction
+// Sections: label, sentence of the frame, icon; `permission` hides one from other roles
 const BASE_SETTINGS_CATEGORIES = [
-  { id: 'general', labelKey: 'settings.tabs.general', icon: Gear, color: 'icon-bg-blue' },
-  { id: 'appearance', labelKey: 'settings.tabs.appearance', icon: Palette, color: 'icon-bg-violet' },
-  { id: 'email', labelKey: 'settings.tabs.email', icon: EnvelopeSimple, color: 'icon-bg-teal' },
-  { id: 'security', labelKey: 'settings.tabs.security', icon: ShieldCheck, color: 'icon-bg-amber' },
-  { id: 'sso', labelKey: 'settings.tabs.sso', icon: Key, color: 'icon-bg-purple' },
-  // Admin-only: listing, downloading and restoring an archive are
-  // admin:system on the API — the archive holds every key and secret.
-  { id: 'backup', labelKey: 'settings.tabs.backup', icon: Database, color: 'icon-bg-emerald', permission: 'admin:system' },
-  { id: 'audit', labelKey: 'settings.tabs.audit', icon: ListBullets, color: 'icon-bg-orange' },
-  { id: 'database', labelKey: 'settings.tabs.database', icon: HardDrives, color: 'icon-bg-teal' },
-  { id: 'https', labelKey: 'settings.tabs.https', icon: Lock, color: 'icon-bg-emerald' },
-  { id: 'updates', labelKey: 'settings.tabs.updates', icon: Rocket, color: 'icon-bg-violet' },
-  { id: 'scheduler', labelKey: 'settings.tabs.scheduler', icon: Timer, color: 'icon-bg-blue' },
-  { id: 'webhooks', labelKey: 'settings.tabs.webhooks', icon: Bell, color: 'icon-bg-rose' },
-  { id: 'ct', labelKey: 'settings.tabs.ct', icon: Eye, color: 'icon-bg-cyan' },
-  { id: 'autoRenewal', labelKey: 'settings.tabs.autoRenewal', icon: ClockClockwise, color: 'icon-bg-emerald' },
+  { id: 'general', labelKey: 'settings.tabs.general', descKey: 'settings.generalSubtitle', icon: SlidersHorizontal, color: 'icon-bg-blue' },
+  { id: 'appearance', labelKey: 'settings.tabs.appearance', descKey: 'settings.appearanceSubtitle', icon: Palette, color: 'icon-bg-violet' },
+  { id: 'email', labelKey: 'settings.tabs.email', descKey: 'settings.emailSubtitle', icon: PaperPlaneTilt, color: 'icon-bg-teal' },
+  { id: 'security', labelKey: 'settings.tabs.security', descKey: 'settings.securitySubtitle', icon: Lock, color: 'icon-bg-amber' },
+  { id: 'sso', labelKey: 'settings.tabs.sso', descKey: 'sso.subtitle', icon: UsersThree, color: 'icon-bg-purple' },
+  // Listing, downloading and restoring an archive are admin:system on the API (the archive
+  // holds every key and secret): the section is shown to that permission only.
+  { id: 'backup', labelKey: 'settings.tabs.backup', descKey: 'settings.backupSubtitle', icon: Archive, color: 'icon-bg-emerald', permission: 'admin:system' },
+  { id: 'audit', labelKey: 'settings.tabs.audit', descKey: 'settings.auditSubtitle', icon: ListBullets, color: 'icon-bg-orange' },
+  { id: 'database', labelKey: 'settings.tabs.database', descKey: 'settings.databaseSubtitle', icon: HardDrives, color: 'icon-bg-teal' },
+  { id: 'https', labelKey: 'settings.tabs.https', descKey: 'settings.httpsSubtitle', icon: Certificate, color: 'icon-bg-emerald' },
+  { id: 'updates', labelKey: 'settings.tabs.updates', descKey: 'settings.updatesSubtitle', icon: Rocket, color: 'icon-bg-violet' },
+  { id: 'scheduler', labelKey: 'settings.tabs.scheduler', descKey: 'scheduler.subtitle', icon: Timer, color: 'icon-bg-blue' },
+  { id: 'webhooks', labelKey: 'settings.tabs.webhooks', descKey: 'webhooks.subtitle', icon: Bell, color: 'icon-bg-orange' },
+  { id: 'ct', labelKey: 'settings.tabs.ct', descKey: 'settings.ctDescription', icon: Eye, color: 'icon-bg-cyan' },
+  { id: 'autoRenewal', labelKey: 'settings.tabs.autoRenewal', descKey: 'settings.autoRenewalDescription', icon: ClockClockwise, color: 'icon-bg-emerald' },
   // Admin-only (#299) — hidden from non-admin roles below
-  { id: 'deploy', labelKey: 'settings.tabs.deploy', icon: CloudArrowUp, color: 'icon-bg-emerald', permission: 'read:deploy' },
-  { id: 'microsoftCA', labelKey: 'settings.tabs.microsoftCA', icon: WindowsLogo, color: 'icon-bg-indigo' },
-  { id: 'adConnector', labelKey: 'settings.tabs.adConnector', icon: IdentificationBadge, color: 'icon-bg-blue' },
-  { id: 'xcepWstep', labelKey: 'settings.tabs.xcepWstep', icon: WindowsLogo, color: 'icon-bg-indigo' },
-  { id: 'about', labelKey: 'settings.tabs.about', icon: Info, color: 'icon-bg-sky' },
+  { id: 'deploy', labelKey: 'settings.tabs.deploy', descKey: 'deploy.subtitle', icon: CloudArrowUp, color: 'icon-bg-emerald', permission: 'read:deploy' },
+  { id: 'microsoftCA', labelKey: 'settings.tabs.microsoftCA', descKey: 'msca.subtitle', icon: WindowsLogo, color: 'icon-bg-indigo' },
+  { id: 'adConnector', labelKey: 'settings.tabs.adConnector', descKey: 'adConnector.subtitle', icon: IdentificationBadge, color: 'icon-bg-blue' },
+  { id: 'xcepWstep', labelKey: 'settings.tabs.xcepWstep', descKey: 'xcepWstep.subtitle', icon: WindowsLogo, color: 'icon-bg-indigo' },
+  { id: 'about', labelKey: 'settings.tabs.about', descKey: 'settings.about.subtitle', icon: Info, color: 'icon-bg-gray' },
 ]
 
-// SSO Provider type icons
-const SSO_PROVIDER_ICONS = {
-  ldap: Database,
-  oauth2: Globe,
-  saml: Shield,
+// The mockup's pictogram of each section in the table of contents
+const SECTION_ICONS = {
+  general: 'settings', appearance: 'sun', email: 'send', security: 'lock', sso: 'users', backup: 'archive',
+  audit: 'activity', database: 'server', https: 'cert', updates: 'download', scheduler: 'clock', webhooks: 'bell',
+  ct: 'eye', autoRenewal: 'refresh', deploy: 'upload', microsoftCA: 'plug', adConnector: 'globe', xcepWstep: 'monitor', about: 'help',
 }
+// Groups of the table of contents, named by what they hold; the frames follow the same
+// order. Four groups keep every entry in view on a 1000 px high window.
+const SETTINGS_GROUPS = [
+  { id: 'instance', labelKey: 'settings.groups.instance', ids: ['general', 'appearance', 'updates', 'scheduler', 'database', 'https', 'backup', 'about'] },
+  { id: 'security', labelKey: 'settings.groups.security', ids: ['security', 'sso', 'ct', 'audit'] },
+  { id: 'automation', labelKey: 'settings.groups.automation', ids: ['email', 'webhooks', 'autoRenewal', 'deploy'] },
+  { id: 'integrations', labelKey: 'settings.groups.integrations', ids: ['microsoftCA', 'adConnector', 'xcepWstep'] },
+]
 
+// Sections drawn from the page's settings: their body waits for the first read of them
+const SETTINGS_SECTIONS = new Set(['general', 'appearance', 'email', 'security', 'backup', 'audit'])
+// The section of each part of a draft kept for the tab, loaded with the page so the save bar counts it
+const KEPT_SECTIONS = { oauthDirty: 'email', expiry: 'email', syslog: 'audit', mtls: 'security', ct: 'ct', ar: 'autoRenewal' }
+
+// Audit actions a save of these sections writes (resource_type settings)
+const SETTINGS_SAVE_ACTIONS = ['settings_update', 'syslog_config_updated', 'mtls_settings_update', 'ct_settings_updated']
+
+// Type of the HTTPS certificate the server names, in the reader's language
+// After a TLS listener reload: the new worker serves within a few seconds, then the state is read again
+const HTTPS_RELOAD_SETTLE_MS = 4000
+const HTTPS_TYPES = { 'CA-Signed': 'settings.httpsType.caSigned', 'Self-Signed': 'settings.httpsType.selfSigned' }
+
+// Draft of the page kept for the tab (lib/draftMemory)
+const SETTINGS_DRAFT = 'settings'
+
+// Keys the email route stores (mapped names); the others go through the bulk route
+const EMAIL_KEYS = [
+  'smtp_host', 'smtp_port', 'smtp_username', 'smtp_password', 'smtp_security', 'smtp_from_email',
+  'smtp_from_name', 'smtp_auth', 'smtp_content_type', 'smtp_auth_method', 'smtp_oauth_provider',
+  'smtp_oauth_tenant_id', 'smtp_oauth_client_id', 'smtp_oauth_client_secret', 'smtp_oauth_authorize_url',
+  'smtp_oauth_token_url', 'smtp_oauth_scope', 'smtp_oauth_redirect_uri',
+]
+const EMAIL_STATE_KEYS = ['has_oauth_client_secret', 'has_oauth_refresh_token']
+const bulkKeys = (draft, saved) => [...new Set([...Object.keys(saved || {}), ...Object.keys(draft || {})])]
+  .filter((k) => !k.startsWith('_') && !EMAIL_KEYS.includes(k) && !EMAIL_STATE_KEYS.includes(k))
+const MTLS_KEYS = ['enabled', 'required', 'trusted_ca_id']
+const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in (obj || {})).map((k) => [k, obj[k]]))
 
 // Backup password rules, mirrored from the server (services/backup):
 // at least 12 characters, and at least 8 distinct ones, relaxed to 6 for a
@@ -133,18 +170,56 @@ export function backupPasswordProblem(password, t) {
   return null
 }
 
+// The archives' sort keys, read by the server as `<key>_<asc|desc>`
+const BACKUP_NEWEST = { key: 'created', asc: false }
+const BACKUP_SORT_KEYS = ['created', 'size', 'name']
+const backupOrder = (sort) => `${sort.key}_${sort.asc ? 'asc' : 'desc'}`
+
 export default function SettingsPage() {
   const { t } = useTranslation()
   const { user } = useAuth()
   const { showSuccess, showError, showInfo, showConfirm, showPrompt, showWarning } = useNotification()
   const { canWrite, hasPermission } = usePermission()
   const { isMobile } = useMobile()
+  const { setInstanceTheme } = useTheme()
+  // A wide screen holds the save state in the page head; a phone keeps the bar under the form
+  const phone = usePhoneWidth()
+  useSaveBarFocus(phone)
   const [searchParams, setSearchParams] = useSearchParams()
   const { reconnecting, status: reconnectStatus, attempt, countdown, waitForRestart, cancel } = useServiceReconnect()
   
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [settings, setSettings] = useState({})
+  // Values as last loaded or stored: the save bar counts the draft against them
+  const [savedSettings, setSavedSettings] = useState({})
+  const savedSettingsRef = useRef(savedSettings)
+  savedSettingsRef.current = savedSettings
+  // Section whose field last changed a key: a bulk save in error points at it
+  const keyOrigin = useRef({})
+  const originOf = (key) => keyOrigin.current[key] || 'general'
+  const [sectionErrors, setSectionErrors] = useState({})
+  // Fields out of the bounds the interface knows: marked on the field, nothing sent
+  const [fieldErrors, setFieldErrors] = useState({})
+  const [announce, setAnnounce] = useState('')
+  const [invalidFocus, setInvalidFocus] = useState(0)
+  const [savingAll, setSavingAll] = useState(false)
+  const [savedVersion, setSavedVersion] = useState(0)
+  const [settingsLog, setSettingsLog] = useState(null)
+  const saveState = useRef(null)
+  const parts = useSavePartsRegistry()
+  // What was left pending when the page was last left, taken back part by part as each loads
+  const kept = useRef(readDraft(SETTINGS_DRAFT))
+  // Sections holding a part of that draft load with the page: the save bar counts and names them
+  const [keptSections] = useState(() => [
+    ...Object.keys(kept.current || {}).map((name) => KEPT_SECTIONS[name]).filter(Boolean),
+    ...keptPartSections(),
+  ])
+  const takeKept = (name) => {
+    const value = kept.current?.[name]
+    if (kept.current) delete kept.current[name]
+    return value
+  }
   const [emailTestResult, setEmailTestResult] = useState(null) // { success, message }
   const [emailTesting, setEmailTesting] = useState(false)
   const [oauthDirty, setOauthDirty] = useState(false)
@@ -154,7 +229,11 @@ export default function SettingsPage() {
   const [showTemplateEditor, setShowTemplateEditor] = useState(false)
   const [backups, setBackups] = useState([])
   const [backupMeta, setBackupMeta] = useState({ total: 0, pages: 1, page: 1 })
-  const [backupQuery, setBackupQuery] = useState({ page: 1, per_page: 20, search: '', sort: 'created_desc' })
+  const [backupSchedule, setBackupSchedule] = useState({})
+  // The archives' order lives in the address under its own scope (the sections are stacked): the newest first by default
+  const backupSort = useSortParam(BACKUP_NEWEST, BACKUP_SORT_KEYS, { scope: 'backup' })
+  const urlBackupOrder = backupOrder(backupSort.sort)
+  const [backupQuery, setBackupQuery] = useState(() => ({ page: 1, per_page: 20, search: '', sort: urlBackupOrder }))
   const [selectedBackups, setSelectedBackups] = useState([])
   const [backupBusy, setBackupBusy] = useState(false)
   const [dbStats, setDbStats] = useState(null)
@@ -167,11 +246,11 @@ export default function SettingsPage() {
   const [expiryAlerts, setExpiryAlerts] = useState({
     enabled: true, alert_days: [30, 14, 7, 1], include_revoked: false, exclude_acme: false, recipients: []
   })
+  const [savedExpiryAlerts, setSavedExpiryAlerts] = useState(expiryAlerts)
   
-  // Selected category - read from URL param or default to 'general'
-  const [selectedCategory, setSelectedCategory] = useState(
-    searchParams.get('tab') || 'general'
-  )
+  // The section a link names: ?tab= (the product's links), or ?section= as well
+  const sectionParam = searchParams.get('tab') || searchParams.get('section')
+  const [selectedCategory, setSelectedCategory] = useState(sectionParam || 'general')
 
   // Re-sync when the URL's ?tab= changes from outside this component (e.g.
   // navigate('/settings?tab=adConnector') from another page's "Configure"
@@ -179,19 +258,53 @@ export default function SettingsPage() {
   // Router doesn't remount this component for an in-place query-param
   // change, so without this the tab never visibly switches.
   useEffect(() => {
-    setSelectedCategory(searchParams.get('tab') || 'general')
-  }, [searchParams])
+    setSelectedCategory(sectionParam || 'general')
+  }, [sectionParam])
+
+  // Every section is on the page: a jump scrolls to its frame and gives its title the focus
+  const jumpToSection = useCallback((categoryId, options) => jumpTo(categoryId, options), [])
 
   // Update URL when category changes
   const handleCategoryChange = (categoryId) => {
     setSelectedCategory(categoryId)
+    searchParams.delete('section')
     if (categoryId === 'general') {
       searchParams.delete('tab')
     } else {
       searchParams.set('tab', categoryId)
     }
     setSearchParams(searchParams, { replace: true })
+    jumpToSection(categoryId)
   }
+
+  // A link to /settings?tab=<id> (overview, palette, other pages) lands on that section's frame,
+  // drawn at once: the frames above stay placeholders until shown
+  const tabParam = sectionParam
+  useEffect(() => {
+    if (!tabParam) return undefined
+    jumpToSection(tabParam, { quiet: true })
+    // Sections above still load and grow: the frame is held in place until the user moves
+    const form = document.getElementById('settings-form')
+    if (!form || typeof ResizeObserver === 'undefined') return undefined
+    // An observer calls once on observe(): only a change of height re-scrolls (and holds the mark)
+    let height = form.offsetHeight
+    const observer = new ResizeObserver(() => {
+      if (form.offsetHeight === height) return
+      height = form.offsetHeight
+      holdSection(tabParam)
+      document.getElementById(`set-sec-${tabParam}`)?.scrollIntoView?.({ block: 'start' })
+    })
+    const release = () => observer.disconnect()
+    observer.observe(form)
+    const timer = setTimeout(release, 5000)
+    const events = ['wheel', 'touchstart', 'keydown', 'pointerdown']
+    events.forEach((e) => window.addEventListener(e, release, { once: true, passive: true }))
+    return () => {
+      release()
+      clearTimeout(timer)
+      events.forEach((e) => window.removeEventListener(e, release))
+    }
+  }, [tabParam, jumpToSection])
   
   // Backup modal states
   const [showBackupModal, setShowBackupModal] = useState(false)
@@ -200,6 +313,60 @@ export default function SettingsPage() {
   const [restorePassword, setRestorePassword] = useState('')
   const [restoreFile, setRestoreFile] = useState(null)
   const [backupLoading, setBackupLoading] = useState(false)
+  // A backup that outlasts the request runs as a job: followed here, its archive offered at the end
+  const { job: backupJob, running: backupRunning, follow: followBackupJob, resume: resumeBackupJob,
+    cancel: cancelBackupJob } = useJob()
+  const [backupReady, setBackupReady] = useState(null)
+  const [restoreProgress, setRestoreProgress] = useState(null)
+  const [restoreReport, setRestoreReport] = useState(null)
+  // Off the page the report can no longer show: the held sign-out goes with it
+  const mounted = useRef(true)
+  const holdingSignOut = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (holdingSignOut.current) {
+        holdingSignOut.current = false
+        holdSignOut(false)
+      }
+    }
+  }, [])
+  // A restore that outlasts the request runs as a job; its report survives its own sign-out
+  const releaseSignOut = () => {
+    holdingSignOut.current = false
+    holdSignOut(false)
+  }
+  // A restore's server error stays until closed: a committed restore's asks a restart
+  const showRestoreError = (message, status) => {
+    if (status >= 500) showError(message, 0)
+    else showError(message)
+  }
+  const restoreJob = useRestoreJob({
+    enabled: hasPermission('admin:system'),
+    account: user?.username,
+    onReport: (data) => {
+      setShowRestoreModal(false)
+      setRestoreReport(data)
+    },
+    onFailure: (job) => {
+      releaseSignOut()
+      setShowRestoreModal(false)
+      if (job.state === 'cancelled') showWarning(t('settings.restoreCancelled'))
+      else if (job.reason === 'executor_lost' || job.reason === 'not_taken') showError(t('settings.restoreLost'))
+      else showRestoreError(job.result?.message || t('messages.errors.backup.restoreFailed'), job.result?.code)
+    },
+    // The job can no longer be followed and no commit was seen: its end shows at the next visit
+    onLost: (error) => {
+      releaseSignOut()
+      setShowRestoreModal(false)
+      showError(isTransientError(error) ? t('settings.restoreContactLost')
+        : error?.message || t('messages.errors.backup.restoreFailed'))
+    },
+  })
+  useEffect(() => {
+    if (restoreJob.running || restoreJob.signInNeeded) setShowRestoreModal(true)
+  }, [restoreJob.running, restoreJob.signInNeeded])
   
   // HTTPS import modal
   const [showHttpsImportModal, setShowHttpsImportModal] = useState(false)
@@ -228,21 +395,19 @@ export default function SettingsPage() {
   const [editingMsca, setEditingMsca] = useState(null)
   const [mscaTesting, setMscaTesting] = useState(false)
   const [mscaConfirmDelete, setMscaConfirmDelete] = useState(null)
+  // One deletion at a time: the SSO, webhook and Microsoft CA confirmations share it
+  const [deleting, runDelete] = useInFlight()
   const [mscaCaControl, setMscaCaControl] = useState(null)
 
   // Active Directory Connector state
-  const [adConnectorConfig, setAdConnectorConfig] = useState(null)
-  const [adConnectorLoading, setAdConnectorLoading] = useState(false)
-  const [adConnectorTesting, setAdConnectorTesting] = useState(false)
-  const [showAdConnectorModal, setShowAdConnectorModal] = useState(false)
 
   // Encryption states
   const [encryptionStatus, setEncryptionStatus] = useState(null)
+  const [secretsStatus, setSecretsStatus] = useState(null)
+  const [sessionKeyLoading, setSessionKeyLoading] = useState(false)
   const [showEnableEncryptionModal, setShowEnableEncryptionModal] = useState(false)
   const [showDisableEncryptionModal, setShowDisableEncryptionModal] = useState(false)
   const [encryptionLoading, setEncryptionLoading] = useState(false)
-  const [encryptionConfirmText, setEncryptionConfirmText] = useState('')
-  const [encryptionChecks, setEncryptionChecks] = useState({ backup: false, keyFile: false, lostKeys: false })
 
   // Master-key backup modal — shown immediately after enable-encryption succeeds.
   // Holds the freshly-generated key so the user can download it BEFORE leaving
@@ -251,7 +416,6 @@ export default function SettingsPage() {
   const [showBackupKeyModal, setShowBackupKeyModal] = useState(false)
   const [backupKeyMaterial, setBackupKeyMaterial] = useState(null)
   const [backupKeyDownloaded, setBackupKeyDownloaded] = useState(false)
-  const [backupKeyConfirmed, setBackupKeyConfirmed] = useState(false)
 
   // Anomaly detection state
   const [anomalies, setAnomalies] = useState([])
@@ -260,18 +424,22 @@ export default function SettingsPage() {
   // Syslog state
   const [syslogConfig, setSyslogConfig] = useState({ enabled: false, host: '', port: 514, protocol: 'udp', tls: false, tls_verify: true, framing: 'line', categories: ['certificate', 'ca', 'csr', 'user', 'acme', 'scep', 'system'] })
   const [syslogTesting, setSyslogTesting] = useState(false)
+  const [syslogTestResult, setSyslogTestResult] = useState(null)
   const [syslogSaving, setSyslogSaving] = useState(false)
+  const [savedSyslog, setSavedSyslog] = useState(syslogConfig)
 
   // mTLS state
   const [mtlsSettings, setMtlsSettings] = useState({ enabled: false, required: false, trusted_ca_id: '', trusted_ca: null })
   const [mtlsLoading, setMtlsLoading] = useState(false)
   const [mtlsSaving, setMtlsSaving] = useState(false)
+  const [savedMtls, setSavedMtls] = useState(mtlsSettings)
 
   // Certificate Transparency state
   const [ctSettings, setCtSettings] = useState({ enabled: false, auto_submit: false, log_urls: [] })
   const [ctLoading, setCtLoading] = useState(false)
   const [ctSaving, setCtSaving] = useState(false)
   const [ctNewLogUrl, setCtNewLogUrl] = useState('')
+  const [savedCt, setSavedCt] = useState(ctSettings)
 
   // Auto-renewal state
   const [arSettings, setArSettings] = useState({
@@ -285,34 +453,46 @@ export default function SettingsPage() {
   const [arLoading, setArLoading] = useState(false)
   const [arSaving, setArSaving] = useState(false)
   const [arRunning, setArRunning] = useState(false)
+  const [arRunResult, setArRunResult] = useState(null)
+  const [savedAr, setSavedAr] = useState(arSettings)
 
   // All settings categories (SSO now integrated directly)
   const SETTINGS_CATEGORIES = BASE_SETTINGS_CATEGORIES
 
+  // The settings and the history of saves serve every section and the save bar; each section reads the rest when shown
   useEffect(() => {
-    loadSettings()
-    // Backup listing is admin:system now — don't fire a request every other
-    // role is refused.
-    if (hasPermission('admin:system')) loadBackups()
-    loadHttpsInfo()
-    loadCAs()
-    loadDbStats()
-    loadSsoProviders()
-    loadWebhooks()
-    loadMscaConnections()
-    loadAdConnectorConfig()
-    loadEncryptionStatus()
-    loadAnomalies()
-    loadExpiryAlerts()
-    loadSyslogConfig()
-    loadMtlsSettings()
-    loadCtSettings()
-    loadAutoRenewalSettings()
-    systemService.getServiceStatus().then(r => setIsDocker(r.data?.is_docker || false)).catch(() => {})
+    loadSettings({ initial: true })
+    loadSettingsLog()
   }, [])
 
-  const loadSettings = async () => {
-    setLoading(true)
+  // The page's own reads of each section, started when the section is first shown or preloaded
+  const openSection = (id) => {
+    switch (id) {
+      case 'email': return [loadExpiryAlerts(), loadOauthPresets()]
+      case 'security': return [loadEncryptionStatus(), loadAnomalies(), loadMtlsSettings(), loadCAs(), loadServiceKind()]
+      case 'sso': return [loadSsoProviders()]
+      // Listing the archives is admin:system, as the section itself
+      case 'backup': return hasPermission('admin:system') ? [loadBackupSchedule(), loadBackups(backupQuery, { withSchedule: false })] : []
+      case 'audit': return [loadSyslogConfig()]
+      case 'database': return [loadDbStats()]
+      case 'https': return [loadHttpsInfo(), loadServiceKind()]
+      case 'webhooks': return [loadWebhooks()]
+      case 'ct': return [loadCtSettings()]
+      case 'autoRenewal': return [loadAutoRenewalSettings()]
+      case 'microsoftCA': return [loadMscaConnections()]
+      default: return []
+    }
+  }
+
+  // A Docker install restarts by itself: the mTLS and HTTPS changes then wait for no restart here
+  const loadServiceKind = () => systemService.getServiceStatus({ reuse: true })
+    .then(r => setIsDocker(r.data?.is_docker || false)).catch(() => {})
+
+  // `keep`: keys whose draft survives the reload (a part whose save failed).
+  // `keepPending`: every key still differing from what was loaded survives too, except `stored`.
+  const loadSettings = async ({ initial = false, keep = [], keepPending = false, stored = [] } = {}) => {
+    if (initial) setLoading(true)
+    const savedBefore = savedSettingsRef.current
     try {
       const [generalRes, emailRes] = await Promise.all([
         settingsService.getAll(),
@@ -338,7 +518,8 @@ export default function SettingsPage() {
         // Authentication off is reported as 'none' by the API; derive the
         // highlighted method from it rather than from the stored default (#322)
         smtp_auth_method: emailSettings.smtp_auth === false ? 'none' : (emailSettings.smtp_auth_method || 'password'),
-        smtp_oauth_provider: emailSettings.smtp_oauth_provider || 'google',
+        // As stored: the card shows Google for an empty one, the save sends it back untouched
+        smtp_oauth_provider: emailSettings.smtp_oauth_provider ?? '',
         smtp_oauth_tenant_id: emailSettings.smtp_oauth_tenant_id || '',
         smtp_oauth_client_id: emailSettings.smtp_oauth_client_id || '',
         smtp_oauth_client_secret: emailSettings.has_oauth_client_secret ? '********' : '',
@@ -349,12 +530,19 @@ export default function SettingsPage() {
         smtp_oauth_scope: emailSettings.smtp_oauth_scope || '',
         smtp_oauth_redirect_uri: emailSettings.smtp_oauth_redirect_uri || '',
       }
-      setSettings(prev => ({ _testRecipient: prev._testRecipient, ...generalSettings, ...email }))
+      const keptSettings = initial ? takeKept('settings') : undefined
+      if (initial) {
+        Object.assign(keyOrigin.current, takeKept('keyOrigin') || {})
+        if (takeKept('oauthDirty')) setOauthDirty(true)
+      }
+      setSettings(prev => {
+        const pending = keepPending
+          ? changedKeys(prev, savedBefore, [...bulkKeys(prev, savedBefore), ...EMAIL_KEYS]).filter((k) => !stored.includes(k))
+          : []
+        return { _testRecipient: prev._testRecipient, ...generalSettings, ...email, ...pick(prev, [...keep, ...pending]), ...keptSettings }
+      })
+      setSavedSettings({ ...generalSettings, ...email })
       setSavedEmail(email)
-      // Load OAuth provider presets in parallel (best-effort, non-blocking)
-      settingsService.getSmtpOAuthProviders()
-        .then(res => setOauthPresets(res?.data?.providers || res?.providers || {}))
-        .catch(() => { /* presets optional, frontend has fallbacks */ })
     } catch (error) {
       showError(error.message || t('messages.errors.loadFailed.settings'))
     } finally {
@@ -362,20 +550,43 @@ export default function SettingsPage() {
     }
   }
 
+  // The OAuth providers' presets, read with the e-mail section beside its settings (optional: the form has fallbacks)
+  const loadOauthPresets = async () => {
+    try {
+      const res = await settingsService.getSmtpOAuthProviders()
+      setOauthPresets(res?.data?.providers || res?.providers || {})
+    } catch { /* presets optional, frontend has fallbacks */ }
+  }
+
+  // The settings carry no date: the last saves are read from the audit log, when readable.
+  // Only an entry a save writes counts (a manual renewal run or an OAuth consent is no save).
+  const loadSettingsLog = async () => {
+    if (!hasPermission('read:audit')) return
+    try {
+      const res = await auditService.getLogs({ resource_type: 'settings', success: true, per_page: 25 })
+      const saves = (Array.isArray(res?.data) ? res.data : []).filter((e) => SETTINGS_SAVE_ACTIONS.includes(e.action))
+      setSettingsLog(saves.slice(0, 5))
+    } catch (error) { reportSilentFailure('loadSettingsLog', error) }
+  }
+
   const loadExpiryAlerts = async () => {
     try {
       const res = await settingsService.getExpiryAlerts()
-      setExpiryAlerts(res.data || res)
+      setExpiryAlerts(takeKept('expiry') ?? (res.data || res))
+      setSavedExpiryAlerts(res.data || res)
     } catch (error) { reportSilentFailure('loadExpiryAlerts', error) }
   }
 
-  const saveExpiryAlerts = async () => {
+  const saveExpiryAlerts = async ({ quiet = false } = {}) => {
     setSaving(true)
     try {
       await settingsService.updateExpiryAlerts(expiryAlerts)
-      showSuccess(t('common.saved'))
+      setSavedExpiryAlerts(expiryAlerts)
+      if (!quiet) showSuccess(t('common.saved'))
+      return { ok: true }
     } catch (e) {
-      showError(e.message || t('common.saveFailed'))
+      if (!quiet) showError(e.message || t('common.saveFailed'))
+      return { ok: false, message: e.message || t('common.saveFailed') }
     } finally {
       setSaving(false)
     }
@@ -384,10 +595,9 @@ export default function SettingsPage() {
   const triggerExpiryCheck = async () => {
     try {
       const res = await settingsService.checkExpiryAlerts()
-      const data = res.data || res
-      // The check reports per type: {cert_expiring: {notified}, crl_expiring: {notified}}
-      const count = (data.cert_expiring?.notified || 0) + (data.crl_expiring?.notified || 0) + (data.alerts_sent || 0)
-      showSuccess(t('settings.expiryCheckResult', { count }))
+      const outcome = expiryCheckOutcome(res.data || res)
+      if (outcome.skipped) showInfo(t('settings.expiryCheckSkipped'))
+      else showSuccess(t('settings.expiryCheckResult', { count: outcome.count }))
     } catch (e) {
       showError(e.message || t('common.error'))
     }
@@ -395,12 +605,21 @@ export default function SettingsPage() {
 
   const loadCAs = async () => {
     try {
-      const data = await casService.getAll()
+      const data = await casService.getAll({ reuse: true })
       setCas(data.data || [])
     } catch (error) { reportSilentFailure('loadCAs', error) }
   }
 
-  const loadBackups = async (query = backupQuery) => {
+  // The space used and the ceiling warning, as the server counts them
+  const loadBackupSchedule = async () => {
+    try {
+      const res = await settingsService.getBackupSchedule()
+      setBackupSchedule(res?.data || {})
+    } catch (error) { reportSilentFailure('loadBackupSchedule', error) }
+  }
+
+  const loadBackups = async (query = backupQuery, { withSchedule = true } = {}) => {
+    if (withSchedule) loadBackupSchedule()
     try {
       const res = await systemService.listBackups(query)
       const data = res.data || res
@@ -418,11 +637,23 @@ export default function SettingsPage() {
 
   const updateBackupQuery = (patch) => {
     const next = { ...backupQuery, ...patch }
+    if (patch.sort && patch.sort !== urlBackupOrder) {
+      const [key, dir] = patch.sort.split('_')
+      backupSort.setSort({ key, asc: dir === 'asc' })
+    }
     // Any change other than an explicit page jump resets to page 1.
     if (!('page' in patch)) next.page = 1
     setBackupQuery(next)
-    loadBackups(next)
+    loadBackups(next, { withSchedule: false })
   }
+
+  // Back or a link that changes the order reads the archives again in it
+  // (a section not yet shown only takes the order, read when it opens)
+  useEffect(() => {
+    if (urlBackupOrder === backupQuery.sort || !hasPermission('admin:system')) return
+    if (sectionsLoaded.isActive('backup')) updateBackupQuery({ sort: urlBackupOrder })
+    else setBackupQuery((q) => ({ ...q, sort: urlBackupOrder, page: 1 }))
+  }, [urlBackupOrder]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleSelectBackup = (filename) => {
     setSelectedBackups((prev) =>
@@ -459,7 +690,11 @@ export default function SettingsPage() {
     setBackupBusy(true)
     try {
       const res = await systemService.runBackupRetention()
-      showSuccess(t('settings.backupRetentionRemoved', { count: (res.data || res).removed ?? 0 }))
+      const outcome = res.data || res
+      showSuccess(t('settings.backupRetentionRemoved', { count: outcome.removed ?? 0 }))
+      const notice = ceilingNotice(outcome, backupSchedule,
+        { afterRetention: true, shared: backupMeta.storage === 'database' }, t)
+      if (notice) showWarning(notice)
       loadBackups()
     } catch (error) {
       showError(error.message || t('common.error'))
@@ -479,7 +714,7 @@ export default function SettingsPage() {
     try {
       await settingsService.updateBulk({ clear_backup_password: true })
       showSuccess(t('settings.backupPasswordCleared'))
-      await loadSettings()
+      await loadSettings({ keepPending: true })
     } catch (error) {
       showError(error.message || t('messages.errors.updateFailed.settings'))
     } finally {
@@ -501,7 +736,7 @@ export default function SettingsPage() {
       setDbStats({
         certificates: stats.counts?.certificates || 0,
         cas: stats.counts?.cas || 0,
-        size: stats.size_mb ? `${stats.size_mb} MB` : '-',
+        size_mb: stats.size_mb || null,
         last_optimized: stats.last_vacuum || null
       })
     } catch (error) { reportSilentFailure('loadDbStats', error) }
@@ -546,18 +781,18 @@ export default function SettingsPage() {
     }
   }
 
-  const handleSsoDelete = async () => {
+  const handleSsoDelete = () => runDelete(async () => {
     if (!ssoConfirmDelete) return
     try {
       await ssoService.deleteProvider(ssoConfirmDelete.id)
       showSuccess(t('sso.deleteSuccess'))
       loadSsoProviders()
     } catch (error) {
-      showError(t('sso.deleteFailed'))
+      showError(error?.message || t('sso.deleteFailed'))
     } finally {
       setSsoConfirmDelete(null)
     }
-  }
+  })
 
   const handleSsoToggle = async (provider) => {
     try {
@@ -565,7 +800,7 @@ export default function SettingsPage() {
       showSuccess(t('sso.toggleSuccess', { action: provider.enabled ? t('common.disabled').toLowerCase() : t('common.enabled').toLowerCase() }))
       loadSsoProviders()
     } catch (error) {
-      showError(t('sso.toggleFailed'))
+      showError(error?.message || t('sso.toggleFailed'))
     }
   }
 
@@ -573,10 +808,10 @@ export default function SettingsPage() {
     setSsoTesting(true)
     try {
       const response = await ssoService.testProvider(provider.id)
-      if (response.data?.status === 'success') {
+      if (ssoTestPassed(response)) {
         showSuccess(response.data.message || t('sso.testSuccess'))
       } else {
-        showError(response.message || t('common.dnsProviderTestFailed'))
+        showError(response?.data?.message || t('sso.testConnectionFailed'))
       }
     } catch (error) {
       showError(error.message || t('common.dnsProviderTestFailed'))
@@ -613,7 +848,7 @@ export default function SettingsPage() {
         showSuccess(t('messages.success.update.settings'))
       } else {
         await mscaService.create(formData)
-        showSuccess(t('messages.success.create.settings'))
+        showSuccess(t('messages.success.create.mscaConnection'))
       }
       setShowMscaModal(false)
       setEditingMsca(null)
@@ -623,17 +858,17 @@ export default function SettingsPage() {
     }
   }
 
-  const handleMscaDelete = async () => {
+  const handleMscaDelete = () => runDelete(async () => {
     if (!mscaConfirmDelete) return
     try {
       await mscaService.delete(mscaConfirmDelete.id)
-      showSuccess(t('messages.success.delete.settings'))
+      showSuccess(t('messages.success.delete.mscaConnection'))
       setMscaConfirmDelete(null)
       loadMscaConnections()
     } catch (error) {
       showError(error.message)
     }
-  }
+  })
 
   const handleMscaToggle = async (conn) => {
     try {
@@ -700,6 +935,7 @@ export default function SettingsPage() {
       const res = await mscaService.inventorySync(conn.id)
       showSuccess(t('msca.inventorySyncResult', {
         imported: res.data?.imported ?? 0,
+        completed: res.data?.completed ?? 0,
         skipped: res.data?.skipped ?? 0
       }))
       loadMscaConnections()
@@ -707,63 +943,6 @@ export default function SettingsPage() {
       showError(error.message || t('msca.inventorySyncFailed'))
     } finally {
       setMscaTesting(false)
-    }
-  }
-
-  // Active Directory Connector handlers
-  const loadAdConnectorConfig = async () => {
-    setAdConnectorLoading(true)
-    try {
-      const response = await adConnectorService.get()
-      setAdConnectorConfig(response.data || null)
-    } catch (error) { reportSilentFailure('loadAdConnectorConfig', error) } finally {
-      setAdConnectorLoading(false)
-    }
-  }
-
-  const handleAdConnectorEdit = () => {
-    setShowAdConnectorModal(true)
-  }
-
-  const handleAdConnectorSave = async (formData) => {
-    try {
-      await adConnectorService.save(formData)
-      showSuccess(t('messages.success.update.settings'))
-      setShowAdConnectorModal(false)
-      loadAdConnectorConfig()
-    } catch (error) {
-      showError(error.message || t('messages.errors.updateFailed.settings'))
-    }
-  }
-
-  const handleAdConnectorToggle = async () => {
-    if (!adConnectorConfig) return
-    try {
-      await adConnectorService.save({ enabled: !adConnectorConfig.enabled })
-      loadAdConnectorConfig()
-    } catch (error) {
-      showError(error.message || t('messages.errors.updateFailed.settings'))
-    }
-  }
-
-  const handleAdConnectorTest = async () => {
-    setAdConnectorTesting(true)
-    try {
-      const response = await adConnectorService.testSaved()
-      const message = response.data?.message || t('adConnector.testSuccess')
-      // A partial pass is not a pass -- the connector works today only
-      // because the reachable DC happens to be up. Same call the dialog's
-      // own Test Connection makes, so it says the same thing.
-      if (response.data?.partial) showWarning(message)
-      else showSuccess(message)
-    } catch (error) {
-      showError(error.message || t('adConnector.testFailed'))
-    } finally {
-      setAdConnectorTesting(false)
-      // test-saved records last_test_at/last_test_result server-side
-      // regardless of outcome -- refresh so the section's status badge
-      // doesn't keep showing whatever the previous test left behind.
-      loadAdConnectorConfig()
     }
   }
 
@@ -804,18 +983,18 @@ export default function SettingsPage() {
     }
   }
 
-  const handleWebhookDelete = async () => {
+  const handleWebhookDelete = () => runDelete(async () => {
     if (!webhookConfirmDelete) return
     try {
       await settingsService.deleteWebhook(webhookConfirmDelete.id)
       showSuccess(t('webhooks.deleteSuccess'))
       loadWebhooks()
     } catch (error) {
-      showError(t('webhooks.deleteFailed'))
+      showError(error?.message || t('webhooks.deleteFailed'))
     } finally {
       setWebhookConfirmDelete(null)
     }
-  }
+  })
 
   const handleWebhookToggle = async (webhook) => {
     try {
@@ -823,7 +1002,7 @@ export default function SettingsPage() {
       showSuccess(t('webhooks.toggleSuccess', { action: webhook.enabled ? t('common.disabled').toLowerCase() : t('common.enabled').toLowerCase() }))
       loadWebhooks()
     } catch (error) {
-      showError(t('webhooks.toggleFailed'))
+      showError(error?.message || t('webhooks.toggleFailed'))
     }
   }
 
@@ -842,10 +1021,14 @@ export default function SettingsPage() {
 
   // Encryption management
   const loadEncryptionStatus = async () => {
-    try {
-      const response = await settingsService.getEncryptionStatus()
-      setEncryptionStatus(response.data)
-    } catch (error) { reportSilentFailure('loadEncryptionStatus', error) }
+    const readStatus = async () => {
+      try {
+        const response = await settingsService.getEncryptionStatus()
+        setEncryptionStatus(response.data)
+      } catch (error) { reportSilentFailure('loadEncryptionStatus', error) }
+    }
+    // Read beside it: enabling or disabling encryption changes how the session key rotates
+    await Promise.all([readStatus(), loadSecretsStatus()])
   }
 
   const handleEnableEncryption = async () => {
@@ -856,8 +1039,6 @@ export default function SettingsPage() {
         count: response?.data?.key_files_removed ?? 0,
       }))
       setShowEnableEncryptionModal(false)
-      setEncryptionConfirmText('')
-      setEncryptionChecks({ backup: false, keyFile: false, lostKeys: false })
       await loadEncryptionStatus()
 
       // CRITICAL: prompt the operator to back up the master key right now.
@@ -867,7 +1048,6 @@ export default function SettingsPage() {
       if (masterKey) {
         setBackupKeyMaterial(masterKey)
         setBackupKeyDownloaded(false)
-        setBackupKeyConfirmed(false)
         setShowBackupKeyModal(true)
       }
     } catch (error) {
@@ -891,7 +1071,7 @@ export default function SettingsPage() {
       URL.revokeObjectURL(url)
       setBackupKeyDownloaded(true)
     } catch (e) {
-      showError(t('settings.masterKeyDownloadFailed'))
+      showError(e?.message || t('settings.masterKeyDownloadFailed'))
     }
   }
 
@@ -911,7 +1091,7 @@ export default function SettingsPage() {
       URL.revokeObjectURL(url)
       showSuccess(t('settings.masterKeyDownloaded'))
     } catch (e) {
-      showError(e.message || t('settings.masterKeyDownloadFailed'))
+      showError(e?.message || t('settings.masterKeyDownloadFailed'))
     }
   }
 
@@ -953,6 +1133,59 @@ export default function SettingsPage() {
     }
   }
 
+  const loadSecretsStatus = async () => {
+    try {
+      const response = await settingsService.getSecretsStatus()
+      setSecretsStatus(response.data)
+    } catch (error) { reportSilentFailure('loadSecretsStatus', error) }
+  }
+
+  const handleRotateSessionKey = async () => {
+    const stored = secretsStatus?.session_secret?.rotation === 'database'
+    const confirmed = await showConfirm(
+      t(stored ? 'settings.rotateSessionKeyConfirmStored' : 'settings.rotateSessionKeyConfirmFile'), {
+        title: t('settings.rotateSessionKey'),
+        confirmText: t('settings.rotateSessionKey'),
+      })
+    if (!confirmed) return
+    setSessionKeyLoading(true)
+    try {
+      const res = await settingsService.rotateSessionKey()
+      const data = res.data || res
+      showSuccess(t(data.mode === 'database' ? 'settings.rotateSessionKeyDoneStored' : 'settings.rotateSessionKeyDoneFile'))
+      await loadSecretsStatus()
+    } catch (error) {
+      showError(error.message || t('common.error'))
+      await loadSecretsStatus()
+    } finally {
+      setSessionKeyLoading(false)
+    }
+  }
+
+  const handleRotateDataKey = async () => {
+    const confirmed = await showConfirm(t('settings.rotateDataKeyConfirm'), {
+      title: t('settings.rotateDataKey'),
+      confirmText: t('settings.rotateDataKey'),
+    })
+    if (!confirmed) return
+    setEncryptionLoading(true)
+    try {
+      const res = await settingsService.rotateDataKey()
+      const data = res.data || res
+      if (data.state === 'done') {
+        showSuccess(t('settings.rotateDataKeyDone', { version: data.version }))
+      } else {
+        showWarning(t('settings.rotateDataKeyPending'))
+      }
+      await loadEncryptionStatus()
+    } catch (error) {
+      showError(error.message || t('common.error'))
+      await loadEncryptionStatus()
+    } finally {
+      setEncryptionLoading(false)
+    }
+  }
+
   // Anomaly detection
   const loadAnomalies = async () => {
     setAnomaliesLoading(true)
@@ -968,35 +1201,50 @@ export default function SettingsPage() {
   const loadSyslogConfig = async () => {
     try {
       const response = await settingsService.getSyslogConfig()
-      setSyslogConfig(response.data || response)
+      setSyslogConfig(takeKept('syslog') ?? (response.data || response))
+      setSavedSyslog(response.data || response)
     } catch (error) { reportSilentFailure('loadSyslogConfig', error) }
   }
 
-  const handleSaveSyslog = async () => {
+  const handleSaveSyslog = async ({ quiet = false } = {}) => {
     setSyslogSaving(true)
     try {
       await settingsService.updateSyslogConfig(syslogConfig)
-      showSuccess(t('settings.syslogSaved'))
+      setSavedSyslog(syslogConfig)
+      if (!quiet) showSuccess(t('settings.syslogSaved'))
+      return { ok: true }
     } catch (error) {
-      showError(error.message || t('settings.syslogSaveFailed'))
+      if (!quiet) showError(error.message || t('settings.syslogSaveFailed'))
+      return { ok: false, message: error.message || t('settings.syslogSaveFailed') }
     } finally {
       setSyslogSaving(false)
     }
   }
 
+  // The test sends to the saved forwarding; its result stays beside the button
   const handleTestSyslog = async () => {
+    if (!savedSyslog.enabled || !savedSyslog.host) {
+      setSyslogTestResult({ ok: false, text: t('settings.syslogTestOff') })
+      return
+    }
     setSyslogTesting(true)
     try {
       const response = await settingsService.testSyslog()
-      showSuccess(response.message || t('settings.syslogTestSuccess'))
+      const text = response.message || t('settings.syslogTestSuccess')
+      setSyslogTestResult({ ok: true, text })
+      showSuccess(text)
     } catch (error) {
-      showError(error.message || t('settings.syslogTestFailed'))
+      const text = error.message || t('settings.syslogTestFailed')
+      setSyslogTestResult({ ok: false, text })
+      showError(text)
     } finally {
       setSyslogTesting(false)
     }
   }
 
   const updateSyslogConfig = (key, value) => {
+    clearFieldError(`syslog.${key}`)
+    setSyslogTestResult(null)
     setSyslogConfig(prev => ({ ...prev, [key]: value }))
   }
 
@@ -1004,13 +1252,14 @@ export default function SettingsPage() {
     setMtlsLoading(true)
     try {
       const response = await mtlsService.getSettings()
-      setMtlsSettings(response.data || {})
+      setMtlsSettings(takeKept('mtls') ?? (response.data || {}))
+      setSavedMtls(response.data || {})
     } catch (error) { reportSilentFailure('loadMtlsSettings', error) } finally {
       setMtlsLoading(false)
     }
   }
 
-  const handleMtlsSave = async () => {
+  const handleMtlsSave = async ({ quiet = false } = {}) => {
     setMtlsSaving(true)
     try {
       const response = await mtlsService.updateSettings({
@@ -1020,14 +1269,20 @@ export default function SettingsPage() {
       })
       const data = response.data || {}
       setMtlsSettings(prev => ({ ...prev, ...data }))
-      showSuccess(t('settings.mtls.saved'))
-      if (data.needs_restart && !isDocker) {
+      setSavedMtls({ ...mtlsSettings, ...data })
+      if (!quiet) showSuccess(t('settings.mtls.saved'))
+      // A hot reload keeps the service up: only a real restart is awaited (#452)
+      if (data.listener_reload === 'reloading') {
+        showInfo(data.restart_message)
+      } else if (data.needs_restart && !isDocker && data.listener_reload !== 'failed') {
         waitForRestart()
       } else if (data.restart_message) {
         showWarning(data.restart_message)
       }
+      return { ok: true }
     } catch (error) {
-      showError(error.message || t('settings.mtls.saveFailed'))
+      if (!quiet) showError(error.message || t('settings.mtls.saveFailed'))
+      return { ok: false, message: error.message || t('settings.mtls.saveFailed') }
     } finally {
       setMtlsSaving(false)
     }
@@ -1038,19 +1293,23 @@ export default function SettingsPage() {
     setCtLoading(true)
     try {
       const response = await settingsService.getCTSettings()
-      setCtSettings(response.data || { enabled: false, auto_submit: false, log_urls: [] })
+      setCtSettings(takeKept('ct') ?? (response.data || { enabled: false, auto_submit: false, log_urls: [] }))
+      setSavedCt(response.data || { enabled: false, auto_submit: false, log_urls: [] })
     } catch (error) { reportSilentFailure('loadCtSettings', error) } finally {
       setCtLoading(false)
     }
   }
 
-  const handleCtSave = async () => {
+  const handleCtSave = async ({ quiet = false } = {}) => {
     setCtSaving(true)
     try {
       await settingsService.updateCTSettings(ctSettings)
-      showSuccess(t('settings.ctSettingsUpdated'))
+      setSavedCt(ctSettings)
+      if (!quiet) showSuccess(t('settings.ctSettingsUpdated'))
+      return { ok: true }
     } catch (error) {
-      showError(error.message || t('settings.ctSettingsFailed'))
+      if (!quiet) showError(error.message || t('settings.ctSettingsFailed'))
+      return { ok: false, message: error.message || t('settings.ctSettingsFailed') }
     } finally {
       setCtSaving(false)
     }
@@ -1072,7 +1331,10 @@ export default function SettingsPage() {
     setArLoading(true)
     try {
       const response = await settingsService.getAutoRenewalSettings()
-      if (response.data) setArSettings(response.data)
+      if (response.data) {
+        setArSettings(takeKept('ar') ?? response.data)
+        setSavedAr(response.data)
+      }
     } catch {
       // keep defaults silently
     } finally {
@@ -1080,14 +1342,17 @@ export default function SettingsPage() {
     }
   }
 
-  const handleArSave = async () => {
+  const handleArSave = async ({ quiet = false } = {}) => {
     setArSaving(true)
     try {
       const response = await settingsService.updateAutoRenewalSettings(arSettings)
       if (response.data) setArSettings(response.data)
-      showSuccess(t('settings.autoRenewalSettingsUpdated'))
+      setSavedAr(response.data || arSettings)
+      if (!quiet) showSuccess(t('settings.autoRenewalSettingsUpdated'))
+      return { ok: true }
     } catch (error) {
-      showError(error.message || t('settings.autoRenewalSettingsFailed'))
+      if (!quiet) showError(error.message || t('settings.autoRenewalSettingsFailed'))
+      return { ok: false, message: error.message || t('settings.autoRenewalSettingsFailed') }
     } finally {
       setArSaving(false)
     }
@@ -1095,32 +1360,38 @@ export default function SettingsPage() {
 
   const handleArRunNow = async () => {
     setArRunning(true)
+    setArRunResult(null)
     try {
       const response = await settingsService.runAutoRenewalNow()
       const stats = response.data || {}
-      showSuccess(
-        t('settings.autoRenewalRunSuccess', {
-          renewed: stats.renewed || 0,
-          failed: stats.failed || 0,
-        })
-      )
+      const done = t('settings.autoRenewalRunSuccess', {
+        renewed: stats.renewed || 0,
+        failed: stats.failed || 0,
+      })
+      showSuccess(done)
       const waiting = autoRenewalWaitingMessage(stats.waiting, t)
       if (waiting) showInfo(waiting)
+      setArRunResult({ ok: !stats.failed, text: waiting ? `${done}. ${waiting}` : done })
     } catch (error) {
+      setArRunResult({ ok: false, text: error.message || t('settings.autoRenewalRunFailed') })
       showError(error.message || t('settings.autoRenewalRunFailed'))
     } finally {
       setArRunning(false)
     }
   }
 
-  const handleSave = async (section) => {
+  // `quiet`: the save bar reports; `reload: false`: the save bar reloads once at the end
+  const handleSave = async (section, { quiet = false, reload = true } = {}) => {
     setSaving(true)
+    let restartMessage = null
+    let ignoredKeys = []
     try {
       if (section === 'email') {
-        const targets = smtpSecretTargets(savedEmail, settings)
+        const mayMoveTarget = hasPermission('admin:settings')
+        const targets = smtpSecretTargets(savedEmail, settings, mayMoveTarget)
         if (secretRequiredForTarget(targets.password) || secretRequiredForTarget(targets.oauth)) {
-          showError(t('common.secretRequiredForTarget'))
-          return
+          if (!quiet) showError(t('common.secretRequiredForTarget'))
+          return { ok: false, message: t('common.secretRequiredForTarget') }
         }
         // Email settings go to a different endpoint with mapped field names
         await settingsService.updateEmailSettings({
@@ -1135,7 +1406,8 @@ export default function SettingsPage() {
           from_name: settings.smtp_from_name,
           enabled: true,
           smtp_auth_method: settings.smtp_auth_method,
-          smtp_oauth_provider: settings.smtp_oauth_provider,
+          // The provider the secret pre-check above compared against
+          smtp_oauth_provider: smtpSentProvider(savedEmail, settings, mayMoveTarget),
           smtp_oauth_tenant_id: settings.smtp_oauth_tenant_id,
           smtp_oauth_client_id: settings.smtp_oauth_client_id,
           ...(settings.smtp_oauth_client_secret && settings.smtp_oauth_client_secret !== '********' ? { smtp_oauth_client_secret: settings.smtp_oauth_client_secret } : {}),
@@ -1145,16 +1417,34 @@ export default function SettingsPage() {
           smtp_oauth_redirect_uri: settings.smtp_oauth_redirect_uri,
         })
       } else {
-        await settingsService.updateBulk(settings)
+        const response = await settingsService.updateBulk(
+          withoutAdminOnly(settings, hasPermission('admin:settings')))
+        restartMessage = response?.data?.restart_message
+        ignoredKeys = response?.data?.ignored_keys || []
       }
-      showSuccess(t('messages.success.update.settings'))
+      if (!quiet) showSuccess(t('messages.success.update.settings'))
+      if (ignoredKeys.length) {
+        showWarning(t('settings.adminKeysIgnored', { keys: ignoredKeys.join(', ') }))
+      }
+      if (restartMessage) showWarning(restartMessage)
       if (section === 'email') setOauthDirty(false)
       if (settings.timezone) setAppTimezone(settings.timezone)
       if (settings.date_format) setDateFormat(settings.date_format)
       if (settings.show_time !== undefined) setShowTime(settings.show_time !== 'false' && settings.show_time !== false)
-      await loadSettings()
+      // The stored default applies to this page at once, never a draft before its save
+      if (section !== 'email' && settings.instance_theme_family && !ignoredKeys.includes('instance_theme_family')) {
+        setInstanceTheme?.({ family: settings.instance_theme_family, mode: settings.instance_theme_mode })
+      }
+      if (reload) {
+        // The other route's drafts were not stored: they survive the reload
+        await loadSettings({ keepPending: true, stored: section === 'email' ? EMAIL_KEYS : bulkKeys(settings, savedSettings) })
+        if (section === 'backup') await loadBackupSchedule()
+        setSavedVersion((v) => v + 1)
+      }
+      return { ok: true }
     } catch (error) {
-      showError(error.message || t('messages.errors.updateFailed.settings'))
+      if (!quiet) showError(error.message || t('messages.errors.updateFailed.settings'))
+      return { ok: false, message: error.message || t('messages.errors.updateFailed.settings') }
     } finally {
       setSaving(false)
     }
@@ -1214,7 +1504,8 @@ export default function SettingsPage() {
       // Auto-save OAuth config if there are unsaved changes,
       // so the backend uses the latest client_id/secret/redirect_uri.
       if (oauthDirty) {
-        await handleSave('email')
+        const saved = await handleSave('email')
+        if (saved && saved.ok === false) return
       }
       const res = await settingsService.getSmtpOAuthAuthorizeUrl(settings.smtp_oauth_redirect_uri || '')
       const authorizeUrl = res?.data?.authorize_url || res?.authorize_url
@@ -1229,12 +1520,14 @@ export default function SettingsPage() {
         if (ok) {
           showSuccess(t('settings.smtpOauthSuccess'))
           setOauthDirty(false)
-          await loadSettings()
+          await loadSettings({ keepPending: true })
         } else {
           showError(t('settings.smtpOauthFailure'))
         }
       }
+      // Only the callback page, same-origin and in the popup opened here, settles the result
       const handler = (event) => {
+        if (event.origin !== window.location.origin || !popup || event.source !== popup) return
         if (!event.data || event.data.type !== 'smtp-oauth') return
         finish(!!event.data.ok)
       }
@@ -1254,7 +1547,7 @@ export default function SettingsPage() {
         if (popup && popup.closed) {
           clearInterval(pollClose)
           if (settled) return
-          await loadSettings()
+          await loadSettings({ keepPending: true })
           // Re-read latest settings to detect if authorization succeeded.
           try {
             const fresh = await settingsService.getAll()
@@ -1280,11 +1573,59 @@ export default function SettingsPage() {
     try {
       await settingsService.revokeSmtpOAuth()
       showSuccess(t('messages.success.update.settings'))
-      loadSettings()
+      loadSettings({ keepPending: true })
     } catch (error) {
       showError(error.message || t('messages.errors.updateFailed.settings'))
     }
   }
+
+  const closeBackupModal = () => {
+    setShowBackupModal(false)
+    setBackupPassword('')
+    setBackupReady(null)
+  }
+
+  const showBackupEnd = useCallback((job) => {
+    if (job.state === 'succeeded' && job.result?.data) {
+      setBackupReady(job.result.data)
+      setShowBackupModal(true)
+      showSuccess(t('messages.success.backup.ready'))
+      const notice = ceilingNotice(job.result.data, backupSchedule, {}, t)
+      if (notice) showWarning(notice)
+      loadBackups()
+    } else if (job.state === 'cancelled') {
+      setShowBackupModal(false)
+      showWarning(t('settings.backupCancelled'))
+    } else if (job.reason === 'executor_lost' || job.reason === 'not_taken') {
+      showError(t('settings.backupLost'))
+    } else {
+      showError(job.result?.message || t('messages.errors.backup.createFailed'))
+    }
+  }, [backupSchedule, showSuccess, showWarning, showError, t]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const followBackup = useCallback(async (job) => {
+    try {
+      showBackupEnd(await followBackupJob(job))
+    } catch {
+      showError(t('messages.errors.backup.createFailed'))
+    }
+  }, [followBackupJob, showBackupEnd, showError, t])
+
+  // After a reload: a backup still running is shown and followed again, once per mount
+  const backupEnd = useRef(showBackupEnd)
+  backupEnd.current = showBackupEnd
+  const canBackup = hasPermission('admin:system')
+  useEffect(() => {
+    if (!canBackup) return undefined
+    let gone = false
+    resumeBackupJob('backup').then((job) => {
+      if (!gone && job) backupEnd.current(job)
+    }).catch(() => {})
+    return () => { gone = true }
+  }, [resumeBackupJob, canBackup])
+  useEffect(() => {
+    if (backupRunning) setShowBackupModal(true)
+  }, [backupRunning])
 
   const handleBackup = async () => {
     const problem = backupPasswordProblem(backupPassword, t)
@@ -1296,10 +1637,19 @@ export default function SettingsPage() {
     setBackupLoading(true)
     try {
       const response = await systemService.backup(backupPassword)
+      const job = acceptedJob(response)
+      if (job) {
+        setBackupPassword('')
+        setBackupLoading(false)
+        await followBackup(job)
+        return
+      }
       if (response.data) {
         const blob = await systemService.downloadBackup(response.data.filename)
         downloadBlob(blob, response.data.filename)
         showSuccess(t('messages.success.backup.created'))
+        const notice = ceilingNotice(response.data, backupSchedule, {}, t)
+        if (notice) showWarning(notice)
         setShowBackupModal(false)
         setBackupPassword('')
         loadBackups()
@@ -1310,6 +1660,18 @@ export default function SettingsPage() {
       setBackupLoading(false)
     }
   }
+
+  const handleCancelBackup = async () => {
+    try {
+      await cancelBackupJob()
+    } catch (e) {
+      showError(e?.message || t('settings.backupCancelFailed'))
+    }
+  }
+
+  const backupProgress = backupRunning && backupJob?.progress?.total
+    ? t('settings.backupProgress', { done: backupJob.progress.done || 0, total: backupJob.progress.total })
+    : t('settings.backupStarting')
 
   const handleDownloadBackup = async (filename) => {
     try {
@@ -1349,19 +1711,50 @@ export default function SettingsPage() {
     }
     
     setBackupLoading(true)
+    // Requests answered after the restore revoked the sessions get 401: the report stays first
+    holdSignOut()
+    holdingSignOut.current = true
     try {
-      const result = await systemService.restore(restoreFile, restorePassword)
-      showSuccess(t('settings.backupRestored', { users: result.data?.users || 0, cas: result.data?.cas || 0, certs: result.data?.certificates || 0 }))
-      setShowRestoreModal(false)
+      setRestoreProgress(0)
+      const result = await systemService.restore(restoreFile, restorePassword, {
+        onProgress: (loaded, total) => setRestoreProgress(Math.floor((loaded / total) * 100)),
+      })
+      // Restored after the page was left: the session is revoked, the reload leads to sign-in
+      if (!mounted.current) {
+        window.location.reload()
+        return
+      }
       setRestorePassword('')
       setRestoreFile(null)
-      setTimeout(() => window.location.reload(), 2000)
+      // Past the bounded wait: the job is followed in the dialog, its report shown at the end
+      setBackupLoading(false)
+      setRestoreProgress(null)
+      if (await restoreJob.start(result)) return
+      setShowRestoreModal(false)
+      setRestoreReport(result.data || {})
     } catch (error) {
-      showError(error.message || t('messages.errors.backup.restoreFailed'))
+      holdingSignOut.current = false
+      holdSignOut(false)
+      showRestoreError(error.message || t('messages.errors.backup.restoreFailed'), error.status)
     } finally {
       setBackupLoading(false)
+      setRestoreProgress(null)
     }
   }
+
+  const handleCancelRestore = async () => {
+    try {
+      await restoreJob.cancel()
+    } catch (error) {
+      showError(error.message || t('settings.restoreCancelFailed'))
+    }
+  }
+
+  // A restore counts its rows: a percentage, the total known once the archive is read
+  const restorePercent = jobPercent(restoreJob.job?.progress)
+  const restoreJobProgress = restorePercent !== null
+    ? t('settings.restoreJobPercent', { percent: restorePercent })
+    : t('settings.restoreJobStarting')
 
   const handleOptimizeDb = async () => {
     try {
@@ -1416,11 +1809,24 @@ export default function SettingsPage() {
     }
 
     try {
-      await systemService.resetDatabase()
-      showSuccess(t('messages.success.database.reset'))
-      setTimeout(() => window.location.reload(), 2000)
+      const res = await systemService.resetDatabase()
+      await afterDatabaseReset(res, { t, showConfirm, showSuccess, reload: () => window.location.reload() })
     } catch (error) {
       showError(error.message || t('messages.errors.database.resetFailed'))
+    }
+  }
+
+  // After an HTTPS change: a hot reload keeps the service up, so no restart is awaited (#452)
+  const afterHttpsChange = (data, doneKey, onRestart = waitForRestart) => {
+    if (data?.listener_reload === 'failed') {
+      showWarning(t('settings.httpsReloadFailed', { error: data.error || '' }))
+      loadHttpsInfo()
+    } else if (data?.listener_reload === 'reloading') {
+      showSuccess(t('settings.httpsReloading'))
+      setTimeout(loadHttpsInfo, HTTPS_RELOAD_SETTLE_MS)
+    } else {
+      showSuccess(t(doneKey))
+      onRestart()
     }
   }
 
@@ -1440,12 +1846,7 @@ export default function SettingsPage() {
       const response = await systemService.applyHttpsCert({
         cert_id: selectedHttpsCert.id
       })
-      if (response.data?.requires_container_restart) {
-        showSuccess(t('settings.dockerCertNotice'))
-      } else {
-        showSuccess(t('messages.success.https.applied'))
-        waitForRestart()
-      }
+      afterHttpsChange(response.data, 'messages.success.https.applied')
     } catch (error) {
       if (!isDocker && (error.message?.includes('Failed to fetch') || error.code === 'ERR_NETWORK')) {
         waitForRestart()
@@ -1467,12 +1868,7 @@ export default function SettingsPage() {
         common_name: window.location.hostname,
         validity_days: 365
       })
-      if (response.data?.requires_container_restart) {
-        showSuccess(t('settings.dockerCertNotice'))
-      } else {
-        showSuccess(t('messages.success.https.regenerated'))
-        waitForRestart()
-      }
+      afterHttpsChange(response.data, 'messages.success.https.regenerated')
     } catch (error) {
       if (!isDocker && (error.message?.includes('Failed to fetch') || error.code === 'ERR_NETWORK')) {
         waitForRestart()
@@ -1485,31 +1881,211 @@ export default function SettingsPage() {
   const updateSetting = (key, value) => {
     setSettings(prev => ({ ...prev, [key]: value }))
   }
+  // A section's fields record which section a key belongs to, for the marks and the errors
+  const clearFieldError = (key) => setFieldErrors((prev) => {
+    if (!(key in prev)) return prev
+    const next = { ...prev }
+    delete next[key]
+    return next
+  })
+  const updateSettingFrom = (sectionId) => (key, value) => {
+    keyOrigin.current[key] = sectionId
+    clearFieldError(key)
+    updateSetting(key, value)
+  }
+
+  // Parts of the save bar: one per route of today's API, each with its draft and its section
+  const bulkChanged = changedKeys(settings, savedSettings, bulkKeys(settings, savedSettings))
+  const emailChanged = changedKeys(settings, savedSettings, EMAIL_KEYS)
+  const pageParts = [
+    { key: 'email', section: 'email', count: emailChanged.length,
+      save: () => handleSave('email', { quiet: true, reload: false }) },
+    { key: 'expiry', section: 'email',
+      count: changedKeys(expiryAlerts, savedExpiryAlerts, Object.keys({ ...savedExpiryAlerts, ...expiryAlerts })).length,
+      save: () => saveExpiryAlerts({ quiet: true }), reset: () => setExpiryAlerts(savedExpiryAlerts) },
+    { key: 'syslog', section: 'audit',
+      count: changedKeys(syslogConfig, savedSyslog, Object.keys({ ...savedSyslog, ...syslogConfig })).length,
+      save: () => handleSaveSyslog({ quiet: true }), reset: () => setSyslogConfig(savedSyslog) },
+    { key: 'mtls', section: 'security', count: changedKeys(mtlsSettings, savedMtls, MTLS_KEYS).length,
+      save: () => handleMtlsSave({ quiet: true }), reset: () => setMtlsSettings(savedMtls) },
+    { key: 'ct', section: 'ct', count: changedKeys(ctSettings, savedCt, Object.keys({ ...savedCt, ...ctSettings })).length,
+      save: () => handleCtSave({ quiet: true }), reset: () => setCtSettings(savedCt) },
+    { key: 'ar', section: 'autoRenewal', count: changedKeys(arSettings, savedAr, Object.keys({ ...savedAr, ...arSettings })).length,
+      save: () => handleArSave({ quiet: true }), reset: () => setArSettings(savedAr) },
+  ]
+  // The bulk route stores every section's keys at once: its count goes to each origin section
+  const bulkBySection = {}
+  for (const key of bulkChanged) {
+    const sectionId = originOf(key)
+    bulkBySection[sectionId] = (bulkBySection[sectionId] || 0) + 1
+  }
+  const allParts = [
+    ...Object.entries(bulkBySection).map(([sectionId, count]) => ({ key: `bulk:${sectionId}`, section: sectionId, count, bulk: true })),
+    ...pageParts,
+    ...parts.list,
+  ].filter((part) => part.count > 0)
+  const pendingCount = allParts.reduce((sum, part) => sum + part.count, 0)
+  const pendingSections = [...new Set(allParts.map((part) => part.section))]
+  // Each changed field with its section, for the save bar to name it
+  const changedOf = (prefix, now, saved, keys) => changedKeys(now, saved, keys).map((k) => `${prefix}.${k}`)
+  const pendingFields = [
+    ...bulkChanged.map((key) => ({ key, section: originOf(key) })),
+    ...emailChanged.map((key) => ({ key, section: 'email' })),
+    ...changedOf('expiry', expiryAlerts, savedExpiryAlerts, Object.keys({ ...savedExpiryAlerts, ...expiryAlerts })).map((key) => ({ key, section: 'email' })),
+    ...changedOf('syslog', syslogConfig, savedSyslog, Object.keys({ ...savedSyslog, ...syslogConfig })).map((key) => ({ key, section: 'audit' })),
+    ...changedOf('mtls', mtlsSettings, savedMtls, MTLS_KEYS).map((key) => ({ key, section: 'security' })),
+    ...changedOf('ct', ctSettings, savedCt, Object.keys({ ...savedCt, ...ctSettings })).map((key) => ({ key, section: 'ct' })),
+    ...changedOf('ar', arSettings, savedAr, Object.keys({ ...savedAr, ...arSettings })).map((key) => ({ key, section: 'autoRenewal' })),
+    ...parts.list.filter((part) => part.count > 0).map((part) => ({ key: part.key, section: part.section })),
+  ]
+
+  // Sections in the order of the table of contents (permission-gated ones hidden from other roles)
+  const allowed = SETTINGS_CATEGORIES.filter(cat => !cat.permission || [].concat(cat.permission).some(hasPermission))
+  const sectionIds = SETTINGS_GROUPS.flatMap(g => g.ids).filter(id => allowed.some(cat => cat.id === id))
+  // A draft, a failed save or a field to correct is named by the save bar: its section loads at once
+  const sectionsLoaded = useSectionActivation({
+    ids: sectionIds,
+    target: sectionIds.includes(selectedCategory) ? selectedCategory : sectionIds[0],
+    open: openSection,
+    also: [...keptSections, ...pendingSections, ...Object.keys(sectionErrors), ...Object.keys(fieldErrors).map(fieldSection)],
+    frameId: (id) => `set-sec-${id}`,
+  })
+
+  const resetAll = () => {
+    setSettings((prev) => ({ ...savedSettings, _testRecipient: prev._testRecipient }))
+    for (const part of [...pageParts, ...parts.list]) if (part.count > 0) part.reset?.()
+    keyOrigin.current = {}
+    setSectionErrors({})
+    setFieldErrors({})
+    setOauthDirty(false)
+    saveState.current?.focus()
+  }
+
+  // Each part goes to its own route; a failed one keeps its draft and names its section
+  const saveAll = async () => {
+    if (!pendingCount || savingAll) return
+    const syslogChanged = changedKeys(syslogConfig, savedSyslog, Object.keys({ ...savedSyslog, ...syslogConfig }))
+    const arChanged = changedKeys(arSettings, savedAr, Object.keys({ ...savedAr, ...arSettings }))
+    // A changed syslog part checks its server and port together: turning it on needs both
+    const problems = fieldProblems({ settings, syslog: syslogConfig, ar: arSettings }, [
+      ...bulkChanged, ...emailChanged,
+      ...(syslogChanged.length ? ['syslog.host', 'syslog.port'] : []),
+      ...arChanged.map((k) => `ar.${k}`),
+    ])
+    const bad = Object.keys(problems)
+    if (bad.length) {
+      setFieldErrors(Object.fromEntries(bad.map((k) => [k, t(problems[k].key, problems[k].values)])))
+      setAnnounce(t('sectioned.fieldsToCorrect', { count: bad.length }))
+      setInvalidFocus((n) => n + 1)
+      return
+    }
+    setAnnounce('')
+    setSavingAll(true)
+    const errors = {}
+    const keep = []
+    try {
+      for (const part of allParts.filter((p) => !p.bulk)) {
+        const result = await part.save()
+        if (!result?.ok) {
+          errors[part.section] = result?.message || t('messages.errors.updateFailed.settings')
+          if (part.key === 'email') keep.push(...emailChanged)
+        }
+      }
+      if (bulkChanged.length) {
+        const result = await handleSave('bulk', { quiet: true, reload: false })
+        if (!result.ok) {
+          for (const sectionId of Object.keys(bulkBySection)) errors[sectionId] = result.message
+          keep.push(...bulkChanged)
+        } else if (bulkBySection.backup) {
+          await loadBackupSchedule()
+        }
+      }
+      if (bulkChanged.length || emailChanged.length) await loadSettings({ keep })
+      setSectionErrors(errors)
+      setSavedVersion((v) => v + 1)
+      loadSettingsLog()
+      const failed = Object.keys(errors)
+      if (failed.length) {
+        const labels = failed.map((id) => t(BASE_SETTINGS_CATEGORIES.find((c) => c.id === id)?.labelKey || id))
+        showError(t('sectioned.saveFailedToast', { sections: labels.join(', ') }))
+        jumpToSection(failed[0])
+      } else {
+        showSuccess(t('sectioned.savedToast'))
+        saveState.current?.focus()
+      }
+    } finally {
+      setSavingAll(false)
+    }
+  }
+
+  // Enter in a field of a section saves, as in a form; a field that takes Enter for itself
+  // (tags, a list to add to) prevents it first, and a dialog's fields are not on the page
+  const NO_ENTER_SAVE = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'search', 'color']
+  const saveOnEnter = (e) => {
+    const field = e.target
+    if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+    if (field.tagName !== 'INPUT' || NO_ENTER_SAVE.includes(field.type) || !e.currentTarget.contains(field)) return
+    e.preventDefault()
+    saveAll()
+  }
+
+  // A save stopped by a field out of bounds: the first such field takes the focus
+  useEffect(() => {
+    if (!invalidFocus) return
+    const field = document.querySelector('#settings-form [aria-invalid="true"]')
+    field?.scrollIntoView?.({ block: 'center' })
+    field?.focus({ preventScroll: true })
+  }, [invalidFocus])
+
+  // Leaving keeps the draft for the return (no question); a reload or a close asks the browser
+  useUnloadGuard(pendingCount > 0)
+  const pageCounts = Object.fromEntries(pageParts.map((part) => [part.key, part.count]))
+  useEffect(() => {
+    if (loading) return
+    const draft = {
+      settings: pick(settings, [...bulkChanged, ...emailChanged]),
+      keyOrigin: pick(keyOrigin.current, bulkChanged),
+      oauthDirty: oauthDirty || undefined,
+      expiry: pageCounts.expiry ? expiryAlerts : undefined,
+      syslog: pageCounts.syslog ? syslogConfig : undefined,
+      mtls: pageCounts.mtls ? mtlsSettings : undefined,
+      ct: pageCounts.ct ? ctSettings : undefined,
+      ar: pageCounts.ar ? arSettings : undefined,
+    }
+    // A part whose route has not answered yet keeps what it had left
+    for (const [name, value] of Object.entries(kept.current || {})) if (draft[name] === undefined) draft[name] = value
+    const pending = bulkChanged.length + emailChanged.length + Object.values(pageCounts).reduce((a, b) => a + b, 0)
+    keepDraft(SETTINGS_DRAFT, pending || Object.keys(kept.current || {}).length ? draft : null)
+  })
 
   // Render content for each category
-  const renderCategoryContent = () => {
+  const renderCategoryContent = (selectedCategory) => {
     switch (selectedCategory) {
       case 'general':
         return (
           <GeneralSection
             settings={settings}
-            updateSetting={updateSetting}
+            fieldErrors={fieldErrors}
+            updateSetting={updateSettingFrom('general')}
             handleSave={handleSave}
             saving={saving}
             canWrite={canWrite}
             hasPermission={hasPermission}
+            savedVersion={savedVersion}
           />
         )
 
       case 'appearance':
-        return <AppearanceSettings />
+        return <AppearanceSettings canWrite={canWrite} settings={settings} updateSetting={updateSettingFrom('appearance')} />
 
       case 'email':
         return (
           <EmailSection
+            hasPermission={hasPermission}
             settings={settings}
+            fieldErrors={fieldErrors}
             savedEmail={savedEmail}
-            updateSetting={updateSetting}
+            updateSetting={updateSettingFrom('email')}
             handleSave={handleSave}
             saving={saving}
             canWrite={canWrite}
@@ -1536,7 +2112,8 @@ export default function SettingsPage() {
         return (
           <SecuritySection
             settings={settings}
-            updateSetting={updateSetting}
+            fieldErrors={fieldErrors}
+            updateSetting={updateSettingFrom('security')}
             handleSave={handleSave}
             saving={saving}
             hasPermission={hasPermission}
@@ -1545,11 +2122,16 @@ export default function SettingsPage() {
             setShowDisableEncryptionModal={setShowDisableEncryptionModal}
             handleDownloadExistingMasterKey={handleDownloadExistingMasterKey}
             handleEncryptRemainingKeys={handleEncryptRemainingKeys}
+            handleRotateDataKey={handleRotateDataKey}
             encryptionLoading={encryptionLoading}
+            secretsStatus={secretsStatus}
+            handleRotateSessionKey={handleRotateSessionKey}
+            sessionKeyLoading={sessionKeyLoading}
             anomalies={anomalies}
             anomaliesLoading={anomaliesLoading}
             loadAnomalies={loadAnomalies}
             mtlsSettings={mtlsSettings}
+            savedMtls={savedMtls}
             setMtlsSettings={setMtlsSettings}
             mtlsLoading={mtlsLoading}
             mtlsSaving={mtlsSaving}
@@ -1575,12 +2157,14 @@ export default function SettingsPage() {
         return (
           <BackupSection
             settings={settings}
-            updateSetting={updateSetting}
+            fieldErrors={fieldErrors}
+            updateSetting={updateSettingFrom('backup')}
             handleSave={handleSave}
             saving={saving}
             hasPermission={hasPermission}
             backups={backups}
             backupMeta={backupMeta}
+            backupSchedule={backupSchedule}
             backupQuery={backupQuery}
             updateBackupQuery={updateBackupQuery}
             selectedBackups={selectedBackups}
@@ -1590,18 +2174,21 @@ export default function SettingsPage() {
             handleRunRetention={handleRunRetention}
             backupBusy={backupBusy}
             setShowBackupModal={setShowBackupModal}
+            backupRunning={backupRunning}
             setShowRestoreModal={setShowRestoreModal}
             setRestoreFile={setRestoreFile}
             handleDownloadBackup={handleDownloadBackup}
             handleDeleteBackup={handleDeleteBackup}
             handleClearBackupPassword={handleClearBackupPassword}
+            clearBackupSelection={() => setSelectedBackups([])}
           />
         )
       case 'audit':
         return (
           <AuditSection
             settings={settings}
-            updateSetting={updateSetting}
+            fieldErrors={fieldErrors}
+            updateSetting={updateSettingFrom('audit')}
             handleSave={handleSave}
             saving={saving}
             hasPermission={hasPermission}
@@ -1609,6 +2196,7 @@ export default function SettingsPage() {
             updateSyslogConfig={updateSyslogConfig}
             syslogSaving={syslogSaving}
             syslogTesting={syslogTesting}
+            syslogTestResult={syslogTestResult}
             handleSaveSyslog={handleSaveSyslog}
             handleTestSyslog={handleTestSyslog}
           />
@@ -1682,12 +2270,14 @@ export default function SettingsPage() {
         return (
           <AutoRenewalSection
             arSettings={arSettings}
-            setArSettings={setArSettings}
+            setArSettings={(next) => { clearFieldError('ar.days_before_expiry'); setArSettings(next) }}
+            fieldErrors={fieldErrors}
             arLoading={arLoading}
             arSaving={arSaving}
             arRunning={arRunning}
             handleArSave={handleArSave}
             handleArRunNow={handleArRunNow}
+            arRunResult={arRunResult}
           />
         )
       case 'microsoftCA':
@@ -1709,19 +2299,9 @@ export default function SettingsPage() {
           />
         )
       case 'adConnector':
-        return (
-          <AdConnectorSection
-            adConnectorConfig={adConnectorConfig}
-            adConnectorLoading={adConnectorLoading}
-            adConnectorTesting={adConnectorTesting}
-            handleAdConnectorEdit={handleAdConnectorEdit}
-            handleAdConnectorToggle={handleAdConnectorToggle}
-            handleAdConnectorTest={handleAdConnectorTest}
-            hasPermission={hasPermission}
-          />
-        )
+        return <AdConnectorSection hasPermission={hasPermission} />
       case 'xcepWstep':
-        return <XcepWstepSection />
+        return <XcepWstepSection hasPermission={hasPermission} />
       case 'about':
         return <AboutSection />
 
@@ -1730,166 +2310,112 @@ export default function SettingsPage() {
     }
   }
 
-  // Help content for modal
-  const helpContent = (
-    <div className="space-y-4">
-      <HelpCard variant="info" title={t('settings.helpGeneral')}>
-        Configure your UCM instance name, base URL, session timeout, and timezone.
-        These settings affect all users and system behavior.
-      </HelpCard>
-      
-      <HelpCard variant="tip" title={t('settings.helpEmail')}>
-        Configure SMTP settings to enable email notifications for certificate
-        expiration alerts and system events. Test your configuration before saving.
-      </HelpCard>
-
-      <HelpCard variant="warning" title={t('common.securitySettings')}>
-        Security settings like 2FA enforcement and password policies affect all users.
-        Changes take effect immediately - users may need to update their credentials.
-      </HelpCard>
-
-      <HelpCard variant="info" title={t('settings.helpBackup')}>
-        Create encrypted backups of all data including certificates, CAs, users, 
-        and settings. Store backup passwords securely - they cannot be recovered.
-      </HelpCard>
-
-      <HelpCard variant="tip" title={t('settings.helpDatabase')}>
-        Optimize database performance, check integrity, or export data.
-        The danger zone allows complete database reset - use with extreme caution.
-      </HelpCard>
-
-      <HelpCard variant="info" title={t('settings.https')}>
-        Manage the SSL/TLS certificate used by UCM. You can use a certificate
-        from your PKI or generate a self-signed certificate for testing.
-      </HelpCard>
-    </div>
+  const sections = sectionIds
+    .map(id => allowed.find(cat => cat.id === id))
+    .map(cat => ({ id: cat.id, label: t(cat.labelKey), description: t(cat.descKey), icon: SECTION_ICONS[cat.id] }))
+  const head = (bar) => (
+    <PageHead title={t('common.settings')} total={t('sectioned.sectionCount', { count: sections.length })} intent={t('shell.moduleDesc.settings')} bar={bar} />
   )
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-full w-full">
-        <LoadingSpinner message={t('settings.loadingSettings')} />
-      </div>
-    )
+  const flags = {}
+  for (const id of pendingSections) flags[id] = 'modified'
+  for (const id of Object.keys(sectionErrors)) flags[id] = 'error'
+  for (const key of Object.keys(fieldErrors)) flags[fieldSection(key)] = 'error'
+  const sectionLabel = (id) => sections.find(s => s.id === id)?.label || id
+  const lastSave = settingsLog?.[0]
+  // States the section headers carry: certificate type of HTTPS
+  const sectionAside = {
+    https: httpsInfo?.type ? (
+      <Pill tone={httpsInfo.type === 'CA-Signed' ? 'good' : httpsInfo.type === 'Self-Signed' ? 'warn' : 'muted'}
+        label={HTTPS_TYPES[httpsInfo.type] ? t(HTTPS_TYPES[httpsInfo.type]) : httpsInfo.type} />
+    ) : null,
   }
-
-  // Transform categories to tabs format with translations
-  // (permission-gated categories, e.g. deploy, are hidden from non-admins)
-  const tabs = SETTINGS_CATEGORIES.filter(cat => !cat.permission || hasPermission(cat.permission)).map(cat => ({
-    id: cat.id,
-    label: t(cat.labelKey),
-    icon: cat.icon,
-    color: cat.color,
-    badge: undefined  // All features now community
-  }))
+  // One bar at a time, so its ids stay unique; without it the announcement stays in the form
+  const saveBar = (canWrite('settings') || pendingCount > 0) && (
+    <SettingsSaveBar
+      head={!phone}
+      stateRef={saveState}
+      dirty={pendingCount > 0}
+      count={pendingCount}
+      sections={pendingSections.map(sectionLabel)}
+      pending={changedLabels(pendingFields, t, sectionLabel)}
+      failed={pendingCount ? Object.keys(sectionErrors).map(sectionLabel) : []}
+      lastSaved={lastSave ? { at: formatDate(lastSave.timestamp, { time: true }), by: lastSave.username } : null}
+      saving={savingAll}
+      onReset={resetAll}
+      onSave={saveAll}
+      announce={announce}
+    />
+  )
 
   return (
     <>
       {reconnecting && (
         <ServiceReconnectOverlay status={reconnectStatus} attempt={attempt} countdown={countdown} onCancel={cancel} />
       )}
-      <ResponsiveLayout
-        title={t('common.settings')}
-        subtitle={t('settings.subtitle')}
-        icon={Gear}
-        tabs={tabs}
-        activeTab={selectedCategory}
-        onTabChange={handleCategoryChange}
-        tabLayout="sidebar"
-        tabGroups={[
-          { labelKey: 'settings.groups.system', tabs: ['general', 'updates', 'scheduler', 'database', 'https', 'backup'], color: 'icon-bg-blue' },
-          { labelKey: 'settings.groups.security', tabs: ['security', 'sso', 'ct'], color: 'icon-bg-amber' },
-          { labelKey: 'settings.groups.notifications', tabs: ['email', 'webhooks'], color: 'icon-bg-teal' },
-          { labelKey: 'settings.groups.automation', tabs: ['autoRenewal', 'deploy'], color: 'icon-bg-emerald' },
-          { labelKey: 'settings.groups.integrations', tabs: ['microsoftCA', 'adConnector', 'xcepWstep'], color: 'icon-bg-indigo' },
-          { labelKey: 'settings.groups.interface', tabs: ['appearance', 'audit'], color: 'icon-bg-violet' },
-          { labelKey: 'settings.groups.about', tabs: ['about'], color: 'icon-bg-sky' },
-        ]}
-        helpPageKey="settings"
-      >
-        {renderCategoryContent()}
-      </ResponsiveLayout>
+      {/* A section's inspector (the scheduler's tasks) is drawn where the zone draws its dock */}
+      <DockSlotProvider>
+      <Zone testId="settings-page" dock={<DockSlot />}>
+        {head(phone ? null : saveBar)}
+        <SavePartsContext.Provider value={parts.api}>
+          <SettingsLayout
+            toc={(
+              <SettingsToc label={t('settings.tocLabel')} sections={sections} flags={flags} current={selectedCategory} follow
+                hrefFor={(id) => (id === 'general' ? '/settings' : `/settings?tab=${id}`)} onJump={handleCategoryChange} />
+            )}
+            history={settingsLog && <SettingsHistory entries={settingsLog} />}
+            onKeyDown={saveOnEnter}
+          >
+            {/* The menu marks the section being read; selectedCategory and the address change only by a jump or a link */}
+            <SettingsJump sections={sections} current={selectedCategory} onJump={handleCategoryChange} follow />
+            {sections.map(section => (
+              <SettingsFrame key={section.id} id={section.id} label={section.label} desc={section.description}
+                aside={sectionAside[section.id]} error={sectionErrors[section.id]}>
+                <SectionBody id={section.id} track={sectionsLoaded.trackerFor(section.id)} onReady={sectionsLoaded.settle}
+                  ready={sectionsLoaded.opened.has(section.id) && !(loading && SETTINGS_SECTIONS.has(section.id))}
+                  placeholder={<SkeletonPanel label={t('settings.loadingSettings')} />}>
+                  {renderCategoryContent(section.id)}
+                </SectionBody>
+              </SettingsFrame>
+            ))}
+            {!saveBar ? (
+              <p className="sr-only" id="settings-announce" role="status" aria-live="polite">{announce}</p>
+            ) : phone && saveBar}
+          </SettingsLayout>
+        </SavePartsContext.Provider>
+      </Zone>
+      </DockSlotProvider>
 
-      {/* Backup Password Modal */}
-      <Modal
-        open={showBackupModal}
-        onClose={() => { setShowBackupModal(false); setBackupPassword('') }}
-        title={t('settings.encryptedBackup')}
-      >
-        <div className="space-y-4">
-          <p className="text-sm text-text-secondary">
-            {t('settings.createBackupDesc')}
-          </p>
-          <Input
-            label={t('settings.encryptionPassword')}
-            type="password"
-            noAutofill
-            value={backupPassword}
-            onChange={(e) => setBackupPassword(e.target.value)}
-            placeholder={t('settings.min12Characters')}
-            helperText={t('settings.encryptionPasswordHelper')}
-            error={backupPassword ? backupPasswordProblem(backupPassword, t) : null}
-            autoFocus
-            showStrength
-          />
-          <div className="flex gap-3 justify-end pt-4">
-            <Button type="button" variant="secondary" onClick={() => { setShowBackupModal(false); setBackupPassword('') }}>
-              {t('common.cancel')}
-            </Button>
-            <Button 
-              onClick={handleBackup} 
-              disabled={backupLoading || !!backupPasswordProblem(backupPassword, t)}
-            >
-              {backupLoading ? t('settings.creating') : t('settings.createAndDownload')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      {/* Backup: the password, then the running backup, then its archive to download */}
+      {showBackupModal && (
+        <BackupDialog running={backupRunning} progress={backupProgress} job={backupJob} ready={backupReady}
+          password={backupPassword} setPassword={setBackupPassword} problem={backupPasswordProblem(backupPassword, t)}
+          loading={backupLoading} onClose={closeBackupModal} onCreate={handleBackup} onCancelJob={handleCancelBackup}
+          onDownload={handleDownloadBackup} />
+      )}
 
-      {/* Restore Password Modal */}
-      <Modal
-        open={showRestoreModal}
-        onClose={() => { setShowRestoreModal(false); setRestorePassword(''); setRestoreFile(null) }}
-        title={t('settings.restoreFromBackup')}
-      >
-        <div className="space-y-4">
-          <div className="p-3 status-warning-bg status-warning-border border rounded-lg">
-            <p className="text-sm status-warning-text font-medium">⚠️ {t('common.warning')}</p>
-            <p className="text-xs status-warning-text opacity-80">
-              {t('settings.restoreWarning')}
-            </p>
-          </div>
-          {restoreFile && (
-            <p className="text-sm text-text-primary">
-              {t('settings.file')}: <strong>{restoreFile.name}</strong>
-            </p>
-          )}
-          <Input
-            label={t('settings.backupPassword')}
-            type="password"
-            noAutofill
-            value={restorePassword}
-            onChange={(e) => setRestorePassword(e.target.value)}
-            placeholder={t('settings.enterBackupPassword')}
-            autoFocus
-          />
-          <div className="flex gap-3 justify-end pt-4">
-            <Button type="button" variant="secondary" onClick={() => { setShowRestoreModal(false); setRestorePassword(''); setRestoreFile(null) }}>
-              {t('common.cancel')}
-            </Button>
-            <Button 
-              variant="danger"
-              onClick={handleRestoreBackup} 
-              disabled={backupLoading || !restorePassword || restorePassword.length < 12}
-            >
-              {backupLoading ? t('settings.restoring') : t('settings.restoreBackup')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      {/* Restore: the password, then the running restore, or the sign-in its end asks for */}
+      {showRestoreModal && (
+        <RestoreDialog job={restoreJob} uncancellable={UNCANCELLABLE_PHASES.includes(restoreJob.job?.phase)} progress={restoreJobProgress}
+          file={restoreFile} password={restorePassword} setPassword={setRestorePassword} loading={backupLoading}
+          uploadLabel={restoreProgress !== null && restoreProgress < 100 ? t('settings.restoreUploading', { percent: restoreProgress }) : t('settings.restoring')}
+          onClose={() => {
+            // Closed on "sign in again": every call now answers 401, which must lead to the sign-in
+            if (restoreJob.signInNeeded) releaseSignOut()
+            setShowRestoreModal(false); setRestorePassword(''); setRestoreFile(null)
+          }}
+          onCancel={() => { setShowRestoreModal(false); setRestorePassword(''); setRestoreFile(null) }}
+          onRestore={handleRestoreBackup} onCancelJob={handleCancelRestore}
+          onSignIn={() => {
+            // Back to this tab after the sign-in: its report is shown there
+            releaseSignOut(); window.location.href = loginUrl('/settings', '?tab=backup')
+          }} />
+      )}
+
+      <RestoreReport data={restoreReport} onClose={() => setRestoreReport(null)} />
 
       {/* SSO Provider Modal */}
-      <Modal
+      <AtlModal
         open={showSsoModal}
         onClose={() => { setShowSsoModal(false); setEditingSsoProvider(null); setEditingSsoType(null) }}
         title={editingSsoProvider ? t('sso.editProvider') : t('sso.newProvider')}
@@ -1901,21 +2427,22 @@ export default function SettingsPage() {
           onSave={handleSsoSave}
           onCancel={() => { setShowSsoModal(false); setEditingSsoProvider(null); setEditingSsoType(null) }}
         />
-      </Modal>
+      </AtlModal>
 
       {/* SSO Delete Confirmation */}
-      <ConfirmModal
+      <AtlConfirmModal
         open={!!ssoConfirmDelete}
         onClose={() => setSsoConfirmDelete(null)}
         onConfirm={handleSsoDelete}
-        title={t('common.confirmDelete')}
+        title={t('sso.deleteTitle')}
         message={t('sso.deleteConfirm', { name: ssoConfirmDelete?.name })}
         confirmLabel={t('common.delete')}
         variant="danger"
+        loading={deleting}
       />
 
       {/* Webhook Modal */}
-      <Modal
+      <AtlModal
         open={showWebhookModal}
         onClose={() => { setShowWebhookModal(false); setEditingWebhook(null) }}
         title={editingWebhook ? t('webhooks.editWebhook') : t('webhooks.addWebhook')}
@@ -1926,21 +2453,22 @@ export default function SettingsPage() {
           onSave={handleWebhookSave}
           onCancel={() => { setShowWebhookModal(false); setEditingWebhook(null) }}
         />
-      </Modal>
+      </AtlModal>
 
       {/* Webhook Delete Confirmation */}
-      <ConfirmModal
+      <AtlConfirmModal
         open={!!webhookConfirmDelete}
         onClose={() => setWebhookConfirmDelete(null)}
         onConfirm={handleWebhookDelete}
-        title={t('common.confirmDelete')}
+        title={t('webhooks.deleteTitle')}
         message={t('webhooks.deleteConfirm', { name: webhookConfirmDelete?.name })}
         confirmLabel={t('common.delete')}
         variant="danger"
+        loading={deleting}
       />
 
       {/* Microsoft CA Connection Modal */}
-      <Modal
+      <AtlModal
         open={showMscaModal}
         onClose={() => { setShowMscaModal(false); setEditingMsca(null) }}
         title={editingMsca ? t('msca.editConnection') : t('msca.addConnection')}
@@ -1951,10 +2479,10 @@ export default function SettingsPage() {
           onSave={handleMscaSave}
           onCancel={() => { setShowMscaModal(false); setEditingMsca(null) }}
         />
-      </Modal>
+      </AtlModal>
 
       {/* Microsoft CA Delete Confirmation */}
-      <ConfirmModal
+      <AtlConfirmModal
         open={!!mscaConfirmDelete}
         onClose={() => setMscaConfirmDelete(null)}
         onConfirm={handleMscaDelete}
@@ -1962,6 +2490,7 @@ export default function SettingsPage() {
         message={t('msca.deleteConfirm')}
         confirmLabel={t('common.delete')}
         variant="danger"
+        loading={deleting}
       />
 
       {/* Microsoft CA Control Panel (pending requests + health) */}
@@ -1971,111 +2500,14 @@ export default function SettingsPage() {
         onClose={() => setMscaCaControl(null)}
       />
 
-      {/* Active Directory Connector Modal */}
-      <Modal
-        open={showAdConnectorModal}
-        onClose={() => setShowAdConnectorModal(false)}
-        title={t('adConnector.title')}
-        size="lg"
-      >
-        <AdConnectorForm
-          config={adConnectorConfig}
-          onSave={handleAdConnectorSave}
-          onCancel={() => setShowAdConnectorModal(false)}
-        />
-      </Modal>
-
-      {/* Enable Encryption Modal */}
-      <Modal
+      <EnableEncryptionDialog
         open={showEnableEncryptionModal}
-        onClose={() => {
-          setShowEnableEncryptionModal(false)
-          setEncryptionConfirmText('')
-          setEncryptionChecks({ backup: false, keyFile: false, lostKeys: false })
-        }}
-        title={t('settings.enableEncryption')}
-        maxWidth="lg"
-      >
-        <div className="p-4 space-y-4">
-          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
-            <div className="flex items-start gap-2">
-              <WarningCircle size={20} className="text-amber-500 flex-shrink-0 mt-0.5" weight="fill" />
-              <div className="text-sm text-text-primary">
-                <p className="font-semibold mb-1">{t('settings.encryptionWarningTitle')}</p>
-                <p className="text-text-secondary">{t('settings.encryptionWarningDesc')}</p>
-              </div>
-            </div>
-          </div>
+        loading={encryptionLoading}
+        onConfirm={handleEnableEncryption}
+        onClose={() => setShowEnableEncryptionModal(false)}
+      />
 
-          <div className="space-y-3">
-            <label className="flex items-start gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={encryptionChecks.keyFile}
-                onChange={(e) => setEncryptionChecks(prev => ({ ...prev, keyFile: e.target.checked }))}
-                className="rounded border-border bg-bg-tertiary mt-0.5"
-              />
-              <span className="text-sm text-text-primary">{t('settings.encryptionCheckKeyFile')}</span>
-            </label>
-            <label className="flex items-start gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={encryptionChecks.backup}
-                onChange={(e) => setEncryptionChecks(prev => ({ ...prev, backup: e.target.checked }))}
-                className="rounded border-border bg-bg-tertiary mt-0.5"
-              />
-              <span className="text-sm text-text-primary">{t('settings.encryptionCheckBackup')}</span>
-            </label>
-            <label className="flex items-start gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={encryptionChecks.lostKeys}
-                onChange={(e) => setEncryptionChecks(prev => ({ ...prev, lostKeys: e.target.checked }))}
-                className="rounded border-border bg-bg-tertiary mt-0.5"
-              />
-              <span className="text-sm text-text-primary">{t('settings.encryptionCheckLostKeys')}</span>
-            </label>
-          </div>
-
-          <div>
-            <label className="block text-sm text-text-secondary mb-1">
-              {t('settings.typeToConfirm', { word: 'ENCRYPT' })}
-            </label>
-            <Input
-              value={encryptionConfirmText}
-              onChange={(e) => setEncryptionConfirmText(e.target.value)}
-              placeholder="ENCRYPT"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2 pt-4 border-t border-border">
-            <Button type="button" variant="outline" onClick={() => {
-              setShowEnableEncryptionModal(false)
-              setEncryptionConfirmText('')
-              setEncryptionChecks({ backup: false, keyFile: false, lostKeys: false })
-            }}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={handleEnableEncryption}
-              disabled={
-                encryptionLoading ||
-                encryptionConfirmText !== 'ENCRYPT' ||
-                !encryptionChecks.backup ||
-                !encryptionChecks.keyFile ||
-                !encryptionChecks.lostKeys
-              }
-            >
-              {encryptionLoading ? <LoadingSpinner size="sm" /> : <LockKey size={16} />}
-              {t('settings.enableEncryption')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
-      {/* Disable Encryption Modal */}
-      <ConfirmModal
+      <AtlConfirmModal
         open={showDisableEncryptionModal}
         onClose={() => setShowDisableEncryptionModal(false)}
         onConfirm={handleDisableEncryption}
@@ -2086,88 +2518,17 @@ export default function SettingsPage() {
         loading={encryptionLoading}
       />
 
-      {/* Backup Master Key Modal — shown immediately after enabling encryption.
-          Operator MUST download the key + confirm storage before closing. */}
-      <Modal
+      {/* The master key, shown once after enabling: downloaded and its storage confirmed before it closes */}
+      <MasterKeyBackupDialog
         open={showBackupKeyModal}
-        onClose={() => {
-          // Disallow dismiss without explicit confirmation. Closing without
-          // backup is the #1 cause of "I lost my master.key" support tickets.
-          if (backupKeyConfirmed) {
-            setShowBackupKeyModal(false)
-            setBackupKeyMaterial(null)
-            setBackupKeyDownloaded(false)
-            setBackupKeyConfirmed(false)
-          }
+        downloaded={backupKeyDownloaded}
+        onDownload={handleDownloadMasterKey}
+        onDone={() => {
+          setShowBackupKeyModal(false)
+          setBackupKeyMaterial(null)
+          setBackupKeyDownloaded(false)
         }}
-        title={t('settings.masterKeyBackupTitle')}
-        size="md"
-        showClose={backupKeyConfirmed}
-      >
-        <div className="p-4 space-y-4">
-          <div className="p-3 rounded-lg bg-status-danger-op10 border border-status-danger/30">
-            <div className="flex items-start gap-2">
-              <WarningCircle size={20} className="text-status-danger flex-shrink-0 mt-0.5" weight="fill" />
-              <div className="text-sm text-text-primary">
-                <p className="font-semibold mb-1">{t('settings.masterKeyBackupCritical')}</p>
-                <p className="text-text-secondary">{t('settings.masterKeyBackupDesc')}</p>
-              </div>
-            </div>
-          </div>
-
-          <div className="text-sm text-text-secondary space-y-2">
-            <p>{t('settings.masterKeyBackupInstructions')}</p>
-            <ul className="list-disc list-inside text-xs space-y-1 pl-2">
-              <li>{t('settings.masterKeyBackupTip1')}</li>
-              <li>{t('settings.masterKeyBackupTip2')}</li>
-              <li>{t('settings.masterKeyBackupTip3')}</li>
-            </ul>
-          </div>
-
-          <div className="flex justify-center">
-            <Button
-              type="button"
-              variant={backupKeyDownloaded ? 'outline' : 'primary'}
-              onClick={handleDownloadMasterKey}
-            >
-              <Download size={16} />
-              {backupKeyDownloaded
-                ? t('settings.masterKeyDownloadAgain')
-                : t('settings.masterKeyDownloadNow')}
-            </Button>
-          </div>
-
-          <label className={`flex items-start gap-2 cursor-pointer p-3 rounded-lg border ${backupKeyDownloaded ? 'border-border bg-bg-tertiary' : 'border-border/50 bg-bg-tertiary/40 opacity-60'}`}>
-            <input
-              type="checkbox"
-              checked={backupKeyConfirmed}
-              onChange={(e) => setBackupKeyConfirmed(e.target.checked)}
-              disabled={!backupKeyDownloaded}
-              className="rounded border-border bg-bg-tertiary mt-0.5"
-            />
-            <span className="text-sm text-text-primary">
-              {t('settings.masterKeyBackupConfirm')}
-            </span>
-          </label>
-
-          <div className="flex justify-end pt-4 border-t border-border">
-            <Button
-              type="button"
-              variant="primary"
-              disabled={!backupKeyConfirmed}
-              onClick={() => {
-                setShowBackupKeyModal(false)
-                setBackupKeyMaterial(null)
-                setBackupKeyDownloaded(false)
-                setBackupKeyConfirmed(false)
-              }}
-            >
-              <CheckCircle size={16} />
-              {t('common.done')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      />
 
       {/* Smart Import Modal for HTTPS certificate */}
       <SmartImportModal
@@ -2184,12 +2545,8 @@ export default function SettingsPage() {
             if (apply) {
               try {
                 const response = await systemService.applyHttpsCert({ cert_id: imported.id })
-                if (response.data?.requires_container_restart) {
-                  showSuccess(t('settings.dockerCertNotice'))
-                } else {
-                  showSuccess(t('messages.success.https.applied'))
-                  setTimeout(() => window.location.reload(), 3000)
-                }
+                afterHttpsChange(response.data, 'messages.success.https.applied',
+                  () => setTimeout(() => window.location.reload(), 3000))
               } catch (error) {
                 showError(error.message || t('messages.errors.https.applyFailed'))
               }

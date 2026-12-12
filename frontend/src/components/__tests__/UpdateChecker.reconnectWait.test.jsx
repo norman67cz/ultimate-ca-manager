@@ -62,9 +62,9 @@ describe('waiting for UCM after an update', () => {
   it('keeps waiting through a FIPS rebuild, with the reason on screen', async () => {
     render(<UpdateChecker />)
     await tick(0)
-    fireEvent.click(screen.getByText('Install Update'))
+    fireEvent.click(screen.getByText('settings.updates.install'))
     await tick(0)
-    expect(mocks.post).toHaveBeenCalledWith('/system/updates/install', expect.anything())
+    expect(mocks.post).toHaveBeenCalledWith('/system/updates/install', expect.objectContaining({ version: '2.242' }))
     expect(screen.getByText('reconnect.updateNote:10')).toBeInTheDocument()
 
     await tick(MINUTE + 9 * MINUTE)
@@ -95,5 +95,16 @@ describe('waiting for UCM after an update', () => {
     expect(result.current.status).toBe('connecting')
     await tick(MINUTE)
     expect(result.current.status).toBe('timeout')
+  })
+
+  it('a refused install (409, another version now) checks again with GitHub', async () => {
+    mocks.post.mockRejectedValue(Object.assign(new Error('The available version is 2.243: check again'), { status: 409 }))
+    render(<UpdateChecker />)
+    await tick(0)
+    const before = mocks.get.mock.calls.length
+    fireEvent.click(screen.getByText('settings.updates.install'))
+    await tick(0)
+    const after = mocks.get.mock.calls.slice(before).map(([url]) => url)
+    expect(after.some((url) => url.startsWith('/system/updates/check') && url.includes('force=true'))).toBe(true)
   })
 })

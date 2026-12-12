@@ -10,7 +10,9 @@ for any Kubernetes workload using your private UCM-managed CA.
 |---|---|
 | `clusterissuer-ucm.yaml` | ClusterIssuer for HTTP-01 (no EAB) |
 | `clusterissuer-ucm-dns01.yaml` | ClusterIssuer for DNS-01 + EAB (wildcards, internal-only workloads) |
+| `clusterissuer-ucm-proxy-rfc2136.yaml` | Secret + ClusterIssuer for the UCM ACME proxy with DNS-01 through the UCM DNS UPDATE (RFC 2136) listener |
 | `eab-secret.yaml` | Holds the HMAC for External Account Binding |
+| `clusterissuer-ucm-proxy-acmedns-stub.yaml` | ACME **proxy** (UCM gets the certificate from an external CA): stub acme-dns solver, ClusterIssuer |
 | `certificate-example.yaml` | Sample `Certificate` (single-host + wildcard) |
 
 ## Prerequisites
@@ -45,8 +47,8 @@ on renewal — UCM only requires EAB for **account creation**).
 
 ### Step 1 — Enable EAB in UCM
 1. Log in to UCM as **admin**.
-2. **Settings → ACME** → enable **External Account Required**.
-3. **ACME → EAB Credentials → Create**. UCM returns once:
+2. **ACME → EAB credentials** → enable **Require External Account Binding**.
+3. **ACME → EAB credentials → New EAB**. UCM returns once:
    ```
    kid:  XPD3ZsFCbGrWWib9pWYIMw
    hmac: sVbRLYu-AHNZz52yq69Leld02zVMU68GIIkLjHbVzlM
@@ -84,6 +86,39 @@ kubectl wait --for=condition=Ready clusterissuer/ucm-acme-dns01 --timeout=60s
 kubectl apply -f certificate-example.yaml
 kubectl wait --for=condition=Ready certificate/wildcard-example --timeout=300s
 ```
+
+## ACME proxy (UCM obtains certificates from an external CA)
+
+UCM can also act as an ACME proxy: cert-manager asks UCM at
+`https://<ucm-host>:8443/acme/proxy/<slug>/directory`, and UCM gets the
+certificate from an external CA such as Let's Encrypt. UCM creates the
+`_acme-challenge` TXT record itself through the DNS provider set in
+**ACME → Domains**, so the cluster needs no DNS credentials.
+
+cert-manager has no no-op solver, so `clusterissuer-ucm-proxy-acmedns-stub.yaml`
+uses the built-in `acmeDNS` solver with a small nginx stub that answers
+every update call with HTTP 200.
+
+```bash
+# Edit the file: UCM host and slug, e-mail, domain names in the Secret.
+kubectl apply -f clusterissuer-ucm-proxy-acmedns-stub.yaml
+kubectl wait --for=condition=Ready clusterissuer/ucm-acme-proxy --timeout=60s
+```
+
+cert-manager still checks that the TXT record is visible. If the cluster DNS does
+not see the public zone, set `--dns01-recursive-nameservers` and
+`--dns01-recursive-nameservers-only` on the controller. Details, other clients,
+and troubleshooting: [docs/integrations/acme-proxy-clients.md](../../../docs/integrations/acme-proxy-clients.md).
+
+## DNS-01 through the UCM ACME proxy (DNS UPDATE listener)
+
+`clusterissuer-ucm-proxy-rfc2136.yaml` points the `rfc2136` solver at the
+DNS UPDATE listener of UCM instead of a separate DNS server. Enable the
+listener (Helm: `dnsUpdate.enabled=true`), create a DNS UPDATE key for the
+proxy account in UCM (hmac-sha256), and put the secret in the Secret of the
+file. The listener is for internal networks only. See
+[`docs/integrations/acme-proxy-dns-update.md`](../../../docs/integrations/acme-proxy-dns-update.md)
+for the details and the limits of cert-manager here.
 
 ## Trusting UCM's TLS cert
 
@@ -135,6 +170,6 @@ kubectl logs -n cert-manager deploy/cert-manager --tail=200 | grep -i <name>
 - **Account key change** (RFC 8555 §7.3.5) is supported and audited.
 - **Audit**: account creation, order creation, finalize, certificate
   revoke, challenge final state, and key change are written to UCM's
-  audit log (Operations → Audit Logs).
+  audit log (Activity in the top bar).
 - **Renewal**: cert-manager renews based on `renewBefore` (default
   2/3 of cert lifetime). UCM has no rate limit on renewals.

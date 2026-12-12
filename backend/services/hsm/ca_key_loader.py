@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
@@ -31,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from utils.key_codec import load_pem_bytes, refuse_eddsa_key
 from utils.signing_hash import PssBoundRSAKey
+from services.cabf.gate import gate_ca_key
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +41,8 @@ def get_ca_signing_key(ca, *, allow_revoked: bool = False):
     """Return a signing key usable with ``cryptography``'s builders.
 
     For HSM-backed CAs returns an :class:`HsmRSAPrivateKey` /
-    :class:`HsmECPrivateKey` wrapper.  Otherwise returns a real
-    ``RSAPrivateKey`` / ``EllipticCurvePrivateKey`` decoded from
-    ``ca.prv``.
+    :class:`HsmECPrivateKey` / ``HsmMLDSAPrivateKey`` wrapper.  Otherwise
+    returns the real private key decoded from ``ca.prv``.
 
     Raises :class:`ValueError` if neither key source is available, or when
     the CA (or an ancestor) is revoked (#343): every issuance path loads the
@@ -52,13 +53,24 @@ def get_ca_signing_key(ca, *, allow_revoked: bool = False):
         raise ValueError("CA is required")
 
     if not allow_revoked and getattr(ca, 'revoked_in_chain', False):
-        raise ValueError(
-            f"CA '{getattr(ca, 'descr', ca)}' is revoked and can no longer sign"
-        )
+        # ACME reads 'can no longer sign' as a server fault
+        from utils.signing_ca import chain_refusal
+        revoked = f"CA '{getattr(ca, 'descr', ca)}' is revoked and can no longer sign"
+        raise ValueError(chain_refusal(ca, revoked) or revoked)  # the chain may change between two reads
 
     scheme = getattr(ca, 'signature_scheme', None)
     if getattr(ca, 'hsm_key_id', None):
-        return bind_signature_scheme(load_hsm_private_key(ca.hsm_key_id), scheme)
+        # Refused on load as a software key is (HsmService.sign still refuses on its own): before
+        # loading when a public key is cached, and by label when a module cannot load it
+        _refuse_hsm_key_in_fips_mode(ca.hsm_key_id, cached_only=True)
+        try:
+            key = load_hsm_private_key(ca.hsm_key_id)
+        except (ValueError, UnsupportedAlgorithm):
+            # UnsupportedAlgorithm: a curve the module cannot build, not a ValueError
+            _refuse_hsm_key_in_fips_mode(ca.hsm_key_id)
+            raise
+        _refuse_hsm_key_in_fips_mode(ca.hsm_key_id)
+        return gate_ca_key(ca, bind_signature_scheme(key, scheme))
 
     if not ca.prv:
         raise ValueError(
@@ -68,9 +80,20 @@ def get_ca_signing_key(ca, *, allow_revoked: bool = False):
 
     pem = load_pem_bytes(ca.prv, context=f"CA {getattr(ca, 'refid', ca.id)}")
     refuse_eddsa_key(pem, f"CA '{getattr(ca, 'descr', None) or getattr(ca, 'refid', ca.id)}'")
-    return bind_signature_scheme(serialization.load_pem_private_key(
+    return gate_ca_key(ca, bind_signature_scheme(serialization.load_pem_private_key(
         pem, password=None, backend=default_backend()
-    ), scheme)
+    ), scheme))
+
+
+def _refuse_hsm_key_in_fips_mode(hsm_key_id, cached_only: bool = False) -> None:
+    # Never asks the provider: the load fetches the public key, and a failed load has none
+    from models import db
+    from models.hsm import HsmKey
+    from services.hsm import HsmService
+    key = db.session.get(HsmKey, hsm_key_id)
+    if key is None or (cached_only and not key.public_key_pem):
+        return
+    HsmService.refuse_signing_in_fips_mode(key, fetch=False)
 
 
 def bind_signature_scheme(key, scheme):

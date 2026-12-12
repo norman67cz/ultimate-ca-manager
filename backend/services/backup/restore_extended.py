@@ -27,14 +27,14 @@ from typing import Any, Dict, Optional
 from sqlalchemy import inspect as sa_inspect
 
 from models import db
-from config.settings import Config
 from utils.datetime_utils import to_naive_utc
+from utils import ssh_serials as SSHSerials
 
 from .errors import BackupSchemaError
 from .export_generic import REFERENCE_SUFFIX, load_model
 from .manifest import SECTIONS
 from .restore.apply import apply_columns
-from .restore.plan import RestorePlan, RestoreValidationError
+from .restore.plan import RestorePlan, RestoreValidationError, _normalise, missing_identity_value
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,7 @@ def _timestamp(where: str, column: str, value: Any,
 
 
 def _reference(where: str, section_name: str, row: Dict[str, Any], column: str,
-               plan: RestorePlan) -> Optional[Any]:
+               plan: RestorePlan, *, optional: bool = False) -> Optional[Any]:
     """The id this installation holds for the row a reference points at.
 
     The archive carries the source's numeric id and, beside it, the identity
@@ -142,6 +142,8 @@ def _reference(where: str, section_name: str, row: Dict[str, Any], column: str,
         resolved = _target_id(section_name, row, column)
     if resolved is None:
         identity = row.get(f'{column}{REFERENCE_SUFFIX}')
+        if optional and f'{column}{REFERENCE_SUFFIX}' in row and identity is None:
+            return None                  # gone before the export: left empty, plan.resolve warned
         raise RestoreValidationError(
             f"Invalid backup: {where} points at a "
             f"{SECTIONS[section_name].references[column]} row this "
@@ -179,7 +181,8 @@ def _target_id(section_name: str, row: Dict[str, Any], column: str) -> Optional[
     return getattr(found, primary[0].key)
 
 
-def _existing_row(section_name: str, identity: Dict[str, Any]):
+def _existing_row(section_name: str, identity: Dict[str, Any], plan: Optional[RestorePlan] = None,
+                  archived: Optional[Dict[str, Any]] = None):
     """The row here that an archived row is, by the identity the manifest declares.
 
     Looked up on the session rather than in the plan's index: for an approval
@@ -190,7 +193,8 @@ def _existing_row(section_name: str, identity: Dict[str, Any]):
 
     A row whose identity is empty is no row in particular: it is created
     rather than matched against every other row that has none either. The
-    plan has already said so, as a warning, when it read the archive.
+    plan has already said so, as a warning, when it read the archive. Rows
+    sharing an identity are taken by rank, as `RestorePlan.rank` does.
     """
     section = SECTIONS[section_name]
     if tuple(identity) != section.identity:
@@ -198,9 +202,112 @@ def _existing_row(section_name: str, identity: Dict[str, Any]):
             f"Section '{section_name}' is identified by "
             f"{', '.join(section.identity)}, not by "
             f"{', '.join(identity)}")
-    if all(value in (None, '') for value in identity.values()):
+    if all(missing_identity_value(section_name, field, value) for field, value in identity.items()):
         return None
-    return load_model(section).query.filter_by(**identity).first()
+    model = load_model(section)
+    rows = model.query.filter_by(**identity).order_by(*sa_inspect(model).primary_key).all()
+    if plan is None or archived is None:
+        return rows[0] if rows else None
+    key = tuple(_normalise(value) for value in identity.values())
+    taken = plan.rank(section_name, key, archived, [sa_inspect(row).identity[0] for row in rows])
+    return next((row for row in rows if sa_inspect(row).identity[0] == taken), None)
+
+
+def _request_data(row) -> dict:
+    """The stored data of an archived approval request, {} when unreadable."""
+    import json
+    try:
+        data = json.loads(row.get('request_data') or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _authority_name(authority):
+    from models import CA
+    if isinstance(authority, CA):
+        return f"X.509 CA '{authority.descr or ''}'"
+    return f"SSH {authority.ca_type} CA '{authority.descr or ''}'"
+
+
+def _refuse_a_taken_key(authority, taken):
+    """BackupSchemaError before the flush when another authority holds the X.509 or SSH CA's HSM key:
+    the unique index would refuse it with a database message naming neither authority."""
+    from models import CA
+    from models.ssh import SSHCertificateAuthority
+    from services.hsm import key_binding
+    if authority.hsm_key_id is None:
+        return
+    name = _authority_name(authority)
+    with db.session.no_autoflush:
+        x509 = CA.query.filter(CA.hsm_key_id == authority.hsm_key_id)
+        ssh = SSHCertificateAuthority.query.filter(SSHCertificateAuthority.hsm_key_id == authority.hsm_key_id)
+        if authority.id is not None:
+            if isinstance(authority, CA):
+                x509 = x509.filter(CA.id != authority.id)
+            else:
+                ssh = ssh.filter(SSHCertificateAuthority.id != authority.id)
+        held = [_authority_name(c) for c in x509] + [_authority_name(c) for c in ssh] \
+            + taken.get(authority.hsm_key_id, [])
+        if held:
+            raise BackupSchemaError(
+                f"Cannot restore the {name}: HSM key '{key_binding.label_of(authority.hsm_key_id)}' "
+                f"already backs the {held[0]}. An HSM key backs one authority only; nothing has been changed.")
+    taken.setdefault(authority.hsm_key_id, []).append(name)
+
+
+def refuse_archived_shared_keys(backup_data, plan):
+    """BackupSchemaError, before any write, when the archive itself gives one HSM key to two authorities."""
+    import json
+    by_key = {}
+    for section, describe in (('certificate_authorities', lambda r: f"X.509 CA '{r.get('descr') or ''}'"),
+                              ('ssh_cas', lambda r: f"SSH {r.get('ca_type') or 'user'} CA '{r.get('descr') or ''}'")):
+        for row in backup_data.get(section) or []:
+            if not isinstance(row, dict) or row.get('hsm_key_id') is None:
+                continue
+            ref = row.get(f'hsm_key_id{REFERENCE_SUFFIX}')
+            key = json.dumps(ref, sort_keys=True, default=str) if ref else f"#{row.get('hsm_key_id')}"
+            by_key.setdefault(key, (ref, row.get('hsm_key_id'), []))[2].append(describe(row))
+    for key, (ref, row_id, names) in by_key.items():
+        if len(names) < 2:
+            continue
+        label = f'#{row_id}'
+        if isinstance(ref, dict):
+            label = (plan._archived_row('hsm_keys', ref) or {}).get('label') or ref.get('key_identifier') or label
+        raise BackupSchemaError(
+            f"Cannot restore: the archive gives HSM key '{label}' to both the {names[0]} and the {names[1]}. "
+            "An HSM key backs one authority only; nothing has been changed.")
+
+
+def _restored_protocol(name, value, plan):
+    """A profile's protocol as the API stores it; one it does not know falls back to auto (NULL)."""
+    from services.discovery.profiles import _stored_protocol
+    try:
+        return _stored_protocol(value)
+    except ValueError:
+        plan.warnings.append(f"Scan profile '{name}': protocol {value!r} is unknown, the profile scans in auto")
+        return None
+
+
+def restored_result_protocols(rows, plan):
+    """Discovery results with the protocol each was read in, as the scanner stores it; one UCM
+    does not speak becomes NULL, shown as direct TLS. In place: the plan tracks rows by identity."""
+    from services.tls_starttls import normalize_protocol
+    for row in rows:
+        value = row.get('protocol') if isinstance(row, dict) else None
+        if value is None:
+            continue
+        try:
+            known = normalize_protocol(value)
+            row['protocol'] = None if known == 'auto' else known
+        except ValueError:
+            row['protocol'] = None
+            where = f"{row.get('target')}:{row.get('port')}"
+            if row.get('sni_hostname'):
+                where += f" ({row.get('sni_hostname')})"
+            plan.warnings.append(f"Discovery result {where}: protocol {value!r} is unknown, "
+                                 "the result is shown as direct TLS")
+    return rows
 
 
 class RestoreExtendedMixin:
@@ -242,9 +349,12 @@ class RestoreExtendedMixin:
         plan = plan if plan is not None else RestorePlan.build(backup_data)
         reindex_reference_targets('ssh_cas', plan)
 
+        taken = {}
         for sca_data in rows:
             refid = sca_data.get('refid')
             sca = _existing_row('ssh_cas', {'refid': refid})
+            # A serial this CA gave out here stays given out, whatever an older archive says
+            counter_here = sca.serial_counter if sca is not None else 0
             if sca is None:
                 # refid, descr, ca_type, public_key, private_key, key_type,
                 # fingerprint and serial_counter are NOT NULL; all but the
@@ -262,25 +372,21 @@ class RestoreExtendedMixin:
                 db.session.add(sca)
 
             apply_columns(sca, 'ssh_cas', sca_data, plan)
+            sca.serial_counter = max(counter_here or 0, sca.serial_counter or 0)
             if 'allow_any_principal' not in sca_data:
                 # An older archive: an empty list meant any principal then
                 sca.allow_any_principal = not sca.get_allowed_principals()
 
+            # The key comes from its encrypted field only: no export writes another in an archive
             encrypted = sca_data.get('private_key_pem_encrypted')
-            prv = sca_data.get('_private_key_plaintext')
+            prv = None
             if encrypted:
-                try:
-                    prv = self._decrypt_private_key(encrypted, master_key)
-                except Exception as exc:
-                    raise BackupSchemaError(
-                        f"Invalid backup: the private key of SSH CA "
-                        f"{refid or sca_data.get('descr') or '(unnamed)'} could "
-                        "not be decrypted. Restoring it would create an "
-                        "authority that can sign nothing; nothing has been "
-                        "changed."
-                    ) from exc
+                prv = self._decrypt_archived_key(
+                    encrypted, master_key,
+                    f"SSH CA {refid or sca_data.get('descr') or '(unnamed)'}")
             if prv:
                 sca.private_key = encrypt_private_key(prv)
+            _refuse_a_taken_key(sca, taken)
             results['ssh_cas'] += 1
 
         # One flush for the section, not a commit per row: the restore is one
@@ -305,6 +411,7 @@ class RestoreExtendedMixin:
         the certificate and let the restore report the ones that worked.
         """
         results.setdefault('ssh_certificates', 0)
+        results.setdefault('ssh_revoked_with_serial', 0)
         rows = backup_data.get('ssh_certificates', [])
         if not rows:
             return
@@ -329,7 +436,7 @@ class RestoreExtendedMixin:
             # the source used.
             sc = _existing_row('ssh_certificates',
                                {'serial': sc_data.get('serial'),
-                                'ssh_ca_id': authority_id})
+                                'ssh_ca_id': authority_id}, plan, sc_data)
             if sc is None:
                 # refid, ssh_ca_id, cert_type, key_id, public_key,
                 # certificate, principals, serial, valid_from, valid_to,
@@ -360,10 +467,17 @@ class RestoreExtendedMixin:
                 )
                 db.session.add(sc)
 
-            apply_columns(sc, 'ssh_certificates', sc_data, plan)
-            results['ssh_certificates'] += 1
+            if apply_columns(sc, 'ssh_certificates', sc_data, plan):
+                results['ssh_certificates'] += 1
+            # Out of the unique index before any later query autoflushes it: an archive may hold
+            # a 2.254 pair; settle_marks puts the oldest holder of each serial back after the flush.
+            if sc.serial:
+                sc.serial_duplicate = True
 
         db.session.flush()
+        aligned = SSHSerials.settle_marks(SSHSerials.session_run)
+        self._ssh_aligned = {**getattr(self, '_ssh_aligned', {}), **aligned}
+        results['ssh_revoked_with_serial'] = len(self._ssh_aligned)
 
     def _restore_microsoft_cas(self, backup_data: Dict, results: Dict,
                                plan: Optional[RestorePlan] = None) -> None:
@@ -453,6 +567,7 @@ class RestoreExtendedMixin:
                 sp = ScanProfile(name=name)      # NOT NULL
                 db.session.add(sp)
             apply_columns(sp, 'scan_profiles', sp_data, plan)
+            sp.protocol = _restored_protocol(name, sp.protocol, plan)
             results['scan_profiles'] += 1
 
         db.session.flush()
@@ -508,8 +623,8 @@ class RestoreExtendedMixin:
                 )
                 db.session.add(hk)
 
-            apply_columns(hk, 'hsm_keys', k_data, plan)
-            results['hsm_keys'] += 1
+            if apply_columns(hk, 'hsm_keys', k_data, plan):
+                results['hsm_keys'] += 1
 
         db.session.flush()
 
@@ -542,30 +657,63 @@ class RestoreExtendedMixin:
         plan = plan if plan is not None else RestorePlan.build(backup_data)
         reindex_reference_targets('approval_requests', plan)
 
+        def identity_of(position, ar_data):
+            where = f"approval request {position}"
+            return (_timestamp(where, 'created_at', ar_data.get('created_at'), required=True),
+                    _reference(where, 'approval_requests', ar_data, 'certificate_id', plan, optional=True))
+
+        # A row another archived row is by its identity is never a fallback's, whichever comes first
+        taken = []
+        for position, ar_data in enumerate(rows):
+            created_at, certificate_id = identity_of(position, ar_data)
+            if certificate_id is not None:
+                row = _existing_row('approval_requests', {'certificate_id': certificate_id,
+                                                          'created_at': created_at}, plan, ar_data)
+                if row is not None:
+                    taken.append(row)
         for position, ar_data in enumerate(rows):
             where = f"approval request {position}"
-            created_at = _timestamp(where, 'created_at', ar_data.get('created_at'),
-                                    required=True)
-            certificate_id = _reference(where, 'approval_requests', ar_data,
-                                        'certificate_id', plan)
-            # None only when the archive names none (a request the renewal
-            # scheduler queued); a requester this installation lacks stops it
+            created_at, certificate_id = identity_of(position, ar_data)
+            # None when the archive names none (a request the renewal scheduler
+            # queued) or one gone before the export; one this installation lacks stops it
             requester_id = _reference(where, 'approval_requests', ar_data,
-                                      'requester_id', plan)
+                                      'requester_id', plan, optional=True)
 
             request = _existing_row('approval_requests',
                                     {'certificate_id': certificate_id,
-                                     'created_at': created_at})
+                                     'created_at': created_at}, plan, ar_data)
+            if request is None and certificate_id is None and plan.merging:
+                # Approved here since the archive: the request now names the certificate it issued.
+                # Same instant, type, policy and requester, and no row another archived row took
+                # A policy the archive names without its identity (an older archive) filters nothing
+                policy_id = plan.resolve('approval_requests', ar_data, 'policy_id')
+                unknown_policy = policy_id is None and ar_data.get('policy_id') is not None
+                candidates = ApprovalRequest.query.filter(
+                    ApprovalRequest.created_at == created_at, ApprovalRequest.status == 'approved',
+                    ApprovalRequest.certificate_id.isnot(None),
+                    ApprovalRequest.request_type == (ar_data.get('request_type') or 'certificate'),
+                    True if unknown_policy else ApprovalRequest.policy_id.is_(None) if policy_id is None
+                    else ApprovalRequest.policy_id == policy_id,
+                    ApprovalRequest.requester_id.is_(None) if requester_id is None
+                    else ApprovalRequest.requester_id == requester_id,
+                ).order_by(ApprovalRequest.id)
+                request = next((row for row in candidates if all(row is not t for t in taken)), None)
             if request is None:
                 # request_type is NOT NULL; apply_columns overwrites it and requester_id
                 request = ApprovalRequest(
                     request_type=ar_data.get('request_type') or 'certificate',
                     requester_id=requester_id)
                 db.session.add(request)
+            taken.append(request)
 
-            apply_columns(request, 'approval_requests',
-                          dict(ar_data, created_at=created_at), plan)
-            results['approval_requests'] += 1
+            if apply_columns(request, 'approval_requests',
+                             dict(ar_data, created_at=created_at), plan, archived=ar_data):
+                results['approval_requests'] += 1
+                if 'ca_id' not in ar_data:
+                    # An archive before #464: the CA its data names, as step 184 records it
+                    from services.approval_gate import request_scope_ca
+                    ca = request_scope_ca(request.request_type, _request_data(ar_data))
+                    request.ca_id = ca.id if ca is not None else None
 
         db.session.flush()
 
@@ -573,14 +721,10 @@ class RestoreExtendedMixin:
                                     plan: Optional[RestorePlan] = None) -> None:
         """Restore the orders UCM placed with an external ACME CA, once.
 
-        An order is the one the CA knows under that URL, so restoring an
-        archive twice updates the order it already put back rather than
-        placing a second row for the same upstream order.
-
-        Every column comes from the manifest now: the hand-written list was
-        missing the CSR the order was placed with, the certificate it renews,
-        its expiry and its renewal history, so a restored order was one the
-        renewal could not carry on from.
+        An order is found again by what never changes on it (environment, names,
+        creation instant). Rows go in by creation, a renewal's parent before it;
+        `relink_references` points a child at a parent written after it.
+        Which side wins over an order this installation moved on with: restore/orders.py.
         """
         from models.acme_models import AcmeClientOrder
 
@@ -592,46 +736,106 @@ class RestoreExtendedMixin:
         plan = plan if plan is not None else RestorePlan.build(backup_data)
         reindex_reference_targets('acme_client_orders', plan)
 
-        for o_data in rows:
+        dated, written = [], []
+        for position, o_data in enumerate(rows):
+            where = f"ACME order {position} ({o_data.get('domains')})"
+            dated.append((_timestamp(where, 'created_at', o_data.get('created_at'),
+                                     required=True), position, o_data))
+        for created_at, _position, o_data in sorted(dated, key=lambda item: item[:2]):
             order = _existing_row('acme_client_orders',
-                                  {'order_url': o_data.get('order_url')})
+                                  {'environment': o_data.get('environment'),
+                                   'domains': o_data.get('domains'),
+                                   'created_at': created_at}, plan, o_data)
             if order is None:
                 # domains, challenge_type, environment, key_source and status
                 # are NOT NULL; all of them are overwritten by apply_columns.
                 order = AcmeClientOrder(domains=o_data.get('domains') or '[]')
                 db.session.add(order)
 
-            # `certificate_id` is a column like any other here: the manifest
-            # carries no identity for the issued certificate, so there is
-            # nothing to resolve it against and the archive's own number is
-            # written, exactly as this restore has always written it.
-            apply_columns(order, 'acme_client_orders', o_data, plan)
-            results['acme_client_orders'] += 1
+            if apply_columns(order, 'acme_client_orders',
+                             dict(o_data, created_at=created_at), plan, archived=o_data):
+                results['acme_client_orders'] += 1
+                written.append(order)
+
+        db.session.flush()
+        plan.written.setdefault('acme_client_orders', set()).update(order.id for order in written)
+
+    def _restore_key_recovery_requests(self, backup_data: Dict, results: Dict,
+                                       plan: Optional[RestorePlan] = None) -> None:
+        """Key recovery requests, on the certificate of their refid here.
+
+        The archived `cert_id` is the source's number. A request whose certificate
+        is not here gets `cert_id` 0, which names no row; an open one is also
+        cancelled, as a replacing restore cancels one whose certificate it removes.
+        """
+        from models import Certificate
+        from models.key_recovery import (
+            KeyRecoveryRequest, STATUS_APPROVED, STATUS_CANCELLED, STATUS_PENDING,
+        )
+        from utils.datetime_utils import utc_now
+
+        results.setdefault('key_recovery_requests', 0)
+        rows = backup_data.get('key_recovery_requests', [])
+        if not rows:
+            return
+        plan = plan if plan is not None else RestorePlan.build(backup_data)
+        db.session.flush()
+
+        for position, kr_data in enumerate(rows):
+            where = f"key recovery request {position}"
+            requested_at = _timestamp(where, 'requested_at', kr_data.get('requested_at'),
+                                      required=True)
+            refid = kr_data.get('cert_refid') or (kr_data.get(f'cert_id{REFERENCE_SUFFIX}') or {}).get('refid')
+            with db.session.no_autoflush:
+                certificate = Certificate.query.filter_by(refid=refid).first() if refid else None
+            row = dict(kr_data, requested_at=requested_at, cert_refid=refid,
+                       cert_id=certificate.id if certificate is not None else 0)
+            row.pop(f'cert_id{REFERENCE_SUFFIX}', None)
+            if certificate is None and row.get('status') in (STATUS_PENDING, STATUS_APPROVED):
+                row.update(status=STATUS_CANCELLED, decided_by='restore',
+                           decided_at=utc_now().isoformat(),
+                           decision_note='Cancelled by a restore: the certificate is not on this installation')
+                plan.warnings.append(
+                    f"key recovery request for certificate {refid or '(no refid)'} was cancelled: "
+                    "the certificate is not on this installation")
+
+            request = _existing_row('key_recovery_requests',
+                                    {'cert_refid': refid, 'requested_at': requested_at}, plan, kr_data)
+            if request is None:
+                request = KeyRecoveryRequest(cert_id=row['cert_id'], reason=row.get('reason') or '',
+                                             requested_by=row.get('requested_by') or '')
+                db.session.add(request)
+            if apply_columns(request, 'key_recovery_requests', row, plan, archived=kr_data):
+                results['key_recovery_requests'] += 1
 
         db.session.flush()
 
-    def _restore_https_files(self, backup_data: Dict, results: Dict,
-                             staged=None) -> None:
-        """Stage the HTTPS server certificate and key.
+    def _restore_https_files(self, backup_data: Dict, results: Dict, plan=None) -> None:
+        """The archive's HTTPS pair, stored in the restore's transaction for the next start.
 
-        Nothing is written where the server reads it until the database
-        transaction has committed: the pair used to be written in the middle
-        of the restore, so a failure afterwards left the server presenting a
-        certificate from an archive that was never applied. Failures are no
-        longer swallowed either — a restore that cannot place the key it was
-        asked to restore has not restored it.
+        Every node's gunicorn master writes it (boot_config.materialize_https): the
+        restore itself writes no file. Half a pair (the export skips a file it cannot
+        read) is left out with a warning: the HTTPS certificate in place is kept.
         """
         https_data = backup_data.get('https_server', {})
         if not https_data:
             return
-        if staged is None:
-            raise RuntimeError("HTTPS files must be staged, not written directly")
-
-        if https_data.get('cert_pem'):
-            staged.stage(Config.HTTPS_CERT_PATH,
-                         https_data['cert_pem'].encode(), mode=0o644)
-            results['https_server'] += 1
-        if https_data.get('key_pem'):
-            staged.stage(Config.HTTPS_KEY_PATH,
-                         https_data['key_pem'].encode(), mode=0o600)
-            results['https_server'] += 1
+        cert_pem, key_pem = https_data.get('cert_pem'), https_data.get('key_pem')
+        if not cert_pem or not key_pem:
+            carried = ("neither its certificate nor its key" if not cert_pem and not key_pem
+                       else f"its {'certificate' if cert_pem else 'key'} without its "
+                            f"{'key' if cert_pem else 'certificate'}")
+            warning = ("the HTTPS certificate of the archive was not restored: the archive "
+                       f"carries {carried}; the HTTPS certificate in place is kept")
+            if plan is not None:
+                plan.warnings.append(warning)
+            else:
+                logger.warning("Restore: %s", warning)
+            return
+        import json
+        from services import shared_files
+        shared_files.store_file(shared_files.HTTPS_RESTORED, json.dumps(
+            {'crt': cert_pem, 'key': key_pem}).encode('utf-8'), actor='restore')
+        results['https_server'] += 2
+        # A regenerated pair stored on the target would replace the restored one at start
+        shared_files.drop_file(shared_files.HTTPS_GENERATED)

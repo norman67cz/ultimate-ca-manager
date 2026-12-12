@@ -6,14 +6,16 @@ import threading
 import time
 import ipaddress
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta
 from typing import List, Tuple, Dict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
 from models import db, ScanRun, DiscoveredCertificate, ScanProfile
+from utils.datetime_utils import utc_now
 
 from .helpers import (_validate_port, _scan_semaphore, _MAX_CONCURRENT_SCANS,
                       _MAX_SCAN_HOSTS, _MAX_SCAN_JOBS, _parse_target, _parse_iso)
+from .reverse_dns import ABSENT
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +26,7 @@ class ScannerMixin:
                    profile_id: int = None, triggered_by: str = 'manual',
                    triggered_by_user: str = None, app=None,
                    timeout: int = None, max_workers: int = None,
-                   resolve_dns: bool = False) -> int:
+                   resolve_dns: bool = False, protocol: str = 'auto') -> int:
         """Start an async scan. Returns scan_run_id immediately."""
         if not _scan_semaphore.acquire(blocking=False):
             raise ValueError(
@@ -34,7 +36,7 @@ class ScannerMixin:
         try:
             return self._prepare_and_launch_scan(
                 targets, ports, profile_id, triggered_by,
-                triggered_by_user, app, timeout, max_workers, resolve_dns
+                triggered_by_user, app, timeout, max_workers, resolve_dns, protocol
             )
         except Exception:
             _scan_semaphore.release()
@@ -42,7 +44,7 @@ class ScannerMixin:
 
     def _prepare_and_launch_scan(self, targets, ports, profile_id, triggered_by,
                                   triggered_by_user, app, timeout, max_workers,
-                                  resolve_dns) -> int:
+                                  resolve_dns, protocol='auto') -> int:
         """Build job list and launch scan thread. Caller holds _scan_semaphore."""
         if ports is None:
             ports = [443]
@@ -94,8 +96,12 @@ class ScannerMixin:
             )
 
         # Create scan run record
+        from config.settings import Config
+        from services.scheduler_leader import cluster_utc_now
         run = ScanRun(
             scan_profile_id=profile_id,
+            node_id=Config.NODE_ID,
+            started_at=cluster_utc_now(),  # compared with cluster_nodes.started_at (HA)
             total_targets=len(jobs),
             triggered_by=triggered_by,
             triggered_by_user=triggered_by_user,
@@ -115,7 +121,7 @@ class ScannerMixin:
         # Launch background thread
         thread = threading.Thread(
             target=self._execute_scan,
-            args=(run_id, jobs, profile_id, app, scan_timeout, scan_workers, resolve_dns),
+            args=(run_id, jobs, profile_id, app, scan_timeout, scan_workers, resolve_dns, protocol),
             daemon=True,
         )
         thread.start()
@@ -125,7 +131,7 @@ class ScannerMixin:
                           profile_id: int = None, triggered_by: str = 'manual',
                           triggered_by_user: str = None, app=None,
                           timeout: int = None, max_workers: int = None,
-                          resolve_dns: bool = False) -> int:
+                          resolve_dns: bool = False, protocol: str = 'auto') -> int:
         """Start async subnet scan. Returns scan_run_id."""
         network = ipaddress.ip_network(cidr, strict=False)
         host_count = network.num_addresses - 2 if network.num_addresses > 2 else network.num_addresses
@@ -135,18 +141,18 @@ class ScannerMixin:
             )
         targets = [str(ip) for ip in network.hosts()]
         return self.start_scan(targets, ports, profile_id, triggered_by,
-                               triggered_by_user, app, timeout, max_workers, resolve_dns)
+                               triggered_by_user, app, timeout, max_workers, resolve_dns, protocol)
 
     def _execute_scan(self, run_id: int, jobs: List[Tuple[str, int]],
                       profile_id: int, app, timeout: int = 5,
-                      max_workers: int = 20, resolve_dns: bool = False):
+                      max_workers: int = 20, resolve_dns: bool = False, protocol: str = 'auto'):
         """Background thread: scan all targets and save results."""
         try:
             if app:
                 with app.app_context():
-                    self._do_scan(run_id, jobs, profile_id, timeout, max_workers, resolve_dns)
+                    self._do_scan(run_id, jobs, profile_id, timeout, max_workers, resolve_dns, protocol)
             else:
-                self._do_scan(run_id, jobs, profile_id, timeout, max_workers, resolve_dns)
+                self._do_scan(run_id, jobs, profile_id, timeout, max_workers, resolve_dns, protocol)
         except Exception as e:
             logger.error(f"Scan run {run_id} failed: {e}", exc_info=True)
             try:
@@ -161,7 +167,8 @@ class ScannerMixin:
             _scan_semaphore.release()
 
     def _do_scan(self, run_id: int, jobs: List[Tuple[str, int]], profile_id: int,
-                 timeout: int = 5, max_workers: int = 20, resolve_dns: bool = False):
+                 timeout: int = 5, max_workers: int = 20, resolve_dns: bool = False,
+                 protocol: str = 'auto'):
         """Core scanning logic running in background."""
         import json as _json
         from websocket.emitters import (on_discovery_scan_started,
@@ -191,7 +198,7 @@ class ScannerMixin:
         errors_real = 0
         new_certs = 0
         changed_certs = 0
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         last_progress = time.time()
 
         # Submit probes in a bounded window instead of all at once: queueing
@@ -200,7 +207,7 @@ class ScannerMixin:
         window = max(max_workers * 4, 64)
         jobs_iter = iter(jobs)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            pending = {pool.submit(self.probe_tls, h, p, timeout, resolve_dns)
+            pending = {pool.submit(self.probe_tls, h, p, timeout, resolve_dns, protocol=protocol)
                        for h, p in itertools.islice(jobs_iter, window)}
 
             while pending:
@@ -236,11 +243,11 @@ class ScannerMixin:
                             results.append(r)
 
                 # Refill the window with one new probe per completed one
-                pending.update(pool.submit(self.probe_tls, h, p, timeout, resolve_dns)
+                pending.update(pool.submit(self.probe_tls, h, p, timeout, resolve_dns, protocol=protocol)
                                for h, p in itertools.islice(jobs_iter, len(done)))
 
         # SNI probing — re-probe IP targets with SAN hostnames to discover multi-cert proxies
-        sni_jobs = {}  # (host, port, sni) -> default_fingerprint
+        sni_jobs = {}  # (host, port, sni) -> (default_fingerprint, protocol it was read with)
         for r in results:
             if 'fingerprint_sha256' not in r:
                 continue
@@ -253,7 +260,7 @@ class ScannerMixin:
                     continue
                 key = (r['target'], r['port'], san)
                 if key not in sni_jobs:
-                    sni_jobs[key] = r['fingerprint_sha256']
+                    sni_jobs[key] = (r['fingerprint_sha256'], r.get('protocol', protocol))
 
         if sni_jobs:
             logger.info(f"SNI probing: {len(sni_jobs)} additional probes for scan {run_id}")
@@ -268,8 +275,8 @@ class ScannerMixin:
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 sni_futures = {
-                    pool.submit(self.probe_tls, h, p, timeout, False, sni): (h, p, sni, orig_fp)
-                    for (h, p, sni), orig_fp in sni_jobs.items()
+                    pool.submit(self.probe_tls, h, p, timeout, False, sni, protocol=used): (h, p, sni, orig_fp)
+                    for (h, p, sni), (orig_fp, used) in sni_jobs.items()
                 }
                 for future in as_completed(sni_futures):
                     h, p, sni, orig_fp = sni_futures[future]
@@ -331,12 +338,17 @@ class ScannerMixin:
                 existing.scan_profile_id = profile_id or existing.scan_profile_id
                 existing.last_seen = now
                 existing.scan_error = None
+                existing.protocol = r.get('protocol')
                 existing.san_dns_names = san_dns_json
                 existing.san_ip_addresses = san_ips_json
                 existing.san_emails = san_emails_json
                 existing.san_uris = san_uris_json
+                # A scan with the option refreshes the name: replaced when found, cleared when
+                # the DNS says there is none, kept when it did not answer
                 if r.get('dns_hostname'):
                     existing.dns_hostname = r['dns_hostname']
+                elif r.get('dns_lookup') == ABSENT:
+                    existing.dns_hostname = None
             else:
                 new_certs += 1
                 dc = DiscoveredCertificate(
@@ -357,6 +369,7 @@ class ScannerMixin:
                     san_ip_addresses=san_ips_json,
                     san_emails=san_emails_json,
                     san_uris=san_uris_json,
+                    protocol=r.get('protocol'),
                     first_seen=now, last_seen=now,
                 )
                 db.session.add(dc)
@@ -364,7 +377,7 @@ class ScannerMixin:
                     on_discovery_new_cert(r['target'], r['port'], r.get('subject', ''))
 
         # Finalize scan run
-        run.completed_at = datetime.now(timezone.utc)
+        run.completed_at = utc_now()
         run.status = 'completed'
         run.targets_scanned = scanned
         run.certs_found = found
@@ -395,6 +408,7 @@ class ScannerMixin:
                     raise
 
         summary = {
+            'status': 'completed',
             'total_targets': len(jobs),
             'certs_found': found,
             'new_certs': new_certs,
@@ -418,12 +432,13 @@ class ScannerMixin:
             existing.last_seen = now
             existing.scan_error = r.get('error')
             existing.status = 'error'
+            existing.protocol = r.get('protocol')
         else:
             dc = DiscoveredCertificate(
                 scan_profile_id=profile_id,
                 target=r['target'], port=r['port'],
                 sni_hostname=sni,
-                status='error', scan_error=r.get('error'),
+                status='error', scan_error=r.get('error'), protocol=r.get('protocol'),
                 first_seen=now, last_seen=now,
             )
             db.session.add(dc)
@@ -433,10 +448,16 @@ class ScannerMixin:
         run = db.session.get(ScanRun, run_id)
         if run:
             run.status = 'failed'
-            run.completed_at = datetime.now(timezone.utc)
+            run.completed_at = utc_now()
             try:
                 db.session.commit()
             except Exception as _commit_err:
                 db.session.rollback()
                 logger.error(f"Commit failed in services/discovery/scanner.py:378: {_commit_err}", exc_info=True)
                 raise
+            # A retry chain waits on scan_complete: a failed run ends with it too
+            try:
+                from websocket.emitters import on_discovery_scan_complete
+                on_discovery_scan_complete(run_id, {'status': 'failed'})
+            except Exception:
+                logger.debug('scan_complete not sent for failed run %s', run_id, exc_info=True)

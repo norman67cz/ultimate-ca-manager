@@ -9,7 +9,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import './pageRenderingSetup.jsx'
 
 import OperationsPage from '../OperationsPage'
@@ -33,10 +33,10 @@ function getIgnoreCertCheckbox() {
 
 function fillConnectionForm() {
   fireEvent.change(screen.getByPlaceholderText('importExport.opnsense.hostPlaceholder'),
-    { target: { value: '192.168.1.254' } })
-  fireEvent.change(screen.getByPlaceholderText('importExport.opnsense.apiKeyLabel'),
+    { target: { value: '192.0.2.10' } })
+  fireEvent.change(screen.getByLabelText('importExport.opnsense.apiKeyLabel'),
     { target: { value: 'k' } })
-  fireEvent.change(screen.getByPlaceholderText('importExport.opnsense.apiSecretLabel'),
+  fireEvent.change(screen.getByLabelText('importExport.opnsense.apiSecretLabel'),
     { target: { value: 's' } })
 }
 

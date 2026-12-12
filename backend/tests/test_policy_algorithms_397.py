@@ -13,7 +13,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, rsa
 from cryptography.x509.oid import NameOID
 
 from models import CA, Certificate, db
@@ -22,8 +22,35 @@ from models.policy import CertificatePolicy
 from services.policy_service import (PolicyEvaluationService, PolicyViolation,
                                      key_label_for_public_key)
 from tests.conftest import get_json
+from tests.fixtures.templates import delete_templates
 
 CONTENT_JSON = 'application/json'
+
+
+def _forget_newer_than(floor):
+    """Delete the certificates newer than `floor`, then the dependents (purge_ca_dependents) and policies of the CAs newer than `floor`, then those CAs."""
+    from services.deletion_blockers import purge_ca_dependents
+    cas = CA.query.filter(CA.id > floor[CA]).all()
+    ca_ids = [row.id for row in cas]
+    Certificate.query.filter(Certificate.id > floor[Certificate]).delete(synchronize_session=False)
+    # Dependents first, or PostgreSQL refuses the CA delete
+    for ca in cas:
+        purge_ca_dependents(ca)
+    CertificatePolicy.query.filter(CertificatePolicy.ca_id.in_(ca_ids)).delete(synchronize_session=False)
+    CA.query.filter(CA.id.in_(ca_ids)).delete(synchronize_session=False)
+
+
+@pytest.fixture(autouse=True, scope='module')
+def _forget_what_the_file_made(app):
+    """The CAs and certificates the tests create stay behind: remove what is newer than the file."""
+    with app.app_context():
+        floor = {m: db.session.query(db.func.max(m.id)).scalar() or 0
+                 for m in (Certificate, CA)}
+    yield
+    with app.app_context():
+        db.session.rollback()
+        _forget_newer_than(floor)
+        db.session.commit()
 
 
 def _policy(app, name, ca_id=None, rules=None, template_id=None):
@@ -39,10 +66,14 @@ def _policy(app, name, ca_id=None, rules=None, template_id=None):
 
 def _drop(app, model, *ids):
     with app.app_context():
-        for row_id in ids:
-            row = db.session.get(model, row_id)
-            if row is not None:
-                db.session.delete(row)
+        if model is CertificateTemplate:
+            # What points to a template lets go first: SQLite hands the id to the next one
+            delete_templates(ids)
+        else:
+            for row_id in ids:
+                row = db.session.get(model, row_id)
+                if row is not None:
+                    db.session.delete(row)
         db.session.commit()
 
 
@@ -104,6 +135,20 @@ class TestRuleHelpers:
             [pol], key, 'sha256', explicit=False)
         assert sign_hash.name == 'sha384' and v == []
 
+    @pytest.mark.parametrize('make_key', [ed25519.Ed25519PrivateKey.generate, mldsa.MLDSA65PrivateKey.generate])
+    def test_a_key_without_digest_signs_with_none_when_none_is_asked(self, make_key):
+        pol = _pol({'allowed_digests': ['sha384']})
+        assert PolicyEvaluationService.checked_signing_hash(
+            [pol], make_key(), None) == (None, [])
+
+    @pytest.mark.parametrize('make_key', [ed25519.Ed25519PrivateKey.generate, mldsa.MLDSA65PrivateKey.generate])
+    def test_an_implicit_request_for_a_key_without_digest_stays_none(self, make_key):
+        # Non-regression only: signing_hash_for drops any digest for these keys,
+        # so this passes with or without the no-digest guard in checked_signing_hash.
+        pol = _pol({'allowed_digests': ['sha384']})
+        assert PolicyEvaluationService.checked_signing_hash(
+            [pol], make_key(), None, explicit=False) == (None, [])
+
     def test_every_key_gets_a_label(self):
         assert key_label_for_public_key(
             rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()) == 'RSA-2048'
@@ -164,10 +209,17 @@ class TestPolicyApi:
         finally:
             _drop(app, CertificatePolicy, a, b, c)
 
+    @pytest.mark.parametrize('supported', [True, False])
+    def test_effective_says_whether_this_build_has_ml_dsa(self, auth_client, monkeypatch, supported):
+        from utils import key_algorithms
+        monkeypatch.setattr(key_algorithms, 'mldsa_supported', lambda: supported)
+        data = get_json(auth_client.get('/api/v2/policies/effective'))['data']
+        assert data['ml_dsa'] is supported
+
 
 class TestOperatorPaths:
 
-    def test_issue_form_default_digest_yields_template_digest_is_refused(
+    def test_issue_form_default_and_template_digest_yield(
             self, app, auth_client, create_ca):
         ca = create_ca(cn='Algo issue CA')
         pid = _policy(app, 'algo-issue', ca['id'], {'allowed_digests': ['sha384']})
@@ -178,20 +230,30 @@ class TestOperatorPaths:
             db.session.add(tpl)
             db.session.commit()
             tpl_id = tpl.id
+        issued = []
         try:
             payload = {'cn': 'issue.algo.test', 'ca_id': ca['id'], 'key_type': 'rsa',
                        'key_size': 2048, 'validity_days': 90, 'cert_type': 'server'}
             r = auth_client.post('/api/v2/certificates', data=json.dumps(payload),
                                  content_type=CONTENT_JSON)
             assert r.status_code in (200, 201), r.data
-            cert = _signed(app, get_json(r)['data']['id'])
+            issued.append(get_json(r)['data']['id'])
+            cert = _signed(app, issued[-1])
             assert isinstance(cert.signature_hash_algorithm, hashes.SHA384)
 
+            # The template's digest is a preference too (#397 follow-up)
             payload['template_id'] = tpl_id
             r = auth_client.post('/api/v2/certificates', data=json.dumps(payload),
                                  content_type=CONTENT_JSON)
-            assert r.status_code == 400 and b'SHA256' in r.data and b'algo-issue' in r.data
+            assert r.status_code in (200, 201), r.data
+            issued.append(get_json(r)['data']['id'])
+            cert = _signed(app, issued[-1])
+            assert isinstance(cert.signature_hash_algorithm, hashes.SHA384)
+            assert ('Signature digest SHA256 replaced by SHA384 by policy "algo-issue".'
+                    in r.get_json()['meta']['notices'])
         finally:
+            # Certificates first: they reference the template
+            _drop(app, Certificate, *issued)
             _drop(app, CertificatePolicy, pid)
             _drop(app, CertificateTemplate, tpl_id)
 
@@ -544,3 +606,33 @@ class TestReviewFollowups:
                 if row:
                     db.session.delete(row)
                     db.session.commit()
+
+
+def test_cleanup_removes_a_ca_that_has_crl_and_ocsp_rows(app, create_ca):
+    """With foreign keys enforced (PostgreSQL always), the CRL, OCSP and revoked-serial rows go before the CA."""
+    from models import CRLMetadata, OCSPResponse
+    from models.revoked_serial import RevokedSerial
+    from utils.datetime_utils import utc_now
+    sqlite = app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite')
+    with app.app_context():
+        floor = {m: db.session.query(db.func.max(m.id)).scalar() or 0 for m in (Certificate, CA)}
+    ca = create_ca(cn='cleanup-fk.policy.test')
+    with app.app_context():
+        now = utc_now()
+        db.session.add(CRLMetadata(ca_id=ca['id'], crl_number=1, this_update=now, next_update=now,
+                                   crl_pem='x', crl_der=b'x'))
+        db.session.add(OCSPResponse(ca_id=ca['id'], cert_serial='01', status='good',
+                                    response_der=b'x', this_update=now, next_update=now))
+        # A renewal records the superseded serial: revoked_serials.caref references the CA
+        db.session.add(RevokedSerial(caref=db.session.get(CA, ca['id']).refid, serial_number='02',
+                                     valid_to=now))
+        db.session.commit()
+        if sqlite:
+            db.session.execute(db.text('PRAGMA foreign_keys=ON'))
+        try:
+            _forget_newer_than(floor)
+            db.session.commit()
+        finally:
+            if sqlite:
+                db.session.execute(db.text('PRAGMA foreign_keys=OFF'))
+        assert CA.query.filter_by(id=ca['id']).count() == 0

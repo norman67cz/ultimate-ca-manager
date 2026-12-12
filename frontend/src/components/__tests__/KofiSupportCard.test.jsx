@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 const state = vi.hoisted(() => ({ auth: {}, admin: true }))
 
@@ -62,6 +62,23 @@ describe('KofiSupportCard', () => {
     await loadServerPrefs({ kofi_seen_version: '2.241' })
     renderCard('2.242')
     expect(screen.getByText('kofi.message')).toBeInTheDocument()
+  })
+
+  it('is the mockup\'s floating card, in a scope of its own; in the page flow when asked to', async () => {
+    const floating = renderCard('3.0')
+    await loadServerPrefs({})
+    const corner = screen.getByLabelText('kofi.label')
+    expect(corner).toHaveClass('session-banner', 'kofi-card')
+    expect(corner).not.toHaveClass('kofi-inline')
+    expect(corner.parentElement).toHaveClass('atl', 'atl-island')
+    floating.unmount()
+    // Inline, in a zone (the overview), the scope is the zone's
+    render(<MemoryRouter><KofiSupportCard version="3.0" inline /></MemoryRouter>)
+    const card = screen.getByLabelText('kofi.label')
+    expect(card).toHaveClass('session-banner', 'kofi-card', 'kofi-inline')
+    expect(card.parentElement).not.toHaveClass('atl')
+    fireEvent.click(screen.getByLabelText('kofi.dismiss'))
+    await waitFor(() => expect(mocks.updatePreferences).toHaveBeenCalledWith(expect.objectContaining({ kofi_seen_version: '3.0' })))
   })
 
   it('does not show for a non-admin', async () => {

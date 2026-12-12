@@ -68,8 +68,10 @@ class OvhDnsProvider(BaseDnsProvider):
         
         # Signature = SHA1(AS+"+"+CK+"+"+METHOD+"+"+QUERY+"+"+BODY+"+"+TSTAMP)
         to_sign = f"{app_secret}+{consumer_key}+{method}+{url}+{body}+{timestamp}"
-        signature = hashlib.sha1(to_sign.encode('utf-8')).hexdigest()
-        return f"$1${signature}"
+        # The OVH API defines this signature: SHA-1 is not ours to choose
+        payload = to_sign.encode('utf-8')
+        digest = hashlib.sha1(payload)  # nosec B324
+        return f"$1${digest.hexdigest()}"
     
     def _request(self, method: str, path: str, data: Optional[Dict] = None) -> Tuple[bool, Any]:
         """Make authenticated OVH API request"""
@@ -97,7 +99,9 @@ class OvhDnsProvider(BaseDnsProvider):
                 url=url,
                 headers=headers,
                 data=body if body else None,
-                timeout=30
+                timeout=30,
+                # requests keeps the X-Ovh-* credentials on a redirect to another host
+                allow_redirects=False,
             )
             
             if response.status_code >= 400:
@@ -174,7 +178,7 @@ class OvhDnsProvider(BaseDnsProvider):
         logger.info(f"OVH: Created TXT record {record_name} = {record_value}")
         return True, f"Record created successfully (ID: {result.get('id', 'unknown')})"
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         """Delete TXT record via OVH API"""
         zone = self._get_zone(domain)
         if not zone:
@@ -193,9 +197,20 @@ class OvhDnsProvider(BaseDnsProvider):
         if not records:
             return True, "Record not found (already deleted?)"
         
-        # Delete all matching records
-        deleted = 0
+        # The listing returns IDs only: read every record before deleting just this value
+        matching = []
         for record_id in records:
+            success, record = self._request('GET', f'/domain/zone/{zone}/record/{record_id}')
+            if not success:
+                return False, f"Failed to read record {record_id}: {record}"
+            if self.txt_matches((record or {}).get('target'), record_value):
+                matching.append(record_id)
+        
+        if not matching:
+            return True, "Record not found (already deleted?)"
+        
+        deleted = 0
+        for record_id in matching:
             success, _ = self._request('DELETE', f'/domain/zone/{zone}/record/{record_id}')
             if success:
                 deleted += 1

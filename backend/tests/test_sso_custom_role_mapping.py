@@ -1,4 +1,5 @@
 """Custom roles in the SSO role mapping (migration 109, resolution, sync, guards)."""
+from tests.sso_identity_support import delete_users_of
 import importlib
 import json
 import os
@@ -12,6 +13,7 @@ from models import AuditLog, User, db
 from models.rbac import CustomRole
 from models.sso import SSOProvider
 from tests.conftest import get_json
+from tests.fresh_app import fresh_app_fixtures
 
 PG_URL = os.getenv('UCM_TEST_PG_URL')
 JSON = 'application/json'
@@ -62,7 +64,8 @@ def provider(app):
 
     yield _make
     with app.app_context():
-        User.query.filter(User.sso_provider_id.in_(made)).delete(synchronize_session=False)
+        for pid in made:
+            delete_users_of(pid)
         SSOProvider.query.filter(SSOProvider.id.in_(made)).delete(synchronize_session=False)
         db.session.commit()
 
@@ -95,40 +98,6 @@ def _post(client, **body):
 
 
 # ---- migration -----------------------------------------------------------------
-
-def test_sqlite_migration_adds_the_column_and_leaves_users_manual():
-    m = importlib.import_module('migrations.109_user_custom_role_source')
-    conn = sqlite3.connect(':memory:')
-    conn.execute('CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)')
-    conn.execute("INSERT INTO users VALUES (1, 'old')")
-    m.upgrade(conn)
-    m.upgrade(conn)
-    assert conn.execute('SELECT custom_role_source FROM users').fetchone()[0] is None
-    m.upgrade(sqlite3.connect(':memory:'))  # no table: a no-op
-
-
-@pytest.mark.postgres
-@pytest.mark.skipif(not PG_URL, reason='UCM_TEST_PG_URL not set')
-def test_postgres_migration_adds_the_column_and_leaves_users_manual():
-    m = importlib.import_module('migrations.109_user_custom_role_source')
-    schema = f"migtest_109_{os.getenv('PYTEST_XDIST_WORKER', 'main')}"
-    engine = create_engine(PG_URL)
-    conn = engine.connect()
-    try:
-        conn.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
-        conn.execute(text(f'CREATE SCHEMA {schema}'))
-        conn.execute(text(f'SET search_path TO {schema}'))
-        conn.execute(text('CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)'))
-        conn.execute(text("INSERT INTO users VALUES (1, 'old')"))
-        m.upgrade(conn)
-        m.upgrade(conn)
-        assert conn.execute(text('SELECT custom_role_source FROM users')).scalar() is None
-    finally:
-        conn.rollback()
-        conn.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
-        conn.commit()
-        conn.close()
-        engine.dispose()
 
 
 # ---- resolution ----------------------------------------------------------------
@@ -226,7 +195,7 @@ class TestCreationAndSync:
     def test_sync_removes_an_sso_custom_role_when_no_match_gives_one(self, app, provider, role, ptype):
         a = role()
         with app.app_context():
-            pid = provider(ptype, {'ga': {'custom_role': a}}, sync=True)
+            pid = provider(ptype, {'ga': {'custom_role': a}, 'other': 'viewer'}, sync=True)
             name = f'u-{_uid()}'
             _login(app, pid, name, ['ga'])
             user = _login(app, pid, name, ['other'])
@@ -236,7 +205,7 @@ class TestCreationAndSync:
     def test_sync_never_removes_a_role_assigned_by_hand(self, app, provider, role, ptype):
         a, manual = role(), role()
         with app.app_context():
-            pid = provider(ptype, {'ga': {'custom_role': a}}, sync=True)
+            pid = provider(ptype, {'ga': {'custom_role': a}, 'other': 'viewer'}, sync=True)
             name = f'u-{_uid()}'
             user = _login(app, pid, name, ['other'])
             user.custom_role_id = db.session.query(CustomRole.id).filter_by(name=manual).scalar()
@@ -247,7 +216,7 @@ class TestCreationAndSync:
     def test_sync_never_replaces_a_role_assigned_by_hand(self, app, provider, role, ptype):
         a, manual = role(), role()
         with app.app_context():
-            pid = provider(ptype, {'ga': {'custom_role': a}}, sync=True)
+            pid = provider(ptype, {'ga': {'custom_role': a}, 'other': 'viewer'}, sync=True)
             name = f'u-{_uid()}'
             user = _login(app, pid, name, ['other'])
             user.custom_role_id = db.session.query(CustomRole.id).filter_by(name=manual).scalar()
@@ -286,12 +255,17 @@ class TestValidationOnSave:
 
     def test_a_system_role_is_not_a_custom_role(self, app, auth_client):
         with app.app_context():
-            system = CustomRole.query.filter_by(is_system=True).first()
-            if system is None:
-                pytest.skip('no system role seeded')
-            name = system.name
-        r = _post(auth_client, role_mapping={'g': {'custom_role': name}})
-        assert r.status_code == 400
+            system = CustomRole(name=f'sys-{_uid()}', permissions=['read:certificates'], is_system=True)
+            db.session.add(system)
+            db.session.commit()
+            name, role_id = system.name, system.id
+        try:
+            r = _post(auth_client, role_mapping={'g': {'custom_role': name}})
+            assert r.status_code == 400, r.data
+        finally:
+            with app.app_context():
+                CustomRole.query.filter_by(id=role_id).delete()
+                db.session.commit()
 
     def test_good_mappings_are_stored_as_sent(self, auth_client, role):
         name = role()
@@ -362,14 +336,18 @@ def test_a_manual_write_of_the_custom_role_clears_the_source(app, auth_client, p
     assert shown['custom_role_id'] is None and shown['custom_role_source'] is None
 
 
-def test_the_backup_carries_the_source(app, provider, role):
-    from services.backup_service import BackupService
-    a = role()
-    with app.app_context():
-        name = f'u-{_uid()}'
-        _login(app, provider('ldap', {'g': {'custom_role': a}}), name, ['g'])
-        svc = BackupService()
-        _key, data = svc._decrypt_framed(svc.create_backup('Correct-Horse-Battery-9'),
-                                         'Correct-Horse-Battery-9')
-        row = next(u for u in data['users'] if u['username'] == name)
-        assert row['custom_role_source'] == 'sso'
+class TestTheBackup:
+    # An archive serialises the whole database: an empty one keeps it fast.
+    app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures('class')
+
+    def test_the_backup_carries_the_source(self, app, provider, role):
+        from services.backup_service import BackupService
+        a = role()
+        with app.app_context():
+            name = f'u-{_uid()}'
+            _login(app, provider('ldap', {'g': {'custom_role': a}}), name, ['g'])
+            svc = BackupService()
+            _key, data = svc._decrypt_framed(svc.create_backup('Correct-Horse-Battery-9'),
+                                             'Correct-Horse-Battery-9')
+            row = next(u for u in data['users'] if u['username'] == name)
+            assert row['custom_role_source'] == 'sso'

@@ -56,11 +56,12 @@ def _resolve_ca(ca_ref):
     if ca:
         return ca
     # Fallback to numeric ID for backwards compatibility
+    from services.ca.cross_repair import alias_target
     try:
-        ca_id_int = int(ca_ref)
-        return db.session.get(CA, ca_id_int)
+        ca = db.session.get(CA, int(ca_ref))
     except (ValueError, TypeError):
-        return None
+        ca = None
+    return ca or alias_target(ca_ref)
 
 
 @cdp_bp.route('/<ca_ref>.crl')
@@ -89,7 +90,13 @@ def get_crl(ca_ref):
         if nu_naive <= now_naive:
             needs_regen = True
 
-    if not crl_meta or not crl_meta.crl_der or needs_regen:
+    from services.cluster_maintenance import blocks_writes
+    if (not crl_meta or not crl_meta.crl_der or needs_regen) and blocks_writes():
+        # HA maintenance: the CRL stored before it, never one signed now
+        if not crl_meta or not crl_meta.crl_der:
+            return Response('CRL unavailable during cluster maintenance, retry shortly',
+                            status=503, headers={'Retry-After': '30'})
+    elif not crl_meta or not crl_meta.crl_der or needs_regen:
         # No CRL in DB or it's expired — try to generate one if CA can sign.
         # An offline CA's CRL is signed elsewhere and uploaded: regenerating
         # here is refused downstream, so do not take the lock for it.

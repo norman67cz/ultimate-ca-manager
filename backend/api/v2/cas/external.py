@@ -7,21 +7,26 @@ offline root) and installed here. The private key never leaves UCM.
 """
 
 from . import bp
+from fips_mode import FipsRestricted
 from flask import request, g, Response
 import base64
 import logging
 
-from cryptography import x509
-from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
+from auth import ca_scope
 from auth.unified import require_auth
 from utils.response import success_response, error_response
 from utils.file_validation import validate_upload, CERT_EXTENSIONS
-from utils.sanitize import sanitize_filename
+from utils.sanitize import content_disposition
 from services.ca_service import CAService
+from services.ca.signature_scheme import ca_public_key
+from services.import_service import CrossCertificateImport, cross_mode_from
+from utils.certificate_readability import UnreadableCertificate, load_certificate, require_readable_extensions
 from services.crl import CRLService, ExternalCRLConflict
 from models import CA, db
+from models.ca_parent_lock import PARENT_GONE, ParentGone
+from utils import key_algorithms, notices as notices_mod
 
 logger = logging.getLogger(__name__)
 
@@ -39,21 +44,19 @@ def _actor_username():
 def _load_certificate_pem(data: bytes):
     """Parse an uploaded certificate (PEM or DER) and return PEM bytes."""
     try:
-        cert = x509.load_pem_x509_certificate(data, default_backend())
-        return cert.public_bytes(serialization.Encoding.PEM)
+        cert = load_certificate(data)
+    except UnreadableCertificate:
+        raise
     except Exception:
-        pass
-    cert = x509.load_der_x509_certificate(data, default_backend())
-    return cert.public_bytes(serialization.Encoding.PEM)
+        cert = load_certificate(data, der=True)
+    return require_readable_extensions(cert).public_bytes(serialization.Encoding.PEM)
 
 
 @bp.route('/api/v2/cas/<int:ca_id>/csr', methods=['GET'])
-@require_auth(['read:cas'])
+@require_auth(['read:cas'], ca_scoped=True)
 def download_ca_csr(ca_id):
     """Download the CA's outstanding CSR (PEM)."""
-    ca = db.session.get(CA, ca_id)
-    if not ca:
-        return error_response('CA not found', 404)
+    ca = ca_scope.usable_ca(ca_id, 'read:cas')
     if not ca.csr:
         return error_response('No CSR available for this CA', 404)
 
@@ -63,7 +66,7 @@ def download_ca_csr(ca_id):
         mimetype='application/x-pem-file',
         headers={
             'Content-Disposition':
-                f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.csr"'
+                content_disposition(ca.descr or ca.refid, '.csr', fallback=ca.refid)
         },
     )
 
@@ -77,6 +80,9 @@ def install_ca_certificate(ca_id):
     Accepts multipart 'file' (PEM or DER) or 'pem_content' (form or JSON).
     Serves the first activation of a pending CA and same-key renewals — the
     certificate's public key must match the CA's stored private key.
+    `cross_mode` is `auto` (default) or `replace`: a cross-certificate (another issuer
+    name, or a homonymous root UCM does not hold) is refused with 409 unless `replace`
+    is given; over a self-signed root it is always refused, under a revoked chain accepted.
     """
     ca = db.session.get(CA, ca_id)
     if not ca:
@@ -100,13 +106,29 @@ def install_ca_certificate(ca_id):
 
     try:
         cert_pem = _load_certificate_pem(cert_data)
+    except UnreadableCertificate as e:
+        return error_response(str(e), 400)
     except Exception:
         return error_response('Invalid certificate file', 400)
+
+    raw_mode = request.form.get('cross_mode') or (request.get_json(silent=True) or {}).get('cross_mode')
+    cross_mode = cross_mode_from(raw_mode)
+    if cross_mode not in ('auto', 'replace'):
+        return error_response('cross_mode must be auto or replace on this route', 400)
 
     username = _actor_username()
     try:
         ca, warnings, superseded = CAService.complete_external_ca(
-            ca, cert_pem, username=username)
+            ca, cert_pem, username=username, replace_cross=cross_mode == 'replace')
+    except CrossCertificateImport as e:
+        db.session.rollback()
+        return error_response(str(e), 409, e.details)
+    except ParentGone:
+        db.session.rollback()
+        return error_response(PARENT_GONE, 409)
+    except FipsRestricted:
+        db.session.rollback()
+        raise  # the app handler answers 400 with the FIPS or CA/Browser Forum problem type
     except ValueError as e:
         db.session.rollback()
         logger.info(f"Certificate install refused for CA {ca_id}: {e}")
@@ -171,6 +193,9 @@ def upload_external_crl(ca_id):
         db.session.rollback()
         logger.info(f"External CRL refused for CA {ca_id}: {e}")
         return error_response(str(e), 409)
+    except FipsRestricted:
+        db.session.rollback()
+        raise  # the app handler answers 400 with its problem type (CA/Browser Forum mode included)
     except ValueError as e:
         db.session.rollback()
         logger.info(f"External CRL rejected for CA {ca_id}: {e}")
@@ -182,6 +207,8 @@ def upload_external_crl(ca_id):
 
     data = crl_metadata.to_dict()
     data['caref'] = ca.refid
+    # The managed CAs this CRL revoked for good, and those it lists on hold (#494)
+    data.update(getattr(crl_metadata, 'ca_effects', None) or {'revoked_cas': 0, 'held_cas': 0})
 
     try:
         from websocket.emitters import on_crl_regenerated
@@ -211,6 +238,14 @@ def renew_ca_csr(ca_id):
     digest = data.get('digest')
     if digest is not None and digest not in ('sha256', 'sha384', 'sha512'):
         return error_response('digest must be one of sha256, sha384, sha512', 400)
+    notices = []
+    try:
+        public_key = ca_public_key(ca)
+    except Exception:  # an unreadable key leaves the digest as requested
+        public_key = None
+    if digest is not None and public_key is not None and not key_algorithms.needs_digest(public_key):
+        notices.append(notices_mod.digest_ignored(digest, key_algorithms.label_for_public_key(public_key)))
+        digest = None
 
     username = _actor_username()
     try:
@@ -230,5 +265,6 @@ def renew_ca_csr(ca_id):
 
     return success_response(
         data=ca_dict,
-        message='CSR generated: download and submit it to the external CA'
+        message='CSR generated: download and submit it to the external CA',
+        meta=notices_mod.meta_with_notices(notices),
     )

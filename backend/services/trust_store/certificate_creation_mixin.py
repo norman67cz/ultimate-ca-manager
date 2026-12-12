@@ -2,7 +2,6 @@
 End-entity certificate creation mixin for TrustStoreService
 """
 import ipaddress
-from datetime import timedelta
 from typing import List, Optional, Tuple
 
 from cryptography import x509
@@ -33,8 +32,8 @@ class CertificateCreationMixin:
         ca_private_key,
         cert_type: str = 'server_cert',
         validity_days: int = 397,
-        digest: str = 'sha256',
-        key_type: str = '2048',
+        digest: Optional[str] = None,
+        key_type: Optional[str] = None,
         san_dns: Optional[List[str]] = None,
         san_ip: Optional[List[str]] = None,
         san_uri: Optional[List[str]] = None,
@@ -48,15 +47,22 @@ class CertificateCreationMixin:
         cps_uri: Optional[str] = None,
         cps_oid: Optional[str] = None,
         ocsp_must_staple: bool = False,
+        validity_seconds: Optional[int] = None,
+        issuer_ca=None,
     ) -> Tuple[bytes, bytes]:
-        """Create a certificate signed by a CA."""
+        """Create a certificate signed by a CA; *validity_seconds* (#477) wins over *validity_days*.
+        *issuer_ca*: the CA row, whose ``short_lived_revocation`` keeps a short leaf's pointers."""
         # Same issuer-window rule as the CSR trunk (RFC 5280 §6.1), checked
         # before the key pair is generated
-        from utils.ca_signing_window import check_issuer_window, clamp_not_after
+        from utils.ca_signing_window import check_issuer_window, granted_not_after
+        from utils.validity import SECONDS_PER_DAY
         check_issuer_window(ca_cert)
 
         # Generate private key for certificate
-        private_key = KeyOperationsMixin.generate_private_key(key_type)
+        # No database here: callers that know a CA, template or policy pass the resolved key
+        from utils import issuance_defaults, key_algorithms
+        private_key = KeyOperationsMixin.generate_private_key(
+            key_type or key_algorithms.get(issuance_defaults.BASELINE_ISSUE_KEY).trust_store_id)
 
         # Build certificate
         builder = x509.CertificateBuilder()
@@ -65,9 +71,8 @@ class CertificateCreationMixin:
         builder = builder.public_key(private_key.public_key())
         builder = builder.serial_number(x509.random_serial_number())
         builder = builder.not_valid_before(cert_not_before())
-        builder = builder.not_valid_after(
-            clamp_not_after(utc_now() + timedelta(days=validity_days), ca_cert)
-        )
+        builder = builder.not_valid_after(granted_not_after(
+            utc_now(), validity_seconds if validity_seconds is not None else validity_days * SECONDS_PER_DAY, ca_cert))
 
         # Basic Constraints
         is_ca = (cert_type == 'ca_cert')
@@ -224,14 +229,19 @@ class CertificateCreationMixin:
             san_names.extend(x509.RFC822Name(e) for e in san_email)
         ConstraintsMixin._validate_name_constraints(ca_cert, subject, san_names or None)
 
-        # Sign
+        from utils.ca_pointer_extensions import apply_short_lived
+        builder = apply_short_lived(builder, issuer_ca)
+
+        # Sign; the key was generated here, which a CA in CA/Browser Forum mode refuses for TLS
+        from services.cabf import ucm_generated_keys
         sign_hash = signing_hash_for(ca_private_key, hash_algorithm(digest))
-        certificate = builder.sign(
-            private_key=ca_private_key,
-            algorithm=sign_hash,
-            backend=default_backend(),
-            rsa_padding=rsa_padding_for(ca_private_key, sign_hash),
-        )
+        with ucm_generated_keys(private_key.public_key()):
+            certificate = builder.sign(
+                private_key=ca_private_key,
+                algorithm=sign_hash,
+                backend=default_backend(),
+                rsa_padding=rsa_padding_for(ca_private_key, sign_hash),
+            )
 
         # Serialize
         cert_pem = certificate.public_bytes(serialization.Encoding.PEM)

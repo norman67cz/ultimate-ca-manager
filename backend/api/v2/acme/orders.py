@@ -6,7 +6,7 @@ from models import db, AcmeAccount, AcmeOrder, AcmeAuthorization, AcmeChallenge,
 from models.acme_models import AcmeClientOrder, DnsProvider
 from models.acme_client_account import AcmeClientAccount
 from auth.unified import require_auth
-from utils.pagination import parse_request_pagination
+from utils.pagination import parse_request_pagination, parse_request_sort, rank_of
 from utils.response import success_response, error_response
 from utils.datetime_utils import utc_isoformat
 
@@ -58,6 +58,36 @@ def order_validation_method(order) -> str:
     return ', '.join(t.upper() for t in types) if types else 'N/A'
 
 
+def _order_row(order):
+    """One local order as the list and the by-id read show it."""
+    identifiers_str = ", ".join([i.get('value', '') for i in order.identifiers_list])
+    account = order.account
+    return {
+        'id': order.id,
+        'order_id': order.order_id,
+        'domain': identifiers_str,
+        'account': account.account_id if account else "Unknown",
+        'status': order.status.capitalize(),
+        'expires': order.expires.strftime('%Y-%m-%d'),
+        'method': order_validation_method(order),
+        'certificate_id': order.certificate_id,
+        'created_at': utc_isoformat(order.created_at)
+    }
+
+
+# An order's states in the order RFC 8555 7.1.6 walks them, invalid last
+ORDER_STATES = ('pending', 'ready', 'processing', 'valid', 'invalid')
+
+_ORDER_SORT = {
+    'created_at': AcmeOrder.created_at,
+    'expires': AcmeOrder.expires,
+    'status': rank_of(AcmeOrder.status, ORDER_STATES),
+    'account': AcmeOrder.account_id,
+    # The stored JSON identifier list: orders by its first identifier
+    'domain': AcmeOrder.identifiers,
+}
+
+
 @bp.route('/api/v2/acme/orders', methods=['GET'])
 @require_auth(['read:acme'])
 def list_acme_orders():
@@ -65,6 +95,7 @@ def list_acme_orders():
     status = request.args.get('status')
     domain = (request.args.get('domain') or '').strip()
     page, per_page = parse_request_pagination(default_per_page=50)
+    sort = parse_request_sort(_ORDER_SORT, ('created_at', 'desc'), tiebreak=AcmeOrder.id)
     query = AcmeOrder.query
     if status:
         query = query.filter_by(status=status)
@@ -72,34 +103,25 @@ def list_acme_orders():
         query = query.filter(AcmeOrder.identifiers.contains(domain))
 
     total = query.count()
-    orders = (query.order_by(AcmeOrder.created_at.desc())
+    orders = (query.order_by(*sort.clauses)
               .offset((page - 1) * per_page).limit(per_page).all())
 
-    data = []
-    for order in orders:
-        # Extract identifiers for display
-        identifiers_str = ", ".join([i.get('value', '') for i in order.identifiers_list])
-
-        # Get account info
-        account = order.account
-        account_name = account.account_id if account else "Unknown"
-
-        data.append({
-            'id': order.id,
-            'order_id': order.order_id,
-            'domain': identifiers_str,
-            'account': account_name,
-            'status': order.status.capitalize(),
-            'expires': order.expires.strftime('%Y-%m-%d'),
-            'method': order_validation_method(order),
-            'certificate_id': order.certificate_id,
-            'created_at': utc_isoformat(order.created_at)
-        })
+    data = [_order_row(order) for order in orders]
 
     return success_response(data={
         'items': data,
         'meta': {'page': page, 'per_page': per_page, 'total': total},
     })
+
+
+@bp.route('/api/v2/acme/orders/<int:order_pk>', methods=['GET'])
+@require_auth(['read:acme'])
+def get_acme_order(order_pk):
+    """One local ACME order, whatever its age (the list is paginated)."""
+    order = db.session.get(AcmeOrder, order_pk)
+    if not order:
+        return error_response('Order not found', 404)
+    return success_response(data=_order_row(order))
 
 
 @bp.route('/api/v2/acme/orders/<int:order_pk>', methods=['DELETE'])
@@ -245,6 +267,25 @@ def list_account_challenges(account_id):
     return success_response(data=data)
 
 
+def _history_issuer_name(source, caref, issuer, external_sources):
+    """The issuer a history row shows: the X.509 issuer of an external certificate, else the UCM CA."""
+    if source in external_sources:
+        if not issuer:
+            return ''
+        from utils.dn_parse import stored_dn_common_name
+        return stored_dn_common_name(issuer) or issuer
+    if not caref:
+        return None
+    ca = CA.query.filter_by(refid=caref).first()
+    return ca.common_name if ca else None
+
+
+# status: valid before revoked in ascending order; a NULL flag reads as valid, as the status filter reads it
+_HISTORY_SORT = {'common_name': Certificate.subject_cn, 'valid_to': Certificate.valid_to,
+                 'created_at': Certificate.created_at, 'source': Certificate.source,
+                 'status': db.func.coalesce(Certificate.revoked, db.false())}
+
+
 @bp.route('/api/v2/acme/history', methods=['GET'])
 @require_auth(['read:acme'])
 def get_acme_history():
@@ -254,11 +295,16 @@ def get_acme_history():
         page: Page number (default: 1)
         per_page: Items per page (default: 50, max: 100)
         source: Filter by source ('acme', 'acme_client', 'letsencrypt', or 'all')
+        status: 'valid' or 'revoked' (repeatable)
+        ca: issuer name as listed in meta.cas
+        search: common name, serial number or issuer contains
+        sort_by: common_name, valid_to, source, status or created_at (default); sort_order: asc or desc (default)
     """
     # Bounded from both ends: `min(..., 100)` let a negative page size
     # through, and a negative LIMIT means no limit on SQLite and an error on
     # PostgreSQL.
     page, per_page = parse_request_pagination(default_per_page=50)
+    sort = parse_request_sort(_HISTORY_SORT, ('created_at', 'desc'), tiebreak=Certificate.id)
     source_filter = request.args.get('source', 'all')
 
     # ``letsencrypt`` is retained for legacy rows. New certificates from any
@@ -275,7 +321,40 @@ def get_acme_history():
     else:
         query = Certificate.query.filter_by(source=source_filter)
 
-    query = query.order_by(Certificate.created_at.desc())
+    # Issuer names as the list shows them, over the source filter alone, so the
+    # CA choices cover every page and a chosen name selects exactly its rows
+    issuer_groups = {}
+    for src, caref, issuer in query.with_entities(
+            Certificate.source, Certificate.caref, Certificate.issuer).distinct():
+        issuer_groups.setdefault(_history_issuer_name(src, caref, issuer, external_sources), []).append(
+            (src, caref, issuer))
+    issuer_groups.pop(None, None)
+
+    statuses = [v for v in request.args.getlist('status') if v in ('valid', 'revoked')]
+    if len(statuses) == 1:
+        if statuses[0] == 'revoked':
+            query = query.filter(Certificate.revoked.is_(True))
+        else:
+            query = query.filter(db.or_(Certificate.revoked.is_(False), Certificate.revoked.is_(None)))
+    ca_name = request.args.get('ca', '').strip()
+    if ca_name:
+        keys = issuer_groups.get(ca_name, [])
+        query = query.filter(db.or_(db.false(), *[
+            db.and_(Certificate.source == src,
+                    Certificate.caref.is_(None) if caref is None else Certificate.caref == caref,
+                    Certificate.issuer.is_(None) if issuer is None else Certificate.issuer == issuer)
+            for src, caref, issuer in keys]))
+    search = request.args.get('search', '').strip()
+    if search:
+        safe = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        pattern = f'%{safe}%'
+        query = query.filter(db.or_(
+            Certificate.subject_cn.ilike(pattern, escape='\\'),
+            Certificate.descr.ilike(pattern, escape='\\'),
+            Certificate.serial_number.ilike(pattern, escape='\\'),
+            Certificate.issuer.ilike(pattern, escape='\\')))
+
+    query = query.order_by(*sort.clauses)
     total = query.count()
     certs = query.offset((page - 1) * per_page).limit(per_page).all()
 
@@ -384,5 +463,6 @@ def get_acme_history():
 
     return success_response(
         data=data,
-        meta={'total': total, 'page': page, 'per_page': per_page}
+        meta={'total': total, 'page': page, 'per_page': per_page,
+              'cas': sorted(issuer_groups)}
     )

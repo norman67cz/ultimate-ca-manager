@@ -14,6 +14,8 @@ import pytest
 from utils.datetime_utils import utc_now
 from utils.days_remaining import days_remaining
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 @pytest.fixture()
 def twelve_hours_left():
@@ -81,6 +83,8 @@ class TestTheProducersAgree:
 
             row = db.session.get(Certificate, cert['id'])
             row.valid_to = utc_now() + timedelta(hours=12)
+            # A long certificate at its end: a short-lived one gets no e-mail (#477)
+            row.valid_from = utc_now() - timedelta(days=90)
             db.session.commit()
 
             try:

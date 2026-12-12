@@ -3,26 +3,64 @@ HSM Service - Main service layer for HSM operations
 Factory pattern for provider instantiation and database operations.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict, List, Optional, Any, Type
 from datetime import datetime
+from pathlib import Path
+import hashlib
 import json
 import logging
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from sqlalchemy import or_, update
+
 import fips_mode
+from config.settings import Config
 from models import db
 from models.hsm import HsmProvider, HsmKey
 from services import compliance_signer
 from services.hsm.ecdsa_signature import coordinate_bytes, ecdsa_to_der
 from services.hsm.base_provider import (
-    BaseHsmProvider, HsmKeyInfo, brainpool_refusal,
-    HsmError, HsmConnectionError, HsmOperationError, HsmConfigError
+    BaseHsmProvider, HsmKeyInfo, brainpool_refusal, mldsa_refusal,
+    HsmError, HsmConnectionError, HsmOperationError, HsmConfigError, HsmSecretUnreadable
 )
 from utils import key_algorithms
 from utils.datetime_utils import utc_now
+from utils.encryption import SecretUnreadable
+from utils.ha import SOFTHSM_LOCAL, ha_enabled, refuse_softhsm_in_ha
+from utils.process_lock import LockBusyError, process_lock
 from utils import hsm_check, pkcs11_config
 
 logger = logging.getLogger(__name__)
 
+# Set while an authority's own key wrapper signs: any other caller is refused a key an authority holds
+_AUTHORITY_SIGNING = ContextVar('hsm_authority_signing', default=False)
+
+
+@contextmanager
+def authority_signing():
+    token = _AUTHORITY_SIGNING.set(True)
+    try:
+        yield
+    finally:
+        _AUTHORITY_SIGNING.reset(token)
+
+# Seconds a key generation waits for another on the same provider (RSA-4096 on a device is slow)
+GENERATE_LOCK_TIMEOUT = 60
+
+
+
+def _spki_fingerprint(pem) -> Optional[bytes]:
+    try:
+        public = serialization.load_pem_public_key(pem.encode() if isinstance(pem, str) else pem)
+        der = public.public_bytes(serialization.Encoding.DER,
+                                  serialization.PublicFormat.SubjectPublicKeyInfo)
+        return hashlib.sha256(der).digest()
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        return None
 
 
 def _spki_from_pkcs1_pem(pem):
@@ -79,6 +117,36 @@ class HsmService:
         return brainpool_refusal(f"provider type '{provider_type}'", algorithm, supported)
 
     @classmethod
+    def mldsa_refusal(cls, provider_type: str, algorithm: Optional[str]) -> Optional[str]:
+        """Why this provider type cannot hold an ML-DSA *algorithm* key, or None."""
+        provider_class = cls._provider_registry.get(provider_type)
+        supported = bool(provider_class and provider_class.SIGNS_ML_DSA)
+        library = getattr(provider_class, 'ML_DSA_LIBRARY', None)
+        return mldsa_refusal(f"provider type '{provider_type}'", algorithm, supported, library)
+
+    @staticmethod
+    def refuse_in_fips_mode(algorithm: Optional[str]) -> None:
+        """The HSM signs, not the loaded module: FIPS mode takes only what every module
+        approves (RSA, NIST curves), whatever the loaded one approves on top."""
+        registered = key_algorithms.get(algorithm) if algorithm else None
+        if registered is not None and not registered.fips_static:
+            fips_mode.refuse(f'{registered.display} keys')
+
+    @staticmethod
+    def eddsa_refusal(algorithm: Optional[str]) -> Optional[str]:
+        """Why an EdDSA *algorithm* key is not used on any HSM, or None: no provider wrapper signs with one."""
+        alg = key_algorithms.get(algorithm) if algorithm else None
+        if alg is not None and alg.family in ('ED25519', 'ED448'):
+            return f'{alg.display} keys are not supported on an HSM: an EdDSA CA key is a software key'
+        return None
+
+    @classmethod
+    def algorithm_refusal(cls, provider_type: str, algorithm: Optional[str]) -> Optional[str]:
+        """Why this provider type cannot hold an *algorithm* key (EdDSA, Brainpool, ML-DSA), or None."""
+        return (cls.eddsa_refusal(algorithm) or cls.brainpool_refusal(provider_type, algorithm)
+                or cls.mldsa_refusal(provider_type, algorithm))
+
+    @classmethod
     def get_available_providers(cls) -> List[str]:
         """Get list of available (registered) provider types"""
         return list(cls._provider_registry.keys())
@@ -105,7 +173,10 @@ class HsmService:
             )
         
         provider_class = cls._provider_registry[provider.type]
-        config = provider.get_config()
+        try:
+            config = provider.connection_config()
+        except SecretUnreadable as e:
+            raise HsmSecretUnreadable(str(e)) from e
         return provider_class(config)
     
     # =========================================================================
@@ -159,6 +230,9 @@ class HsmService:
         certification, error = compliance_signer.normalize_certification(certification)
         if error:
             raise ValueError(error)
+        if compliance_signer.softhsm_config(provider_type, config, name):
+            fips_mode.refuse_softhsm()
+            refuse_softhsm_in_ha()
 
         # Check name uniqueness
         if HsmProvider.query.filter_by(name=name).first():
@@ -216,6 +290,11 @@ class HsmService:
             certification, error = compliance_signer.normalize_certification(certification)
             if error:
                 raise ValueError(error)
+        # Turning a provider into SoftHSM is creating one; editing an existing one is not
+        if not compliance_signer.softhsm_provider(provider) and compliance_signer.softhsm_config(
+                provider.type, provider.get_config() if config is None else config, name or provider.name):
+            fips_mode.refuse_softhsm()
+            refuse_softhsm_in_ha()
 
         if name:
             # Check name uniqueness
@@ -226,16 +305,17 @@ class HsmService:
         
         if config is not None:
             # The form never carries the PIN kept when a new SoftHSM token took over.
-            previous_pin = provider.get_config().get('previous_user_pin')
+            previous_pin = provider.editable_config().get('previous_user_pin')
             if previous_pin and 'previous_user_pin' not in config:
                 config = {**config, 'previous_user_pin': previous_pin}
             # set_config encrypts sensitive fields and drops mask sentinels
             # ('***'/'********') so an operator updating non-secret fields
             # via the UI doesn't wipe stored credentials.
             provider.set_config(config)
-            # Reset status when config changes
+            # Reset status when config changes; the module read last may not be this one
             provider.status = 'unknown'
             provider.error_message = None
+            provider.module_info = None
         
         if certification_given:
             provider.certification = certification
@@ -304,6 +384,8 @@ class HsmService:
             provider.status = 'connected' if result.get('success') else 'error'
             provider.last_tested_at = utc_now()
             provider.error_message = None if result.get('success') else result.get('message')
+            if result.get('success'):
+                provider.module_info = json.dumps(result['module']) if result.get('module') else None
             db.session.commit()
             
             return result
@@ -314,9 +396,11 @@ class HsmService:
             provider.error_message = str(e)
             db.session.commit()
             
+            # The route names an unreadable secret as such; the message names which one
             return {
                 'success': False,
-                'message': str(e)
+                'message': str(e),
+                **({'reason': 'secret_unreadable'} if isinstance(e, SecretUnreadable) else {}),
             }
         except Exception as e:
             provider.status = 'error'
@@ -382,16 +466,20 @@ class HsmService:
         provider = db.session.get(HsmProvider, provider_id)
         if not provider:
             raise ValueError(f"Provider not found: {provider_id}")
+        if compliance_signer.softhsm_provider(provider):
+            refuse_softhsm_in_ha()
         
         # Validate algorithm
         if algorithm not in HsmKey.VALID_ALGORITHMS:
             raise ValueError(f"Invalid algorithm: {algorithm}")
-        refusal = cls.brainpool_refusal(provider.type, algorithm)
+        refusal = cls.algorithm_refusal(provider.type, algorithm)
         if refusal:
             raise HsmOperationError(refusal)
         registered = key_algorithms.get(algorithm)
-        if registered is not None and not registered.fips_approved:
-            fips_mode.refuse(f'{registered.display} keys')
+        if registered is None and key_algorithms.is_post_quantum(algorithm):
+            raise ValueError(f'{algorithm} keys are not available on this build: '
+                             'they need OpenSSL 3.5 or later')
+        cls.refuse_in_fips_mode(algorithm)
         
         # Validate purpose
         if purpose not in HsmKey.VALID_PURPOSES:
@@ -401,41 +489,75 @@ class HsmService:
         key_type = 'symmetric' if algorithm.startswith('AES') else 'asymmetric'
         
         try:
-            # Generate key in HSM
-            hsm = cls._get_provider_instance(provider)
-            with hsm:
-                key_info = hsm.generate_key(
-                    label=label,
-                    algorithm=algorithm,
-                    purpose=purpose,
-                    extractable=extractable
-                )
-            
-            # Save to database
-            key = HsmKey(
-                provider_id=provider_id,
-                key_identifier=key_info.key_identifier,
-                label=key_info.label,
-                algorithm=key_info.algorithm,
-                key_type=key_info.key_type,
-                purpose=key_info.purpose,
-                public_key_pem=key_info.public_key_pem,
-                is_extractable=key_info.is_extractable,
-                extra_data=json.dumps(key_info.metadata) if key_info.metadata else None
-            )
-            
-            db.session.add(key)
+            # A request queued behind another must not hold a database connection while it waits
             db.session.commit()
-            
+            # Providers check a name, then create it: one generation at a time per provider,
+            # or two requests both find the name free (one instance; Key Vault cannot do better)
+            with process_lock(Path(Config.DATA_DIR) / f'.ucm_hsm_generate_{provider_id}.lock',
+                              timeout=GENERATE_LOCK_TIMEOUT, purpose='generating an HSM key',
+                              subject='HSM key generation'):
+                hsm = cls._get_provider_instance(provider)
+                with hsm:
+                    key_info = hsm.generate_key(
+                        label=label,
+                        algorithm=algorithm,
+                        purpose=purpose,
+                        extractable=extractable
+                    )
+
+                # Save to database
+                key = HsmKey(
+                    provider_id=provider_id,
+                    key_identifier=key_info.key_identifier,
+                    label=key_info.label,
+                    algorithm=key_info.algorithm,
+                    key_type=key_info.key_type,
+                    purpose=key_info.purpose,
+                    public_key_pem=key_info.public_key_pem,
+                    is_extractable=key_info.is_extractable,
+                    extra_data=json.dumps(key_info.metadata) if key_info.metadata else None
+                )
+
+                try:
+                    if key_info.public_key_pem:  # a key pair UCM generated (BR 6.1.1.3)
+                        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+                        from models.generated_key import remember_generated_key
+                        remember_generated_key(load_pem_public_key(key_info.public_key_pem.encode()))
+                    db.session.add(key)
+                    db.session.commit()
+                except Exception:
+                    cls._drop_unrecorded_key(provider, key_info)
+                    raise
+
             logger.info(f"Generated HSM key: {label} ({algorithm}) in {provider.name}")
             return key
-            
-        except HsmError:
+
+        except (HsmError, LockBusyError):
             raise
         except Exception as e:
             logger.exception(f"Failed to generate HSM key: {label}")
             raise HsmOperationError(f"Failed to generate key: {str(e)}")
     
+    @classmethod
+    def _drop_unrecorded_key(cls, provider, key_info) -> None:
+        """A key whose row could not be stored leaves the HSM, unless a row holds its name:
+        deleting by name would then take someone else's key (Azure ids differ by version)."""
+        try:
+            db.session.rollback()
+            held = HsmKey.query.filter(
+                HsmKey.provider_id == provider.id,
+                or_(HsmKey.key_identifier == key_info.key_identifier, HsmKey.label == key_info.label),
+            ).first()
+            if held:
+                logger.warning("HSM key %s has no row of its own, kept: another row holds its name",
+                               key_info.key_identifier)
+                return
+            with cls._get_provider_instance(provider) as hsm:
+                hsm.delete_key(key_info.key_identifier)
+        except Exception:
+            logger.warning("HSM key %s was not recorded and could not be deleted",
+                           key_info.key_identifier, exc_info=True)
+
     @classmethod
     def delete_key(cls, key_id: int) -> bool:
         """
@@ -531,13 +653,17 @@ class HsmService:
         """The digest the key's provider signs with when *requested* is asked
         for. Providers that hash with any digest return the request; those
         that bind the digest to the key (curve-matched ECDSA, a KMS key
-        version) return that one. Cached per key and request."""
-        cache_key = (key_id, requested)
-        if cache_key in cls._signing_hash_cache:
-            return cls._signing_hash_cache[cache_key]
+        version) return that one. Cached per key material and request."""
         key = db.session.get(HsmKey, key_id)
         if not key:
             raise ValueError(f"Key not found: {key_id}")
+        # Read the shared row even if this session still holds an older ORM instance.
+        pem = db.session.execute(db.select(HsmKey.public_key_pem).where(HsmKey.id == key_id)).scalar_one()
+        fingerprint = _spki_fingerprint(pem)
+        cache_key = (key_id, fingerprint, requested)
+        # No SPKI, no cache: the row has no version to bind to; wrappers load the SPKI first, so one round trip.
+        if fingerprint and cache_key in cls._signing_hash_cache:
+            return cls._signing_hash_cache[cache_key]
         try:
             hsm = cls._get_provider_instance(key.provider)
             name = hsm.hash_for_key(key.key_identifier, key_algorithm or key.algorithm, requested) or requested
@@ -546,8 +672,60 @@ class HsmService:
             # the request stands, and signing itself will say what is wrong
             logger.debug(f"Signing digest for HSM key {key_id} left as requested: {e}")
             return requested
-        cls._signing_hash_cache[cache_key] = name
+        if fingerprint:
+            cls._signing_hash_cache[cache_key] = name
         return name
+
+    @staticmethod
+    def _cached_public_key(key: HsmKey):
+        try:
+            pem = key.public_key_pem
+            return serialization.load_pem_public_key(pem.encode() if isinstance(pem, str) else pem)
+        except Exception:
+            return None
+
+    @classmethod
+    def _registered_algorithm(cls, key: HsmKey):
+        """Registry entry of *key*, read off its public key before its stored label."""
+        public = cls._cached_public_key(key)
+        label = key_algorithms.label_for_public_key(public) if public is not None else None
+        return key_algorithms.get(label) or key_algorithms.get(key.algorithm)
+
+    @classmethod
+    def fips_signing_refusal(cls, key: HsmKey) -> Optional[str]:
+        """What FIPS mode refuses to sign with *key* ('RSA 1024 keys'), or None: only RSA keys
+        ``fips_rsa_bits_approved`` admits and the registered algorithms every module approves sign.
+        Cached public key, then label."""
+        public = cls._cached_public_key(key)
+        if isinstance(public, rsa.RSAPublicKey):
+            approved = key_algorithms.fips_rsa_bits_approved(public.key_size)
+            return None if approved else f'RSA {public.key_size} keys'
+        if public is None and key_algorithms.rsa_bits_of_label(key.algorithm) is not None:
+            approved = key_algorithms.fips_rsa_bits_approved(key_algorithms.rsa_bits_of_label(key.algorithm))
+            return None if approved else f'{key.algorithm} keys'
+        # A public key that can be read decides alone: its label may say anything
+        label = key.algorithm if public is None else key_algorithms.label_for_public_key(public)
+        registered = key_algorithms.get(label)
+        if registered is not None:
+            return None if registered.fips_static else f'{registered.display} keys'
+        if isinstance(public, ec.EllipticCurvePublicKey):
+            return f'EC {public.curve.name} keys'
+        return f'{key.algorithm or "UNKNOWN"} keys'
+
+    @classmethod
+    def refuse_signing_in_fips_mode(cls, key: HsmKey, fetch: bool = True) -> None:
+        """FipsRestricted unless *key* signs in FIPS mode; with *fetch*, a public key missing
+        from the cache is asked of the provider first, and its label decides if none comes."""
+        if not fips_mode.enabled():
+            return
+        if fetch and not key.public_key_pem:
+            try:
+                cls.get_public_key(key.id)
+            except Exception as e:
+                logger.debug(f"Public key of HSM key {key.id} unavailable, judged on its label: {e}")
+        refusal = cls.fips_signing_refusal(key)
+        if refusal:
+            fips_mode.refuse(refusal)
 
     @classmethod
     def sign(cls, key_id: int, data: bytes, algorithm: Optional[str] = None,
@@ -562,6 +740,8 @@ class HsmService:
             hash_algorithm: Digest to sign with ('sha256', 'sha384', 'sha512'),
                 the one the signature's AlgorithmIdentifier names
             padding: 'pss' for RSASSA-PSS, refused by a provider that cannot
+
+        A key an authority holds signs inside authority_signing() only (HsmKeyBound otherwise).
             
         Returns:
             Signature bytes
@@ -572,6 +752,19 @@ class HsmService:
         
         if key.purpose not in ('signing', 'all'):
             raise ValueError(f"Key {key.label} is not for signing")
+        if not _AUTHORITY_SIGNING.get():
+            # An authority's key signs through it, where a CA in the CA/Browser Forum mode checks first
+            from services.hsm.key_binding import HsmKeyBound, summary, token_key_holders
+            held = token_key_holders(key)
+            if held:
+                raise HsmKeyBound(f"HSM key '{key.label}' backs the {summary(held)}: it signs through it only")
+        # The HSM signs, not the module: a key bound before the switch or restored after it
+        # signs in FIPS mode only if every module approves its algorithm
+        cls.refuse_signing_in_fips_mode(key)
+        registered = cls._registered_algorithm(key)
+        pure = registered is not None and not registered.needs_digest
+        if pure and (hash_algorithm or padding):
+            raise ValueError(f"{registered.label} signs the data itself: no digest or padding applies")
         
         provider = key.provider
         try:
@@ -586,8 +779,10 @@ class HsmService:
                                      hash_algorithm=hash_algorithm, **extra)
 
             # PKCS#11 and Azure return ECDSA as raw r || s; X.509 needs DER (#366).
-            signature = ecdsa_to_der(
-                signature, coordinate_bytes(key.algorithm, key.public_key_pem))
+            if not pure:
+                signature = ecdsa_to_der(
+                    signature, coordinate_bytes(key.algorithm, key.public_key_pem),
+                    signature_format=getattr(hsm, 'ECDSA_SIGNATURE_FORMAT', 'der'))
 
             logger.debug(f"Signed data with HSM key: {key.label}")
             return signature
@@ -603,7 +798,27 @@ class HsmService:
     # =========================================================================
     
     @classmethod
-    def sync_keys(cls, provider_id: int) -> Dict[str, int]:
+    def _refresh_reading(cls, known: HsmKey, key_info: HsmKeyInfo) -> bool:
+        """Refresh readable material; return whether a previously known key changed."""
+        previous = _spki_fingerprint(known.public_key_pem)
+        current = _spki_fingerprint(key_info.public_key_pem)
+        algorithm_changed = (key_info.algorithm in HsmKey.VALID_ALGORITHMS
+                             and key_info.algorithm != known.algorithm)
+        if algorithm_changed:
+            known.algorithm = key_info.algorithm
+        if current:
+            known.public_key_pem = key_info.public_key_pem
+        elif algorithm_changed:
+            known.public_key_pem = None
+        # A corrected label over the same readable SPKI is not new key material.
+        same_material = bool(current) and current == previous
+        changed = not same_material and (algorithm_changed or bool(previous and current))
+        if changed:
+            cls.forget_signing_hash(known.id)
+        return changed
+
+    @classmethod
+    def sync_keys(cls, provider_id: int) -> Dict[str, Any]:
         """
         Sync keys from HSM to database.
         Adds new keys found in HSM and removes missing ones, except keys another
@@ -615,11 +830,15 @@ class HsmService:
 
         Returns:
             Dict with 'added', 'removed', 'unchanged', 'missing_kept' and
-            'listing_errors' counts
+            'listing_errors' counts, plus 'changed_referenced_key_ids' for authorities
+            whose token material changed
         """
         provider = db.session.get(HsmProvider, provider_id)
         if not provider:
             raise ValueError(f"Provider not found: {provider_id}")
+        # Rows synced from a SoftHSM token would only be valid on the node that answered
+        if compliance_signer.softhsm_provider(provider):
+            refuse_softhsm_in_ha()
         
         try:
             hsm = cls._get_provider_instance(provider)
@@ -627,13 +846,16 @@ class HsmService:
                 hsm_keys = hsm.list_keys()
             listing_errors = len(getattr(hsm, 'list_errors', None) or [])
 
-            # Get existing keys in DB
-            db_keys = {k.key_identifier: k for k in provider.keys}
+            # Rows read under the provider lock: a concurrent sync commits first, then this one
+            # finds its rows, as a sync run after it would (the token is read outside the lock)
+            cls._lock_provider(provider_id)
+            db_keys = {k.key_identifier: k for k in HsmKey.query.filter_by(provider_id=provider_id)}
             hsm_key_ids = {k.key_identifier for k in hsm_keys}
             
             added = 0
             removed = 0
             unchanged = 0
+            changed_ids = set()
             
             # Add new keys from HSM
             for key_info in hsm_keys:
@@ -652,15 +874,18 @@ class HsmService:
                     db.session.add(key)
                     added += 1
                 else:
+                    known = db_keys[key_info.key_identifier]
                     level = (key_info.metadata or {}).get('protection_level')
                     if level:
-                        known = db_keys[key_info.key_identifier]
                         known.set_metadata({**known.get_metadata(), 'protection_level': level})
+                    if cls._refresh_reading(known, key_info):
+                        changed_ids.add(known.id)
                     unchanged += 1
             
             # A partial listing proves nothing missing; a referenced key is never dropped
             # (deleting it would null the CA's hsm_key_id).
             referenced = cls._referenced_hsm_key_ids()
+            changed_referenced = sorted(changed_ids & referenced)
             missing_kept = 0
             for key_id, key in db_keys.items():
                 if key_id in hsm_key_ids:
@@ -679,7 +904,8 @@ class HsmService:
                     f"{missing_kept} missing key(s) kept")
             logger.info(f"Synced HSM keys for {provider.name}: +{added} -{removed} ={unchanged}")
             return {'added': added, 'removed': removed, 'unchanged': unchanged,
-                    'missing_kept': missing_kept, 'listing_errors': listing_errors}
+                    'missing_kept': missing_kept, 'listing_errors': listing_errors,
+                    'changed_referenced_key_ids': changed_referenced}
 
         except HsmError:
             db.session.rollback()
@@ -688,6 +914,17 @@ class HsmService:
             db.session.rollback()
             logger.exception(f"Failed to sync HSM keys for {provider.name}")
             raise HsmOperationError(f"Failed to sync keys: {str(e)}")
+
+    @staticmethod
+    def _lock_provider(provider_id):
+        """Lock the provider row until the transaction ends: FOR UPDATE on PostgreSQL, the
+        database write lock (no-op UPDATE) on SQLite, as key_binding.lock_key does for a key."""
+        if db.session.get_bind().dialect.name == 'sqlite':
+            table = HsmProvider.__table__
+            # updated_at is named so its onupdate does not date a sync as an edit
+            db.session.execute(update(table).where(table.c.id == provider_id)
+                               .values(id=table.c.id, updated_at=table.c.updated_at))
+        return HsmProvider.query.filter_by(id=provider_id).with_for_update().one_or_none()
 
     @staticmethod
     def _referenced_hsm_key_ids() -> set:
@@ -708,11 +945,29 @@ class HsmService:
         """Rewrite legacy PKCS#11 config keys (library_path/pin) in-place."""
         if provider.type != 'pkcs11':
             return False
-        raw = provider.get_config()
+        raw = provider.editable_config()
         if not pkcs11_config.pkcs11_config_needs_normalization(raw):
             return False
         provider.set_config(pkcs11_config.normalize_pkcs11_config(raw))
         return True
+
+    @staticmethod
+    def warn_local_softhsm():
+        """HA node start: say once that SoftHSM providers only work where their token is."""
+        if not ha_enabled():
+            return []
+        names = []
+        for provider in HsmProvider.query.all():
+            try:
+                if compliance_signer.softhsm_provider(provider):
+                    names.append(provider.name)
+            except Exception as exc:
+                # One unreadable configuration must not hide the others
+                logger.warning("HA: HSM provider %s could not be read: %s", provider.name, type(exc).__name__)
+        if names:
+            logger.warning("HA: SoftHSM provider(s) %s keep their token on this node only; "
+                           "CAs on those keys cannot sign elsewhere", ", ".join(names))
+        return names
 
     @staticmethod
     def auto_register_softhsm():
@@ -734,7 +989,7 @@ class HsmService:
         pin = os.environ.get('HSM_DEFAULT_PIN')
         existing = HsmProvider.query.filter_by(name='SoftHSM-Default').first()
         if existing:
-            config = existing.get_config()
+            config = existing.editable_config()
             aimed_at_default = config.get('token_label', 'UCM-Default') == 'UCM-Default'
             takeover = bool(pin and os.environ.get('HSM_TOKEN_CREATED') == '1' and aimed_at_default)
             restore = bool(
@@ -761,6 +1016,8 @@ class HsmService:
                     db.session.rollback()
                     logger.warning("Failed to update the SoftHSM-Default provider: %s", e)
                     return
+                if takeover:
+                    HsmService._drop_kept_softhsm_pin()
                 if repaired:
                     logger.info("Repaired PKCS#11 config keys for SoftHSM-Default provider")
                 if takeover:
@@ -773,6 +1030,9 @@ class HsmService:
                         "SoftHSM tokens were carried over from /var/lib/softhsm/tokens: "
                         "SoftHSM-Default opens them with the PIN it had before"
                     )
+            if not aimed_at_default:
+                # The kept PIN is UCM-Default's: a row aimed at another token never takes it
+                HsmService._drop_kept_softhsm_pin()
             return
 
         if not pin:
@@ -781,6 +1041,14 @@ class HsmService:
         lib_path = hsm_check._find_softhsm()
         if not lib_path:
             logger.debug("HSM_DEFAULT_PIN set but SoftHSM library not found, skipping auto-register")
+            return
+        try:
+            fips_mode.refuse_softhsm()
+        except fips_mode.FipsRestricted as e:
+            logger.warning("SoftHSM-Default not registered: %s", e)
+            return
+        if ha_enabled():
+            logger.warning("SoftHSM-Default not registered: %s", SOFTHSM_LOCAL)
             return
 
         try:
@@ -801,3 +1069,13 @@ class HsmService:
         except Exception as e:
             db.session.rollback()
             logger.warning(f"Failed to auto-register SoftHSM provider: {e}")
+            return
+        HsmService._drop_kept_softhsm_pin()
+
+    @staticmethod
+    def _drop_kept_softhsm_pin():
+        """The image entrypoint keeps the new token's PIN on disk until a committed row holds it."""
+        try:
+            (Path(Config.DATA_DIR) / 'softhsm' / '.default-pin').unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("SoftHSM-Default registered, but its kept PIN file could not be removed: %s", e)

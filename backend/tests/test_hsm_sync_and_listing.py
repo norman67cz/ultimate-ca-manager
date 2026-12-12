@@ -12,22 +12,32 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
+from tests.optional_backends import needs
 from services.hsm.base_provider import HsmKeyInfo
 
-pkcs11 = pytest.importorskip('pkcs11')
-from pkcs11 import Attribute, KeyType, ObjectClass  # noqa: E402
-from pkcs11.exceptions import AttributeTypeInvalid  # noqa: E402
-from pkcs11.util.ec import encode_named_curve_parameters  # noqa: E402
+# Imported here, not by importorskip: a module skipped at collection would vanish from the
+# SoftHSM job instead of failing it; without python-pkcs11 each test skips (fails under the job)
+try:
+    import pkcs11
+    from pkcs11 import Attribute, KeyType, ObjectClass
+    from pkcs11.exceptions import AttributeTypeInvalid
+    from pkcs11.util.ec import encode_named_curve_parameters
+    HAS_PKCS11 = True
+except ImportError:
+    HAS_PKCS11 = False
+
+pytestmark = pytest.mark.skipif(not HAS_PKCS11, reason='python-pkcs11 not installed')
 
 SOFTHSM_MODULES = ('/usr/lib/softhsm/libsofthsm2.so',
                    '/usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so',
                    '/usr/lib64/pkcs11/libsofthsm2.so',
                    '/usr/local/lib/softhsm/libsofthsm2.so')
 SOFTHSM_MODULE = next((m for m in SOFTHSM_MODULES if os.path.exists(m)), None)
-needs_softhsm = pytest.mark.skipif(
-    not (SOFTHSM_MODULE and shutil.which('softhsm2-util')), reason='SoftHSM not installed')
+needs_softhsm = needs('softhsm', HAS_PKCS11 and SOFTHSM_MODULE and shutil.which('softhsm2-util'),
+                      reason='SoftHSM or python-pkcs11 not installed')
 
 
 # ---------------------------------------------------------------------------
@@ -175,9 +185,13 @@ class TestAzureCurveLabels:
         assert provider._key_to_key_info(soft).metadata == {'protection_level': 'SOFTWARE'}
 
     def test_a_generated_key_is_recorded_as_hsm_protected(self):
+        from azure.core.exceptions import ResourceNotFoundError
         provider = _azure_provider()
+
+        def get_key(name):
+            raise ResourceNotFoundError('no such key')
         provider._key_client = SimpleNamespace(
-            create_ec_key=lambda **kw: _azure_ec_key(azure_keys.KeyCurveName.p_384))
+            get_key=get_key, create_ec_key=lambda **kw: _azure_ec_key(azure_keys.KeyCurveName.p_384))
         assert provider.generate_key('ca', 'EC-P384').metadata == {'protection_level': 'HSM'}
 
     def test_a_key_that_cannot_be_fetched_is_reported(self):
@@ -289,11 +303,89 @@ class TestSyncKeys:
             with app.app_context():
                 assert db.session.get(HsmKey, ids['a']).get_metadata()['protection_level'] == 'HSM'
 
+    def test_a_known_key_takes_the_label_and_spki_the_provider_now_reads(self, app):
+        """A row synced before its type was named (raw label, unparsable public key)."""
+        from models import db
+        from models.hsm import HsmKey
+        public = ec.generate_private_key(ec.SECP384R1()).public_key()
+        spki = public.public_bytes(serialization.Encoding.PEM,
+                                   serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        with _provider_with_keys(app, 'refresh', ['a']) as (pid, ids, _ca):
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                row.algorithm, row.public_key_pem = 'ecdsa-p384', 'cmF3IGJ5dGVz'
+                db.session.commit()
+            listed = _info('a')
+            listed.algorithm, listed.public_key_pem = 'EC-P384', spki
+            _sync(app, pid, _ListingProvider([listed]))
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                assert (row.algorithm, row.public_key_pem) == ('EC-P384', spki)
+
+    def test_a_key_keeps_its_label_but_accepts_readable_spki_from_unknown_reading(self, app):
+        from models import db
+        from models.hsm import HsmKey
+        spki = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        other = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        with _provider_with_keys(app, 'keep', ['a']) as (pid, ids, _ca):
+            with app.app_context():
+                db.session.get(HsmKey, ids['a']).public_key_pem = spki
+                db.session.commit()
+            listed = _info('a')
+            listed.algorithm, listed.public_key_pem = 'UNKNOWN', other
+            _sync(app, pid, _ListingProvider([listed]))
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                assert (row.algorithm, row.public_key_pem) == ('EC-P256', other)
+
+    def test_a_rekeyed_slot_takes_the_new_key_and_forgets_the_old_public_key(self, app):
+        """A slot that holds a different key now: its cached SPKI belongs to the key that no longer exists."""
+        from models import db
+        from models.hsm import HsmKey
+        old = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        old_pem = old.public_bytes(serialization.Encoding.PEM,
+                                   serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        fresh = ec.generate_private_key(ec.SECP384R1()).public_key()
+        fresh_pem = fresh.public_bytes(serialization.Encoding.PEM,
+                                       serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        with _provider_with_keys(app, 'rekey', ['a']) as (pid, ids, _ca):
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                row.algorithm, row.public_key_pem = 'RSA-2048', old_pem
+                db.session.commit()
+            listed = _info('a')
+            listed.algorithm, listed.public_key_pem = 'EC-P384', fresh_pem
+            _sync(app, pid, _ListingProvider([listed]))
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                assert (row.algorithm, row.public_key_pem) == ('EC-P384', fresh_pem)
+
+    def test_a_rekeyed_slot_drops_the_cached_key_when_the_new_one_cannot_be_read(self, app):
+        """Even when the provider cannot export the new public half, the old key's SPKI must not survive."""
+        from models import db
+        from models.hsm import HsmKey
+        old = ec.generate_private_key(ec.SECP256R1()).public_key()
+        old_pem = old.public_bytes(serialization.Encoding.PEM,
+                                   serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        with _provider_with_keys(app, 'rekey-fail', ['a']) as (pid, ids, _ca):
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                row.public_key_pem = old_pem
+                db.session.commit()
+            listed = _info('a')
+            listed.algorithm, listed.public_key_pem = 'EC-P384', None
+            _sync(app, pid, _ListingProvider([listed]))
+            with app.app_context():
+                row = db.session.get(HsmKey, ids['a'])
+                assert row.algorithm == 'EC-P384' and not row.public_key_pem
+
     def test_an_unreferenced_missing_key_is_still_removed(self, app):
         with _provider_with_keys(app, 'clean', ['a', 'gone']) as (pid, _ids, _ca):
             result = _sync(app, pid, _ListingProvider([_info('a'), _info('new')]))
             assert result == {'added': 1, 'removed': 1, 'unchanged': 1,
-                              'missing_kept': 0, 'listing_errors': 0}
+                              'missing_kept': 0, 'listing_errors': 0, 'changed_referenced_key_ids': []}
             assert _surviving(app, pid) == {'a', 'new'}
 
 

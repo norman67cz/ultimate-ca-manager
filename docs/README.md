@@ -8,6 +8,8 @@ Technical documentation for Ultimate Certificate Manager.
 - **[ADMIN_GUIDE.md](./ADMIN_GUIDE.md)**: Server configuration & administration
 - **[ADVANCED-FEATURES.md](./ADVANCED-FEATURES.md)**: Advanced features overview
 - **[SECURITY.md](./SECURITY.md)**: Security documentation
+- **[RBAC.md](./RBAC.md)**: Access control: built-in roles, custom roles, groups and permissions limited to some CAs
+- **[TRANSLATIONS.md](./TRANSLATIONS.md)**: Wording rules for the ten interface languages, with the term tables and their sources
 
 ## Installation
 
@@ -17,6 +19,8 @@ Technical documentation for Ultimate Certificate Manager.
 ## Integrations
 
 - **[integrations/intune-scep.md](./integrations/intune-scep.md)**: Microsoft Intune SCEP enrollment (live challenge validation via Entra app registration)
+- **[integrations/acme-proxy-clients.md](./integrations/acme-proxy-clients.md)**: ACME proxy for hosts without DNS API access (per-client setup, DNS resolver limits)
+- **[integrations/acme-proxy-dns-update.md](./integrations/acme-proxy-dns-update.md)**: ACME proxy DNS UPDATE (RFC 2136) listener: settings for cert-manager, acme.sh, certbot, lego, win-acme and Posh-ACME
 
 ## API
 
@@ -26,7 +30,8 @@ Technical documentation for Ultimate Certificate Manager.
 
 - **[HSM_DOCKER.md](./HSM_DOCKER.md)**: HSM integration in Docker
 - **[LOG_ROTATION.md](./LOG_ROTATION.md)**: Log rotation configuration
-- **[REDIS.md](./REDIS.md)**: Redis, reserved for a future high-availability mode
+- **[MANAGING_INSTANCES.md](./MANAGING_INSTANCES.md)**: Managing several instances: the state route, the API key scopes and source networks a console uses, the instance identity
+- **[REDIS.md](./REDIS.md)**: Redis, optional: holds the sessions and events of a high-availability cluster instead of PostgreSQL
 - **[TESTING.md](./TESTING.md)**: Testing & linting guide (unit + E2E + ESLint + Ruff)
 
 ### ACME testing notes
@@ -35,6 +40,7 @@ Technical documentation for Ultimate Certificate Manager.
 - **[testing/ACME-PUBLIC-VHOST.md](./testing/ACME-PUBLIC-VHOST.md)**: Public ACME vhost, wildcard TLS, test plan
 - **[testing/ACME-PROXY-MULTI-CA.md](./testing/ACME-PROXY-MULTI-CA.md)**: Multi-CA proxy endpoints
 - **[testing/ACME-DNS-PROPAGATION.md](./testing/ACME-DNS-PROPAGATION.md)**: DNS-01 propagation checks
+- **[testing/ACME-PROXY-DNS-UPDATE.md](./testing/ACME-PROXY-DNS-UPDATE.md)**: ACME proxy DNS UPDATE (RFC 2136) listener: tests and end-to-end lab with real clients
 
 ## Architecture
 
@@ -44,7 +50,7 @@ Technical documentation for Ultimate Certificate Manager.
 | API | REST v2 (`/api/v2`) |
 | Auth | Session-based |
 | Database | SQLite (default) or PostgreSQL 13+ |
-| Frontend | React 18 + Radix UI + Vite |
+| Frontend | React 19 + Radix UI + Vite |
 
 ## Links
 

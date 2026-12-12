@@ -10,6 +10,10 @@ from urllib.parse import urlparse, urljoin
 logger = logging.getLogger(__name__)
 
 
+class HostUnresolvable(ValueError):
+    """The name did not resolve: nothing can be reached, so a guard refuses it all the same."""
+
+
 def validate_url_not_private(url: str) -> None:
     """Validate that a URL doesn't resolve to a private/reserved IP.
     
@@ -61,8 +65,8 @@ def validate_host_not_private(host: str) -> list:
     # port/userinfo and happily connects to the private address behind it.
     try:
         addrs = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Cannot resolve host {host}: {e}")
+    except (socket.gaierror, UnicodeError) as e:  # UnicodeError: idna cannot encode the name
+        raise HostUnresolvable(f"Cannot resolve host {host}: {e}")
 
     chosen = []
     for _, _, _, _, sockaddr in addrs:
@@ -345,8 +349,8 @@ def validate_url_not_cloud_metadata(url: str, allow_loopback: bool = False) -> N
     # would otherwise switch the guard off entirely.
     try:
         addrs = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Cannot resolve host {host}: {e}")
+    except (socket.gaierror, UnicodeError) as e:  # UnicodeError: idna cannot encode the name
+        raise HostUnresolvable(f"Cannot resolve host {host}: {e}")
     for _, _, _, _, sockaddr in addrs:
         ip = ipaddress.ip_address(sockaddr[0])
         reason = _forbidden_ip_reason(ip, allow_loopback)
@@ -381,6 +385,18 @@ _pinned_resolution = threading.local()
 
 
 def _patched_create_connection(address, *args, **kwargs):
+    sock = _pinned_create_connection(address, *args, **kwargs)
+    watch = getattr(_pinned_resolution, 'socket_watch', None)
+    if watch is not None:
+        try:
+            watch(sock)
+        except BaseException:
+            sock.close()
+            raise
+    return sock
+
+
+def _pinned_create_connection(address, *args, **kwargs):
     """urllib3.util.connection.create_connection wrapper that re-routes
     the connection to a thread-locally pinned IP while keeping the
     original hostname intact for SNI / cert verification.
@@ -426,10 +442,23 @@ def _ensure_urllib3_patched():
 
 
 @contextmanager
+def watch_sockets(callback):
+    """Within this block, every socket urllib3 opens on this thread is passed to
+    `callback` as soon as it is connected (before TLS, which detaches it)."""
+    _ensure_urllib3_patched()
+    prev = getattr(_pinned_resolution, 'socket_watch', None)
+    _pinned_resolution.socket_watch = callback
+    try:
+        yield
+    finally:
+        _pinned_resolution.socket_watch = prev
+
+
+@contextmanager
 def pin_host(host: str, ip):
     """Within this block, all urllib3 connections to `host` go to `ip` —
     a single IP string, or a list of validated IPs tried in order (see
-    _patched_create_connection)."""
+    _pinned_create_connection)."""
     _ensure_urllib3_patched()
     pinned = getattr(_pinned_resolution, 'host_to_ip', None)
     if pinned is None:
@@ -480,8 +509,8 @@ def _resolve_and_validate(url: str, allow_loopback: bool = False) -> tuple:
 
     try:
         addrs = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Cannot resolve {host}: {e}")
+    except (socket.gaierror, UnicodeError) as e:  # UnicodeError: idna cannot encode the name
+        raise HostUnresolvable(f"Cannot resolve {host}: {e}")
 
     chosen = []
     for _, _, _, _, sockaddr in addrs:

@@ -20,16 +20,6 @@ beforeAll(() => {
   }
 })
 
-vi.mock('@radix-ui/react-toast', () => ({
-  Provider: ({ children }) => <div>{children}</div>,
-  Root: ({ children }) => <div>{children}</div>,
-  Title: ({ children }) => <div>{children}</div>,
-  Description: ({ children }) => <div>{children}</div>,
-  Action: ({ children }) => <div>{children}</div>,
-  Close: ({ children }) => <div>{children}</div>,
-  Viewport: () => null,
-}))
-
 vi.mock('@radix-ui/react-dialog', () => ({
   Root: ({ children, open }) => (open ? <div>{children}</div> : null),
   Trigger: ({ children }) => <div>{children}</div>,
@@ -39,6 +29,11 @@ vi.mock('@radix-ui/react-dialog', () => ({
   Title: ({ children }) => <div>{children}</div>,
   Description: ({ children }) => <div>{children}</div>,
   Close: ({ children }) => <div>{children}</div>,
+}))
+
+// The default buttons are translated: English strings stand in for the catalogue.
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (k) => ({ 'common.cancel': 'Cancel', 'common.confirm': 'Confirm' }[k] ?? k) }),
 }))
 
 import { NotificationProvider, useNotification } from '../NotificationContext'
@@ -58,9 +53,9 @@ function renderProvider() {
   )
 }
 
-/** Text of every <button> currently on screen. */
+/** Text of every labelled <button> on screen (the close cross of the dialog has none). */
 function buttonLabels() {
-  return screen.queryAllByRole('button').map((b) => b.textContent.trim())
+  return screen.queryAllByRole('button').map((b) => b.textContent.trim()).filter(Boolean)
 }
 
 describe('showConfirm — cancelText: null hides the Cancel button', () => {

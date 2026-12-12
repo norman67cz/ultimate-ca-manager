@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -26,15 +26,15 @@ vi.mock('../../contexts', () => ({
   useNotification: () => ({ showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn() }),
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
   useTheme: () => ({ theme: 'dark', setTheme: vi.fn(), resolvedTheme: 'dark', themes: ['light', 'dark'] }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
   AuthProvider: ({ children }) => children,
   ThemeProvider: ({ children }) => children,
   NotificationProvider: ({ children }) => children,
   MobileProvider: ({ children }) => children,
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
@@ -60,13 +60,14 @@ vi.mock('../../services/tsa.service', () => ({
   tsaService: {
     getConfig: vi.fn(),
     updateConfig: vi.fn().mockResolvedValue({ data: {} }),
-    getStats: vi.fn().mockResolvedValue({ data: { total_requests: 0 } }),
+    getStats: vi.fn().mockResolvedValue({ data: { total: 0 } }),
     getSignerCandidates: vi.fn().mockResolvedValue({ data: [] }),
     issueSignerCertificate: vi.fn(),
   },
 }))
 
 import TSAPage from '../TSAPage'
+import { TSA_LABELS, findAlgorithm } from '../../lib/keyAlgorithms'
 import { tsaService } from '../../services/tsa.service'
 
 function setConfig(overrides = {}) {
@@ -81,16 +82,15 @@ function setConfig(overrides = {}) {
 }
 
 async function openSettingsTab() {
-  render(<MemoryRouter><TSAPage /></MemoryRouter>)
-  const tabs = await screen.findAllByText('tsa.groups.settings')
-  fireEvent.click(tabs[tabs.length - 1])
+  render(<MemoryRouter initialEntries={['/tsa-config?tab=config']}><TSAPage /></MemoryRouter>)
+  await screen.findByText('tsa.signingCertDesc')
 }
 
 describe('TSAPage — one-click signer issuance (#312)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     tsaService.updateConfig.mockResolvedValue({ data: {} })
-    tsaService.getStats.mockResolvedValue({ data: { total_requests: 0 } })
+    tsaService.getStats.mockResolvedValue({ data: { total: 0 } })
     tsaService.getSignerCandidates.mockResolvedValue({ data: [] })
     tsaService.issueSignerCertificate.mockResolvedValue({
       data: { selected: true, certificate: { refid: 'new-ts-1' }, signer: { configured: true, usable: true } },
@@ -119,8 +119,8 @@ describe('TSAPage — one-click signer issuance (#312)', () => {
     expect(payload).toMatchObject({
       ca_refid: 'ca-tsa',
       cn: 'UCM Timestamping Authority',
-      key_type: 'RSA',
-      key_size: '3072',
+      key_type: findAlgorithm(TSA_LABELS[0]).issue[0],
+      key_size: findAlgorithm(TSA_LABELS[0]).issue[1],
     })
     // reloaded config + candidates after issuance
     await waitFor(() => expect(tsaService.getConfig).toHaveBeenCalledTimes(2))

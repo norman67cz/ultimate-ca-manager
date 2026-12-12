@@ -10,8 +10,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa, ec
 from cryptography.hazmat.primitives import serialization
 from auth.unified import require_auth
 from utils.response import success_response, error_response
+from utils.issuance_defaults import DEFAULT_ACME_ACCOUNT_KEY_TYPE
 from utils.db_transaction import safe_commit
 from utils.datetime_utils import utc_isoformat
+from utils.pagination import parse_request_pagination, parse_request_sort, rank_of
 from services.acme.acme_client_service import CERT_KEY_TYPES
 from services.acme.jwk_thumbprint import jwk_thumbprint
 from utils import key_algorithms
@@ -53,15 +55,52 @@ def _public_jwk(private_key) -> dict:
     raise ValueError(f'Unsupported ACME account key: {type(public_key).__name__}')
 
 
+def _jwk_key_label(jwk_text):
+    """Registry label of the key a stored JWK holds ('RSA-2048', 'EC-P256'), None if unreadable."""
+    try:
+        jwk = json.loads(jwk_text) if isinstance(jwk_text, str) else jwk_text
+        if jwk.get('kty') == 'RSA':
+            n = base64.urlsafe_b64decode(jwk['n'] + '=' * (-len(jwk['n']) % 4))
+            bits = int.from_bytes(n, 'big').bit_length()
+            return f'RSA-{bits}' if bits else None
+        # A crv names a key only under the kty that allows it (RFC 7518 6.2, RFC 8037)
+        families = {'EC': ('EC',), 'OKP': ('ED25519', 'ED448')}.get(jwk.get('kty'))
+        alg = key_algorithms.get(jwk.get('crv')) if families else None
+        return alg.label if alg and alg.family in families else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+# RFC 8555 7.1.6: valid, then the two terminal states
+ACCOUNT_STATES = ('valid', 'deactivated', 'revoked')
+
+_ACCOUNT_SORT = {
+    'created_at': AcmeAccount.created_at,
+    'account_id': AcmeAccount.account_id,
+    'status': rank_of(AcmeAccount.status, ACCOUNT_STATES),
+    # The stored JSON contact list: orders by its first address
+    'contact': AcmeAccount.contact,
+    # Counted per row in the ORDER BY (no join, same statement count)
+    'orders': db.select(db.func.count(AcmeOrder.id))
+              .where(AcmeOrder.account_id == AcmeAccount.account_id).scalar_subquery(),
+}
+
+
 @bp.route('/api/v2/acme/accounts', methods=['GET'])
 @require_auth(['read:acme'])
 def list_acme_accounts():
-    """List ACME accounts"""
-    accounts = AcmeAccount.query.order_by(AcmeAccount.created_at.desc()).limit(100).all()
+    """ACME accounts, a page at a time (100 by default, the former ceiling), with their total."""
+    page, per_page = parse_request_pagination(default_per_page=100, max_per_page=100)
+    sort = parse_request_sort(_ACCOUNT_SORT, ('created_at', 'desc'), tiebreak=AcmeAccount.id)
+    query = AcmeAccount.query
+    total = query.count()
+    accounts = query.order_by(*sort.clauses).offset((page - 1) * per_page).limit(per_page).all()
 
     # One grouped count rather than one query per account.
     order_counts = dict(
         db.session.query(AcmeOrder.account_id, db.func.count(AcmeOrder.id))
+        .filter(AcmeOrder.account_id.in_([acc.account_id for acc in accounts]))
         .group_by(AcmeOrder.account_id)
         .all()
     )
@@ -75,11 +114,12 @@ def list_acme_accounts():
             'contact': acc.contact_list,
             'terms_of_service_agreed': acc.terms_of_service_agreed,
             'jwk_thumbprint': acc.jwk_thumbprint,
+            'key_type': _jwk_key_label(acc.jwk),
             'orders_count': order_counts.get(acc.account_id, 0),
             'created_at': utc_isoformat(acc.created_at)
         })
 
-    return success_response(data=data)
+    return success_response(data=data, meta={'total': total, 'page': page, 'per_page': per_page})
 
 
 @bp.route('/api/v2/acme/accounts', methods=['POST'])
@@ -91,7 +131,7 @@ def create_acme_account():
         return error_response('Request body required', 400)
 
     email = data.get('email', '').strip()
-    key_type = data.get('key_type', 'RSA-2048')
+    key_type = data.get('key_type', DEFAULT_ACME_ACCOUNT_KEY_TYPE)
     agree_tos = data.get('agree_tos', False)
 
     if not email:
@@ -106,9 +146,12 @@ def create_acme_account():
     if key_type not in account_types:
         return error_response(f'Key type must be one of: {", ".join(account_types)}', 400)
 
-    # Check for existing account with same email
+    # Same address = one whole element of the stored JSON contact list, in any case,
+    # on both engines; `_` and `%` in it are literal, not wildcards
+    element = json.dumps(f'mailto:{email}').lower()
+    literal = element.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     existing = AcmeAccount.query.filter(
-        AcmeAccount.contact.like(f'%{email}%')
+        db.func.lower(AcmeAccount.contact).like(f'%{literal}%', escape='\\')
     ).first()
     if existing:
         return error_response(f'An account with email {email} already exists', 409)
@@ -119,6 +162,8 @@ def create_acme_account():
 
         # The JWK describes the key actually generated, never the requested label.
         private_key = key_algorithms.generate(key_type)
+        from models.generated_key import remember_generated_key
+        remember_generated_key(private_key.public_key())  # a key pair UCM generated (BR 6.1.1.3)
         jwk_dict = _public_jwk(private_key)
 
         # The same RFC 7638 canonicalization the ACME service and the proxy
@@ -216,6 +261,7 @@ def get_acme_account(account_id):
         'contact': acc.contact_list,
         'terms_of_service_agreed': acc.terms_of_service_agreed,
         'jwk_thumbprint': acc.jwk_thumbprint,
+        'key_type': _jwk_key_label(acc.jwk),
         'created_at': utc_isoformat(acc.created_at)
     })
 

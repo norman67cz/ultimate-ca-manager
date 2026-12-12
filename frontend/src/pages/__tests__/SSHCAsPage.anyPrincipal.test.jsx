@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -15,11 +15,13 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
-vi.mock('../../contexts', () => ({
-  useNotification: () => ({
+// One object, as the provider's memoized value: new functions on each render reload the list without end
+const notify = vi.hoisted(() => ({
     showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
     showConfirm: vi.fn().mockResolvedValue(false),
-  }),
+  }))
+vi.mock('../../contexts', () => ({
+  useNotification: () => notify,
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
 }))
 

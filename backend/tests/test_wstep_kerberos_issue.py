@@ -6,6 +6,7 @@ for the "ticket already verified" path. Real end-to-end verification is a
 lab AD exercise (see memory/project_xcep_wstep_lab_testing.md).
 """
 import base64
+import contextlib
 import json
 
 import pytest
@@ -16,38 +17,57 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
 from lxml import etree
 
+from tests.ad_connector_support import clear_connectors, mount_connector
 from models import CA, ADConnectorConfig, AuditLog, Certificate, db
 from models.certificate_template import CertificateTemplate
 from models.system_config import SystemConfig
+from tests.fixtures.templates import delete_templates, template_ids_named, templates_created_here_removed
 from services.ad_connector import lookup as ad_lookup
 from services.kerberos import negotiate_auth
 from services.wstep.soap_envelope import ADDRESSING_NS, SOAP_NS, WST_NS, WSSE_NS
 from utils.upn_san import extract_upns_from_san_list
+from tests.windows_profile_support import connectors_kept, restore, set_config, snapshot, template_extension
+from tests.windows_profile_support import windows_profiles_restored  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
 
 ISSUE_URL = '/ADCertificateService_CES_Kerberos/service.svc'
 KERBEROS_PRINCIPAL = 'HOST$@HAGLAND.DOMAIN'
 
 
+@pytest.fixture(autouse=True, scope='module')
+def _templates_stay_in_this_module(app):
+    with templates_created_here_removed(app):
+        yield
+
+
 def _set_config(key, value):
-    row = SystemConfig.query.filter_by(key=key).first()
-    if row is None:
-        db.session.add(SystemConfig(key=key, value=value))
-    else:
-        row.value = value
-    db.session.commit()
+    set_config(key, value)
+
+
+@pytest.fixture(autouse=True)
+def _connectors_put_back(app):
+    with connectors_kept(app):
+        yield
+
+
+@pytest.fixture
+def no_connector_serving(app):
+    """No enabled connector, whatever another file left: none checks the requester's realm."""
+    with app.app_context():
+        ADConnectorConfig.query.update({'enabled': False})
+        db.session.commit()
 
 
 @pytest.fixture(scope='module')
 def wstep_kerberos_config(app, create_ca):
     ca_data = create_ca(cn='WSTEP Kerberos CA')
-    keys = ('wstep_enabled', 'wstep_ca_refid', 'wstep_validity_days')
+    keys = ('wstep_enabled', 'wstep_ca_refid', 'wstep_validity_days', 'windows_realm')
     with app.app_context():
-        previous = {
-            key: (SystemConfig.query.filter_by(key=key).first().value
-                  if SystemConfig.query.filter_by(key=key).first() else None)
-            for key in keys
-        }
+        previous = snapshot(keys)
         ca = db.session.get(CA, ca_data['id'])
+        # The default profile serves the realm of the principals of this file
+        _set_config('windows_realm', 'HAGLAND.DOMAIN')
         _set_config('wstep_enabled', 'true')
         _set_config('wstep_ca_refid', ca.refid)
         _set_config('wstep_validity_days', '30')
@@ -55,34 +75,75 @@ def wstep_kerberos_config(app, create_ca):
     yield ca_data
 
     with app.app_context():
-        for key, value in previous.items():
-            row = SystemConfig.query.filter_by(key=key).first()
-            if value is None:
-                if row is not None:
-                    db.session.delete(row)
-            elif row is None:
-                db.session.add(SystemConfig(key=key, value=value))
-            else:
-                row.value = value
-        db.session.commit()
+        restore(previous)
 
 
 def _make_csr(common_name='machine.hagland.domain'):
+    """A manual request asking for clientAuth, the EKU of the Enroll ACL template."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     csr = x509.CertificateSigningRequestBuilder().subject_name(
         x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    ).add_extension(
+        x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False,
     ).sign(key, hashes.SHA256())
     return csr, key
 
 
-def _make_naked_csr():
+def _make_naked_csr(template=None):
     """No CN, no SAN -- what real Windows GPO machine autoenrollment
-    submits, trusting the CA to derive the subject from AD."""
+    submits, trusting the CA to derive the subject from AD; ``template``: the
+    extension naming its template, which CertEnroll copies from the policy."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    csr = x509.CertificateSigningRequestBuilder().subject_name(
-        x509.Name([])
-    ).sign(key, hashes.SHA256())
-    return csr, key
+    builder = x509.CertificateSigningRequestBuilder().subject_name(x509.Name([]))
+    if template is not None:
+        builder = builder.add_extension(template, critical=False)
+    return builder.sign(key, hashes.SHA256()), key
+
+
+_NAKED_MACHINE = 'Test Naked CSR Machine'
+
+
+@contextlib.contextmanager
+def _machine_template(app, ca_id):
+    """A machine template pinned to ``ca_id``; yields the extension that names it."""
+    from models import CATemplatePin
+    with app.app_context():
+        delete_templates(template_ids_named(_NAKED_MACHINE))
+        template = CertificateTemplate(name=_NAKED_MACHINE, template_type='vpn_client', is_active=True,
+                                       extensions_template=json.dumps({'extended_key_usage': ['clientAuth']}))
+        db.session.add(template)
+        db.session.flush()
+        db.session.add(CATemplatePin(ca_id=ca_id, template_id=template.id))
+        db.session.commit()
+        extension = template_extension(db.session.get(CA, ca_id), template)
+    try:
+        yield extension
+    finally:
+        with app.app_context():
+            delete_templates(template_ids_named(_NAKED_MACHINE))
+            db.session.commit()
+
+
+def _named(app, ca_id, name):
+    with app.app_context():
+        return template_extension(db.session.get(CA, ca_id), CertificateTemplate.query.filter_by(name=name).one())
+
+
+def _template_less_renewal(app, ca_id):
+    """A naked request renewing the requester's Windows certificate issued without template (before
+    3.0, its SID): the Kerberos request still served without a matched template. Returns (body, new key)."""
+    from services.ca_service import CAService
+    from tests.test_wstep_renew_tls import _cmc_renewal, _rst
+    old_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    old_csr = x509.CertificateSigningRequestBuilder().subject_name(
+        x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'old.hagland.domain')])).sign(old_key, hashes.SHA256())
+    with app.app_context():
+        pem, _serial = CAService.sign_csr_from_crypto(ca=db.session.get(CA, ca_id), csr=old_csr,
+                                                      validity_days=30, source='wstep',
+                                                      requester_sid='S-1-5-21-1-2-3-1000')
+    old = x509.load_pem_x509_certificate(pem.encode())
+    csr, key = _make_naked_csr()
+    return _rst(_cmc_renewal(csr, [(key, None), (old_key, old)])), key
 
 
 def _build_rst(csr, message_id='urn:uuid:test-krb-rst-1'):
@@ -109,7 +170,7 @@ def _build_rst(csr, message_id='urn:uuid:test-krb-rst-1'):
 
 def _issued_cert_from_rstr(response_bytes):
     root = etree.fromstring(response_bytes)
-    bst_el = root.find(f'.//{{{WSSE_NS}}}BinarySecurityToken')
+    bst_el = root.find(f'.//{{{WST_NS}}}RequestedSecurityToken/{{{WSSE_NS}}}BinarySecurityToken')
     assert bst_el is not None and bst_el.text
     return x509.load_der_x509_certificate(base64.b64decode(bst_el.text))
 
@@ -149,7 +210,8 @@ def test_issue_rejects_failed_negotiation(client, wstep_kerberos_config, monkeyp
     assert r.status_code == 401, r.data
 
 
-def test_issue_succeeds_with_authenticated_negotiation(client, app, wstep_kerberos_config, monkeypatch):
+def test_issue_succeeds_with_authenticated_negotiation(client, app, wstep_kerberos_config, monkeypatch,
+                                                       no_connector_serving):
     monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
     monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
     monkeypatch.setattr(
@@ -157,16 +219,19 @@ def test_issue_succeeds_with_authenticated_negotiation(client, app, wstep_kerber
         lambda auth_header, connection_key: _authenticated_result('bXV0dWFsLXRva2Vu'),
     )
     # Strong cert mapping (KB5014754) is unconditional whenever AD Connector
-    # is configured+enabled -- this test doesn't configure it itself, but
-    # module-scoped app/db state can leak an enabled connector in from an
-    # earlier test in this file, so mock defensively regardless.
-    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+    # is configured+enabled; no_connector_serving turns off any left by another file.
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
-    csr, key = _make_csr()
-    r = client.post(
-        ISSUE_URL, data=_build_rst(csr),
-        headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
-    )
+    # A template whose subject the client supplies: a machine template's comes from AD
+    _configure_acl_template(app, None, wstep_kerberos_config['id'])
+    try:
+        csr, key = _make_csr()
+        r = client.post(
+            ISSUE_URL, data=_build_rst(csr),
+            headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
+        )
+    finally:
+        _clear_acl_template(app)
     assert r.status_code == 200
     assert r.headers.get('WWW-Authenticate') == 'Negotiate bXV0dWFsLXRva2Vu'
 
@@ -181,16 +246,37 @@ def test_issue_succeeds_with_authenticated_negotiation(client, app, wstep_kerber
         assert log is not None
 
 
+def test_issue_resolves_the_requester_in_the_connector_of_the_default_profile(client, app, wstep_kerberos_config,
+                                                                              monkeypatch, no_connector_serving):
+    from tests.ad_connector_support import add_connector
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result('bXV0dWFsLXRva2Vu'))
+    asked = []
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid',
+                        lambda config, sam_account_name: asked.append(config.id) or 'S-1-5-21-1-2-3-1000')
+    with app.app_context():
+        # The lowest id is a foreign realm: using it would refuse the requester
+        mount_connector(name='forest-a', server='dc.a.example', base_dn='DC=a,DC=example', bind_dn='svc', enabled=True)
+        second = add_connector('forest-b', server='dc1.hagland.domain', base_dn='DC=hagland,DC=domain',
+                               bind_dn='svc', enabled=True, link=True)
+        second_id = second.id
+    _configure_acl_template(app, None, wstep_kerberos_config['id'])
+    try:
+        csr, _key = _make_csr()
+        r = client.post(ISSUE_URL, data=_build_rst(csr),
+                        headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    finally:
+        _clear_acl_template(app)
+    assert r.status_code == 200, r.data
+    assert asked == [second_id]
+
+
 def _configure_ad_connector(app):
     with app.app_context():
-        ADConnectorConfig.query.delete()
-        config = ADConnectorConfig(
-            server='dc1.hagland.domain', base_dn='DC=hagland,DC=domain',
-            bind_dn='svc-ucm', enabled=True,
-        )
-        config.bind_password = 'irrelevant'
-        db.session.add(config)
-        db.session.commit()
+        mount_connector(server='dc1.hagland.domain', base_dn='DC=hagland,DC=domain',
+                        bind_dn='svc-ucm', enabled=True)
 
 
 def _clear_ad_derived_templates(app):
@@ -199,26 +285,58 @@ def _clear_ad_derived_templates(app):
     derivation is rejected when nothing has opted in could false-pass/fail
     depending on test execution order."""
     with app.app_context():
-        CertificateTemplate.query.filter_by(name='Test AD User Template').delete()
+        delete_templates(template_ids_named('Test AD User Template'))
         db.session.commit()
 
 
-def _configure_ad_derived_user_template(app):
+def _configure_ad_derived_user_template(app, ca_id):
     """An active template with ad_derived_subject=True -- the per-template
     opt-in wstep_service._user_ad_derivation_enabled gates user-branch
-    derivation on. Unpinned: _resolve_templates_for_ca falls back to every
-    active template when a CA has nothing pinned, so this alone is enough
-    to make the CA eligible."""
+    derivation on -- pinned to ``ca_id`` beside the class's anchor."""
+    from models import CATemplatePin
+
     with app.app_context():
-        CertificateTemplate.query.filter_by(name='Test AD User Template').delete()
+        delete_templates(template_ids_named('Test AD User Template'))
         template = CertificateTemplate(
             name='Test AD User Template', template_type='client_auth',
             extensions_template='{}', is_active=True, ad_derived_subject=True,
         )
         db.session.add(template)
+        db.session.flush()
+        db.session.add(CATemplatePin(ca_id=ca_id, template_id=template.id))
         db.session.commit()
 
 
+_NAKED_ANCHOR = 'Test Naked CSR Anchor'
+
+
+@pytest.fixture(scope='class')
+def _ca_offers_only_its_templates(app, wstep_kerberos_config):
+    """Pins a clientAuth template, which a naked CSR does not match, to the CA:
+    the CA then offers only what the class pins, not every active template of the database."""
+    import json
+
+    from models import CATemplatePin
+
+    with app.app_context():
+        delete_templates(template_ids_named(_NAKED_ANCHOR))
+        anchor = CertificateTemplate(
+            name=_NAKED_ANCHOR, template_type='client_auth', is_active=True,
+            extensions_template=json.dumps({'extended_key_usage': ['clientAuth']}),
+        )
+        db.session.add(anchor)
+        db.session.flush()
+        db.session.add(CATemplatePin(ca_id=wstep_kerberos_config['id'], template_id=anchor.id))
+        db.session.commit()
+    # The machine template GPO autoenrollment names
+    with _machine_template(app, wstep_kerberos_config['id']) as machine:
+        yield machine
+    with app.app_context():
+        delete_templates(template_ids_named(_NAKED_ANCHOR, 'Test AD User Template'))
+        db.session.commit()
+
+
+@pytest.mark.usefixtures('_ca_offers_only_its_templates')
 class TestNakedCsrSubjectDerivation:
     """Real Windows GPO machine autoenrollment submits a CSR with no CN and
     no SAN for machine templates, trusting the CA to derive the subject
@@ -237,11 +355,11 @@ class TestNakedCsrSubjectDerivation:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_computer_dns_hostname',
-            lambda sam_account_name: 'win11.hagland.domain',
+            lambda _config, sam_account_name: 'win11.hagland.domain',
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
-        csr, key = _make_naked_csr()
+        csr, key = _make_naked_csr(_named(app, wstep_kerberos_config['id'], _NAKED_MACHINE))
         r = client.post(
             ISSUE_URL, data=_build_rst(csr),
             headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
@@ -260,21 +378,24 @@ class TestNakedCsrSubjectDerivation:
     def test_naked_csr_with_failed_ad_lookup_still_rejected(
         self, client, app, wstep_kerberos_config, monkeypatch
     ):
+        """Refused with the directory's reason: the naked request followed the policy."""
         _configure_ad_connector(app)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
         monkeypatch.setattr(
             negotiate_auth, 'authenticate_negotiate',
             lambda auth_header, connection_key: _authenticated_result(),
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_computer_dns_hostname', lambda sam_account_name: None)
+        monkeypatch.setattr(ad_lookup, 'lookup_computer_dns_hostname', lambda _config, sam_account_name: None)
 
-        csr, _key = _make_naked_csr()
+        csr, _key = _make_naked_csr(_named(app, wstep_kerberos_config['id'], _NAKED_MACHINE))
         r = client.post(
             ISSUE_URL, data=_build_rst(csr),
             headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
         )
         assert r.status_code == 400
+        assert b'The certificate subject is built from Active Directory, which could not resolve the requester' in r.data, r.data
 
     def test_naked_csr_with_realm_mismatch_still_rejected(
         self, client, app, wstep_kerberos_config, monkeypatch
@@ -325,7 +446,7 @@ class TestNakedCsrSubjectDerivation:
         gets a subject and SAN derived from AD, matching real ADCS's own
         User-template enrollment shape."""
         _configure_ad_connector(app)
-        _configure_ad_derived_user_template(app)
+        _configure_ad_derived_user_template(app, wstep_kerberos_config['id'])
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
         monkeypatch.setattr(
@@ -336,12 +457,12 @@ class TestNakedCsrSubjectDerivation:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_user_ad_identity',
-            lambda sam_account_name: {
+            lambda _config, sam_account_name: {
                 'dn_components': self._GOLDEN_USER_DN_COMPONENTS,
                 'upn': self._GOLDEN_USER_UPN,
             },
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         csr, key = _make_naked_csr()
         r = client.post(
@@ -377,7 +498,7 @@ class TestNakedCsrSubjectDerivation:
         a hard requirement (unlike real ADCS's CT_FLAG_SUBJECT_REQUIRE_EMAIL,
         which would decline enrollment outright for any user without one)."""
         _configure_ad_connector(app)
-        _configure_ad_derived_user_template(app)
+        _configure_ad_derived_user_template(app, wstep_kerberos_config['id'])
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
         monkeypatch.setattr(
@@ -388,13 +509,13 @@ class TestNakedCsrSubjectDerivation:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_user_ad_identity',
-            lambda sam_account_name: {
+            lambda _config, sam_account_name: {
                 'dn_components': self._GOLDEN_USER_DN_COMPONENTS,
                 'upn': self._GOLDEN_USER_UPN,
                 'mail': self._GOLDEN_USER_UPN,
             },
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         csr, key = _make_naked_csr()
         r = client.post(
@@ -430,7 +551,8 @@ class TestNakedCsrSubjectDerivation:
         ...) means the naked CSR falls through to the pre-existing
         rejection, never a crash or a bypass."""
         _configure_ad_connector(app)
-        _configure_ad_derived_user_template(app)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
+        _configure_ad_derived_user_template(app, wstep_kerberos_config['id'])
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
         monkeypatch.setattr(
@@ -439,7 +561,7 @@ class TestNakedCsrSubjectDerivation:
                 status='authenticated', client_principal='alice@HAGLAND.DOMAIN',
             ),
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_user_ad_identity', lambda sam_account_name: None)
+        monkeypatch.setattr(ad_lookup, 'lookup_user_ad_identity', lambda _config, sam_account_name: None)
 
         csr, _key = _make_naked_csr()
         r = client.post(
@@ -455,6 +577,7 @@ class TestNakedCsrSubjectDerivation:
         + a successful lookup -- without any ad_derived_subject template,
         derivation must not fire even if AD would have resolved the user."""
         _configure_ad_connector(app)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
         _clear_ad_derived_templates(app)
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
@@ -466,32 +589,28 @@ class TestNakedCsrSubjectDerivation:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_user_ad_identity',
-            lambda sam_account_name: {
+            lambda _config, sam_account_name: {
                 'dn_components': self._GOLDEN_USER_DN_COMPONENTS,
                 'upn': self._GOLDEN_USER_UPN,
             },
         )
 
-        csr, _key = _make_naked_csr()
+        csr, _key = _make_naked_csr(_named(app, wstep_kerberos_config['id'], _NAKED_ANCHOR))
         r = client.post(
             ISSUE_URL, data=_build_rst(csr),
             headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
         )
         assert r.status_code == 400
+        assert b'CSR subject must include a non-empty CN or a SubjectAltName' in r.data, r.data
 
 
 def _clear_acl_template(app):
-    from models import CATemplatePin
-
     with app.app_context():
-        existing = CertificateTemplate.query.filter_by(name='Test Enroll ACL Template').first()
-        if existing:
-            CATemplatePin.query.filter_by(template_id=existing.id).delete()
-            db.session.delete(existing)
-            db.session.commit()
+        delete_templates(template_ids_named('Test Enroll ACL Template'))
+        db.session.commit()
 
 
-def _configure_acl_template(app, allowed_ad_group, ca_id, extended_key_usage=None):
+def _configure_acl_template(app, allowed_ad_group, ca_id, extended_key_usage=('clientAuth',)):
     """An active template with an Enroll ACL group set, PINNED to ``ca_id``.
 
     Pinning matters here specifically: ``_resolve_templates_for_ca`` falls
@@ -505,13 +624,11 @@ def _configure_acl_template(app, allowed_ad_group, ca_id, extended_key_usage=Non
     lower id would silently win the tie-break instead of this one --
     exactly the failure mode this pin closes off.
 
-    ``extended_key_usage=None`` (empty EKU) matches a plain populated CSR
-    with score 0 -- see _match_template -- exercising the confident-match
-    branch of the ACL gate. A non-empty ``extended_key_usage`` (e.g.
-    ``['clientAuth']``) instead makes this template score negative against
-    both a populated no-EKU CSR and a naked CSR, so _match_template returns
-    None for either -- exercising the CA-wide fallback branch instead (see
-    _required_enroll_acl_groups).
+    The clientAuth template matches ``_make_csr``'s clientAuth request (the
+    confident-match branch of the ACL gate) and scores negative against a
+    naked CSR, which then takes the CA-wide fallback branch (see
+    _required_enroll_acl_groups). A template whose subject the request names
+    must configure its EKUs, or issuance is refused.
 
     Also clears 'Test AD User Template' (used by the derivation tests
     above), since an empty-EKU variant of it would otherwise tie-break
@@ -523,7 +640,7 @@ def _configure_acl_template(app, allowed_ad_group, ca_id, extended_key_usage=Non
     _clear_ad_derived_templates(app)
     _clear_acl_template(app)
     with app.app_context():
-        extensions = {'extended_key_usage': extended_key_usage} if extended_key_usage else {}
+        extensions = {'extended_key_usage': list(extended_key_usage)}
         template = CertificateTemplate(
             name='Test Enroll ACL Template', template_type='client_auth',
             extensions_template=json.dumps(extensions), is_active=True,
@@ -553,9 +670,9 @@ class TestEnrollAcl:
         )
         monkeypatch.setattr(
             ad_lookup, 'is_member_of_group',
-            lambda sam_account_name, group: (sam_account_name, group) == ('HOST$', 'VPN-Enroll'),
+            lambda _config, sam_account_name, group: (sam_account_name, group) == ('HOST$', 'VPN-Enroll'),
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         try:
             csr, key = _make_csr()
@@ -578,7 +695,8 @@ class TestEnrollAcl:
             negotiate_auth, 'authenticate_negotiate',
             lambda auth_header, connection_key: _authenticated_result(),
         )
-        monkeypatch.setattr(ad_lookup, 'is_member_of_group', lambda sam_account_name, group: False)
+        monkeypatch.setattr(ad_lookup, 'is_member_of_group', lambda _config, sam_account_name, group: False)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         try:
             csr, _key = _make_csr()
@@ -587,6 +705,35 @@ class TestEnrollAcl:
                 headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
             )
             assert r.status_code == 400
+            assert b'Requester is not authorized to enroll against this template' in r.data, r.data
+        finally:
+            _clear_acl_template(app)
+
+    def test_pinned_template_deactivated_refuses_instead_of_skipping_the_acl(self, client, app, wstep_kerberos_config, monkeypatch):
+        """The CA's only pinned template switched off: it offers nothing, so no
+        request slips through without a template and its Enroll ACL."""
+        _configure_ad_connector(app)
+        _configure_acl_template(app, 'VPN-Enroll', wstep_kerberos_config['id'])
+        with app.app_context():
+            CertificateTemplate.query.filter_by(name='Test Enroll ACL Template').update({'is_active': False})
+            db.session.commit()
+        monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+        monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+        monkeypatch.setattr(
+            negotiate_auth, 'authenticate_negotiate',
+            lambda auth_header, connection_key: _authenticated_result(),
+        )
+        monkeypatch.setattr(ad_lookup, 'is_member_of_group', lambda _config, sam_account_name, group: False)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
+
+        try:
+            csr, _key = _make_csr()
+            r = client.post(
+                ISSUE_URL, data=_build_rst(csr),
+                headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
+            )
+            assert r.status_code == 500
+            assert _fault_text_and_code(r.data) == ('This CA offers no certificate template', 's:Receiver')
         finally:
             _clear_acl_template(app)
 
@@ -596,6 +743,7 @@ class TestEnrollAcl:
         propagates that as a denial, not a silent bypass, when the
         connector/DC is unreachable."""
         _configure_ad_connector(app)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
         _configure_acl_template(app, 'VPN-Enroll', wstep_kerberos_config['id'])
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
@@ -611,7 +759,11 @@ class TestEnrollAcl:
                 ISSUE_URL, data=_build_rst(csr),
                 headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
             )
-            assert r.status_code == 400
+            # Denied all the same, but as the server's failure (SOAP env:Receiver), not the requester's
+            assert r.status_code == 500
+            assert _fault_text_and_code(r.data) == (
+                'The directory could not be reached to check enrollment rights', 's:Receiver')
+            assert b'DC unreachable' not in r.data
         finally:
             _clear_acl_template(app)
 
@@ -630,11 +782,11 @@ class TestEnrollAcl:
             lambda auth_header, connection_key: _authenticated_result(),
         )
 
-        def _fail_if_called(sam_account_name, group):
+        def _fail_if_called(_config, sam_account_name, group):
             raise AssertionError('is_member_of_group must not be called when nothing is restricted')
 
         monkeypatch.setattr(ad_lookup, 'is_member_of_group', _fail_if_called)
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         try:
             csr, key = _make_csr()
@@ -651,14 +803,12 @@ class TestEnrollAcl:
     def test_naked_csr_falls_back_to_ca_wide_restricted_templates_and_denies(
         self, client, app, wstep_kerberos_config, monkeypatch
     ):
-        """The real GPO machine-autoenrollment scenario: a naked CSR (no
-        EKU extension at all) never confidently matches a template that
-        itself declares an EKU (see _match_template's docstring), so
-        _match_template returns None. Without the CA-wide fallback in
-        _required_enroll_acl_groups, this template's allowed_ad_group would
-        never be checked at all -- silently defeating the ACL for exactly
-        the unattended-autoenrollment case it exists to restrict."""
+        """A naked CSR (no EKU extension at all) renewing a certificate issued
+        without template matches none, so _match_template returns None. Without
+        the CA-wide fallback in _required_enroll_acl_groups, this template's
+        allowed_ad_group would never be checked at all."""
         _configure_ad_connector(app)
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
         _configure_acl_template(app, 'VPN-Enroll', wstep_kerberos_config['id'], extended_key_usage=['clientAuth'])
         monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
         monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
@@ -668,17 +818,18 @@ class TestEnrollAcl:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_computer_dns_hostname',
-            lambda sam_account_name: 'win11.hagland.domain',
+            lambda _config, sam_account_name: 'win11.hagland.domain',
         )
-        monkeypatch.setattr(ad_lookup, 'is_member_of_group', lambda sam_account_name, group: False)
+        monkeypatch.setattr(ad_lookup, 'is_member_of_group', lambda _config, sam_account_name, group: False)
 
         try:
-            csr, _key = _make_naked_csr()
+            body, _key = _template_less_renewal(app, wstep_kerberos_config['id'])
             r = client.post(
-                ISSUE_URL, data=_build_rst(csr),
+                ISSUE_URL, data=body,
                 headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
             )
             assert r.status_code == 400
+            assert b'Requester is not authorized to enroll against this template' in r.data, r.data
         finally:
             _clear_acl_template(app)
 
@@ -698,22 +849,217 @@ class TestEnrollAcl:
         )
         monkeypatch.setattr(
             ad_lookup, 'lookup_computer_dns_hostname',
-            lambda sam_account_name: 'win11.hagland.domain',
+            lambda _config, sam_account_name: 'win11.hagland.domain',
         )
         monkeypatch.setattr(
             ad_lookup, 'is_member_of_group',
-            lambda sam_account_name, group: (sam_account_name, group) == ('HOST$', 'VPN-Enroll'),
+            lambda _config, sam_account_name, group: (sam_account_name, group) == ('HOST$', 'VPN-Enroll'),
         )
-        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda sam_account_name: 'S-1-5-21-1-2-3-1000')
+        monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
 
         try:
-            csr, key = _make_naked_csr()
+            body, key = _template_less_renewal(app, wstep_kerberos_config['id'])
             r = client.post(
-                ISSUE_URL, data=_build_rst(csr),
+                ISSUE_URL, data=body,
                 headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'},
             )
-            assert r.status_code == 200
+            assert r.status_code == 200, r.data
             cert = _issued_cert_from_rstr(r.data)
             assert cert.public_key().public_numbers() == key.public_key().public_numbers()
         finally:
             _clear_acl_template(app)
+
+
+_DOMAIN_SID = bytes([1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]) + b'\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00'
+_DOMAIN_USERS_DN = 'CN=Domain Users,CN=Users,DC=hagland,DC=domain'
+
+
+class _PrimaryGroupDirectory:
+    """A DC holding alice, whose only group is her primary group, Domain Users (#478):
+    memberOf lists nothing, so only the primaryGroupID path can find it."""
+
+    class _Attr:
+        def __init__(self, value):
+            self.value, self.raw_values = value, [value]
+
+    class _Entry:
+        def __init__(self, dn, **attrs):
+            self.entry_dn, self._attrs = dn, attrs
+            for name, value in attrs.items():
+                setattr(self, name, _PrimaryGroupDirectory._Attr(value))
+
+        def __contains__(self, name):
+            return name in self._attrs
+
+    def __init__(self):
+        from ldap3.utils.conv import escape_bytes
+        self._group_sid = escape_bytes(_DOMAIN_SID + (513).to_bytes(4, 'little'))
+        self.entries, self.result = [], {'result': 0, 'description': 'success'}
+
+    def search(self, base_dn, search_filter, attributes=None):
+        from ldap3.utils.conv import escape_filter_chars
+        # The primary group's own DN, or a group holding it: Domain Users is in none
+        if search_filter.startswith(f'(&(objectSid={self._group_sid})(|(distinguishedName='
+                                    f'{escape_filter_chars(_DOMAIN_USERS_DN)})'):
+            self.entries = [self._Entry(_DOMAIN_USERS_DN, objectSid=_DOMAIN_SID + (513).to_bytes(4, 'little'))]
+        elif 'memberOf:' in search_filter:
+            self.entries = []
+        elif search_filter == '(sAMAccountName=alice)':
+            self.entries = [self._Entry('CN=Alice,CN=Users,DC=hagland,DC=domain',
+                                        objectSid=_DOMAIN_SID + (1105).to_bytes(4, 'little'), primaryGroupID=513)]
+        else:
+            self.entries = []
+        return True
+
+    def unbind(self):
+        pass
+
+
+@pytest.mark.parametrize('group, allowed', [
+    (_DOMAIN_USERS_DN, True), ('CN=Enroll,OU=Groups,DC=hagland,DC=domain', False)])
+def test_the_enroll_acl_counts_the_primary_group(client, app, wstep_kerberos_config, monkeypatch, group, allowed):
+    """The real membership check against a directory: Domain Users admits alice, a group
+    that does not hold it does not."""
+    _configure_ad_connector(app)
+    _configure_acl_template(app, group, wstep_kerberos_config['id'])
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate', lambda auth_header, connection_key:
+                        negotiate_auth.NegotiateResult(status='authenticated',
+                                                       client_principal='alice@HAGLAND.DOMAIN'))
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1105')
+    monkeypatch.setattr(ad_lookup, '_connect', lambda config: _PrimaryGroupDirectory())
+    try:
+        csr, _key = _make_csr(common_name='alice')
+        r = client.post(ISSUE_URL, data=_build_rst(csr),
+                        headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+        if allowed:
+            assert r.status_code == 200, r.data
+            _issued_cert_from_rstr(r.data)
+        else:
+            assert r.status_code == 400
+            assert b'Requester is not authorized to enroll against this template' in r.data, r.data
+    finally:
+        _clear_acl_template(app)
+
+
+def test_an_unreachable_directory_is_a_receiver_fault(client, app, wstep_kerberos_config, monkeypatch):
+    """The SID lookup failing is the server's fault (SOAP env:Receiver, HTTP 500), not the client's."""
+    _configure_ad_connector(app)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result())
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: ad_lookup.UNREACHABLE)
+    csr, _key = _make_csr()
+    r = client.post(ISSUE_URL, data=_build_rst(csr),
+                    headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 500
+    fault = etree.fromstring(r.data).find(f'.//{{{SOAP_NS}}}Fault')
+    assert fault.find(f'.//{{{SOAP_NS}}}Text').text == (
+        'Could not resolve requester identity for strong certificate mapping')
+    assert fault.find(f'{{{SOAP_NS}}}Code/{{{SOAP_NS}}}Value').text == 's:Receiver'
+
+
+def test_a_requester_missing_from_the_directory_is_a_sender_fault(
+        client, app, wstep_kerberos_config, monkeypatch):
+    """The directory answered that the account does not exist: the request is refused (400)."""
+    _configure_ad_connector(app)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result())
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: None)
+    csr, _key = _make_csr()
+    r = client.post(ISSUE_URL, data=_build_rst(csr),
+                    headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 400
+    assert _fault_text_and_code(r.data) == ('The requester was not found in the directory', 's:Sender')
+
+
+def test_an_enabled_connector_without_a_server_is_a_receiver_fault(
+        client, app, wstep_kerberos_config, monkeypatch):
+    """The API accepts an enabled connector with no server: a configuration fault (500), not 400."""
+    with app.app_context():
+        mount_connector(server=None, base_dn='DC=hagland,DC=domain', bind_dn='svc-ucm', enabled=True)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result())
+    csr, _key = _make_csr()
+    r = client.post(ISSUE_URL, data=_build_rst(csr),
+                    headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 500
+    assert _fault_text_and_code(r.data) == (
+        'Could not resolve requester identity for strong certificate mapping', 's:Receiver')
+
+
+def test_a_requester_without_a_usable_sid_is_told_apart_from_a_missing_one(
+        client, app, wstep_kerberos_config, monkeypatch):
+    _configure_ad_connector(app)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result())
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: ad_lookup.UNUSABLE_SID)
+    csr, _key = _make_csr()
+    r = client.post(ISSUE_URL, data=_build_rst(csr),
+                    headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 400
+    assert _fault_text_and_code(r.data) == ('The requester has no usable directory identity', 's:Sender')
+
+
+def _fault_text_and_code(data):
+    fault = etree.fromstring(data).find(f'.//{{{SOAP_NS}}}Fault')
+    return (fault.find(f'.//{{{SOAP_NS}}}Text').text,
+            fault.find(f'{{{SOAP_NS}}}Code/{{{SOAP_NS}}}Value').text)
+
+
+def test_a_naked_request_the_directory_cannot_answer_is_a_receiver_fault(
+        client, app, wstep_kerberos_config, monkeypatch):
+    """GPO autoenrollment with no DC bound: the CA, not the computer, failed to build the subject."""
+    _configure_ad_connector(app)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: _authenticated_result())
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
+    monkeypatch.setattr(ad_lookup, '_connect', lambda config: (_ for _ in ()).throw(RuntimeError('DC unreachable')))
+    with _machine_template(app, wstep_kerberos_config['id']) as machine:
+        csr, _key = _make_naked_csr(machine)
+        r = client.post(ISSUE_URL, data=_build_rst(csr),
+                        headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 500
+    assert _fault_text_and_code(r.data) == (
+        'The directory that builds the certificate subject could not be reached', 's:Receiver')
+    assert b'DC unreachable' not in r.data
+
+
+@pytest.mark.parametrize('principal, base_dn, status, text, code', [
+    (KERBEROS_PRINCIPAL, 'DC=other,DC=domain', 400,
+     "The requester's realm is not served by the directory connector", 's:Sender'),
+    ('HOST$@OTHER.DOMAIN', 'DC=hagland,DC=domain', 400, "The requester's realm is not served", 's:Sender'),
+    (KERBEROS_PRINCIPAL, None, 500,
+     'Could not resolve requester identity for strong certificate mapping', 's:Receiver'),
+])
+def test_an_enabled_connector_that_cannot_resolve_the_requester_faults(
+        client, app, wstep_kerberos_config, monkeypatch, principal, base_dn, status, text, code):
+    """Never issued without the SID extension: a foreign realm is the requester's fault, no base DN the CA's.
+    A realm no profile serves is refused before the connector is asked."""
+    with app.app_context():
+        mount_connector(server='dc1.hagland.domain', base_dn=base_dn, bind_dn='svc-ucm', enabled=True)
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate',
+                        lambda auth_header, connection_key: negotiate_auth.NegotiateResult(
+                            status='authenticated', client_principal=principal))
+    monkeypatch.setattr(ad_lookup, 'lookup_object_sid', lambda _config, sam_account_name: 'S-1-5-21-1-2-3-1000')
+    csr, _key = _make_csr()
+    try:
+        r = client.post(ISSUE_URL, data=_build_rst(csr),
+                        headers={'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    finally:
+        with app.app_context():
+            clear_connectors()
+    assert r.status_code == status
+    assert _fault_text_and_code(r.data) == (text, code)

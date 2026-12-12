@@ -2,6 +2,7 @@
 import pytest
 from models import db, AcmeClientAccount, AcmeClientOrder, SystemConfig
 from services.acme.acme_proxy_account import resolve_proxy_account, PROXY_ACCOUNT_ID_KEY
+from tests.seeded_rows import delete_client_accounts
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +21,7 @@ def _drop_orders_created_here(app):
 @pytest.fixture
 def clean_proxy_state(app):
     with app.app_context():
-        AcmeClientAccount.query.delete()
+        delete_client_accounts(AcmeClientAccount.query)
         for key in (
             PROXY_ACCOUNT_ID_KEY,
             'acme.proxy.upstream_url',
@@ -31,7 +32,7 @@ def clean_proxy_state(app):
             SystemConfig.query.filter_by(key=key).delete()
         db.session.commit()
         yield
-        AcmeClientAccount.query.delete()
+        delete_client_accounts(AcmeClientAccount.query)
         for key in (
             PROXY_ACCOUNT_ID_KEY,
             'acme.proxy.upstream_url',
@@ -300,12 +301,11 @@ class TestProxyServiceBinding:
                 provider_model = MagicMock()
                 provider_model.id = 1
                 provider_model.provider_type = 'gandi'
-                provider_model.credentials = '{}'
+                provider_model._credentials = '{}'
                 find_prov.return_value = {'provider': provider_model}
                 provider = MagicMock()
                 provider.get_zone_for_domain.return_value = 'example.com'
                 provider.get_acme_challenge_name.return_value = '_acme-challenge.test.example.com'
-                provider.create_txt_record.return_value = (True, 'ok')
                 create_prov.return_value = provider
 
                 svc._bg_respond_challenge(
@@ -355,12 +355,11 @@ class TestProxyServiceBinding:
                 provider_model = MagicMock()
                 provider_model.id = 1
                 provider_model.provider_type = 'gandi'
-                provider_model.credentials = '{}'
+                provider_model._credentials = '{}'
                 find_prov.return_value = {'provider': provider_model}
                 provider = MagicMock()
                 provider.get_zone_for_domain.return_value = 'example.com'
                 provider.get_acme_challenge_name.return_value = '_acme-challenge.test.example.com'
-                provider.create_txt_record.return_value = (True, 'ok')
                 create_prov.return_value = provider
                 post_mock.return_value.status_code = 200
 
@@ -442,3 +441,11 @@ class TestProxyMultiPath:
             json={'proxy_enabled': True, 'proxy_slug': 'directory'},
         )
         assert r.status_code == 400
+
+
+def test_no_account_names_the_section_by_its_screen_title(app, clean_proxy_state):
+    """The error sends the operator to the section as the ACME screen titles it."""
+    with app.app_context():
+        with pytest.raises(RuntimeError) as err:
+            resolve_proxy_account()
+    assert 'ACME → Certificate Authorities (CA)' in str(err.value)

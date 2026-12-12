@@ -15,6 +15,8 @@ import fips_mode
 from fips_mode import FipsRestricted
 from models import db
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 PASSWORD = 'fips-export-pw-123'
 LEGACY_REFUSAL = 'PKCS#12 legacy encryption (3DES/SHA-1) not available in FIPS mode'
 JKS_REFUSAL = 'JKS export not available in FIPS mode'
@@ -54,6 +56,16 @@ def material(app, create_ca, create_cert):
         if stale:
             db.session.delete(stale)
             db.session.commit()
+
+
+@pytest.fixture(autouse=True)
+def _dual_control_back_to_its_default(app):
+    """No test leaves the setting behind: the next file reads the default (on)."""
+    yield
+    from models import SystemConfig, db
+    with app.app_context():
+        SystemConfig.query.filter_by(key='key_recovery_dual_control').delete()
+        db.session.commit()
 
 
 def _post(client, url, body):
@@ -173,17 +185,14 @@ def test_converter_pkcs12_stays_in_fips_mode(fips_on, auth_client, app, material
 
 # Service helpers no route calls today: they share the same encryption choice.
 def _service_exports(material):
-    from services.ca.ca_service import CAService
     from services.cert.service import CertificateService
     return {
         'certificate-service': lambda legacy: CertificateService.export_certificate_with_options(
             material['cert'], 'pkcs12', password=PASSWORD, legacy=legacy),
-        'ca-service': lambda legacy: CAService.export_ca_with_options(
-            material['ca'], 'pkcs12', password=PASSWORD, legacy=legacy),
     }
 
 
-@pytest.mark.parametrize('site', ['certificate-service', 'ca-service'])
+@pytest.mark.parametrize('site', ['certificate-service'])
 def test_service_layer_refuses_legacy_in_fips_mode(site, fips_on, app, material):
     with app.app_context():
         export = _service_exports(material)[site]

@@ -14,14 +14,27 @@ from services.policy_service import PolicyEvaluationService
 from services.trust_store.constants import hash_algorithm
 from services.trust_store.csr_operations_mixin import CSROperationsMixin
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 SUBJECT = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'hash fallback')])
 
 
 @pytest.mark.parametrize('name, expected', [
-    (None, hashes.SHA256), ('', hashes.SHA256), ('sha384', hashes.SHA384), (' SHA512 ', hashes.SHA512),
+    ('sha384', hashes.SHA384), (' SHA512 ', hashes.SHA512),
 ])
 def test_known_hashes_resolve(name, expected):
     assert isinstance(hash_algorithm(name), expected)
+
+
+@pytest.mark.parametrize('name', [None, ''])
+def test_no_hash_named_leaves_the_choice_to_the_key(name):
+    assert hash_algorithm(name) is None
+
+
+def test_signing_hash_takes_the_keys_own_when_none_is_named():
+    from utils.signing_hash import signing_hash_for
+    assert isinstance(signing_hash_for(ec.generate_private_key(ec.SECP384R1()), hash_algorithm(None)),
+                      hashes.SHA384)
 
 
 @pytest.mark.parametrize('name', ['sha1', 'md5', 'sha224', 'sha3_256', 'sha265'])
@@ -59,7 +72,7 @@ def test_tsa_refuses_an_eddsa_signer_instead_of_signing_v15():
             .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.TIME_STAMPING]), critical=True)
             .sign(key, None))
     tsa = TSAService(cert, key)
-    with pytest.raises(ValueError, match='RSA or ECDSA'):
+    with pytest.raises(ValueError, match='RSA, ECDSA or ML-DSA'):
         tsa._build_signed_response(b'\x30\x00', False, 'sha256')
 
 
@@ -87,4 +100,4 @@ def test_tsa_does_not_offer_an_eddsa_signer(app):
                                                                 serialization.NoEncryption())))
         db.session.add(row); db.session.commit()
         error, _ = _validate_signer_refid(row.refid)
-    assert error and 'RSA or ECDSA' in error
+    assert error and 'RSA, ECDSA or ML-DSA' in error

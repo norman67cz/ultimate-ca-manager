@@ -7,12 +7,6 @@ vi.mock('react-i18next', () => ({
   }),
 }))
 
-vi.mock('../../../components', () => ({
-  Button: ({ children, ...props }) => <button {...props}>{children}</button>,
-  Badge: ({ children, variant }) => <span data-variant={variant}>{children}</span>,
-  DetailSection: ({ title, children }) => <section><h2>{title}</h2>{children}</section>,
-}))
-
 const getFipsPreflight = vi.fn()
 vi.mock('../../../services', () => ({
   systemService: { getFipsPreflight: (...args) => getFipsPreflight(...args) },
@@ -27,6 +21,22 @@ const finding = (id, severity, extra = {}) => ({
 
 describe('FipsPreflightPanel', () => {
   beforeEach(() => getFipsPreflight.mockReset())
+
+  it('gives the focus back to its button once the check ends', async () => {
+    let answer
+    getFipsPreflight.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    render(<FipsPreflightPanel />)
+    const run = screen.getByText('settings.fipsPreflight.run').closest('button')
+    // Disabled while it runs: the browser drops the focus to the page (jsdom cannot blur a disabled button)
+    run.focus()
+    run.blur()
+    fireEvent.click(run)
+    await waitFor(() => expect(run).toBeDisabled())
+    answer({ data: { ready: true, summary: {}, findings: [], errors: [] } })
+    await screen.findByTestId('fips-preflight-report')
+    // The focus comes back in a passive effect, which may run after the report is drawn
+    await waitFor(() => expect(document.activeElement).toBe(run))
+  })
 
   it('runs the check only when asked, then shows the findings grouped by severity', async () => {
     getFipsPreflight.mockResolvedValue({ data: {
@@ -56,12 +66,36 @@ describe('FipsPreflightPanel', () => {
       'settings.fipsPreflight.checks.users_password_scrypt.remedy|remedy of users.password_scrypt',
     )).toBeInTheDocument()
 
-    const headings = within(report).getAllByRole('heading', { level: 4 }).map((h) => h.textContent)
+    // One titled block per severity (the mockup's section()), its findings as records with their count in a pill
+    const headings = within(report).getAllByRole('heading', { level: 3 }).map((h) => h.textContent)
     expect(headings).toEqual([
       'settings.fipsPreflight.severity.blocker',
       'settings.fipsPreflight.severity.warning',
       'settings.fipsPreflight.severity.info',
     ])
+    const blocker = within(report).getByText('settings.fipsPreflight.checks.users_password_scrypt.title|title of users.password_scrypt').closest('li')
+    expect(within(blocker).getByText('7').closest('.badge')).toHaveClass('bad')
+    expect(within(report).getByText('settings.fipsPreflight.notReady').closest('.badge')).toHaveClass('bad')
+  })
+
+  it('says when no FIPS module judged EdDSA and ML-DSA', async () => {
+    getFipsPreflight.mockResolvedValue({ data: {
+      ready: true, module_known: false, summary: { blocker: 0, warning: 0, info: 0 }, findings: [], errors: [],
+    } })
+    render(<FipsPreflightPanel />)
+    fireEvent.click(screen.getByText('settings.fipsPreflight.run'))
+    await screen.findByTestId('fips-preflight-report')
+    expect(screen.getByText('settings.fipsPreflight.withoutModule')).toBeInTheDocument()
+  })
+
+  it('says nothing of the module when one judged', async () => {
+    getFipsPreflight.mockResolvedValue({ data: {
+      ready: true, module_known: true, summary: { blocker: 0, warning: 0, info: 0 }, findings: [], errors: [],
+    } })
+    render(<FipsPreflightPanel />)
+    fireEvent.click(screen.getByText('settings.fipsPreflight.run'))
+    await screen.findByTestId('fips-preflight-report')
+    expect(screen.queryByText('settings.fipsPreflight.withoutModule')).not.toBeInTheDocument()
   })
 
   it('says when nothing blocks', async () => {

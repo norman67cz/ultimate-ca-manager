@@ -4,8 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -16,11 +15,13 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
-vi.mock('../../contexts', () => ({
-  useNotification: () => ({
+// One object, as the provider's memoized value: new functions on each render reload the list without end
+const notify = vi.hoisted(() => ({
     showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
     showConfirm: vi.fn().mockResolvedValue(false),
-  }),
+  }))
+vi.mock('../../contexts', () => ({
+  useNotification: () => notify,
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
 }))
 
@@ -73,6 +74,16 @@ describe('SSHCAsPage key algorithm in FIPS mode (#399)', () => {
     expect(create.mock.calls[0][0].key_type).toBe('ecdsa-p256')
   })
 
+  it('keeps Ed25519 in FIPS mode when the server module approves it', async () => {
+    getEffective.mockResolvedValue({ data: { fips: true, fips_key_types: ['RSA-2048', 'EC-P256', 'ED25519'] } })
+    const form = await createCa()
+    await waitFor(() => expect(getEffective).toHaveBeenCalled())
+    expect(form.textContent).toContain('Ed25519')
+    fireEvent.click(form.querySelector('button[type="submit"]'))
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    expect(create.mock.calls[0][0].key_type).toBe('ed25519')
+  })
+
   it('keeps Ed25519 as the default outside FIPS mode', async () => {
     getEffective.mockResolvedValue({ data: { allowed_key_types: null } })
     const form = await createCa()
@@ -92,15 +103,9 @@ describe('SSHCAsPage RSA key size', () => {
   })
 
   it('offers no size the server ignored: RSA CAs are 4096-bit', async () => {
-    Element.prototype.hasPointerCapture = Element.prototype.hasPointerCapture || (() => false)
-    Element.prototype.setPointerCapture = Element.prototype.setPointerCapture || (() => {})
-    Element.prototype.releasePointerCapture = Element.prototype.releasePointerCapture || (() => {})
-    Element.prototype.scrollIntoView = Element.prototype.scrollIntoView || (() => {})
-    const user = userEvent.setup()
     const form = await createCa()
-    const trigger = [...form.querySelectorAll('[role="combobox"]')].find(el => el.textContent.includes('Ed25519'))
-    await user.click(trigger)
-    await user.click(await screen.findByRole('option', { name: /^RSA/ }))
+    fireEvent.change(screen.getByLabelText('sshCas.keyAlgorithm'), { target: { value: 'rsa' } })
+    expect(screen.getByLabelText('sshCas.keyAlgorithm').selectedOptions[0].textContent).toBe('RSA 4096')
     expect(screen.queryByText('sshCas.keySize')).toBeNull()
     fireEvent.click(form.querySelector('button[type="submit"]'))
     await waitFor(() => expect(create).toHaveBeenCalled())

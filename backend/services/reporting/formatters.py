@@ -62,11 +62,12 @@ def score_to_grade(score):
     return 'F'
 
 
-def collect_report_data():
-    """Collect and aggregate all data needed for report generation."""
+def collect_report_data(where=(), ca_where=()):
+    """Collect and aggregate all data needed for report generation; *where* and *ca_where*
+    (conditions on Certificate and on CA) keep the caller's scope (#464)."""
     now = utc_now()
 
-    all_certs = Certificate.query.all()
+    all_certs = Certificate.query.filter(*where).all()
     active, expired, expiring_30, expiring_7, revoked = [], [], [], [], []
     status_counts = Counter()
     algo_counts = Counter()
@@ -113,9 +114,9 @@ def collect_report_data():
             compliance_scores.append(0)
 
     # CAs
-    all_cas = CA.query.all()
-    root_cas = [ca for ca in all_cas if not ca.caref]
-    intermediate_cas = [ca for ca in all_cas if ca.caref]
+    all_cas = CA.query.filter(*ca_where).all()
+    root_cas = [ca for ca in all_cas if ca.is_root]
+    intermediate_cas = [ca for ca in all_cas if not ca.is_root]
 
     # Average compliance per category
     category_scores = {}

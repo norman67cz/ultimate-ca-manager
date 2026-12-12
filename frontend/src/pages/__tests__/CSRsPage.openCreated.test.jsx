@@ -4,7 +4,7 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation, useSearchParams } from 'react-router'
 
 beforeAll(() => {
   global.ResizeObserver = global.ResizeObserver || class {
@@ -20,7 +20,7 @@ beforeAll(() => {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
+    t: (key, opts) => (key === 'cas.level.option' ? opts.name : opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
     i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
   }),
   Trans: ({ children }) => children,
@@ -28,13 +28,15 @@ vi.mock('react-i18next', () => ({
 }))
 
 let mockIsMobile = false
-const openWindow = vi.fn()
+let mockWriteCsrs = true
+const openEntity = vi.fn()
 const showWarning = vi.fn()
 const navigate = vi.fn()
 
-vi.mock('react-router-dom', async () => {
-  const actual = await vi.importActual('react-router-dom')
-  return { ...actual, useNavigate: () => navigate }
+vi.mock('react-router', async () => {
+  const actual = await vi.importActual('react-router')
+  // The page's own moves are observed; the dock's URL writes (a location object, a step back) go through
+  return { ...actual, useNavigate: () => { const real = actual.useNavigate(); return (to, o) => (typeof to === 'string' ? navigate(to, o) : real(to, o)) } }
 })
 
 vi.mock('../../contexts', () => ({
@@ -47,8 +49,8 @@ vi.mock('../../contexts', () => ({
     isLargeScreen: !mockIsMobile, screenWidth: mockIsMobile ? 375 : 1440,
     sidebarOpen: true, setSidebarOpen: vi.fn(),
   }),
-  useWindowManager: () => ({
-    openWindow, closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity, closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -66,7 +68,7 @@ vi.mock('../../hooks', async () => {
   return {
     useModals: common.useModals,
     usePermission: () => ({
-      canWrite: () => true, canDelete: () => true, hasPermission: () => true, canRead: () => true,
+      canWrite: (r) => r !== 'csrs' || mockWriteCsrs, canDelete: () => true, hasPermission: () => true, canRead: () => true,
     }),
   }
 })
@@ -102,6 +104,7 @@ vi.mock('../../services', () => ({
     getEnabled: vi.fn().mockResolvedValue({ data: [] }),
     getTemplates: vi.fn().mockResolvedValue({ data: ['WebServer'] }),
     signCSR: (...a) => signCSR(...a),
+    getPendingRequests: vi.fn().mockResolvedValue({ data: [] }),
   },
   ekuService: { getKnown: vi.fn().mockResolvedValue({ data: { ekus: [] } }) },
 }))
@@ -112,6 +115,7 @@ vi.mock('../../components/SmartImport', () => ({
 }))
 
 import CSRsPage from '../CSRsPage'
+import { openRow } from '../../test/atelierRows'
 
 const PENDING_CSR = { id: 11, common_name: 'pending.example.com', cn: 'pending.example.com', has_private_key: false }
 
@@ -122,7 +126,8 @@ const renderPage = (initialEntries = ['/csrs']) => render(
 describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
   beforeEach(() => {
     mockIsMobile = false
-    openWindow.mockReset()
+    mockWriteCsrs = true
+    openEntity.mockReset()
     navigate.mockReset()
     getAll.mockReset().mockResolvedValue({ data: [PENDING_CSR] })
     getHistory.mockReset().mockResolvedValue({ data: [] })
@@ -150,6 +155,26 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     await waitFor(() => expect(getById).toHaveBeenCalledWith(101))
   })
 
+  it('opens the upload form from ?action=upload when the page is already open (the palette), then leaves the URL', async () => {
+    const Go = () => { const [, set] = useSearchParams(); return <button type="button" onClick={() => set('action=upload')}>palette-upload</button> }
+    const Where = () => <output data-testid="where">{useLocation().search}</output>
+    render(<MemoryRouter initialEntries={['/csrs']}><CSRsPage /><Go /><Where /></MemoryRouter>)
+    await waitFor(() => expect(getAll).toHaveBeenCalled())
+    expect(screen.queryByText('csrs.pastePEM')).toBeNull()
+    fireEvent.click(screen.getByText('palette-upload'))
+    expect(await screen.findByText('csrs.pastePEM')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe(''))
+  })
+
+  it('leaves ?action=upload without a form for an account that may not upload', async () => {
+    mockWriteCsrs = false
+    const Where = () => <output data-testid="where">{useLocation().search}</output>
+    render(<MemoryRouter initialEntries={['/csrs?action=upload']}><CSRsPage /><Where /></MemoryRouter>)
+    await waitFor(() => expect(getAll).toHaveBeenCalled())
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe(''))
+    expect(screen.queryByText('csrs.pastePEM')).toBeNull()
+  })
+
   it('selects the CSR it has just uploaded (paste)', async () => {
     upload.mockResolvedValue({ data: { id: 102, common_name: 'pasted.example.com' } })
     getById.mockResolvedValueOnce({ data: { ...PENDING_CSR } })
@@ -170,22 +195,20 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
   const openSignModal = async () => {
     renderPage()
     await waitFor(() => expect(getAll).toHaveBeenCalled())
-    fireEvent.click(await screen.findByText('pending.example.com'))
+    await openRow('pending.example.com')
     fireEvent.click(await screen.findByText('csrs.sign'))
     await screen.findByText('csrs.signCSRDescription')
   }
 
 
+  // The sign dialog (on a phone the dock is a dialog too)
+  const signDialog = () => screen.getAllByRole('dialog').find((d) => within(d).queryByText('csrs.signCSRDescription'))
   const clickSignSubmit = () => {
-    const dialog = screen.getByRole('dialog')
-    fireEvent.click(within(dialog).getByRole('button', { name: 'common.signCSR' }))
+    fireEvent.click(within(signDialog()).getByRole('button', { name: 'common.signCSR' }))
   }
 
   const selectCA = async (user) => {
-    const dialog = screen.getByRole('dialog')
-    const trigger = dialog.querySelectorAll('[role="combobox"]')[0]
-    await user.click(trigger)
-    await user.click(await screen.findByRole('option', { name: 'CA 1' }))
+    await user.selectOptions(within(signDialog()).getByLabelText('common.certificateAuthority'), 'CA 1')
   }
 
   it('opens the certificate signed locally as a normal cert', async () => {
@@ -196,7 +219,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
 
     clickSignSubmit()
     await waitFor(() => expect(sign).toHaveBeenCalled())
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('certificate', 201))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 201))
   })
 
   it('opens the CA signed locally as an intermediate CA', async () => {
@@ -205,14 +228,34 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     await openSignModal()
     await selectCA(user)
 
-    // Second combobox in the modal is the cert-type Select
-    const typeTrigger = screen.getByRole('dialog').querySelectorAll('[role="combobox"]')[1]
-    await user.click(typeTrigger)
-    await user.click(await screen.findByRole('option', { name: 'certificates.certTypes.intermediateCA' }))
+    await user.selectOptions(within(signDialog()).getByLabelText('csrs.certTypeForSign'), 'certificates.certTypes.intermediateCA')
 
     clickSignSubmit()
     await waitFor(() => expect(sign).toHaveBeenCalled())
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('ca', 202))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('ca', 202))
+  })
+
+  it('signs for a duration in hours as validity_seconds, an authority in days or years only (#477)', async () => {
+    const user = userEvent.setup()
+    sign.mockResolvedValue({ data: { id: 203 } })
+    await openSignModal()
+    await selectCA(user)
+    const dialog = signDialog()
+    const unit = within(dialog).getByRole('combobox', { name: 'common.duration.unit' })
+    fireEvent.change(unit, { target: { value: 'hours' } })
+    fireEvent.change(within(dialog).getByLabelText('csrs.validityPeriod'), { target: { value: '8' } })
+    clickSignSubmit()
+    await waitFor(() => expect(sign).toHaveBeenCalled())
+    expect(sign.mock.calls[0][2]).toEqual({ validity_seconds: 28800 })
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 203))
+  })
+
+  it('offers an intermediate CA only days and years', async () => {
+    const user = userEvent.setup()
+    await openSignModal()
+    await user.selectOptions(within(signDialog()).getByLabelText('csrs.certTypeForSign'), 'certificates.certTypes.intermediateCA')
+    const unit = within(signDialog()).getByRole('combobox', { name: 'common.duration.unit' })
+    expect([...unit.options].map((o) => o.value)).toEqual(['days', 'years'])
   })
 
   it('opens nothing when local signing is queued for approval', async () => {
@@ -224,7 +267,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
 
     clickSignSubmit()
     await waitFor(() => expect(sign).toHaveBeenCalled())
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 
   it('tells the requester a queued signing was shortened by policy', async () => {
@@ -247,7 +290,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     await openSignModal()
     await selectCA(user)
 
-    const dialog = screen.getByRole('dialog')
+    const dialog = signDialog()
     fireEvent.click(within(dialog).getByText('certificates.addSan'))
     fireEvent.change(within(dialog).getByPlaceholderText('admin@example.com'), {
       target: { value: 'jane@example.com' },
@@ -262,7 +305,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     await openSignModal()
     await selectCA(user)
 
-    const dialog = screen.getByRole('dialog')
+    const dialog = signDialog()
     fireEvent.click(within(dialog).getByText('certificates.addSan'))
     fireEvent.change(within(dialog).getByPlaceholderText('admin@example.com'), {
       target: { value: 'https://not-an-email.example' },
@@ -275,7 +318,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
   const openMscaSignModal = async () => {
     renderPage()
     await waitFor(() => expect(getAll).toHaveBeenCalled())
-    fireEvent.click(await screen.findByText('pending.example.com'))
+    await openRow('pending.example.com')
     fireEvent.click(await screen.findByText('csrs.sign'))
     fireEvent.click(await screen.findByText('msca.signMicrosoft'))
   }
@@ -290,15 +333,13 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     ] })
 
     await openMscaSignModal()
-    const connTrigger = screen.getByRole('dialog').querySelectorAll('[role="combobox"]')[0]
-    await user.click(connTrigger)
-    await user.click(await screen.findByRole('option', { name: /MSCA1/ }))
+    await user.selectOptions(within(signDialog()).getByLabelText('msca.selectConnection'), '5')
 
-    await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'common.signCSR' })).not.toBeDisabled())
+    await waitFor(() => expect(within(signDialog()).getByRole('button', { name: 'common.signCSR' })).not.toBeDisabled())
     clickSignSubmit()
 
     await waitFor(() => expect(signCSR).toHaveBeenCalled())
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('certificate', 11))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 11))
   })
 
   it('opens nothing when an MSCA signing comes back pending', async () => {
@@ -310,15 +351,13 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     ] })
 
     await openMscaSignModal()
-    const connTrigger = screen.getByRole('dialog').querySelectorAll('[role="combobox"]')[0]
-    await user.click(connTrigger)
-    await user.click(await screen.findByRole('option', { name: /MSCA1/ }))
+    await user.selectOptions(within(signDialog()).getByLabelText('msca.selectConnection'), '5')
 
-    await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'common.signCSR' })).not.toBeDisabled())
+    await waitFor(() => expect(within(signDialog()).getByRole('button', { name: 'common.signCSR' })).not.toBeDisabled())
     clickSignSubmit()
 
     await waitFor(() => expect(signCSR).toHaveBeenCalled())
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 
   const openImport = () => {
@@ -342,7 +381,7 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     await waitFor(() => expect(getAll).toHaveBeenCalled())
     openImport()
     fireEvent.click(await screen.findByText('do-import'))
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('certificate', 304))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 304))
   })
 
   it('smart import: two objects opens nothing', async () => {
@@ -352,26 +391,25 @@ describe('CSRsPage — finding a new CSR/certificate (#368)', () => {
     openImport()
     fireEvent.click(await screen.findByText('do-import'))
     await waitFor(() => expect(getAll).toHaveBeenCalledTimes(2)) // reload after import
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
     expect(getById).not.toHaveBeenCalledWith(305)
   })
 
-  it('on mobile, signing locally navigates to the certificate route instead of opening a window', async () => {
+  it('on mobile, signing locally opens the certificate in the full-screen inspector', async () => {
     mockIsMobile = true
     const user = userEvent.setup()
     sign.mockResolvedValue({ data: { id: 401 } })
     renderPage()
     await waitFor(() => expect(getAll).toHaveBeenCalled())
-    // Mobile shows a tab menu first; "pending" opens the CSR list pane
-    fireEvent.click((await screen.findAllByText('common.pending')).at(-1))
-    fireEvent.click(await screen.findByText('pending.example.com'))
+    // The phone record opens the dock over the page
+    await openRow('pending.example.com')
     fireEvent.click(await screen.findByText('csrs.sign'))
     await screen.findByText('csrs.signCSRDescription')
     await selectCA(user)
 
     clickSignSubmit()
     await waitFor(() => expect(sign).toHaveBeenCalled())
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/certificates/401'))
-    expect(openWindow).not.toHaveBeenCalled()
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('certificate', 401))
+    expect(navigate).not.toHaveBeenCalled()
   })
 })

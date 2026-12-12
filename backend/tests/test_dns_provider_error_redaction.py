@@ -116,7 +116,8 @@ def test_the_leak_does_not_reach_the_browser(auth_client, monkeypatch):
     answer = auth_client.post(f'/api/v2/dns-providers/{provider_id}/test')
     body = answer.get_data(as_text=True)
 
-    assert answer.status_code == 200
+    assert answer.status_code == 400
+    assert answer.get_json()['type'] == 'urn:ucm:problem:connection-test-failed'
     assert API_KEY not in body
     assert API_TOKEN not in body
 
@@ -128,7 +129,7 @@ class _Probe(BaseDnsProvider):
     def create_txt_record(self, domain, record_name, record_value, ttl=300):
         return True, ''
 
-    def delete_txt_record(self, domain, record_name):
+    def delete_txt_record(self, domain, record_name, record_value):
         return True, ''
 
     def test_connection(self):

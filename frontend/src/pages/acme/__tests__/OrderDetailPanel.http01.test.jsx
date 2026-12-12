@@ -4,11 +4,13 @@ import { fireEvent, render, screen } from '@testing-library/react'
 const mocks = vi.hoisted(() => ({ downloadBlob: vi.fn() }))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key) => key }),
+  useTranslation: () => ({ t: (key) => key, i18n: { language: 'en' } }),
+  initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
 vi.mock('../../../contexts', () => ({
   useNotification: () => ({ showSuccess: vi.fn(), showError: vi.fn() }),
+  useMobile: () => ({ isMobile: false }),
 }))
 
 vi.mock('../../../hooks', () => ({
@@ -20,20 +22,10 @@ vi.mock('../../../lib/utils', async () => ({
   downloadBlob: mocks.downloadBlob,
 }))
 
-vi.mock('../../../components', async () => {
-  const detailCard = await vi.importActual('../../../components/DetailCard.jsx')
-  return {
-    Badge: ({ children }) => <span>{children}</span>,
-    Button: ({ children, ...props }) => <button {...props}>{children}</button>,
-    CompactSection: detailCard.CompactSection,
-    CompactGrid: detailCard.CompactGrid,
-    CompactField: detailCard.CompactField,
-    CompactStats: detailCard.CompactStats,
-    CompactHeader: detailCard.CompactHeader,
-  }
-})
+vi.mock('../../../stores/timezoneStore', () => ({ getAppTimezone: () => 'UTC' }))
 
-import OrderDetailPanel, { http01Url } from '../OrderDetailPanel'
+import OrderDetailPanel from '../OrderDetailPanel'
+import { http01Url } from '../../protocols/protocolStates'
 
 const order = (challenge_type, challenges) => ({
   id: 1,
@@ -52,7 +44,7 @@ const http01 = {
 
 const noop = () => {}
 const renderPanel = (o) => render(
-  <OrderDetailPanel order={o} onDownloadCert={noop} onViewCertificate={noop}
+  <OrderDetailPanel order={o} onClose={noop} onDownloadCert={noop} onViewCertificate={noop} canWrite
     onRenewCertificate={noop} onVerifyChallenge={noop} onFinalizeOrder={noop} onDeleteOrder={noop} />
 )
 
@@ -61,7 +53,8 @@ describe('OrderDetailPanel HTTP-01 challenge', () => {
 
   it('shows the URL and the key authorization the CA will fetch', () => {
     renderPanel(order('http-01', { 'www.example.com': http01 }))
-    expect(screen.getByText('http://www.example.com/.well-known/acme-challenge/tok-123')).toBeInTheDocument()
+    // The URL is cut in its middle, whole in its title
+    expect(screen.getByTitle('http://www.example.com/.well-known/acme-challenge/tok-123')).toBeInTheDocument()
     expect(screen.getByText('tok-123.thumbprint')).toBeInTheDocument()
     expect(screen.getByText('acme.http01Hint')).toBeInTheDocument()
   })
@@ -99,5 +92,29 @@ describe('OrderDetailPanel HTTP-01 challenge', () => {
     const { identifier_type: _omit, ...legacy } = http01
     expect(http01Url('2001:db8::1', legacy))
       .toBe('http://[2001:db8::1]/.well-known/acme-challenge/tok-123')
+  })
+})
+
+describe('OrderDetailPanel Renew', () => {
+  const renewButtons = (fields) => {
+    renderPanel({ ...order('dns-01', {}), ...fields })
+    return screen.queryAllByText('acme.renewNow')
+  }
+
+  it('stays offered on a valid order whose certificate could not be imported', () => {
+    expect(renewButtons({ status: 'valid', certificate_id: null, error_message: 'refused' })).toHaveLength(1)
+  })
+
+  it('appears once when the order holds its certificate', () => {
+    expect(renewButtons({ status: 'issued', certificate_id: 7 })).toHaveLength(1)
+  })
+
+  it.each([
+    [{ status: 'pending', certificate_id: null }],
+    [{ status: 'valid', certificate_id: null, error_message: 'refused', is_proxy_order: true }],
+    // Still being imported: a second order here would replace a certificate about to arrive
+    [{ status: 'valid', certificate_id: null }],
+  ])('is not offered for %j', (fields) => {
+    expect(renewButtons(fields)).toHaveLength(0)
   })
 })

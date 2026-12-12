@@ -2,20 +2,23 @@
  * Database Backend Section - manage SQLite ↔ PostgreSQL backend switching/migration.
  * Embedded in SettingsPage 'database' tab.
  */
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  Database, CheckCircle, XCircle, Warning, Lightning, ArrowsClockwise, FloppyDisk
-} from '@phosphor-icons/react'
-import {
-  Button, Input, Badge, DetailSection, DetailGrid, DetailField, ConfirmModal
-} from '../../components'
-import { databaseService } from '../../services'
+import { Btn, Facts, Notice } from '../../components/atelier'
+import { AtelierDialog } from '../../components/atelier/AtelierDialog'
+import { Input } from '../../components/atelier/Form'
+import { SettingsGroup, SettingsTest } from '../../components/atelier/SettingsView'
+import { useRefocusAfter } from '../../hooks/useRefocus'
+import { formatBytes } from '../../lib/fileSize'
+import { accountService, databaseService } from '../../services'
 import { useNotification } from '../../contexts'
+import { fact } from '../../components/atelier/facts'
+import { useSectionLoad } from '../../hooks/useSectionLoad'
 
 export default function DatabaseBackendSection() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { showError, showSuccess, showWarning } = useNotification()
+  const testButton = useRef(null)
 
   const [status, setStatus] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -23,9 +26,14 @@ export default function DatabaseBackendSection() {
   const [targetUrl, setTargetUrl] = useState('')
   const [testResult, setTestResult] = useState(null)
   const [testing, setTesting] = useState(false)
+  // Disabled while it runs: the focus goes back to the test button, as in the mockup
+  useRefocusAfter(testing, testButton)
 
   const [confirmAction, setConfirmAction] = useState(null) // 'switch' | 'migrate' | null
   const [working, setWorking] = useState(false)
+  // The server asks the account holder again: the password, or the code of an account without one
+  const [proofKind, setProofKind] = useState('password') // 'password' | 'code' | 'none'
+  const [proofValue, setProofValue] = useState('')
 
   const loadStatus = async () => {
     try {
@@ -38,7 +46,23 @@ export default function DatabaseBackendSection() {
     }
   }
 
-  useEffect(() => { loadStatus() }, [])
+  const loadProofKind = async () => {
+    try {
+      const profile = (await accountService.getProfile())?.data || {}
+      if (profile.has_local_password === false) setProofKind(profile.two_factor_enabled ? 'code' : 'none')
+    } catch { /* the server asks again and says why */ }
+  }
+
+  const track = useSectionLoad()
+  useEffect(() => { track(Promise.all([loadStatus(), loadProofKind()])) }, [track]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openConfirm = (action) => { setProofValue(''); setConfirmAction(action) }
+  const proof = () => ({ [proofKind]: proofKind === 'code' ? proofValue.trim() : proofValue })
+  const refused = (e, fallback) => {
+    const asked = e?.data?.details?.reauth
+    if (['password', 'code', 'none'].includes(asked)) { setProofKind(asked); setProofValue('') }
+    showError(e.message || fallback)
+  }
 
   const handleTest = async () => {
     if (!targetUrl.trim()) {
@@ -60,11 +84,11 @@ export default function DatabaseBackendSection() {
   const handleSwitch = async () => {
     setWorking(true)
     try {
-      const res = await databaseService.switchBackend(targetUrl.trim())
+      const res = await databaseService.switchBackend(targetUrl.trim(), proof())
       showSuccess(res.message || t('settings.backend.switchInitiated'))
       setConfirmAction(null)
     } catch (e) {
-      showError(e.message || t('settings.backend.switchFailed'))
+      refused(e, t('settings.backend.switchFailed'))
     } finally {
       setWorking(false)
     }
@@ -73,12 +97,12 @@ export default function DatabaseBackendSection() {
   const handleMigrate = async () => {
     setWorking(true)
     try {
-      const res = await databaseService.migrateData(targetUrl.trim())
+      const res = await databaseService.migrateData(targetUrl.trim(), proof())
       const stats = res.data?.stats || {}
       // The proof is what makes the manual Docker restart a decision rather
       // than a leap: the operator sees the same verified figures the native
       // path acted on before it restarted itself.
-      const verified = `${stats.tables_migrated} tables, ${stats.rows_migrated} rows verified`
+      const verified = t('settings.backend.migrationVerified', { tables: stats.tables_migrated, rows: stats.rows_migrated })
       const msg = res.data?.docker
         ? `${res.data?.next_step || res.message} (${verified})`
         : `${res.message} (${verified})`
@@ -101,7 +125,7 @@ export default function DatabaseBackendSection() {
       }
       setConfirmAction(null)
     } catch (e) {
-      showError(e.message || t('settings.backend.migrateFailed'))
+      refused(e, t('settings.backend.migrateFailed'))
     } finally {
       setWorking(false)
     }
@@ -110,147 +134,75 @@ export default function DatabaseBackendSection() {
   if (loading) return null
 
   const isPg = status?.backend === 'postgresql'
+  const canConfirm = !working && proofKind !== 'none' && proofValue.trim() !== ''
   const inDocker = status?.is_docker
 
   return (
     <>
-      <DetailSection
-        title={t('settings.backend.currentTitle')}
-        icon={Database}
-        iconClass="icon-bg-blue"
-      >
-        <DetailGrid>
-          <DetailField
-            label={t('settings.backend.type')}
-            value={
-              <Badge variant={isPg ? 'success' : 'secondary'}>
-                {isPg ? 'PostgreSQL' : 'SQLite'}
-              </Badge>
-            }
-          />
-          <DetailField label={t('settings.backend.version')} value={status?.version || '-'} />
-          <DetailField label={t('settings.backend.tableCount')} value={status?.table_count} />
-          <DetailField label={t('settings.backend.size')} value={status?.size_human || '-'} />
-          <DetailField
-            label={t('settings.backend.uri')}
-            value={status?.uri_redacted || '-'}
-            mono fullWidth copyable
-          />
-          <DetailField
-            label={t('settings.backend.health')}
-            value={
-              <Badge variant={status?.healthy ? 'success' : 'danger'}>
-                {status?.healthy ? t('settings.backend.healthy') : t('settings.backend.unhealthy')}
-              </Badge>
-            }
-          />
-        </DetailGrid>
-        {status?.error && (
-          <p className="mt-3 text-xs text-status-danger">{status.error}</p>
-        )}
-      </DetailSection>
+      <SettingsGroup legend={t('settings.backend.currentTitle')} grid={false}>
+        <Facts items={[
+          [t('settings.backend.type'), isPg ? 'PostgreSQL' : 'SQLite'],
+          fact(t('settings.backend.version'), status?.version),
+          fact(t('settings.backend.tableCount'), status?.table_count),
+          fact(t('settings.backend.size'), status ? formatBytes(status.size_bytes, i18n?.language) : null),
+          fact(t('settings.backend.uri'), status?.uri_redacted, { kind: 'url' }),
+          { label: t('settings.backend.health'), state: status?.healthy ? ['good', t('settings.backend.healthy')] : ['bad', t('settings.backend.unhealthy')] },
+        ]} />
+        {status?.error && <Notice tone="bad">{status.error}</Notice>}
+      </SettingsGroup>
 
-      <DetailSection
-        title={t('settings.backend.switchTitle')}
-        icon={ArrowsClockwise}
-        iconClass="icon-bg-violet"
-        className="mt-4"
-      >
-        <div className="space-y-4">
-          <p className="text-xs text-text-secondary">
-            {inDocker
-              ? t('settings.backend.dockerHint')
-              : t('settings.backend.switchHint')}
-          </p>
-
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-text-secondary">
-              {t('settings.backend.targetUrl')}
-            </label>
-            <div className="flex gap-2">
-              <Input
-                type="text"
-                placeholder="postgresql://user:password@host:5432/dbname"
-                value={targetUrl}
-                onChange={(e) => { setTargetUrl(e.target.value); setTestResult(null) }}
-                className="flex-1"
-                autoComplete="off"
-              />
-              <Button type="button" variant="secondary" onClick={handleTest} disabled={testing || !targetUrl.trim()}>
-                {testing ? <Lightning size={16} className="animate-pulse" /> : <Lightning size={16} />}
-                {t('settings.backend.test')}
-              </Button>
-            </div>
-            <p className="text-[10px] text-text-tertiary">
-              {t('settings.backend.urlExample')}: <span className="font-mono">postgresql://ucm:secret@db.example.com:5432/ucm</span>
-            </p>
-          </div>
-
-          {testResult && (
-            <div className={`flex items-start gap-2 p-3 rounded-md text-xs ${
-              testResult.success
-                ? 'status-success-bg status-success-border border'
-                : 'status-danger-bg status-danger-border border'
-            }`}>
-              {testResult.success
-                ? <CheckCircle size={16} className="text-status-success shrink-0 mt-0.5" />
-                : <XCircle size={16} className="text-status-danger shrink-0 mt-0.5" />}
-              <span>{testResult.message}</span>
-            </div>
+      <SettingsGroup legend={t('settings.backend.switchTitle')} hint={inDocker ? t('settings.backend.dockerHint') : t('settings.backend.switchHint')}>
+        <Input id="set-db_target_url" full mono label={t('settings.backend.targetUrl')}
+          placeholder="postgresql://user:password@host:5432/dbname" value={targetUrl}
+          onChange={(e) => { setTargetUrl(e.target.value); setTestResult(null) }}
+          hint={`${t('settings.backend.urlExample')}${t('work.sep')}postgresql://ucm:secret@db.example.com:5432/ucm`} />
+        <Notice tone="warn"><strong>{t('settings.backend.warningTitle')}</strong>{' '}{t('settings.backend.warningBody')}</Notice>
+        <div className="settings-actions">
+          <Btn icon="upload" write onClick={() => openConfirm('migrate')} disabled={!testResult?.success || working}>
+            {t('settings.backend.migrateData')}
+          </Btn>
+          {!inDocker && (
+            <Btn icon="refresh" write onClick={() => openConfirm('switch')} disabled={!testResult?.success || working}>
+              {t('settings.backend.switchOnly')}
+            </Btn>
           )}
-
-          <div className="flex flex-wrap gap-2 pt-2">
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => setConfirmAction('migrate')}
-              disabled={!testResult?.success || working}
-            >
-              <FloppyDisk size={16} />
-              {t('settings.backend.migrateData')}
-            </Button>
-            {!inDocker && (
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={() => setConfirmAction('switch')}
-                disabled={!testResult?.success || working}
-              >
-                <ArrowsClockwise size={16} />
-                {t('settings.backend.switchOnly')}
-              </Button>
-            )}
-          </div>
-
-          <div className="p-3 status-warning-bg status-warning-border border rounded-md">
-            <div className="flex items-start gap-2 text-xs">
-              <Warning size={16} className="text-status-warning shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="font-semibold text-status-warning">{t('settings.backend.warningTitle')}</p>
-                <p className="text-text-secondary">{t('settings.backend.warningBody')}</p>
-              </div>
-            </div>
-          </div>
         </div>
-      </DetailSection>
+      </SettingsGroup>
+      {/* The test as the mockup's test zone: the button, then its result on the line */}
+      <SettingsTest id="database" label={t('settings.backend.test')} icon="plug" onTest={handleTest} busy={testing || !targetUrl.trim()}
+        buttonRef={testButton} write={false} result={testResult ? { ok: !!testResult.success, text: testResult.message } : null}
+        hint={t('settings.backend.testHint')} />
 
       {confirmAction && (
-        <ConfirmModal
-          open={true}
-          onClose={() => setConfirmAction(null)}
-          onConfirm={confirmAction === 'migrate' ? handleMigrate : handleSwitch}
-          title={confirmAction === 'migrate'
-            ? t('settings.backend.confirmMigrateTitle')
-            : t('settings.backend.confirmSwitchTitle')}
-          message={confirmAction === 'migrate'
-            ? t('settings.backend.confirmMigrateMessage')
-            : t('settings.backend.confirmSwitchMessage')}
-          confirmLabel={confirmAction === 'migrate'
-            ? t('settings.backend.confirmMigrateButton')
-            : t('settings.backend.confirmSwitchButton')}
-          variant="danger"
-          loading={working}
-        />
+        <AtelierDialog size="narrow" onClose={() => { if (!working) setConfirmAction(null) }}
+          title={confirmAction === 'migrate' ? t('settings.backend.confirmMigrateTitle') : t('settings.backend.confirmSwitchTitle')}>
+          <form noValidate onSubmit={(e) => {
+            e.preventDefault()
+            if (canConfirm) (confirmAction === 'migrate' ? handleMigrate : handleSwitch)()
+          }}>
+            {/* A row gap of the fields below, as the filters dialog spaces its introduction */}
+            <p style={{ marginBottom: 18 }}>{confirmAction === 'migrate' ? t('settings.backend.confirmMigrateMessage') : t('settings.backend.confirmSwitchMessage')}</p>
+            {proofKind === 'none' ? (
+              <Notice tone="bad">{t('settings.backend.confirmNoProof')}</Notice>
+            ) : (
+              <div className="form-fields">
+                {proofKind === 'code' ? (
+                  <Input id="db-confirm-code" full label={t('settings.backend.confirmCode')} value={proofValue} data-autofocus
+                    inputMode="numeric" autoComplete="one-time-code" placeholder="123456" onChange={(e) => setProofValue(e.target.value)} />
+                ) : (
+                  <Input id="db-confirm-password" full type="password" label={t('settings.backend.confirmPassword')} value={proofValue} data-autofocus
+                    autoComplete="current-password" onChange={(e) => setProofValue(e.target.value)} />
+                )}
+              </div>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn" data-action="close-modal" disabled={working || undefined} onClick={() => setConfirmAction(null)}>{t('common.cancel')}</button>
+              <Btn type="submit" tone="danger" disabled={!canConfirm || undefined}>
+                {confirmAction === 'migrate' ? t('settings.backend.confirmMigrateButton') : t('settings.backend.confirmSwitchButton')}
+              </Btn>
+            </div>
+          </form>
+        </AtelierDialog>
       )}
     </>
   )

@@ -6,7 +6,9 @@ This page describes the security features of Ultimate Certificate Manager. To re
 
 ### 1. Private Key Encryption
 
-All private keys (CA and certificate) are encrypted at rest using **Fernet** encryption (AES-128-CBC with HMAC-SHA256).
+With private-key encryption enabled, private keys (CA and certificate) are encrypted at rest using **Fernet** encryption (AES-128-CBC with HMAC-SHA256).
+
+In a container, a new installation creates its master key only when `/etc/ucm` is a persistent volume of its own (a named volume or a host directory). On an anonymous volume, memory or an emptyDir, UCM creates no key, logs the reason and leaves private keys unencrypted until you mount the directory or supply the key through `KEY_ENCRYPTION_KEY`. Encryption disabled from the UI also stays disabled at the next start.
 
 #### Configuration
 
@@ -45,21 +47,22 @@ Cross-Site Request Forgery protection for all state-changing requests.
 1. Login/verify response includes `csrf_token`
 2. Client stores token in `sessionStorage`
 3. Client sends `X-CSRF-Token` header on POST/PUT/DELETE/PATCH
-4. Server validates token signature and expiry
+4. Server checks the token against the session that received it, and its expiry
 
 #### Token Format
 ```
 timestamp:nonce:hmac_signature
 ```
 - Valid for 24 hours
-- Signed with SECRET_KEY
+- Signed with SECRET_KEY, and recorded in the server-side record of the session it was issued to: that session accepts only the tokens it holds, still after a restart that changed SECRET_KEY, and a token of another session is refused
+- A refused token is answered `403` with the problem type `urn:ucm:problem:csrf-invalid`; the web interface then fetches a new token and sends the request once more
 
 #### Exempt Paths
 - Pre-session authentication: `/api/v2/auth/login`, `/api/v2/auth/forgot`, `/api/v2/auth/reset`, `/api/v2/auth/methods`
 - SSO flows: `/api/v2/sso/callback`, `/api/v2/sso/login`, `/api/v2/sso/ldap/login`, `/api/v2/sso/saml/metadata`, `/api/v2/sso/available`
 - Protocol endpoints: `/acme/`, `/scep/`, `/.well-known/` (EST), `/ocsp`, `/cdp/`, `/ca/`, `/tsa`, `/ssh/setup/`, and the XCEP/WSTEP paths
 - Health checks: `/api/health`, `/api/v2/health`
-- Requests authenticated with `X-API-Key`
+- Requests that present an API key: `X-API-Key`, or `Authorization: Bearer` with a UCM API key (prefix `ucm_ak_`; any other bearer token is ignored)
 
 ---
 
@@ -95,6 +98,14 @@ POST /api/v2/users/password-strength
 
 ---
 
+#### Initial Administrator Password
+
+There is no default password. The first administrator's password is provided (`INITIAL_ADMIN_PASSWORD_FILE`, or `INITIAL_ADMIN_PASSWORD`) or generated into `DATA_DIR/initial-admin-password` (0600, never logged, changed at first login, file removed by that change); see the [Administration Guide](ADMIN_GUIDE.md#initial-administrator-password).
+
+- Prefer `INITIAL_ADMIN_PASSWORD_FILE` with a Docker, Compose or Kubernetes secret. The plain variable is visible to anyone who can run `docker inspect` on the container or read the process environment.
+- Remove the value from the environment or secret after the first start: it is never read again once the administrator exists.
+- A provided password is not forced to change, unless `INITIAL_ADMIN_PASSWORD_FORCE_CHANGE` is set (the Helm chart sets it for the one it generates); change it after the first login if others handled it.
+
 ### 4. Rate Limiting
 
 Protection against brute force and DoS attacks.
@@ -115,7 +126,7 @@ Protection against brute force and DoS attacks.
 | `/ocsp`, `/cdp/` | 500 | 100 |
 | Default | 600 | 100 |
 
-The four base rates can be changed with `RATE_LIMIT_{AUTH,HEAVY,STANDARD,PROTOCOL}_{RPM,BURST}`. Requests from RFC 1918, loopback and link-local addresses are not rate limited.
+The four base rates can be changed with `RATE_LIMIT_{AUTH,HEAVY,STANDARD,PROTOCOL}_{RPM,BURST}`. Two limiters apply, as described under [Rate limits](HA.md#rate-limits) in the HA guide: a flask-limiter default of 200 requests per minute and 2000 per hour per client address on routes without their own limit, and the UCM limiter whose tiers the table lists. Counts are kept per node. Unless `RATE_LIMIT_TRUST_LAN` is set to false, neither limiter counts requests from RFC 1918, loopback and link-local addresses. Neither limiter counts the interface's own files (build assets, favicon, fonts, Swagger UI files); index.html, the guide pages, the API and the protocols are counted.
 
 #### Response Headers
 ```
@@ -186,8 +197,11 @@ it. Without a master key, entries are sealed with SHA-256, which anyone able to 
 database can recompute, and the check reports the log as not protected. A retention purge
 removes the oldest entries only and records, sealed, where the log now starts.
 
-`GET /api/v2/audit/verify` (Audit Logs > Verify Integrity) reports `intact`, `broken` at
-entry N, or `unprotected`. Once the key has sealed an entry, an entry written after it
+`GET /api/v2/audit/verify` (Audit Logs > Verify integrity) reports `intact`, `broken` at
+entry N, or `unprotected`. It runs as a background job in the scheduler process, page by page,
+so the web worker stays available and other writes go on meanwhile; past 25 seconds the route
+answers `202` and the job is followed at `/api/v2/system/jobs/<id>` (see API_REFERENCE.md,
+Background Jobs). A purge during the check makes it start again, so it never reads as a break. Once the key has sealed an entry, an entry written after it
 without the key is a break.
 
 Changing the master key re-anchors the chain. UCM keeps the ids of the keys it has sealed
@@ -239,7 +253,7 @@ GET /api/v2/dashboard/expiring-certs?limit=10
 POST /api/v2/system/alerts/expiry/check
 ```
 
-Requires SMTP configuration in Settings > Email.
+Requires SMTP configuration in Settings > SMTP.
 
 ---
 
@@ -247,11 +261,10 @@ Requires SMTP configuration in Settings > Email.
 
 Two guards, because the two jobs have different answers.
 
-**Network scan endpoints** (discovery, SSL checker) use `validate_url_not_private`:
+**Network scan endpoints** (Discovery and the SSL Checker) connect to hosts you name, and UCM is installed on premises, where scanning the internal network is the point. They therefore do not block private networks:
 
-- Private/loopback IP ranges blocked by default (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
-- DNS rebinding protection: resolved IPs are validated against the blocklist
-- Configurable allowlist for internal network scanning use cases
+- Discovery accepts RFC 1918 targets and IPv4 loopback. It rejects link-local, multicast and reserved addresses, for a literal IP address and for the address a hostname resolves to (the first one returned). It runs at most three scans at a time.
+- The SSL Checker needs `admin:system` and accepts private targets. It rejects cloud metadata, loopback, unspecified, link-local and multicast addresses, refuses a hostname when any address it resolves to is one of them or it does not resolve, and connects to the addresses it checked. The `SSRF_ALLOWED_DOMAINS` environment variable (comma-separated hostnames, exact match) lets a named host be loopback or link-local; cloud metadata stays refused.
 
 **User-supplied outbound URLs** (webhooks, SSO, ACME, imports) use `validate_url_not_cloud_metadata`, which blocks cloud metadata and loopback while deliberately allowing the LAN. UCM is deployed on premises: an RFC1918 webhook or an internal SSO endpoint is the primary use case, not an attack.
 
@@ -262,8 +275,11 @@ Two guards, because the two jobs have different answers.
 
 WebAuthn authentication includes rate limiting:
 
-- Failed attempts tracked per user
-- Account lockout after repeated failures
+- Attempts counted per username in the database, as are second-factor attempts per pending login: the count and the lockout apply on every node and survive a restart
+- A code checked in an open session (disabling 2FA, regenerating recovery codes) counts against the same per-account budget as the login's second step
+- A password checked in an open session counts on a per-account counter of its own, with the same threshold and duration, and never locks the login
+- Account lockout after repeated failures; at the password and LDAP login each attempt is counted before its password is checked (at LDAP on the local account the directory entry opens, not the name typed), so attempts sent together on any node check at most `max_login_attempts` passwords
+- The lockout is the password's and the LDAP bind's: a client certificate or a passkey is not refused by it, and its success neither resets the password's count nor lifts its lock
 - Separate rate limit from password login
 
 ### 9. SSO Audit Logging (v2.52+)
@@ -281,35 +297,35 @@ A consolidated audit landed in v2.142. All changes are operator-transparent exce
 
 | Area | Change | Action required |
 |------|--------|-----------------|
-| **HSM runtime installer** | `POST /api/v2/hsm/install-dependencies` is opt-in (`UCM_ALLOW_RUNTIME_PIP=1`), returns `403` by default | Set env var **or** install `python3-pkcs11` / `PyKCS11` via OS package manager. See [HSM_DOCKER.md](./HSM_DOCKER.md). |
-| **Session directory perms** | Boot refuses to start if perms are not `0o700` (`RuntimeError: Refusing to boot: session dir <path> has perms <oct>, expected 0o700`) | DEB/RPM/Docker handle this; manual installs must `chown ucm:ucm <dir> && chmod 0700 <dir>` |
-| **Reverse-proxy mTLS** (mTLS / EST / SCEP) | Proxy-injected `X-SSL-Client-*` headers only honoured from CIDRs in `security.trusted_proxies` | Set `security.trusted_proxies` if you terminate TLS on a reverse proxy; direct deployments unaffected |
+| **HSM runtime installer** | `POST /api/v2/hsm/dependencies/install` is opt-in (`UCM_ALLOW_RUNTIME_PIP=1`), returns `403` by default | `python-pkcs11` ships with every package and image; if it is missing, run `/opt/ucm/venv/bin/pip install python-pkcs11` or set the env var. See [HSM_DOCKER.md](./HSM_DOCKER.md). |
+| **Session directory perms** | UCM sets the session directory to `0700` at start; if the mode stays wider (for example the directory belongs to another user), it logs `Session directory <path> has world/group-readable perms` and refuses to start | DEB/RPM/Docker handle this; manual installs: make the directory owned by the `ucm` user |
+| **Reverse-proxy mTLS** (mTLS / EST / SCEP) | Proxy-injected `X-SSL-Client-*` headers only honoured from the addresses or CIDRs listed in `UCM_TRUSTED_PROXIES` | Set `UCM_TRUSTED_PROXIES` if you terminate TLS on a reverse proxy; direct deployments unaffected |
 | **CSV bulk import** (`/api/v2/users/import`) | Capped at 5 MB / 10 000 rows, returns `413` on overflow | Split larger imports |
 | **CRL on-demand** (`/cdp/<ca>.crl`) | Per-CA serialisation lock, returns `503` + `Retry-After: 5` under contention | None, clients honour `Retry-After`. Cached CRL endpoint unaffected. |
 | **Webhooks** | DNS revalidated at delivery time (closes DNS-rebinding window between config and delivery) | None. RFC1918/.lan/.local still allowed by design (on-prem) |
-| **2FA backup codes** | Hashed at rest (PBKDF2-HMAC-SHA256), atomic single-use consumption (`UPDATE ... WHERE hash = ? AND used_at IS NULL`) | None: re-generate codes after upgrade for fresh hashes |
+| **2FA backup codes** | Hashed at rest (PBKDF2-HMAC-SHA256), atomic single-use consumption (optimistic `UPDATE ... WHERE backup_codes = <previous list>`: the loser of a race is refused) | None: re-generate codes after upgrade for fresh hashes |
 | **Approval quorum** | Per-request DB lock, recount-in-transaction, idempotent re-submit | None |
 | **ACME account keys** | Encrypted at rest with master key | None: migrated transparently on first read |
 | **Audit IP** | `client_ip()` honours `X-Forwarded-For` only behind trusted proxy | None: same as mTLS row |
 | **SCEP CSR copy** | KU/EKU stripped to whitelist (`digitalSignature`, `keyEncipherment`, `serverAuth`, `clientAuth`); arbitrary client-supplied bits are dropped | Use templates/policies for non-default usages |
 | **EST endpoints** | Per-request `est_enabled` check returns `503 EST disabled` instead of falling through to SPA HTML | None |
-| **Database commits** | All `api/v2/*` go through `safe_commit()` (rollback + log on failure) | None |
+| **Database commits** | Most `api/v2/*` routes commit through `safe_commit()` (rollback + log on failure) | None |
 
 ### Backend security helpers
 
-The hardening pass also exposed reusable helpers in `backend/utils/`:
+The hardening pass also exposed reusable helpers in `backend/utils/` (and `audit_event` in `backend/services/audit`):
 
 | Helper | Module | Purpose |
 |--------|--------|---------|
-| `is_request_from_trusted_proxy()` | `trusted_proxy` | Bool: true only if request comes from `security.trusted_proxies` CIDR |
+| `is_request_from_trusted_proxy()` | `trusted_proxy` | Bool: true only if the immediate peer is in `UCM_TRUSTED_PROXIES` |
 | `client_ip()` | `trusted_proxy` | Resolves XFF only behind trusted proxy, else `remote_addr` |
-| `reject_untrusted_proxy_headers()` | `trusted_proxy` | 401 helper for routes consuming proxy-injected headers |
+| `reject_untrusted_proxy_headers()` | `trusted_proxy` | Bool: true when the named proxy headers must be ignored because the request did not come from a trusted proxy (logs a warning when they are present) |
 | `validate_url_not_cloud_metadata()` | `ssrf_protection` | Default for user-supplied outbound URLs (webhooks, SSO, ACME proxy, imports) |
 | `validate_url_not_private()` | `ssrf_protection` | Strict, only when target MUST be public Internet (rare) |
-| `safe_commit()` | `safe_commit` | Wrapped `db.session.commit()` with rollback + log |
-| `audit_event(action=..., ip=client_ip(), ...)` | `audit` | Shorthand for `AuditService.log_action` |
-| `require_json_body` | `validation` | Decorator: 400 if body is missing/invalid JSON |
-| `parse_request_pagination()` | `validation` | `(page, per_page)` from query string with bounds |
+| `safe_commit()` | `db_transaction` | Wrapped `db.session.commit()` with rollback + log |
+| `audit_event(action=..., resource_type=..., ...)` | `services/audit` | Shorthand for `AuditService.log_action` |
+| `require_json_body` | `decorators` | Decorator: 400 if body is missing/invalid JSON |
+| `parse_request_pagination()` | `pagination` | `(page, per_page)` from query string with bounds |
 
 > **SSRF policy reminder.** UCM is on-prem. RFC1918, loopback, `.lan`/`.local`/`.corp` are the **primary use case**, not an attack vector. Use `validate_url_not_cloud_metadata` (blocks cloud-metadata + loopback only) for any user-supplied outbound URL, never `validate_url_not_private`, which would break LAN webhooks, internal SSO, and local ACME validation.
 
@@ -327,7 +343,7 @@ Second consolidated audit. Operator-transparent unless noted.
 | **EST (RFC 7030)** | `serverkeygen` encrypts the generated key under the **client mTLS pubkey**, not the issued cert | None |
 | **SCEP (RFC 8894)** | Renewal rejected when signer cert expired or not yet valid | None |
 | **CA/cert/CSR APIs** | Whitelisted key params, capped validity (≤3650 d), URL validation (CRL DP / AIA / OCSP / IDP), HSM key lock on bind, EC curve whitelist, CSR proof-of-possession (`is_signature_valid`) | None |
-| **RBAC** | Reserved role names rejected (`admin`/`operator`/`viewer`), permission whitelist with wildcard, system roles immutable | Use custom role names |
+| **RBAC** | Reserved role names rejected (the built-in roles: `admin`, `operator`, `auditor`, `viewer`, `none`), permission whitelist with wildcard, system roles immutable | Use custom role names |
 | **SSO OIDC** | PKCE (S256) + nonce on auth flow | None |
 | **HSM** | Provider secrets encrypted at rest, sign payload cap 1 MiB, FK-guarded deletes | None |
 | **MSCA** | Fail-closed encryption, EOBO admin gate, audit, size caps | None |
@@ -337,7 +353,7 @@ Second consolidated audit. Operator-transparent unless noted.
 | **Reports / SSH / Trust store** | Param caps, principal/extension caps, PEM size cap (256 KB), sync limit 1–1000 | None |
 | **EAB** | HMAC keys encrypted at rest | None |
 | **Imports** | CA / certificate import paths now encrypt private keys (silent regression fix) | None |
-| **Decoder tools** | `tools/decode-csr` and `tools/decode-cert` capped at 256 KiB → `413` | None |
+| **Decoder tools** | `tools/decode-csr` and `tools/decode-cert` capped at 256 KiB → `413`; `decode-cert` reads at most 32 certificates → `400` | None |
 | **Users** | Self-change requires current password; `≥1 active admin` invariant enforced | None |
 
 ### 12. CA Offline Mode (v2.153)
@@ -357,7 +373,7 @@ Threat model:
 
 Every signing path (issuance, CSR signing, CRL, SCEP, TSA) refuses an offline CA. The `update_ca` endpoint can no longer flip the `offline` flag, only the dedicated `take_offline` / `restore` endpoints do, both of which require the password.
 
-Audit actions: `ca.offline.password_protected`, `ca.offline.file_exported`, `ca.restore.password_protected`, `ca.restore.file_exported`. The legacy free-text "offline reason" field is no longer collected, the mode IS the audit record.
+Audit actions: `ca_offline` and `ca_restored`, with the mode (`password_protected` or `file_exported`) in the entry's details. The legacy free-text "offline reason" field is no longer collected, the mode IS the audit record.
 
 The offline password follows the user password policy (see section 3).
 
@@ -367,7 +383,7 @@ The offline password follows the user password policy (see section 3).
 
 ### 1. Initial Setup
 ```bash
-# 1. Sign in and set the admin password (the default one must be changed before anything else)
+# 1. Sign in with the initial administrator password (generated into DATA_DIR/initial-admin-password, or the one you provided) and change it
 # 2. Generate and set encryption key
 # 3. Configure HTTPS with proper certificate
 # 4. Set strong SECRET_KEY in /etc/ucm/ucm.env
@@ -397,7 +413,7 @@ FLASK_ENV=production
 ## Security Monitoring
 
 ### Audit Dashboard
-Access security metrics at Settings > Audit Logs:
+Access security metrics at **Activity** in the top bar:
 - Failed login attempts
 - Rate limited requests
 - Permission denied events

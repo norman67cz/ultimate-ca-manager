@@ -1,0 +1,19 @@
+# What the slow HA bench tests (ha-slow-tests.txt) run: their nodes start wsgi:app, so the whole backend but
+# its tests; of the tests, the bench and the helpers the slow tests and the conftest files import.
+# backend/tests/test_workflow_ha_slow_scope.py checks this list against their import closure.
+backend/** !backend/tests/**
+backend/tests/ha/**
+backend/tests/__init__.py
+backend/tests/conftest.py
+backend/tests/acme_accounts_support.py
+backend/tests/cabf_weak_key_lists_support.py
+backend/tests/header_guard.py
+backend/tests/optional_backends.py
+backend/tests/pg_app_harness.py
+backend/tests/pqc_fixtures.py
+backend/tests/redis_support.py
+backend/tests/seeded_rows.py
+scripts/ci/ha-slow-tests.txt
+scripts/ci/ha-slow-paths.txt
+scripts/ci/impact.sh
+scripts/ci/nightly-scheduled.sh

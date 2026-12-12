@@ -4,13 +4,22 @@ Enrollment over Secure Transport for automated certificate enrollment.
 """
 from flask import Blueprint, request, Response
 from models import db, CA
+from services.cabf import CabfRefused
+from services.ad_connector import renewal_identity
 from services.ca_service import CAService
+from services.ca.ca_signing import AlreadySuperseded, SubjectTaken
+from services.est_key_generator import DelegateRenewedMeanwhile
 from services.policy_service import PolicyViolation
+from utils.request_names import RequestRejected
 from services.audit_service import AuditService
 from utils import key_algorithms
-from utils.trusted_proxy import client_ip
+from utils.client_cert import trusted_client_cert
+from utils.trusted_proxy import client_ip, is_request_from_trusted_proxy
 from utils.db_transaction import safe_commit
 from utils.est_cms import build_server_generated_key_cms
+from utils.est_key_encryption import (
+    UnsupportedCapabilities, choose_key_encryption, recipient_refusal, smime_capabilities,
+)
 from utils.csr_diagnostics import WEAK_CSR_HASH_ALGORITHMS, weak_csr_hash_algorithm
 from utils.csr_extensions import csr_extensions, extensions_of
 import base64
@@ -89,6 +98,14 @@ def _read_est_body_text():
         return None, Response('Invalid request body encoding', status=400)
 
 
+@bp.after_request
+def _plain_text_errors(response):
+    """RFC 8951 §5: an EST error is a human-readable message, sent as text/plain."""
+    if response.status_code >= 400 and response.mimetype == 'text/html':
+        response.mimetype = 'text/plain'
+    return response
+
+
 @bp.before_request
 def _enforce_est_enabled():
     """RFC 7030: when EST is administratively disabled, every endpoint
@@ -152,6 +169,18 @@ def _decode_est_csr(csr_data):
         return base64.b64decode(''.join(lines), validate=True)
     normalized = ''.join(csr_text.split())
     return base64.b64decode(normalized, validate=True)
+
+
+def _load_est_csr(csr_data):
+    """``(csr_der, csr, None)`` or ``(None, None, 400 response)`` naming what is wrong."""
+    try:
+        csr_der = _decode_est_csr(csr_data)
+    except ValueError:
+        return None, None, Response('Request body is not valid base64', status=400)
+    try:
+        return csr_der, x509.load_der_x509_csr(csr_der, default_backend()), None
+    except ValueError:
+        return None, None, Response('Request body is not a PKCS#10 CSR', status=400)
 
 
 def _certs_only_base64(cert):
@@ -225,7 +254,7 @@ def _san_values(cert_or_csr):
 def _reenroll_san_matches(client_cert_obj, csr):
     """RFC 7030 §4.2.2: re-enroll must keep the same identity. Compare SANs
     as sets (clients reorder entries and toggle criticality when regenerating
-    CSRs); a CSR without SAN is accepted — pre-2.200 issued it as-is."""
+    CSRs); a CSR without SAN is accepted and renews the certificate's own SAN."""
     csr_sans = _san_values(csr)
     if csr_sans is None:
         return True
@@ -257,7 +286,7 @@ def _server_keygen_identifiers(csr):
     else:
         logger.info(
             'EST serverkeygen: no decrypt key identifier supplied; '
-            'using authentication-derived key protection'
+            'the key is delivered in clear under TLS'
         )
     return identifiers
 
@@ -274,36 +303,27 @@ def _certificate_key_identifier(cert):
         ).digest
 
 
-def _fallback_csrattrs_der():
-    """Return a valid DER CsrAttrs when pyasn1 is unavailable."""
-    # An extensionRequest Attribute whose SET holds the requested extension OIDs.
-    return bytes.fromhex(
-        '301e'
-        '301c06092a864886f70d01090e310f'
-        '0603551d0f0603551d110603551d25'
-    )
+def _ca_certificate(ca):
+    from services.ca.helpers import get_ca_cert_pem
+    return x509.load_pem_x509_certificate(get_ca_cert_pem(ca))
+
+
+# RFC 9908 §5.2: an OID asked for without a value stands on its own in CsrAttrs
+# (keyUsage, subjectAltName, extKeyUsage). No challengePassword: tls-unique linking
+# is optional (RFC 7030 §3.5), and FortiOS takes the OID as a request for it.
+_CSRATTRS_DER = bytes.fromhex('300f' '0603551d0f' '0603551d11' '0603551d25')
+# The RFC 7030 §4.5.2 example's shape, which RFC 9908 §5.2 calls incorrect: the
+# OIDs as values of an extensionRequest. Served only with est_csrattrs_legacy_encoding.
+_LEGACY_CSRATTRS_DER = bytes.fromhex(
+    '301e' '301c06092a864886f70d01090e310f' '0603551d0f0603551d110603551d25'
+)
 
 
 def _build_csrattrs_der():
-    try:
-        from pyasn1.type import univ
-        from pyasn1.codec.der import encoder as der_encoder
-    except ImportError:
-        return _fallback_csrattrs_der()
-
-    # No challengePassword: UCM never checks one, and clients such as FortiOS
-    # take the OID as a request for tls-unique proof-of-possession.
-    attrs = univ.SequenceOf(componentType=univ.Any())
-    extension_request = univ.Sequence()
-    extension_request.setComponentByPosition(
-        0, univ.ObjectIdentifier('1.2.840.113549.1.9.14')
-    )
-    requested_extensions = univ.SetOf(componentType=univ.ObjectIdentifier())
-    for oid in ('2.5.29.17', '2.5.29.15', '2.5.29.37'):
-        requested_extensions.append(univ.ObjectIdentifier(oid))
-    extension_request.setComponentByPosition(1, requested_extensions)
-    attrs.append(univ.Any(der_encoder.encode(extension_request)))
-    return der_encoder.encode(attrs)
+    from models import SystemConfig
+    row = SystemConfig.query.filter_by(key='est_csrattrs_legacy_encoding').first()
+    legacy = bool(row and str(row.value).lower() == 'true')
+    return _LEGACY_CSRATTRS_DER if legacy else _CSRATTRS_DER
 
 
 def _est_enabled():
@@ -315,6 +335,9 @@ def _est_enabled():
 
 _EST_LABELS_KEY = 'est_labels'
 _LABEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+# RFC 7030 §3.2.2: a CA label MUST NOT be an operation path segment
+EST_OPERATIONS = frozenset({'cacerts', 'simpleenroll', 'simplereenroll', 'fullcmc',
+                            'serverkeygen', 'csrattrs'})
 
 
 def _est_label_map():
@@ -341,6 +364,7 @@ def _est_label_map():
     return {
         label: refid for label, refid in parsed.items()
         if isinstance(label, str) and _LABEL_RE.match(label)
+        and label.lower() not in EST_OPERATIONS
         and isinstance(refid, str) and refid
     }
 
@@ -389,80 +413,14 @@ def _resolve_est_ca(label=None):
 
 
 def _trusted_client_cert():
-    """
-    Return the PEM client certificate ONLY when it can be trusted.
-
-    Sources:
-      - request.environ['peercert'] (native gunicorn TLS) — always safe.
-      - SSL_CLIENT_CERT / SSL_CLIENT_VERIFY (reverse proxy) — only when
-        the immediate peer is a trusted proxy AND verify == 'SUCCESS'.
-
-    Without this gate any attacker who can reach gunicorn directly (or
-    poison the header through a mis-configured proxy) can forge an
-    arbitrary client certificate and obtain a signed cert from the EST
-    CA.
-    """
-    # Native TLS: gunicorn populates request.environ['peercert'] only after
-    # validating the chain against the configured CA — safe to trust.
-    # The worker stores it as DER (getpeercert(binary_form=True)) while every
-    # caller here parses PEM, so a DER value is converted.
-    peercert = request.environ.get('peercert')
-    if peercert:
-        if isinstance(peercert, (bytes, bytearray)) and not bytes(peercert).lstrip().startswith(b'-----'):
-            return x509.load_der_x509_certificate(bytes(peercert)).public_bytes(
-                _crypto_serialization.Encoding.PEM).decode('ascii')
-        return peercert
-
-    from utils.trusted_proxy import immediate_peer_addr, is_request_from_trusted_proxy
-    if not is_request_from_trusted_proxy():
-        # Untrusted peer is sending SSL_CLIENT_CERT — likely a spoof.
-        if request.environ.get('SSL_CLIENT_CERT') or request.headers.get('X-SSL-Client-Cert'):
-            logger.warning(
-                "EST: ignoring SSL_CLIENT_CERT from untrusted peer %s",
-                immediate_peer_addr(),
-            )
-        return None
-
-    verify = (
-        request.environ.get('SSL_CLIENT_VERIFY')
-        or request.headers.get('X-SSL-Client-Verify')
-        or ''
-    ).upper()
-    presented = (
-        request.environ.get('SSL_CLIENT_CERT')
-        or request.headers.get('X-SSL-Client-Cert')
-    )
-    # Fail closed: a missing SSL_CLIENT_VERIFY is not evidence of a verified
-    # peer. Treating absent-as-OK meant a trusted proxy that forwarded the
-    # certificate but not the verify result would have its client certs
-    # accepted unvalidated. Only WARN when a certificate was actually
-    # presented, though — an ordinary Basic-auth request through a trusted
-    # proxy that forwards no SSL_CLIENT_* variables (e.g. the sample nginx
-    # config in docs/installation/docker.md) carries no client cert, and
-    # logging "refusing client cert" on its success path is a false alarm
-    # on every request (twice per serverkeygen).
-    if verify != 'SUCCESS':
-        if presented:
-            logger.warning(
-                "EST: SSL_CLIENT_VERIFY=%r, refusing client cert",
-                verify or '<missing>',
-            )
-        else:
-            logger.debug(
-                "EST: no client certificate presented (SSL_CLIENT_VERIFY=%r); "
-                "falling through to other authentication",
-                verify or '<missing>',
-            )
-        return None
-
-    from services.certificate_parser import decode_forwarded_pem
-    return decode_forwarded_pem(presented)
+    """PEM of the trusted client certificate, or None (see ``utils.client_cert``)."""
+    return trusted_client_cert(logger, 'EST')
 
 
 def _presented_certificate_refusal(ca):
-    """A 403 when the certificate the TLS layer presented is not one ``ca``
-    issued and still holds (revoked, expired, unknown): the TLS layer only
-    proved the client holds a key, not that the certificate may still act."""
+    """A 403 when the certificate the TLS layer presented may no longer act:
+    one ``ca`` signed that it no longer holds as valid, or one another CA of
+    this server revoked or holds as expired. TLS only proved the key."""
     client_cert = _trusted_client_cert()
     if not client_cert:
         return None
@@ -476,23 +434,34 @@ def _presented_certificate_refusal(ca):
     except Exception as exc:
         logger.warning('EST: presented client certificate unreadable: %s', exc)
         return Response('Invalid client certificate', status=400)
-    # RFC 7030 §3.3.2: the TLS layer may accept a certificate from another
-    # authority (a manufacturer certificate for bootstrap); that decision
-    # stands. Only a certificate this CA signed is held to this CA's
-    # records: revoked, expired, not yet valid, superseded or deleted, it
-    # may not enroll again
     from utils.cert_issuer import certificate_signed_by
     try:
         ca_cert = x509.load_pem_x509_certificate(base64.b64decode(ca.crt), default_backend())
         signed_here = certificate_signed_by(cert, ca_cert)
     except Exception:
         signed_here = False
-    if not signed_here:
-        return None
     from services.cert.issued_lookup import (
         OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, issued_certificate_status,
     )
-    _row, status = issued_certificate_status(ca, cert)
+    if signed_here:
+        _row, status = issued_certificate_status(ca, cert)
+    else:
+        # RFC 7030 §3.3.2 → RFC 5280 §6.1.3: another CA of this server answers for
+        # its own certificate's revocation and validity; an authority unknown here
+        # (a manufacturer certificate for bootstrap) stays judged by the TLS layer
+        from services.mtls_enrollment import issuing_ca_for
+        issuer = issuing_ca_for(cert)
+        if issuer is None:
+            return None
+        # §6.1.3(a)(3) holds for every certificate of the path, not the leaf alone
+        from utils.signing_ca import issuer_refusal
+        refusal = issuer_refusal(issuer, 'Client certificate')
+        if refusal:
+            logger.warning('EST: %s (%s), serial=%s', refusal, issuer.descr, cert.serial_number)
+            return Response(refusal, status=403)
+        _row, status = issued_certificate_status(issuer, cert)
+        if status not in (REVOKED, EXPIRED, NOT_YET_VALID):
+            return None
     if status == OK:
         return None
     logger.warning('EST: client certificate refused (%s), serial=%s', status, cert.serial_number)
@@ -522,20 +491,26 @@ def _authenticate_est_client():
         from models import SystemConfig
         est_username = SystemConfig.query.filter_by(key='est_username').first()
         est_password = SystemConfig.query.filter_by(key='est_password').first()
-        
-        if est_username and est_password and est_username.value and est_password.value:
+        allow_empty = SystemConfig.query.filter_by(key='est_allow_empty_username').first()
+        # RFC 7030 §3.2.3: an empty username goes with a password tied to no name, opt-in
+        usernames = [v for v in (est_username.value if est_username else None,) if v]
+        if allow_empty and str(allow_empty.value).lower() == 'true':
+            usernames.append('')
+
+        if usernames and est_password and est_password.value:
             from utils.password_hash import HASH_PREFIXES, verify_password
             # auth.username/password may be None for malformed headers
             if auth.username is None or auth.password is None:
                 return False, None
-            username_match = hmac.compare_digest(auth.username, est_username.value)
+            username_match = any([hmac.compare_digest(auth.username.encode(), name.encode())
+                                  for name in usernames])
             # Support both hashed and legacy plaintext passwords
             if est_password.value.startswith(HASH_PREFIXES):
                 password_match = verify_password(est_password.value, auth.password)
             else:
                 password_match = hmac.compare_digest(auth.password, est_password.value)
             if username_match and password_match:
-                return True, auth.username
+                return True, auth.username or 'est-basic'
     
     return False, None
 
@@ -546,10 +521,53 @@ _WEAK_CSR_HASH_ALGORITHMS = WEAK_CSR_HASH_ALGORITHMS
 _weak_csr_hash_algorithm = weak_csr_hash_algorithm
 
 
+# DER of the challengePassword attribute OID, 1.2.840.113549.1.9.7
+_CHALLENGE_PASSWORD_OID_DER = bytes.fromhex('06092a864886f70d010907')
+
+
+def _tls_unique_refusal(csr):
+    """RFC 7030 §3.5: a challengePassword carries base64(tls-unique), which the
+    server MUST verify; a 400 when it differs or this connection has none to
+    compare (TLS 1.3, a proxy in front). est_ignore_challenge_password skips it."""
+    from cryptography.x509.oid import AttributeOID
+    from models import SystemConfig
+    row = SystemConfig.query.filter_by(key='est_ignore_challenge_password').first()
+    if row and str(row.value).lower() == 'true':
+        return None
+    try:
+        sent = csr.attributes.get_attribute_for_oid(AttributeOID.CHALLENGE_PASSWORD).value
+    except x509.AttributeNotFound:
+        return None
+    except ValueError:  # pyca reads no attribute once one is multi-valued
+        if _CHALLENGE_PASSWORD_OID_DER not in csr.public_bytes(_crypto_serialization.Encoding.DER):
+            return None
+        return Response('The CSR attributes cannot be read (an attribute holds several '
+                        'values), so its challengePassword cannot be verified against '
+                        'tls-unique (RFC 7030 §3.5)', status=400)
+    binding = request.environ.get('ucm.tls_unique')
+    if not binding:
+        logger.warning('EST: challengePassword sent but no tls-unique on this connection')
+        return Response(
+            'The CSR challengePassword links identity and proof of possession through '
+            'tls-unique (RFC 7030 §3.5), which this connection cannot verify (TLS 1.3 or '
+            'a proxy in front): send the CSR without challengePassword', status=400)
+    if not hmac.compare_digest(bytes(sent).strip(), base64.b64encode(binding)):
+        logger.warning('EST: challengePassword does not match the tls-unique of this connection')
+        if is_request_from_trusted_proxy():  # the binding is then the proxy's hop
+            return Response('The CSR challengePassword does not match the tls-unique value of '
+                            'this TLS connection, which comes from a trusted proxy: behind a '
+                            'proxy the client value cannot be verified (RFC 7030 §3.5), send '
+                            'the CSR without challengePassword', status=400)
+        return Response('The CSR challengePassword does not match the tls-unique value of '
+                        'this TLS connection (RFC 7030 §3.5)', status=400)
+    return None
+
+
 def _validate_est_csr(csr):
     """Common EST CSR validation.
 
     Returns ``(ok, response_or_None)``. Enforces:
+      * Key policy (strength, FIPS) — checked first.
       * Proof of Possession — the CSR's self-signature MUST verify.
         Without this an attacker who stole a Basic-Auth credential could
         submit a CSR built around a public key they don't control and
@@ -558,6 +576,13 @@ def _validate_est_csr(csr):
         credential can't mint a wildcard / catch-all certificate by
         submitting an empty CSR.
     """
+    # Key policy before proof of possession: a FIPS provider without ML-DSA
+    # cannot verify such a request, whose refusal must name FIPS, not PoP.
+    from utils.key_type import validate_enrollment_csr
+    key_err = validate_enrollment_csr(csr)
+    if key_err:
+        logger.warning("EST: rejecting enrollment key: %s", key_err)
+        return False, Response(key_err, status=400)
     try:
         signature_valid = csr.is_signature_valid
     except Exception as e:
@@ -571,11 +596,8 @@ def _validate_est_csr(csr):
                 "EST: CSR signed with weak hash algorithm %s (subject=%s)",
                 weak_algo, csr.subject.rfc4514_string(),
             )
-            return False, Response(
-                f'CSR signed with an unsupported hash algorithm ({weak_algo}); '
-                'use SHA-256 or stronger',
-                status=400,
-            )
+            from utils.csr_diagnostics import weak_csr_hash_error
+            return False, Response(weak_csr_hash_error(csr), status=400)
         logger.warning(
             "EST: CSR self-signature invalid (subject=%s)",
             csr.subject.rfc4514_string(),
@@ -590,14 +612,184 @@ def _validate_est_csr(csr):
     if not cn_attrs or not str(cn_attrs[0].value).strip():
         return False, Response('CSR subject must include a non-empty CN', status=400)
 
-    # Key-strength policy — never certify a weak/exotic key (e.g. 512-bit RSA).
-    from utils.key_type import validate_enrollment_public_key
-    key_err = validate_enrollment_public_key(csr.public_key())
-    if key_err:
-        logger.warning("EST: rejecting weak enrollment key: %s", key_err)
-        return False, Response(key_err, status=400)
+    linking = _tls_unique_refusal(csr)
+    if linking is not None:
+        return False, linking
+
+    from services.acme.compromised_keys import COMPROMISED_CSR, key_revoked_as_compromised
+    try:
+        request_key = csr.public_key()
+    except Exception:  # an algorithm pyca cannot load: no record can hold it either
+        request_key = None
+    if request_key is not None and key_revoked_as_compromised(request_key):
+        logger.warning("EST: CSR key was revoked as compromised (subject=%s)",
+                       csr.subject.rfc4514_string())
+        return False, Response(COMPROMISED_CSR, status=400)
 
     return True, None
+
+
+# RFC 7030 §4.2.3: seconds a client waits before sending a held request again
+EST_RETRY_AFTER_DEFAULT = 300
+
+
+def _retry_after_seconds():
+    from models import SystemConfig
+    row = SystemConfig.query.filter_by(key='est_retry_after_seconds').first()
+    try:
+        value = int(row.value) if row and row.value else EST_RETRY_AFTER_DEFAULT
+    except (TypeError, ValueError):
+        value = EST_RETRY_AFTER_DEFAULT
+    return value if value > 0 else EST_RETRY_AFTER_DEFAULT
+
+
+def _est_identity(username):
+    """Who is asking: the TLS client certificate (its fingerprint) or the Basic user."""
+    client_cert = _trusted_client_cert()
+    if client_cert:
+        import hashlib
+        cert = x509.load_pem_x509_certificate(
+            client_cert.encode() if isinstance(client_cert, str) else client_cert, default_backend())
+        return 'mtls:' + hashlib.sha256(cert.public_bytes(_crypto_serialization.Encoding.DER)).hexdigest()
+    return f'basic:{username or ""}'
+
+
+def est_validity():
+    """``(days, seconds)`` EST issues for: ``est_validity_seconds`` while ``est_validity_days``
+    is its ceiling (#477), else the days; a writer that knows only days is what counts."""
+    from models import SystemConfig
+    from utils.validity import SECONDS_PER_DAY, coerce_validity_seconds, days_view, validity_seconds_in_range
+    rows = {row.key: row.value for row in SystemConfig.query.filter(
+        SystemConfig.key.in_(('est_validity_days', 'est_validity_seconds'))).all()}
+    days = int(rows.get('est_validity_days') or 365)
+    seconds = coerce_validity_seconds(rows.get('est_validity_seconds'))
+    if seconds is None or not validity_seconds_in_range(seconds) or days_view(seconds) != days:
+        seconds = days * SECONDS_PER_DAY
+    return days, seconds
+
+
+def sign_est_csr(ca, csr, *, renewal_of=None, supersedes=None, on_stored=None, renews=None):
+    """Sign an EST request (direct or approved): ``(cert_pem, serial)``. *renews*: rows of the
+    entity the request designates without renewing them (serverkeygen by its client certificate)."""
+    days, seconds = est_validity()
+    # A re-enrolment keeps the renewed certificate's SID extension, resolved at signing
+    requester_sid = (renewal_identity.renewal_requester_sid(
+        renewal_of, x509.load_pem_x509_certificate(base64.b64decode(ca.crt), default_backend()), 'EST')
+        if renewal_of is not None else None)
+    return CAService.sign_csr_from_crypto(
+        ca=ca, csr=csr, validity_days=days, validity_seconds=seconds, source='est', cert_type='device_cert',
+        renewal_of=renewal_of, supersedes=supersedes, on_stored=on_stored,
+        requester_sid=requester_sid, renews=renews,
+    )
+
+
+def _client_certificate_entity(ca, client_cert, csr):
+    """The rows of the TLS client certificate when *ca* issued it with the subject asked for: the
+    serverkeygen request is that entity's (a designated replacement, as simplereenroll's)."""
+    if client_cert is None or not getattr(ca, 'enforce_unique_subject', False):
+        return None
+    from services.cert.issued_lookup import find_issued_rows
+    from utils.dn_match import same_name
+    if not same_name(client_cert.subject, csr.subject):
+        return None
+    return find_issued_rows(ca, client_cert) or None
+
+
+def _request_ref(ca, csr, operation, identity):
+    from services import protocol_approval
+    return protocol_approval.make_ref('est', operation, ca.id, identity, protocol_approval.csr_ref(csr))
+
+
+def _approved_delivery(ca, csr, operation, identity, renewed_revoked=False):
+    """The answer to an approved request not yet delivered, else None: its
+    certificate, or a 403 once it is closed because the renewed certificate
+    was revoked or its own went away (delivered, so never judged again)."""
+    from services import protocol_approval
+    from models import Certificate
+    approval = protocol_approval.find_protocol_request('est', _request_ref(ca, csr, operation, identity))
+    if approval is None or approval.status != 'approved':
+        return None
+    row = db.session.get(Certificate, approval.certificate_id) if approval.certificate_id else None
+    if renewed_revoked or row is None or not row.crt:
+        protocol_approval.close_withdrawn(
+            approval, protocol_approval.RENEWED_REVOKED if renewed_revoked
+            else protocol_approval.CERTIFICATE_WITHDRAWN)
+        protocol_approval.mark_delivered(approval)
+        return Response(protocol_approval.decision_reason(approval), status=403)
+    cert = x509.load_pem_x509_certificate(base64.b64decode(row.crt), default_backend())
+    # Built first: an answer that cannot be built leaves the delivery to the next retry
+    response = _certs_only_response(cert, ca=ca)
+    protocol_approval.mark_delivered(approval)
+    return response
+
+
+def _approval_gate(ca, csr, operation, identity, extra=None):
+    """``(response, approval)``: the answer for a request a policy holds
+    (RFC 7030 §4.2.3: 202 with Retry-After while pending, the certificate
+    once approved, 403 once rejected), or ``(None, None)`` to issue now;
+    ``(None, approval)`` for an approved server key generation, claimed
+    (marked delivered) before its key is generated, so two retries never
+    generate twice. The client sends the same request again: it is found by
+    its CSR, CA, operation and identity."""
+    from services import protocol_approval
+    cn, dns = protocol_approval.csr_names(csr)
+    ref = _request_ref(ca, csr, operation, identity)
+    try:
+        approval = protocol_approval.gate_protocol_issuance(
+            'est', ca=ca, cn=cn, san_list=dns, identity=identity, protocol_ref=ref,
+            renewal=operation == 'reenroll',
+            csr_pem=csr.public_bytes(_crypto_serialization.Encoding.PEM).decode(),
+            extra=dict(extra or {}, operation=operation))
+    except protocol_approval.ApprovalGateUnavailable:
+        return Response('Policy evaluation failed; the request was not processed', status=500), None
+    if approval is None:
+        return None, None
+    if approval.status == 'rejected':
+        protocol_approval.mark_delivered(approval)
+        return Response(protocol_approval.decision_reason(approval), status=403), None
+    if approval.status == 'approved':
+        if operation == 'serverkeygen':
+            if protocol_approval.claim_delivery(approval):
+                return None, approval
+            # Another retry took this approval: this one is a new request
+            return _approval_gate(ca, csr, operation, identity, extra)
+        from models import Certificate
+        row = db.session.get(Certificate, approval.certificate_id) if approval.certificate_id else None
+        if row is None or not row.crt:
+            protocol_approval.close_withdrawn(approval)
+            protocol_approval.mark_delivered(approval)
+            return Response(protocol_approval.decision_reason(approval), status=403), None
+        cert = x509.load_pem_x509_certificate(base64.b64decode(row.crt), default_backend())
+        response = _certs_only_response(cert, ca=ca)
+        protocol_approval.mark_delivered(approval)
+        return response, None
+    logger.info('EST %s held for approval #%s', operation, approval.id)
+    return Response(f'Request held for approval (#{approval.id}); retry later', status=202,
+                    headers={'Retry-After': str(_retry_after_seconds())}), None
+
+
+def _release_claim(approval):
+    """An approved key generation that issued nothing waits for the next retry."""
+    if approval is not None:
+        from services import protocol_approval
+        protocol_approval.release_delivery(approval)
+
+
+def _refuse_claim(approval):
+    """An approved key generation refused for good at issuance is closed:
+    the client's next retry is a new request, not the same refusal again."""
+    if approval is not None:
+        from services import protocol_approval
+        db.session.rollback()
+        protocol_approval.close_withdrawn(approval, protocol_approval.REFUSED_AT_ISSUANCE)
+
+
+def _link_issued(approval, cert, ca):
+    """Link an approved server key generation to the certificate issued for it."""
+    from models import Certificate
+    row = Certificate.query.filter_by(serial_number=str(cert.serial_number), caref=ca.refid).first()
+    if row is not None and approval.certificate_id is None:
+        approval.certificate_id = row.id
 
 
 @_labelled_route('/cacerts', methods=['GET'], endpoint='get_ca_certs')
@@ -611,9 +803,10 @@ def get_ca_certs(label=None):
         return ca_error
     
     try:
-        # Build certificate chain
-        chain = CAService.get_certificate_chain(ca.refid)
-        
+        # Trust anchors: the primary chain plus any served cross-certificate, never a substitute
+        from utils.ca_chain import anchor_chain
+        chain = [link.pem.decode() for link in anchor_chain(ca)]
+
         # Create PKCS#7 certs-only
         from cryptography import x509
         from cryptography.hazmat.primitives.serialization import pkcs7
@@ -676,29 +869,20 @@ def simple_enroll(label=None):
         if err is not None:
             return err
 
-        from cryptography import x509
-        from cryptography.hazmat.backends import default_backend
-        csr = x509.load_der_x509_csr(
-            _decode_est_csr(csr_data), default_backend()
-        )
+        _csr_der, csr, bad_csr = _load_est_csr(csr_data)
+        if bad_csr is not None:
+            return bad_csr
 
         ok, deny = _validate_est_csr(csr)
         if not ok:
             return deny
 
-        # Get validity from config
-        from models import SystemConfig
-        validity_days = SystemConfig.query.filter_by(key='est_validity_days').first()
-        days = int(validity_days.value) if validity_days else 365
-        
-        # Sign the CSR
-        cert_pem, serial = CAService.sign_csr_from_crypto(
-            ca=ca,
-            csr=csr,
-            validity_days=days,
-            source='est',
-            cert_type='device_cert',
-        )
+        held, _approved = _approval_gate(ca, csr, 'enroll', _est_identity(username),
+                                         extra={'label': label})
+        if held is not None:
+            return held
+
+        cert_pem, serial = sign_est_csr(ca, csr)
         
         # Create audit log
         from services.audit.staging import stage_audit_entry
@@ -720,6 +904,9 @@ def simple_enroll(label=None):
     except PolicyViolation as e:
         logger.warning(f"EST simpleenroll refused by policy: {e}")
         return Response(f"Policy violation: {e}", status=400)
+    except (RequestRejected, SubjectTaken, CabfRefused) as e:  # RFC 7030 §4.2.3: a 4xx with a plaintext reason
+        logger.warning(f"EST simpleenroll refused: {e}")
+        return Response(str(e), status=400)
     except Exception as e:
         logger.error(f"EST simpleenroll failed: {e}")
         return Response("Enrollment failed", status=400)
@@ -739,14 +926,11 @@ def simple_reenroll(label=None):
     if bad_content_type is not None:
         return bad_content_type
 
-    # Re-enrollment requires mTLS only (RFC 7030 §3.3.2)
+    # Re-enrollment requires mTLS only (RFC 7030 §3.3.2): no WWW-Authenticate,
+    # which would offer a Basic scheme this route refuses (§3.2.3)
     client_cert = _trusted_client_cert()
     if not client_cert:
-        return Response(
-            'Client certificate required for re-enrollment',
-            status=401,
-            headers={'WWW-Authenticate': 'Basic realm="EST"'}
-        )
+        return Response('Client certificate required for re-enrollment', status=403)
     
     ca, ca_error = _resolve_est_ca(label)
     if ca_error:
@@ -758,11 +942,9 @@ def simple_reenroll(label=None):
         if err is not None:
             return err
 
-        from cryptography import x509
-        from cryptography.hazmat.backends import default_backend
-        csr = x509.load_der_x509_csr(
-            _decode_est_csr(csr_data), default_backend()
-        )
+        _csr_der, csr, bad_csr = _load_est_csr(csr_data)
+        if bad_csr is not None:
+            return bad_csr
 
         ok, deny = _validate_est_csr(csr)
         if not ok:
@@ -791,14 +973,27 @@ def simple_reenroll(label=None):
             # (a revoked one, or one from another CA sharing the names,
             # used to be re-enrolled and even graced its EKUs and names)
             from services.cert.issued_lookup import (
-                OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, issued_certificate_status,
+                OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, WINDOWS_PROFILE,
+                protocol_renewal_status,
             )
-            renewed_row, status = issued_certificate_status(ca, client_cert_obj)
+            renewed_row, status = protocol_renewal_status(ca, client_cert_obj)
+            # An approved re-enrolment is delivered whatever the presented certificate
+            # became (superseded, expired, no longer on record); only a revocation closes it
+            delivered = _approved_delivery(ca, csr, 'reenroll', _est_identity(None),
+                                           renewed_revoked=status == REVOKED)
+            if delivered is not None:
+                return delivered
             if status != OK:
                 logger.warning(
                     'EST reenroll: client certificate refused (%s), serial=%s',
                     status, client_cert_obj.serial_number,
                 )
+                if status == WINDOWS_PROFILE:
+                    from services.windows_profiles import (
+                        PROTOCOL_RENEWAL_REFUSED, audit_protocol_renewal_refusal,
+                    )
+                    audit_protocol_renewal_refusal('EST', renewed_row, 'mtls-client')
+                    return Response(PROTOCOL_RENEWAL_REFUSED, status=403)
                 return Response({
                     REVOKED: 'Client certificate has been revoked',
                     EXPIRED: 'Client certificate has expired',
@@ -809,15 +1004,14 @@ def simple_reenroll(label=None):
             logger.error(f"EST reenroll: failed to parse client cert: {e}")
             return Response('Invalid client certificate', status=400)
         
-        from models import SystemConfig
-        validity_days = SystemConfig.query.filter_by(key='est_validity_days').first()
-        days = int(validity_days.value) if validity_days else 365
-        
-        cert_pem, serial = CAService.sign_csr_from_crypto(
-            ca=ca, csr=csr, validity_days=days, source='est',
-            renewal_of=client_cert_obj, cert_type='device_cert',
-            supersedes=renewed_row,
-        )
+        held, _approved = _approval_gate(
+            ca, csr, 'reenroll', _est_identity(None),
+            extra={'label': label, 'renewal_of': client_cert_obj.public_bytes(
+                _crypto_serialization.Encoding.PEM).decode()})
+        if held is not None:
+            return held
+
+        cert_pem, serial = sign_est_csr(ca, csr, renewal_of=client_cert_obj, supersedes=renewed_row)
 
         from services.audit.staging import stage_audit_entry
         stage_audit_entry(
@@ -834,12 +1028,27 @@ def simple_reenroll(label=None):
         cert = x509.load_pem_x509_certificate(cert_pem.encode(), default_backend())
         return _certs_only_response(cert, ca=ca)
         
+    except AlreadySuperseded:
+        logger.warning('EST reenroll: client certificate superseded by a concurrent renewal')
+        return Response('Client certificate has been superseded by a newer one', status=403)
+    except renewal_identity.RenewalIdentityUnresolved as e:
+        # A passing outage (RFC 9110 §15.6.4): the client may send the same request later
+        return Response(str(e), status=503, headers={'Retry-After': str(_retry_after_seconds())})
     except PolicyViolation as e:
         logger.warning(f"EST simplereenroll refused by policy: {e}")
         return Response(f"Policy violation: {e}", status=400)
+    except (RequestRejected, SubjectTaken, CabfRefused) as e:  # RFC 7030 §4.2.3: a 4xx with a plaintext reason
+        logger.warning(f"EST simplereenroll refused: {e}")
+        return Response(str(e), status=400)
     except Exception as e:
         logger.error(f"EST simplereenroll failed: {e}")
         return Response("Re-enrollment failed", status=400)
+
+
+@_labelled_route('/fullcmc', methods=['POST'], endpoint='full_cmc')
+def full_cmc(label=None):
+    """RFC 7030 §3.2.2: Full CMC is optional and not offered."""
+    return Response('Full CMC is not supported by this server', status=501)
 
 
 @_labelled_route('/csrattrs', methods=['GET'], endpoint='get_csr_attrs')
@@ -850,13 +1059,7 @@ def get_csr_attrs(label=None):
     DER-encoded CsrAttrs sequence, base64-encoded.
     """
     # RFC 7030 §4.5 recommends serving CSR attributes without requiring
-    # client authentication.
-    # Build ASN.1 DER-encoded CsrAttrs per RFC 7030 §4.5.2
-    # CsrAttrs ::= SEQUENCE SIZE (1..MAX) OF AttrOrOID
-    # AttrOrOID ::= CHOICE { oid OBJECT IDENTIFIER, attribute Attribute }
-    #
-    # Request the descriptive certificate extensions as values of an
-    # extensionRequest Attribute.
+    # client authentication. CsrAttrs ::= SEQUENCE SIZE (0..MAX) OF AttrOrOID.
     der_bytes = _build_csrattrs_der()
     b64_content = _b64_body(der_bytes)
     return Response(
@@ -871,9 +1074,10 @@ def get_csr_attrs(label=None):
 def server_keygen(label=None):
     """
     EST /serverkeygen - Server-side key generation (RFC 7030 §3.4).
-    Generates key pair and certificate on server. Basic-authenticated
-    clients receive password-encrypted PKCS#8; mTLS clients receive CMS
-    SignedData protected by KeyTransRecipientInfo EnvelopedData.
+    Generates key pair and certificate on server. The key is PKCS#8 in clear
+    under TLS, or, when the CSR names the mTLS certificate's key, an RFC 5958
+    key package signed by the CA's EST key generator inside EnvelopedData (ktri for
+    RSA, kari for EC), with algorithms from the CSR's SMIMECapabilities.
     """
     # Defensive: cap body size before parsing. RSA keygen is the most
     # CPU-intensive EST endpoint, so reject obviously-bogus payloads
@@ -906,6 +1110,7 @@ def server_keygen(label=None):
     remote_ip = client_ip()
     auth_method = 'mtls' if _trusted_client_cert() else 'basic'
 
+    approved = None  # an approval this request claimed, released if nothing is issued
     try:
         csr_data, err = _read_est_body_text()
         if err is not None:
@@ -914,19 +1119,21 @@ def server_keygen(label=None):
             return Response('Invalid CSR', status=400)
         
         from cryptography import x509
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.backends import default_backend
         from cryptography.hazmat.primitives.serialization import (
-            Encoding, PrivateFormat, BestAvailableEncryption
+            Encoding, PrivateFormat, NoEncryption
         )
         
         # RFC 7030 §4.4.1 requires the request public key and signature to be
         # ignored. Only the requested subject, attributes, and extensions are
         # consumed before a fresh key pair is generated below.
-        csr = x509.load_der_x509_csr(
-            _decode_est_csr(csr_data), default_backend()
-        )
+        csr_der, csr, bad_csr = _load_est_csr(csr_data)
+        if bad_csr is not None:
+            return bad_csr
+        # §4.4.1 treats this CSR as any enrolment's: a tls-unique sent is verified (§3.5)
+        linking = _tls_unique_refusal(csr)
+        if linking is not None:
+            return linking
         key_identifiers = _server_keygen_identifiers(csr)
         mtls_cert_obj = None
         if auth_method == 'mtls':
@@ -942,28 +1149,40 @@ def server_keygen(label=None):
                 logger.error(f"EST serverkeygen: bad client mTLS cert: {e}")
                 return Response('Invalid client mTLS certificate', status=400)
 
-            symmetric_id = key_identifiers.get(DECRYPT_KEY_IDENTIFIER_OID)
-            if symmetric_id is not None:
-                logger.warning(
-                    'EST serverkeygen: symmetric DecryptKeyIdentifier is unsupported'
-                )
-                return Response('Requested symmetric key is unavailable', status=400)
-            asymmetric_id = key_identifiers.get(
-                ASYMMETRIC_DECRYPT_KEY_IDENTIFIER_OID
+        # RFC 7030 §4.4.1.1/§4.4.1.2: a requested key the server lacks ends the request
+        if key_identifiers.get(DECRYPT_KEY_IDENTIFIER_OID) is not None:
+            logger.warning(
+                'EST serverkeygen: symmetric DecryptKeyIdentifier is unsupported'
             )
-            if (
-                asymmetric_id is not None
-                and not hmac.compare_digest(
-                    asymmetric_id, _certificate_key_identifier(mtls_cert_obj)
-                )
-            ):
+            return Response('Requested symmetric key is unavailable', status=400)
+        asymmetric_id = key_identifiers.get(ASYMMETRIC_DECRYPT_KEY_IDENTIFIER_OID)
+        recipient_cert = None
+        if asymmetric_id is not None:
+            if mtls_cert_obj is None or not hmac.compare_digest(
+                    asymmetric_id, _certificate_key_identifier(mtls_cert_obj)):
                 logger.warning(
                     'EST serverkeygen: AsymmetricDecryptKeyIdentifier does not '
                     'match the authenticated client certificate'
+                    if mtls_cert_obj is not None else
+                    'EST serverkeygen: AsymmetricDecryptKeyIdentifier sent with Basic '
+                    'authentication, no client certificate to encrypt to'
                 )
                 return Response('Requested asymmetric key is unavailable', status=400)
-            if not isinstance(mtls_cert_obj.public_key(), rsa.RSAPublicKey):
-                return Response('Unsupported client key transport', status=400)
+            refusal = recipient_refusal(mtls_cert_obj)
+            if refusal is not None:
+                logger.warning(f'EST serverkeygen: {refusal}')
+                return Response(refusal, status=400)
+            # RFC 7030 §4.4.2: the key wrap is one the CSR's SMIMECapabilities list
+            try:
+                key_encryption = choose_key_encryption(
+                    mtls_cert_obj.public_key(), smime_capabilities(csr_der))
+            except UnsupportedCapabilities as e:
+                logger.warning(f'EST serverkeygen: {e}')
+                return Response(str(e), status=400)
+            except ValueError as e:
+                logger.warning(f'EST serverkeygen: malformed SMIMECapabilities: {e}')
+                return Response('Malformed SMIMECapabilities attribute', status=400)
+            recipient_cert = mtls_cert_obj
 
         # RFC 7030 implies the subject in the CSR identifies the
         # enrollee. We refuse empty / whitespace-only CNs so a
@@ -984,6 +1203,13 @@ def server_keygen(label=None):
             return Response('CSR subject must include a non-empty CN', status=400)
         subject_cn = str(cn_attrs[0].value).strip()
 
+        # RFC 7030 §4.4.2 answers a held request as §4.2.3 does; the key is
+        # generated only once approved, when the client sends the request again
+        held, approved = _approval_gate(ca, csr, 'serverkeygen', _est_identity(username),
+                                        extra={'label': label})
+        if held is not None:
+            return held
+
         # Audit BEFORE issuing — keeps a record even if signing fails
         # mid-flight or the response is dropped on the wire.
         AuditService.log_action(
@@ -997,58 +1223,81 @@ def server_keygen(label=None):
             success=True,
         )
         
-        # Generate new key pair
-        key = key_algorithms.generate('RSA-2048')
-        
+        # RFC 7030 §4.4 leaves the key to the server: the request key's family (its values
+        # are ignored) else the CA's, at the CA's strength, bounded by the policies
+        try:
+            request_key = csr.public_key()
+        except Exception:  # an algorithm pyca cannot read: no hint
+            request_key = None
+        from services.policy_service import PolicyEvaluationService
+        from utils.issuance_defaults import digest_for_key, generated_key_algorithm
+        from utils.signing_hash import HASH_BY_NAME
+        from services.ca.helpers import get_ca_cert_pem
+        policies = PolicyEvaluationService.applicable_policies(
+            ca.id, None, subject_cn, [v for t, v in (_san_values(csr) or ()) if t == 'DNSName'])
+        alg = generated_key_algorithm(
+            x509.load_pem_x509_certificate(get_ca_cert_pem(ca)).public_key(), policies,
+            ca_id=ca.id, request_public_key=request_key)
+        key = key_algorithms.generate(alg.label)
+
+        # Built before issuance: a package that cannot be signed leaves no certificate behind
+        if recipient_cert is None:
+            # RFC 7030 §4.4.2: without additional encryption, PrivateKeyInfo under TLS only
+            key_der = key.private_bytes(
+                encoding=Encoding.DER,
+                format=PrivateFormat.PKCS8,
+                encryption_algorithm=NoEncryption(),
+            )
+            key_content_type = 'application/pkcs8'
+        else:
+            try:
+                from services.est_key_generator import key_generator
+                ca_cert = _ca_certificate(ca)
+                signer_key, signer_cert = key_generator(ca, ca_cert)
+                key_der = build_server_generated_key_cms(
+                    key, signer_key, signer_cert, recipient_cert, chain=(ca_cert,),
+                    key_encryption=key_encryption,
+                )
+            except DelegateRenewedMeanwhile:
+                _release_claim(approved)
+                return Response('The EST key generator certificate was renewed meanwhile; '
+                                'retry the request', status=409)
+            except Exception as e:
+                logger.error(f"EST serverkeygen: the key package could not be signed: {e}")
+                _release_claim(approved)
+                return Response(
+                    'Server key generation failed: the key package could not be signed',
+                    status=500,
+                )
+            key_content_type = (
+                'application/pkcs7-mime; smime-type=server-generated-key'
+            )
+
         # Create a new CSR with the server-generated key while retaining the
         # subject and requested extensions (including SubjectAltName).
         new_csr_builder = x509.CertificateSigningRequestBuilder().subject_name(
             csr.subject
         )
         new_csr_builder = _copy_csr_extensions(new_csr_builder, csr)
-        new_csr = new_csr_builder.sign(key, hashes.SHA256(), default_backend())
+        csr_digest = digest_for_key(key)
+        new_csr = new_csr_builder.sign(key, HASH_BY_NAME[csr_digest]() if csr_digest else None,
+                                       default_backend())
         
-        from models import SystemConfig
-        validity_days = SystemConfig.query.filter_by(key='est_validity_days').first()
-        days = int(validity_days.value) if validity_days else 365
-        
-        cert_pem, serial = CAService.sign_csr_from_crypto(
-            ca=ca, csr=new_csr, validity_days=days, source='est',
-            cert_type='device_cert',
-        )
-        
+        # The key is UCM's: a CA in CA/Browser Forum mode refuses it for TLS (BR 6.1.1.3)
+        from services.cabf import ucm_generated_keys
+        with ucm_generated_keys(key.public_key()):
+            cert_pem, serial = sign_est_csr(ca, new_csr,
+                                            renews=_client_certificate_entity(ca, mtls_cert_obj, csr))
+
         cert = x509.load_pem_x509_certificate(cert_pem.encode(), default_backend())
+        if approved is not None:
+            _link_issued(approved, cert, ca)
+            db.session.commit()
+            approved = None  # issued: the claim stands whatever follows
         
         # The certificate part exactly matches /simpleenroll: one certificate.
         p7_b64 = _certs_only_base64(cert)
 
-        if auth_method == 'basic':
-            # RFC 7030 §4.4.2 permits password-encrypted PKCS#8 for clients
-            # authenticated with HTTP Basic credentials.
-            auth = request.authorization
-            key_der = key.private_bytes(
-                encoding=Encoding.DER,
-                format=PrivateFormat.PKCS8,
-                encryption_algorithm=BestAvailableEncryption(auth.password.encode())
-            )
-            key_content_type = 'application/pkcs8'
-        else:
-            try:
-                key_der = build_server_generated_key_cms(
-                    key, cert, mtls_cert_obj
-                )
-            except ValueError as e:
-                logger.warning(f"EST serverkeygen: unsupported key transport: {e}")
-                return Response('Unsupported client key transport', status=400)
-            except Exception as e:
-                logger.error(f"EST serverkeygen: failed to wrap private key: {e}")
-                return Response(
-                    'Server key generation failed: unable to encrypt private key',
-                    status=500,
-                )
-            key_content_type = (
-                'application/pkcs7-mime; smime-type=server-generated-key'
-            )
         key_b64 = _b64_body(key_der)
         # MIME parts are framed in CRLF (RFC 2046 4.1.1), their base64 lines too.
         p7_b64, key_b64 = (b.rstrip('\n').replace('\n', '\r\n') for b in (p7_b64, key_b64))
@@ -1076,7 +1325,13 @@ Content-Transfer-Encoding: base64\r
         
     except PolicyViolation as e:
         logger.warning(f"EST serverkeygen refused by policy: {e}")
+        _refuse_claim(approved)
         return Response(f"Policy violation: {e}", status=400)
+    except (RequestRejected, SubjectTaken, CabfRefused) as e:  # RFC 7030 §4.2.3: a 4xx with a plaintext reason
+        logger.warning(f"EST serverkeygen refused: {e}")
+        _refuse_claim(approved)
+        return Response(str(e), status=400)
     except Exception as e:
         logger.error(f"EST serverkeygen failed: {e}")
+        _release_claim(approved)
         return Response("Server key generation failed", status=400)

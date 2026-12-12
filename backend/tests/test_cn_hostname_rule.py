@@ -20,6 +20,8 @@ import pytest
 
 from utils.san_parse import auto_san_buckets_from_cn, cn_looks_like_hostname
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 @pytest.mark.parametrize('cn,is_hostname', [
     # Display names: a dot does not make a hostname.
@@ -32,10 +34,11 @@ from utils.san_parse import auto_san_buckets_from_cn, cn_looks_like_hostname
     # The wildcard short-circuit used to accept this outright.
     ('*. ', False),
     ('*.', False),
-    # Real hostnames, including the shapes UCM tolerates elsewhere.
+    # Real hostnames; no underscore in a dNSName (RFC 5280 §4.2.1.6).
     ('web.example.com', True),
     ('*.example.com', True),
-    ('host_name.example.com', True),
+    ('host_name.example.com', False),
+    ('_sip._tcp.example.com', False),
     ('srv-1.corp.example', True),
     ('3.5', True),
     ('example.com.', True),

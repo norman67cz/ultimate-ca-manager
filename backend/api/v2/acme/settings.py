@@ -71,16 +71,18 @@ def _revoke_superseded_certificates():
     if not superseded_ids:
         return 0
 
-    superseded = Certificate.query.filter(
+    from services.cert.issued_lookup import row_revoked
+    # Revoked by its row or by its CA's record of its serial: left as it is
+    superseded = [cert for cert in Certificate.query.filter(
         Certificate.id.in_(superseded_ids),
         Certificate.revoked == False
-    ).all()
+    ).all() if not row_revoked(cert)]
 
     revoked_count = 0
     for cert in superseded:
         try:
             CertificateService.revoke_certificate(
-                cert_id=cert.id, reason='superseded', username='system'
+                cert_id=cert.id, reason='superseded', username='system', revoke_related=False
             )
             revoked_count += 1
         except Exception as e:
@@ -199,7 +201,8 @@ def update_acme_settings():
             problem = signing_ca_problem(chosen)
             if problem and str(data['issuing_ca_id']) != (ca_id_cfg.value or ''):
                 return error_response(problem, 400)
-        ca_id_cfg.value = data['issuing_ca_id'] if data['issuing_ca_id'] else ''
+        # Stored as text whatever the client sends: the page sends a number (#493)
+        ca_id_cfg.value = str(data['issuing_ca_id']) if data['issuing_ca_id'] else ''
 
     # Update revoke on renewal
     if 'revoke_on_renewal' in data:
@@ -302,6 +305,7 @@ def update_acme_settings():
         valid, err = acme_profiles.validate_config(profiles_value)
         if not valid:
             return error_response(f'Invalid profiles: {err}', 400)
+        profiles_value = acme_profiles.normalize_validity(profiles_value)
         profiles_cfg = SystemConfig.query.filter_by(
             key=acme_profiles.CONFIG_KEY).first()
         if not profiles_cfg:
@@ -317,6 +321,16 @@ def update_acme_settings():
             stale = SystemConfig.query.filter_by(key=acme_profiles.DEFAULT_PROFILE_KEY).first()
             if stale and stale.value and stale.value not in profiles_value:
                 stale.value = ''
+
+    # BR 6.3.2: under a CA in CA/Browser Forum mode, a profile beyond the maximum is not saved
+    db.session.flush()
+    from services.cabf.profile import acme_cas_that_may_sign, configured_validity_refusal
+    issuing = acme_cas_that_may_sign()
+    for name, spec in acme_profiles.get_profiles().items():
+        refusal = configured_validity_refusal(issuing, spec.get('validity_seconds'), f'the ACME profile {name}')
+        if refusal:
+            db.session.rollback()
+            return error_response(refusal, 400)
 
     ok, _err = safe_commit(logger, "Failed to update ACME settings")
     if not ok:

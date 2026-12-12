@@ -1,0 +1,64 @@
+/**
+ * Test zones of the sections, as the mockup's: the button stays shown (syslog off included),
+ * its result on the same line in the tone of the outcome, a hint at rest.
+ */
+import { describe, it, expect, vi } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import '../../__tests__/pageRenderingSetup.jsx'
+import AuditSection from '../AuditSection'
+import AutoRenewalSection from '../AutoRenewalSection'
+import { blockedWhileSuspended } from '../../../components/shell/__tests__/writeGuardProbe'
+
+const syslog = { enabled: false, host: '', port: 514, protocol: 'udp', categories: [] }
+const audit = (props) => render(
+  <AuditSection settings={{}} updateSetting={vi.fn()} hasPermission={() => true} syslogConfig={syslog}
+    updateSyslogConfig={vi.fn()} handleTestSyslog={vi.fn()} {...props} />,
+)
+const ar = { enabled: true, days_before_expiry: 30, renewal_sources: ['acme'], notify_on_renewal: true, notify_on_failure: true, notify_emails: [] }
+
+describe('section test zones', () => {
+  it('keeps the syslog test button while syslog is off, with the hint at rest', () => {
+    audit()
+    expect(screen.getByRole('button', { name: /settings.syslogTest/ })).toBeEnabled()
+    expect(screen.getByText('settings.syslogTestSavedHint').closest('.test-result')).toHaveClass('muted')
+  })
+
+  it('shows the syslog test result beside the button in its tone', () => {
+    audit({ syslogTestResult: { ok: false, text: 'refused' } })
+    const result = screen.getByRole('status')
+    expect(result).toHaveTextContent('refused')
+    expect(result).toHaveClass('bad')
+    expect(result.closest('.settings-test')).toContainElement(screen.getByRole('button', { name: /settings.syslogTest/ }))
+  })
+
+  it('shows the auto-renewal run result beside Run now', () => {
+    render(<AutoRenewalSection arSettings={ar} setArSettings={vi.fn()} arRunResult={{ ok: true, text: '2 renewed' }} handleArRunNow={vi.fn()} />)
+    const result = screen.getByRole('status')
+    expect(result).toHaveTextContent('2 renewed')
+    expect(result).toHaveClass('good')
+    expect(screen.getByRole('button', { name: /settings.autoRenewalSource_acme/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: /settings.autoRenewalSource_est/ })).toHaveAttribute('aria-pressed', 'false')
+  })
+})
+
+describe('AutoRenewalSection focus', () => {
+  it('gives the focus back to Run now once the run ends', () => {
+    const props = { arSettings: ar, setArSettings: vi.fn(), arRunResult: null, handleArRunNow: vi.fn() }
+    const { rerender } = render(<AutoRenewalSection {...props} arRunning={false} />)
+    const run = screen.getByText('settings.autoRenewalRunNow').closest('button')
+    run.focus()
+    // Disabled while it runs: the browser drops the focus to the page
+    run.blur()
+    rerender(<AutoRenewalSection {...props} arRunning />)
+    expect(document.activeElement).toBe(document.body)
+    rerender(<AutoRenewalSection {...props} arRunning={false} arRunResult={{ ok: true, text: 'done' }} />)
+    expect(document.activeElement).toBe(run)
+  })
+})
+
+describe('AutoRenewalSection write guard', () => {
+  it('suspends Run now with the other writes', () => {
+    render(<AutoRenewalSection arSettings={ar} setArSettings={vi.fn()} arRunResult={null} handleArRunNow={vi.fn()} />)
+    expect(blockedWhileSuspended(screen.getByText('settings.autoRenewalRunNow').closest('button'))).toBe(true)
+  })
+})

@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 beforeAll(() => {
   global.ResizeObserver = global.ResizeObserver || class {
@@ -36,8 +36,8 @@ vi.mock('../../contexts', () => ({
     showConfirm: vi.fn().mockResolvedValue(false), showPrompt: vi.fn().mockResolvedValue(null),
   }),
   useMobile: () => mobile,
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -74,17 +74,23 @@ vi.mock('../../services', () => ({
   certificatesService: { export: (...a) => certExport(...a) },
   casService: { getAll: vi.fn().mockResolvedValue({ data: [] }) },
   templatesService: { getAll: vi.fn().mockResolvedValue({ data: [] }) },
-  mscaService: { getEnabled: vi.fn().mockResolvedValue({ data: [] }) },
+  mscaService: { getEnabled: vi.fn().mockResolvedValue({ data: [] }), getPendingRequests: vi.fn().mockResolvedValue({ data: [] }) },
   ekuService: { getKnown: vi.fn().mockResolvedValue({ data: { ekus: [] } }) },
 }))
 
 vi.mock('../../components/SmartImport', () => ({ SmartImportModal: () => null }))
 
 import CSRsPage from '../CSRsPage'
+import { openRow } from '../../test/atelierRows'
 
+// The certificate download is a dock action; the request, sign again and re-key are in its « ⋯ » menu
 const openSigned = async () => {
   render(<MemoryRouter initialEntries={['/csrs?tab=history']}><CSRsPage /></MemoryRouter>)
-  fireEvent.click(await screen.findByText('signed.example.com'))
+  await openRow('signed.example.com')
+  await screen.findByRole('button', { name: 'csrs.module.moreActions' })
+}
+const openMenu = async () => {
+  fireEvent.click(screen.getByRole('button', { name: 'csrs.module.moreActions' }))
   await screen.findByText('csrs.downloadCSR')
 }
 
@@ -104,6 +110,7 @@ describe('CSRsPage history: downloads', () => {
 
   it('the request itself stays downloadable', async () => {
     await openSigned()
+    await openMenu()
     fireEvent.click(screen.getByRole('button', { name: /csrs\.downloadCSR/ }))
     await waitFor(() => expect(csrDownload).toHaveBeenCalledWith(42))
     expect(certExport).not.toHaveBeenCalled()
@@ -113,6 +120,7 @@ describe('CSRsPage history: downloads', () => {
     mockCanWrite = true
     resubmit.mockReset().mockResolvedValue({ data: { id: 77 } })
     await openSigned()
+    await openMenu()
     fireEvent.click(screen.getByRole('button', { name: /csrs\.signAgain/ }))
     await waitFor(() => expect(resubmit).toHaveBeenCalledWith(42))
     mockCanWrite = false
@@ -120,6 +128,7 @@ describe('CSRsPage history: downloads', () => {
 
   it('offers no "Sign again" without write:csrs', async () => {
     await openSigned()
+    await openMenu()
     expect(screen.queryByRole('button', { name: /csrs\.signAgain/ })).toBeNull()
   })
 

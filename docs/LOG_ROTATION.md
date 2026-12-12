@@ -26,7 +26,7 @@ generations, roughly sixty megabytes in all, on every kind of install. It is
 neither compressed nor aged out by date.
 
 `UCM_LOG_MAX_BYTES` and `UCM_LOG_BACKUPS` change the size and the number of
-generations; `UCM_LOG_FILE` moves the file. A value that is not a positive
+generations; `UCM_LOG_FILE` moves the file on a native install (a container always writes it to the data directory). A value that is not a positive
 integer is ignored rather than allowed to stop the service logging.
 
 In a container the same lines go to standard output and to
@@ -99,6 +99,7 @@ missingok # Don't error if log missing
 dateext # Use date extension (not .1, .2)
 sharedscripts # Run postrotate once for all logs
 create 0640 ucm ucm # Owner and mode of the fresh file
+su ucm ucm # Rotate as the account that owns /var/log/ucm
 postrotate # Send USR1 so gunicorn reopens, never a reload
 ```
 

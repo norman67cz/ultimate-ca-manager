@@ -74,7 +74,7 @@ sudo chown root:ucm /etc/ucm/softhsm2.conf
 Append:
 
 ```ini
-# SoftHSM — lab defaults (change PINs in production)
+# SoftHSM: lab defaults (change PINs in production)
 SOFTHSM2_CONF=/etc/ucm/softhsm2.conf
 HSM_PIN=87654321
 HSM_SO_PIN=12345678
@@ -130,25 +130,13 @@ Expected:
 
 ### Web UI
 
-**Administration → Gestion HSM** → **SoftHSM-Default** → **Tester la connexion** → succès.
-
-### Playwright smoke
-
-```bash
-cd frontend
-UCM_BASE_URL=https://admin.ucm.example.com:8443 UCM_PASSWORD='…' \
-  npx playwright test e2e/hsm.spec.ts --project=chromium
-```
-
-## Automated setup script (lab)
-
-See runbook repo: `90-docs-and-runbooks/ucm/setup-softhsm-lab.sh`
+Open **Modules → Administration → HSM Management**, select the **SoftHSM-Default** provider and run **Test**: it succeeds.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|--------|-----|
-| `module_path is required` | Legacy config keys | Migration 057 + PR #198 |
+| `module_path is required` | Legacy config keys | Restart UCM: the startup repair rewrites SoftHSM-Default, and other PKCS#11 rows are read through the legacy aliases |
 | `PKCS#11 module not found` | softhsm2 not installed | `apt install softhsm2` |
 | `CKR_PIN_INCORRECT` | PIN mismatch | Align `HSM_DEFAULT_PIN` with token PIN |
 | Token init permission denied | Wrong tokendir owner | Use `/opt/ucm/data/softhsm/tokens`, `chown ucm:ucm` |
@@ -165,5 +153,5 @@ Restore: stop UCM, extract to `/opt/ucm/data/softhsm/tokens`, `chown -R ucm:ucm`
 
 ## Related
 
-- [HSM-SOFTHSM-AUTO-REGISTER.md](./HSM-SOFTHSM-AUTO-REGISTER.md) — config key fix + test plan
-- [HSM_DOCKER.md](../HSM_DOCKER.md) — container entrypoint auto-init
+- [HSM-SOFTHSM-AUTO-REGISTER.md](./HSM-SOFTHSM-AUTO-REGISTER.md): config key fix and test plan
+- [HSM_DOCKER.md](../HSM_DOCKER.md): container entrypoint auto-init

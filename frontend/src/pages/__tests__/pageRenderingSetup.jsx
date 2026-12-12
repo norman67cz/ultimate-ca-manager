@@ -3,6 +3,7 @@
  * Import this file at the top of each split test file.
  */
 import { vi, beforeAll } from 'vitest'
+import { MemoryRouter } from 'react-router'
 
 // Fix ResizeObserver to be constructable
 beforeAll(() => {
@@ -13,6 +14,16 @@ beforeAll(() => {
     disconnect() {}
   }
 })
+
+// The notifications every page sees: one set of spies, so a test can read what it was told
+export const notificationSpies = {
+  showSuccess: vi.fn(),
+  showError: vi.fn(),
+  showWarning: vi.fn(),
+  showInfo: vi.fn(),
+  notifications: [],
+  removeNotification: vi.fn(),
+}
 
 // ── Mock all services (prevent real API calls) ─────────────────────
 const mockApiClientInstance = {
@@ -30,6 +41,7 @@ const mockApiClientInstance = {
 vi.mock('../../services/apiClient', () => ({
   apiClient: mockApiClientInstance,
   buildQueryString: vi.fn().mockReturnValue(''),
+  holdSignOut: vi.fn(),
   createCRUDService: (_endpoint) => ({
     getAll: vi.fn().mockResolvedValue({ data: [] }),
     getById: vi.fn().mockResolvedValue({ data: {} }),
@@ -40,44 +52,16 @@ vi.mock('../../services/apiClient', () => ({
 }))
 
 // Mock i18next
+// One `t` and one `i18n` for every render, as react-i18next gives: a hook that lists `t`
+// in its dependencies does not run again at each render
+const stableTranslation = vi.hoisted(() => ({
+  t: (key) => key,
+  i18n: { language: 'en', changeLanguage: () => {}, on: () => {}, off: () => {} },
+}))
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key) => key,
-    i18n: {
-      language: 'en',
-      changeLanguage: vi.fn(),
-      on: vi.fn(),
-      off: vi.fn(),
-    }
-  }),
+  useTranslation: () => stableTranslation,
   Trans: ({ children }) => children,
   initReactI18next: { type: '3rdParty', init: vi.fn() },
-}))
-
-// Mock react-grid-layout (DashboardPage uses it)
-vi.mock('react-grid-layout', () => ({
-  Responsive: ({ children }) => <div data-testid="grid-layout">{children}</div>,
-  WidthProvider: (Component) => Component,
-  verticalCompactor: vi.fn(),
-}))
-vi.mock('react-grid-layout/css/styles.css', () => ({}))
-vi.mock('react-resizable/css/styles.css', () => ({}))
-
-// Mock recharts
-vi.mock('recharts', () => ({
-  ResponsiveContainer: ({ children }) => <div>{children}</div>,
-  AreaChart: ({ children }) => <div>{children}</div>,
-  Area: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-  CartesianGrid: () => null,
-  Tooltip: () => null,
-  PieChart: ({ children }) => <div>{children}</div>,
-  Pie: () => null,
-  Cell: () => null,
-  Legend: () => null,
-  BarChart: ({ children }) => <div>{children}</div>,
-  Bar: () => null,
 }))
 
 // Mock WebSocket hook
@@ -134,7 +118,6 @@ vi.mock('../../services/acme.service', () => ({
   acmeService: {
     getAccounts: vi.fn().mockResolvedValue({ data: [] }),
     getOrders: vi.fn().mockResolvedValue({ data: [] }),
-    getConfig: vi.fn().mockResolvedValue({ data: {} }),
   }
 }))
 vi.mock('../../services/templates.service', () => ({
@@ -143,18 +126,9 @@ vi.mock('../../services/templates.service', () => ({
     getById: vi.fn().mockResolvedValue({ data: {} }),
   }
 }))
+// No settings read is answered: a test that needs one sets the service's real method itself
 vi.mock('../../services/settings.service', () => ({
-  settingsService: {
-    getGeneral: vi.fn().mockResolvedValue({ data: {} }),
-    getEmail: vi.fn().mockResolvedValue({ data: {} }),
-    getSecurity: vi.fn().mockResolvedValue({ data: {} }),
-    getAppearance: vi.fn().mockResolvedValue({ data: {} }),
-    getBackup: vi.fn().mockResolvedValue({ data: {} }),
-    getAudit: vi.fn().mockResolvedValue({ data: {} }),
-    getHttps: vi.fn().mockResolvedValue({ data: {} }),
-    getDatabase: vi.fn().mockResolvedValue({ data: {} }),
-    updateGeneral: vi.fn().mockResolvedValue({ data: {} }),
-  }
+  settingsService: {}
 }))
 vi.mock('../../services/users.service', () => ({
   usersService: {
@@ -162,21 +136,25 @@ vi.mock('../../services/users.service', () => ({
     getById: vi.fn().mockResolvedValue({ data: {} }),
     getGroups: vi.fn().mockResolvedValue({ data: [] }),
     getRoles: vi.fn().mockResolvedValue({ data: [] }),
+    getPasswordPolicy: vi.fn().mockResolvedValue({ data: { min_length: 8 } }),
   }
 }))
-vi.mock('../../services/audit.service', () => ({
-  default: {
-    getLogs: vi.fn().mockResolvedValue({ data: [] }),
-    getStats: vi.fn().mockResolvedValue({ data: {} }),
-    getActions: vi.fn().mockResolvedValue({ data: [] }),
-    exportLogs: vi.fn().mockResolvedValue({ data: '' }),
+vi.mock('../../services/audit.service', async () => {
+  const { apiContract } = await import('../../test/apiContract.js')
+  return {
+    default: {
+      getLogs: vi.fn().mockResolvedValue({ data: [] }),
+      getStats: vi.fn().mockResolvedValue({ data: {} }),
+      // GET /audit/actions as the server answers it; the export is the file itself (CSV text)
+      getActions: vi.fn().mockResolvedValue({ data: apiContract('audit_actions') }),
+      exportLogs: vi.fn().mockResolvedValue(''),
+    },
   }
-}))
+})
 vi.mock('../../services/scep.service', () => ({
   scepService: {
     getConfig: vi.fn().mockResolvedValue({ data: {} }),
-    getInfo: vi.fn().mockResolvedValue({ data: {} }),
-    getChallenges: vi.fn().mockResolvedValue({ data: [] }),
+    getChallengeStates: vi.fn().mockResolvedValue({ data: [] }),
   }
 }))
 vi.mock('../../services/crl.service', () => ({
@@ -188,8 +166,6 @@ vi.mock('../../services/crl.service', () => ({
 vi.mock('../../services/system.service', () => ({
   systemService: {
     getVersion: vi.fn().mockResolvedValue({ data: { version: '2.0.4' } }),
-    getHealth: vi.fn().mockResolvedValue({ data: {} }),
-    getInfo: vi.fn().mockResolvedValue({ data: {} }),
     getServiceStatus: vi.fn().mockResolvedValue({ data: { is_docker: false } }),
   }
 }))
@@ -259,19 +235,12 @@ vi.mock('../../contexts', () => ({
     checkAuth: vi.fn(),
     checkSession: vi.fn(),
   }),
-  useNotification: () => ({
-    showSuccess: vi.fn(),
-    showError: vi.fn(),
-    showWarning: vi.fn(),
-    showInfo: vi.fn(),
-    notifications: [],
-    removeNotification: vi.fn(),
-  }),
+  useNotification: () => notificationSpies,
   useTheme: () => ({
     theme: 'dark',
     setTheme: vi.fn(),
     resolvedTheme: 'dark',
-    themes: ['light', 'dark'],
+    themes: [],
   }),
   useMobile: () => ({
     isMobile: false,
@@ -282,6 +251,9 @@ vi.mock('../../contexts', () => ({
     // ResponsiveLayout gates its content area on screenWidth >= 768; without
     // it the mock rendered every page down the mobile menu-only path.
     screenWidth: 1280,
+    breakpoints: { lg: 1024 },
+    forceDesktop: false,
+    setForceDesktop: vi.fn(),
     sidebarOpen: true,
     setSidebarOpen: vi.fn(),
   }),
@@ -289,24 +261,33 @@ vi.mock('../../contexts', () => ({
   ThemeProvider: ({ children }) => children,
   NotificationProvider: ({ children }) => children,
   MobileProvider: ({ children }) => children,
-  useWindowManager: () => ({
-    openWindow: vi.fn(),
+  useInspector: () => ({
+    openEntity: vi.fn(),
     closeWindow: vi.fn(),
     windows: [],
     prefs: { sameWindow: true, closeOnNav: true },
     updatePrefs: vi.fn(),
   }),
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
+// The theme every page sees, with what the Appearance section reads (#485): a test can read the spies
+const themeSwatch = { dark: { surface: 'var(--raised)', accent: 'var(--accent)' }, light: { surface: 'var(--raised)', accent: 'var(--accent)' } }
+export const themeSpies = {
+  theme: 'dark',
+  setTheme: vi.fn(),
+  resolvedTheme: 'dark',
+  themes: [{ id: 'atelier', nameKey: 'themes.atelier', accent: 'var(--accent)' }, { id: 'aurore', nameKey: 'themes.aurore', accent: 'var(--accent)' }],
+  themeFamilies: {
+    atelier: { id: 'atelier', nameKey: 'themes.atelier', swatch: themeSwatch },
+    aurore: { id: 'aurore', nameKey: 'themes.aurore', swatch: themeSwatch },
+  },
+  colors: {},
+  themeFamily: 'atelier', setThemeFamily: vi.fn(), mode: 'system', setMode: vi.fn(), ownFamily: null, followInstance: vi.fn(),
+  instanceTheme: { family: 'atelier', mode: 'system' }, setInstanceTheme: vi.fn(),
+}
 vi.mock('../../contexts/ThemeContext', () => ({
-  useTheme: () => ({
-    theme: 'dark',
-    setTheme: vi.fn(),
-    resolvedTheme: 'dark',
-    themes: ['light', 'dark'],
-    colors: {},
-  }),
+  useTheme: () => themeSpies,
   ThemeProvider: ({ children }) => children,
 }))
 
@@ -326,14 +307,7 @@ vi.mock('../../contexts/AuthContext', () => ({
 }))
 
 vi.mock('../../contexts/NotificationContext', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(),
-    showError: vi.fn(),
-    showWarning: vi.fn(),
-    showInfo: vi.fn(),
-    notifications: [],
-    removeNotification: vi.fn(),
-  }),
+  useNotification: () => notificationSpies,
   NotificationProvider: ({ children }) => children,
 }))
 
@@ -351,20 +325,19 @@ vi.mock('../../contexts/MobileContext', () => ({
   MobileProvider: ({ children }) => children,
 }))
 
-vi.mock('../../contexts/WindowManagerContext', () => ({
-  useWindowManager: () => ({
-    openWindow: vi.fn(),
+vi.mock('../../contexts/InspectorContext', () => ({
+  useInspector: () => ({
+    openEntity: vi.fn(),
     closeWindow: vi.fn(),
     windows: [],
     prefs: { sameWindow: true, closeOnNav: true },
     updatePrefs: vi.fn(),
   }),
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 // ── Shared test wrapper ────────────────────────────────────────────
 export function TestWrapper({ children, route = '/' }) {
-  const { MemoryRouter } = require('react-router-dom')
   return (
     <MemoryRouter initialEntries={[route]}>
       {children}

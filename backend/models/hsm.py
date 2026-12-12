@@ -6,7 +6,7 @@ Supports PKCS#11, Azure Key Vault, Google Cloud KMS, AWS CloudHSM
 from datetime import datetime
 import json
 from utils.datetime_utils import utc_now, utc_isoformat
-from utils.encryption import encrypt_if_needed, decrypt_if_needed, is_encrypted
+from utils.encryption import encrypt_if_needed, decrypt_if_needed, decrypt_required, is_encrypted
 
 try:
     from models import db
@@ -30,6 +30,15 @@ _SENSITIVE_KEYS = frozenset({
 # Values the frontend echoes back when an operator did NOT re-type a password
 # (must be preserved as-is, NOT encrypted, NOT stored).
 _MASK_SENTINELS = ('***', '********')
+
+
+def _json_or_none(text):
+    """A stored JSON object, or None when the column is empty or unreadable."""
+    try:
+        value = json.loads(text) if text else None
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -63,6 +72,9 @@ class HsmProvider(db.Model if db else object):
 
     # Certification the operator declares for the module (not verified by UCM)
     certification = db.Column(db.String(32), nullable=True)
+
+    # What the PKCS#11 module said it is at the last successful test (JSON)
+    module_info = db.Column(db.Text, nullable=True)
     
     # Audit fields
     created_at = db.Column(db.DateTime, default=utc_now)
@@ -82,6 +94,12 @@ class HsmProvider(db.Model if db else object):
     # Valid statuses
     VALID_STATUSES = ['connected', 'disconnected', 'error', 'unknown']
     
+    @property
+    def is_softhsm(self):
+        from services.compliance_signer import softhsm_config
+        # module_path is not a secret: the raw JSON is enough, nothing to decrypt
+        return softhsm_config(self.type, _json_or_none(self.config), self.name)
+
     def to_dict(self, include_config=False):
         """
         Convert to dict for API response
@@ -97,6 +115,8 @@ class HsmProvider(db.Model if db else object):
             'last_tested_at': utc_isoformat(self.last_tested_at),
             'error_message': self.error_message,
             'certification': self.certification,
+            'module_info': _json_or_none(self.module_info),
+            'softhsm': self.is_softhsm,
             'created_at': utc_isoformat(self.created_at),
             'updated_at': utc_isoformat(self.updated_at),
             'key_count': self.keys.count() if self.keys else 0
@@ -190,13 +210,39 @@ class HsmProvider(db.Model if db else object):
                 decrypted[k] = v
         return decrypted
 
+    def connection_config(self):
+        """The configuration a provider connects with. Unlike get_config, a secret
+        this node's key does not open raises SecretUnreadable naming the field."""
+        try:
+            raw = json.loads(self.config)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: decrypt_required(v, f'HSM provider {self.id} {k}')
+                if _is_sensitive_key(k) and isinstance(v, str) and v else v
+                for k, v in raw.items()}
+
+    def editable_config(self):
+        """The configuration to rewrite: a secret this node's key does not open stays
+        as its stored token, so a write-back never drops it (set_config keeps tokens)."""
+        try:
+            raw = json.loads(self.config)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: (decrypt_if_needed(v) or v)
+                if _is_sensitive_key(k) and isinstance(v, str) and v else v
+                for k, v in raw.items()}
+
     def set_config(self, config_dict):
         """Set configuration: encrypt sensitive fields, drop mask sentinels."""
         if not isinstance(config_dict, dict):
             self.config = json.dumps({})
             return
         out = {}
-        existing = self.get_config() if self.config else {}
+        existing = self.editable_config() if self.config else {}
         for k, v in config_dict.items():
             if _is_sensitive_key(k):
                 # Frontend echoed back a masked sentinel without re-typing the
@@ -267,6 +313,7 @@ class HsmKey(db.Model if db else object):
         'RSA-2048', 'RSA-3072', 'RSA-4096',
         'EC-P256', 'EC-P384', 'EC-P521',
         'EC-BP256', 'EC-BP384', 'EC-BP512',
+        'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87',
         'AES-128', 'AES-256'
     ]
     

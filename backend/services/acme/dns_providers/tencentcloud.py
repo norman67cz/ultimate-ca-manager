@@ -12,6 +12,7 @@ import logging
 from typing import Tuple, Dict, Any, Optional
 
 import requests
+import fips_mode
 from .base import BaseDnsProvider
 
 logger = logging.getLogger(__name__)
@@ -68,12 +69,18 @@ class TencentCloudDnsProvider(BaseDnsProvider):
 
     # ─── Signature ───────────────────────────────────
 
+    HMAC_SECRET_NAME = 'Tencent Cloud secret key (with its TC3 prefix)'
+
+    @classmethod
+    def hmac_key(cls, credentials) -> bytes:
+        # The derived keys are 32 bytes: only the first, "TC3" + the secret, can be short
+        return ("TC3" + str(credentials.get('secret_key') or '')).encode("utf-8")
+
     def _sign(self, key: bytes, msg: str) -> bytes:
-        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+        return hmac.digest(key, msg.encode("utf-8"), "sha256")
 
     def _make_headers(self, action: str, payload: str) -> dict:
         secret_id = self.credentials["secret_id"]
-        secret_key = self.credentials["secret_key"]
         timestamp = int(time.time())
         date = datetime.datetime.fromtimestamp(timestamp, datetime.UTC).strftime("%Y-%m-%d")
 
@@ -90,10 +97,12 @@ class TencentCloudDnsProvider(BaseDnsProvider):
         hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
         string_to_sign = "\n".join([algorithm, str(timestamp), credential_scope, hashed_request])
 
-        secret_date = self._sign(("TC3" + secret_key).encode("utf-8"), date)
+        first_key = self.hmac_key(self.credentials)
+        fips_mode.refuse_short_hmac_key(first_key, self.HMAC_SECRET_NAME)
+        secret_date = self._sign(first_key, date)
         secret_service = self._sign(secret_date, self.SERVICE)
         secret_signing = self._sign(secret_service, "tc3_request")
-        signature = hmac.new(secret_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        signature = hmac.digest(secret_signing, string_to_sign.encode("utf-8"), "sha256").hex()
 
         return {
             "Authorization": f"{algorithm} Credential={secret_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -110,7 +119,8 @@ class TencentCloudDnsProvider(BaseDnsProvider):
         payload = json.dumps(params)
         headers = self._make_headers(action, payload)
         try:
-            resp = requests.post(self.BASE_URL, headers=headers, data=payload, timeout=30)
+            resp = requests.post(self.BASE_URL, headers=headers, data=payload, timeout=30,
+                                 allow_redirects=False)
             data = resp.json()
             if "Error" in data.get("Response", {}):
                 err = data["Response"]["Error"]
@@ -173,7 +183,7 @@ class TencentCloudDnsProvider(BaseDnsProvider):
         logger.info(f"TencentCloud: Created TXT record {record_name} (ID: {record_id})")
         return True, f"Record created successfully (ID: {record_id})"
 
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         zone = self._get_zone(domain)
         if not zone:
             return False, f"Could not find zone for domain {domain}"
@@ -193,7 +203,8 @@ class TencentCloudDnsProvider(BaseDnsProvider):
                 return True, "Record not found (already deleted?)"
             return False, f"Failed to list records: {result}"
 
-        records = result.get("RecordList", [])
+        records = [rec for rec in result.get("RecordList", [])
+                   if self.txt_matches(rec.get("Value"), record_value)]
         if not records:
             return True, "Record not found (already deleted?)"
 

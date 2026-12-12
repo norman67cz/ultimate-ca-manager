@@ -1,99 +1,84 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bell, TestTube, ArrowsClockwise, Lightning, PencilSimple, Trash, Plus, ClockCounterClockwise } from '@phosphor-icons/react'
-import { Button, Badge, HelpCard, DetailSection, DetailContent, DetailHeader, EmptyState } from '../../components'
+import { Btn, ListView, Toolbar, SearchField, EmptyBlock, NoMatch, Pill, useClientList, useSortParam } from '../../components/atelier'
 import { webhookEventLabel } from './WebhookForm'
 import WebhookDeliveriesModal from './WebhookDeliveriesModal'
+
+// The webhooks by name, the sort in the address under this list's scope (the settings stack their sections)
+const BY_NAME = { key: 'name', asc: true }
+const SORT_KEYS = ['name', 'url', 'events', 'state']
 
 export default function WebhooksSection({ webhooks, webhooksLoading, webhookTesting, handleWebhookCreate, handleWebhookEdit, handleWebhookToggle, handleWebhookTest, setWebhookConfirmDelete, hasPermission }) {
   const { t } = useTranslation()
   const [deliveriesFor, setDeliveriesFor] = useState(null)
+  const [search, setSearch] = useState('')
+  // Test, enable and edit write a webhook (write:settings), deleting one is delete:settings
+  const canWrite = hasPermission('write:settings')
+  const canDelete = hasPermission('delete:settings')
+  const canAdd = hasPermission('admin:system')
+
+  // The search reads the name, the address and the events, by their code or their words
+  const needle = search.trim().toLowerCase()
+  const words = (hook) => [hook.name, hook.url, ...(hook.events || []).flatMap((ev) => [ev, webhookEventLabel(t, ev)])]
+  const shown = needle ? webhooks.filter((hook) => words(hook).some((v) => (v || '').toLowerCase().includes(needle))) : webhooks
+  const sortParam = useSortParam(BY_NAME, SORT_KEYS, { scope: 'webhooks' })
+  const list = useClientList(shown, {
+    sortParam,
+    resetKey: needle,
+    sorts: { name: (r) => r.name, url: (r) => r.url, events: (r) => (r.events || []).length, state: (r) => (r.enabled ? 0 : 1) },
+  })
+
+  const events = (row) => {
+    const all = row.events || []
+    if (!all.length) return '—'
+    return `${all.slice(0, 3).map((ev) => webhookEventLabel(t, ev)).join(', ')}${all.length > 3 ? ` +${all.length - 3}` : ''}`
+  }
+  const rowActions = (row) => [
+    { icon: 'clock', label: t('webhooks.deliveries.title', { name: row.name }), onClick: () => setDeliveriesFor(row) },
+    ...(canWrite ? [
+      { icon: 'send', label: t('webhooks.test'), disabled: webhookTesting === row.id, onClick: () => handleWebhookTest(row) },
+      { icon: row.enabled ? 'block' : 'check', label: row.enabled ? t('common.disable') : t('common.enable'), write: true, onClick: () => handleWebhookToggle(row) },
+      { icon: 'settings', label: t('common.edit'), onClick: () => handleWebhookEdit(row) },
+    ] : []),
+    ...(canDelete ? [{ icon: 'close', label: t('common.delete'), write: true, onClick: () => setWebhookConfirmDelete(row) }] : []),
+  ]
+
+  // The module list of the Active Directory section: the name opens the form, the row holds the actions
   return (
-    <DetailContent>
-      <DetailHeader
-        icon={Bell}
-        title={t('webhooks.title')}
-        subtitle={t('webhooks.subtitle')}
-      />
+    <>
+      <ListView label={t('webhooks.title')} icon="bell" list={list} nameSort="name" loading={webhooksLoading} scrollId="webhooks-scroll" cardActions
+        title={(row) => row.name}
+        status={(row) => <Pill tone={row.enabled ? 'good' : 'muted'} label={row.enabled ? t('common.enabled') : t('common.disabled')} />}
+        onOpen={canWrite ? handleWebhookEdit : undefined}
+        toolbar={(
+          <Toolbar>
+            <SearchField id="webhook-search" label={t('common.search')} placeholder={t('webhooks.searchPlaceholder')} value={search} onChange={setSearch} />
+          </Toolbar>
+        )}
+        columns={[
+          { id: 'url', label: t('webhooks.url'), cell: (row) => <span className="mono">{row.url}</span>, title: (row) => row.url, kind: 'text', priority: 2, grow: true, sort: 'url' },
+          { id: 'events', label: t('webhooks.events'), cell: events, title: (row) => (row.events || []).map((ev) => webhookEventLabel(t, ev)).join(', ') || undefined, kind: 'text', priority: 3, sort: 'events' },
+          { status: true, sort: 'state' },
+        ]}
+        rowActions={rowActions}
+        empty={webhooks.length ? (
+          <NoMatch title={t('common.noResults')} resetLabel={t('common.clear')} onReset={() => setSearch('')} />
+        ) : (
+          <EmptyBlock id="webhooks" icon="bell" title={t('webhooks.noWebhooks')} text={t('webhooks.noWebhooksDescription')}
+            action={canAdd ? { label: t('webhooks.addWebhook'), icon: 'plus', onClick: handleWebhookCreate, primary: true } : undefined} />
+        )}
+        footer={list.paged ? { range: t('table.range', { start: list.start, end: list.end, total: list.total }) } : undefined} />
 
-      <HelpCard variant="info" title={t('webhooks.helpTitle')} className="mb-4">
-        {t('webhooks.helpDescription')}
-      </HelpCard>
-
-      {webhooksLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <div className="w-6 h-6 border-2 border-accent-primary-op30 border-t-accent-primary rounded-full animate-spin" />
+      {canAdd && webhooks.length > 0 && (
+        <div className="settings-actions">
+          <Btn tone="primary" icon="plus" onClick={handleWebhookCreate}>{t('webhooks.addWebhook')}</Btn>
         </div>
-      ) : webhooks.length === 0 ? (
-        <EmptyState
-          icon={Bell}
-          title={t('webhooks.noWebhooks')}
-          description={t('webhooks.noWebhooksDescription')}
-          action={{ label: t('webhooks.addWebhook'), onClick: handleWebhookCreate }}
-        />
-      ) : (
-        <DetailSection title={t('webhooks.configuredWebhooks')} icon={Bell} iconClass="icon-bg-rose">
-          <div className="space-y-3">
-            {webhooks.map(webhook => (
-              <div key={webhook.id} className="flex items-center justify-between p-4 bg-tertiary-50 border border-border rounded-lg">
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <div className="w-10 h-10 rounded-lg bg-accent-primary-op10 flex items-center justify-center flex-shrink-0">
-                    <Bell size={20} className="text-accent-primary" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-text-primary truncate">{webhook.name}</span>
-                      <Badge variant={webhook.enabled ? 'success' : 'secondary'} size="sm">
-                        {webhook.enabled ? t('common.enabled') : t('common.disabled')}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-text-secondary truncate">{webhook.url}</p>
-                    <div className="flex items-center gap-1 mt-1">
-                      {(webhook.events || []).slice(0, 3).map(ev => (
-                        <Badge key={ev} variant="outline" size="sm">{webhookEventLabel(t, ev)}</Badge>
-                      ))}
-                      {(webhook.events || []).length > 3 && (
-                        <Badge variant="outline" size="sm">+{webhook.events.length - 3}</Badge>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 flex-shrink-0 ml-3">
-                  <Button type="button" size="sm" variant="secondary" onClick={() => setDeliveriesFor(webhook)} title={t('webhooks.deliveries.title', { name: webhook.name })}>
-                    <ClockCounterClockwise size={14} />
-                  </Button>
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleWebhookTest(webhook)} disabled={webhookTesting === webhook.id}>
-                    {webhookTesting === webhook.id ? <ArrowsClockwise size={14} className="animate-spin" /> : <TestTube size={14} />}
-                  </Button>
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleWebhookToggle(webhook)}>
-                    <Lightning size={14} />
-                  </Button>
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleWebhookEdit(webhook)}>
-                    <PencilSimple size={14} />
-                  </Button>
-                  <Button type="button" size="sm" variant="danger" onClick={() => setWebhookConfirmDelete(webhook)}>
-                    <Trash size={14} />
-                  </Button>
-                </div>
-              </div>
-            ))}
-            {hasPermission('admin:system') && (
-              <div className="pt-2">
-                <Button type="button" onClick={handleWebhookCreate}>
-                  <Plus size={16} />
-                  {t('webhooks.addWebhook')}
-                </Button>
-              </div>
-            )}
-          </div>
-        </DetailSection>
       )}
-
       <WebhookDeliveriesModal
         webhook={deliveriesFor}
         onClose={() => setDeliveriesFor(null)}
         canRetry={hasPermission('write:settings') || hasPermission('admin:system')}
       />
-    </DetailContent>
+    </>
   )
 }

@@ -12,7 +12,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, act, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('../settings/EmailSection', () => ({
   default: ({ updateSetting, emailTestResult, handleTestEmail }) => (
@@ -39,7 +39,9 @@ function renderSettings() {
 }
 
 async function runTestEmail() {
-  await act(async () => { screen.getByText('set-recipient').click() })
+  // The section is drawn once its own reads have answered
+  const recipient = await screen.findByText('set-recipient')
+  await act(async () => { recipient.click() })
   await act(async () => { screen.getByText('run-test-email').click() })
 }
 

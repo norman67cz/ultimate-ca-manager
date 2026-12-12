@@ -13,6 +13,8 @@ Uses shared conftest fixtures: app, client, auth_client, create_user.
 """
 import pytest
 import json
+import time
+
 import pyotp
 from tests.conftest import get_json, assert_success, assert_error
 
@@ -20,6 +22,26 @@ CONTENT_JSON = 'application/json'
 
 def post_json(client, url, data):
     return client.post(url, data=json.dumps(data), content_type=CONTENT_JSON)
+
+
+_LAST_STEP = {}
+
+
+def _totp_code(secret):
+    """A code the server has not accepted yet, one time step after the last one.
+
+    The server accepts one step either side of now, each step once (RFC 6238
+    §5.2): a secret gives three codes, the previous, current and next step.
+    Taken at least 2 s before the step ends, so the server sees the same window.
+    """
+    left = 30 - time.time() % 30
+    if left < 2:
+        time.sleep(left + 0.05)
+    now = int(time.time() // 30)
+    step = max(_LAST_STEP.get(secret, now - 2) + 1, now - 1)
+    assert step <= now + 1, 'more than three codes asked of one secret'
+    _LAST_STEP[secret] = step
+    return pyotp.TOTP(secret).generate_otp(step)
 
 
 def patch_json(client, url, data):
@@ -61,9 +83,23 @@ class TestUpdateProfile:
 
     def test_update_email(self, auth_client):
         r = patch_json(auth_client, '/api/v2/account/profile',
-                       {'email': 'admin@test.local'})
+                       {'email': 'admin@test.local', 'current_password': 'changeme123'})
         data = assert_success(r)
         assert data.get('email') == 'admin@test.local'
+
+    def test_an_email_another_local_account_holds_is_refused(self, auth_client, create_user):
+        import uuid
+        taken = f'taken-{uuid.uuid4().hex[:8]}@test.local'
+        holder = create_user(username=f'holder{uuid.uuid4().hex[:8]}', email=taken)
+        before = assert_success(auth_client.get('/api/v2/account/profile')).get('email')
+        try:
+            r = patch_json(auth_client, '/api/v2/account/profile', {'email': taken})
+            assert_error(r, 409)
+            assert assert_success(auth_client.get('/api/v2/account/profile')).get('email') == before
+        finally:
+            patch_json(auth_client, '/api/v2/account/profile',
+                       {'email': before, 'current_password': 'changeme123'})
+            auth_client.delete(f"/api/v2/users/{holder['id']}")
 
     def test_update_full_name(self, auth_client):
         r = patch_json(auth_client, '/api/v2/account/profile',
@@ -85,6 +121,7 @@ class TestUpdateProfile:
     def test_update_multiple_fields(self, auth_client):
         r = patch_json(auth_client, '/api/v2/account/profile', {
             'email': 'multi@test.local',
+            'current_password': 'changeme123',
             'full_name': 'Multi Update',
             'timezone': 'UTC',
         })
@@ -146,7 +183,9 @@ class TestChangePassword:
             'current_password': 'wrongpassword',
             'new_password': 'NewPass456!',
         })
-        assert r.status_code == 401, r.data
+        # 403 and not 401: a 401 makes the UI log the user out
+        assert r.status_code == 403, r.data
+        assert 'incorrect' in r.get_json()['message'].lower()
 
     def test_empty_body_returns_400(self, auth_client):
         r = auth_client.post('/api/v2/account/password',
@@ -203,33 +242,33 @@ class TestCreateAPIKey:
         assert r.status_code == 401, r.data
 
     def test_missing_name(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'permissions': ['read:certificates'],
         })
         assert_error(r, 400)
 
     def test_missing_permissions(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'No Perms Key',
         })
         assert_error(r, 400)
 
     def test_invalid_permissions_format(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Bad Perms', 'permissions': ['invalid'],
         })
         assert_error(r, 400)
 
     def test_cannot_grant_permissions_beyond_role(self, viewer_client):
         """Viewer must not create API keys with admin/write permissions."""
-        r = post_json(viewer_client, '/api/v2/account/apikeys', {
+        r = post_json(viewer_client, '/api/v2/account/apikeys', {'password': 'ViewerPass123!',
             'name': 'Escalation Attempt',
             'permissions': ['admin:system', 'write:users'],
         })
         assert r.status_code == 403
 
     def test_viewer_can_grant_own_read_permissions(self, viewer_client):
-        r = post_json(viewer_client, '/api/v2/account/apikeys', {
+        r = post_json(viewer_client, '/api/v2/account/apikeys', {'password': 'ViewerPass123!',
             'name': 'Viewer Read Key',
             'permissions': ['read:certificates', 'read:cas'],
         })
@@ -242,13 +281,13 @@ class TestCreateAPIKey:
                 viewer_client.delete(f'/api/v2/account/apikeys/{kid}')
 
     def test_permissions_not_list(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'String Perms', 'permissions': 'read:certificates',
         })
         assert_error(r, 400)
 
     def test_create_success(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Test Automation Key',
             'permissions': ['read:certificates', 'read:cas'],
         })
@@ -256,7 +295,7 @@ class TestCreateAPIKey:
         assert 'key' in data or 'id' in data
 
     def _create_and_cleanup(self, auth_client, payload):
-        r = post_json(auth_client, '/api/v2/account/apikeys', payload)
+        r = post_json(auth_client, '/api/v2/account/apikeys', dict(payload, password='changeme123'))
         data = assert_success(r, 201)
         kid = data.get('id')
         return data, kid
@@ -325,7 +364,7 @@ class TestCreateAPIKey:
             self._delete(auth_client, kid)
 
     def test_create_invalid_expiry_string(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Bad Expiry',
             'permissions': ['read:certificates'],
             'expires_days': 'forever',
@@ -348,13 +387,13 @@ class TestCreateAPIKey:
             self._delete(auth_client, kid)
 
     def test_invalid_permission_category(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Bad Cat', 'permissions': ['bogus:certificates'],
         })
         assert_error(r, 400)
 
     def test_invalid_permission_resource(self, auth_client):
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Bad Res', 'permissions': ['read:nonexistent'],
         })
         assert_error(r, 400)
@@ -373,14 +412,12 @@ class TestGetAPIKey:
 
     def test_get_existing_key(self, auth_client):
         """Create a key then retrieve it."""
-        cr = post_json(auth_client, '/api/v2/account/apikeys', {
+        cr = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Retrieve Me',
             'permissions': ['read:certificates'],
         })
         created = assert_success(cr, 201)
-        key_id = created.get('id')
-        if key_id is None:
-            pytest.skip('Create did not return id')
+        key_id = created['id']
 
         r = auth_client.get(f'/api/v2/account/apikeys/{key_id}')
         data = assert_success(r)
@@ -400,14 +437,12 @@ class TestUpdateAPIKey:
         assert_error(r, 404)
 
     def test_update_name(self, auth_client):
-        cr = post_json(auth_client, '/api/v2/account/apikeys', {
+        cr = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Original Name',
             'permissions': ['read:cas'],
         })
         created = assert_success(cr, 201)
-        key_id = created.get('id')
-        if key_id is None:
-            pytest.skip('Create did not return id')
+        key_id = created['id']
 
         r = patch_json(auth_client, f'/api/v2/account/apikeys/{key_id}',
                        {'name': 'Updated Name'})
@@ -427,14 +462,12 @@ class TestDeleteAPIKey:
         assert_error(r, 404)
 
     def test_delete_key(self, auth_client):
-        cr = post_json(auth_client, '/api/v2/account/apikeys', {
+        cr = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Delete Me',
             'permissions': ['read:certificates'],
         })
         created = assert_success(cr, 201)
-        key_id = created.get('id')
-        if key_id is None:
-            pytest.skip('Create did not return id')
+        key_id = created['id']
 
         r = auth_client.delete(f'/api/v2/account/apikeys/{key_id}')
         assert_success(r)
@@ -453,23 +486,21 @@ class TestRegenerateAPIKey:
         assert r.status_code == 401, r.data
 
     def test_not_found(self, auth_client):
-        r = auth_client.post('/api/v2/account/apikeys/99999/regenerate')
+        r = auth_client.post('/api/v2/account/apikeys/99999/regenerate', json={'password': 'changeme123'})
         assert_error(r, 404)
 
     def test_regenerate_key(self, auth_client):
-        cr = post_json(auth_client, '/api/v2/account/apikeys', {
+        cr = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Regen Me',
             'permissions': ['read:cas'],
         })
         created = assert_success(cr, 201)
-        key_id = created.get('id')
-        if key_id is None:
-            pytest.skip('Create did not return id')
+        key_id = created['id']
 
-        r = auth_client.post(f'/api/v2/account/apikeys/{key_id}/regenerate')
+        r = auth_client.post(f'/api/v2/account/apikeys/{key_id}/regenerate', json={'password': 'changeme123'})
         data = assert_success(r, 201)
-        # Should return a new key
-        assert 'key' in data or 'id' in data
+        # A new secret, shown once, never the old one
+        assert data['key'] and data['key'] != created['key']
 
 
 # ============================================================================
@@ -516,7 +547,7 @@ class TestConfirm2FA:
         secret = data['secret']
 
         totp = pyotp.TOTP(secret)
-        code = totp.now()
+        code = _totp_code(totp.secret)
 
         r = post_json(auth_client, '/api/v2/account/2fa/confirm',
                       {'code': code})
@@ -525,7 +556,7 @@ class TestConfirm2FA:
         assert isinstance(data['backup_codes'], list)
         assert len(data['backup_codes']) == 8
         # Leave the shared admin as found: enabling again is refused while confirmed
-        assert_success(post_json(auth_client, '/api/v2/account/2fa/disable', {'code': totp.now()}))
+        assert_success(post_json(auth_client, '/api/v2/account/2fa/disable', {'code': _totp_code(totp.secret)}))
 
 
 class TestDisable2FA:
@@ -551,12 +582,12 @@ class TestDisable2FA:
         secret = assert_success(r)['secret']
 
         # Confirm
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         r = post_json(auth_client, '/api/v2/account/2fa/confirm', {'code': code})
         assert_success(r)
 
         # Disable with TOTP code
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         r = post_json(auth_client, '/api/v2/account/2fa/disable', {'code': code})
         assert_success(r)
 
@@ -582,7 +613,7 @@ class TestRecoveryCodes:
         """Enable 2FA, then fetch recovery codes."""
         r = auth_client.post('/api/v2/account/2fa/enable')
         secret = assert_success(r)['secret']
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         post_json(auth_client, '/api/v2/account/2fa/confirm', {'code': code})
 
         r = auth_client.get('/api/v2/account/2fa/recovery-codes')
@@ -592,7 +623,7 @@ class TestRecoveryCodes:
         assert data['count'] > 0
 
         # Cleanup: disable 2FA
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         post_json(auth_client, '/api/v2/account/2fa/disable', {'code': code})
 
 
@@ -620,12 +651,12 @@ class TestRegenerateRecoveryCodes:
         # Enable + confirm
         r = auth_client.post('/api/v2/account/2fa/enable')
         secret = assert_success(r)['secret']
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         r = post_json(auth_client, '/api/v2/account/2fa/confirm', {'code': code})
         old_codes = assert_success(r)['backup_codes']
 
         # Regenerate
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         r = post_json(auth_client,
                       '/api/v2/account/2fa/recovery-codes/regenerate',
                       {'code': code})
@@ -637,7 +668,7 @@ class TestRegenerateRecoveryCodes:
         assert data['backup_codes'] != old_codes
 
         # Cleanup
-        code = pyotp.TOTP(secret).now()
+        code = _totp_code(secret)
         post_json(auth_client, '/api/v2/account/2fa/disable', {'code': code})
 
 
@@ -716,14 +747,12 @@ class TestAPIKeyLifecycle:
 
     def test_full_crud(self, auth_client):
         # Create
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'Lifecycle Key',
             'permissions': ['read:certificates', 'write:certificates'],
         })
         created = assert_success(r, 201)
-        key_id = created.get('id')
-        if key_id is None:
-            pytest.skip('Create did not return id')
+        key_id = created['id']
 
         # List — should contain the new key
         r = auth_client.get('/api/v2/account/apikeys')
@@ -742,7 +771,7 @@ class TestAPIKeyLifecycle:
         assert data.get('name') == 'Renamed Key'
 
         # Regenerate
-        r = auth_client.post(f'/api/v2/account/apikeys/{key_id}/regenerate')
+        r = auth_client.post(f'/api/v2/account/apikeys/{key_id}/regenerate', json={'password': 'changeme123'})
         regen = assert_success(r, 201)
         assert regen.get('id') != key_id or 'key' in regen
 
@@ -770,7 +799,7 @@ class TestTwoFactorLifecycle:
         # Confirm with valid TOTP
         totp = pyotp.TOTP(secret)
         r = post_json(auth_client, '/api/v2/account/2fa/confirm',
-                      {'code': totp.now()})
+                      {'code': _totp_code(totp.secret)})
         data = assert_success(r)
         backup_codes = data['backup_codes']
         assert len(backup_codes) == 8
@@ -783,7 +812,7 @@ class TestTwoFactorLifecycle:
         # Regenerate recovery codes
         r = post_json(auth_client,
                       '/api/v2/account/2fa/recovery-codes/regenerate',
-                      {'code': totp.now()})
+                      {'code': _totp_code(totp.secret)})
         data = assert_success(r)
         new_codes = data['backup_codes']
         assert len(new_codes) == 8

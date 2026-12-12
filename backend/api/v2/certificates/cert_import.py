@@ -1,52 +1,79 @@
 """Certificate import route"""
 import logging
 import base64
-from cryptography.hazmat.primitives.asymmetric import ed25519, ed448
 import uuid
 import json
 import traceback
 from flask import request, g
-from auth.unified import require_auth
+from auth.ca_scope import (ALL, OutOfScope, ca_for, covers_certificate, request_in_scope, scope_of,
+                           with_readable_related)
+from auth.unified import has_permission, require_auth
 from fips_mode import FipsRestricted
 from utils.db_transaction import safe_commit
-from utils.response import success_response, error_response, created_response
+from utils.key_codec import MalformedKey
+from utils.response import success_response, error_response, created_response, ALREADY_STORED
 from utils.file_validation import validate_upload, CERT_EXTENSIONS
-from models import Certificate, CA, db
+from models import Certificate, CA, RevokedSerial, db
+from models.ca_parent_lock import PARENT_GONE, ParentGone
 from services.audit_service import AuditService
-from utils.cert_issuer import private_key_matches, stored_private_key_matches, hsm_key_binding_matches
+from utils.cert_issuer import ca_signature_verdict, ca_signed, private_key_matches, signing_ca_for, stored_private_key_matches
+from utils.key_type import weak_ca_key_refusal
 from services.import_service import (
-    parse_certificate_file, is_ca_certificate, extract_cert_info,
-    find_existing_ca, find_existing_certificate, find_pending_csr_for_certificate,
-    AmbiguousImportTarget, install_on_pending_ca, stored_certificate_serial,
-    relink_parent_caref, path_length_of,
-    serialize_cert_to_pem, serialize_key_to_pem
+    KeyPasswordError, UnreadableCertificate, parse_certificate_file, is_ca_certificate, extract_cert_info,
+    find_existing_ca_for_import, cross_mode_from, finish_cross_attach,
+    find_existing_certificate, find_pending_csr_for_certificate,
+    AmbiguousImportTarget, CrossCertificateImport, ImportConflict, update_ca_from_import, install_on_pending_ca, stored_certificate_serial,
+    serialize_cert_to_pem, serialize_key_to_pem, relink_parent_caref
 )
 from services.cert_service import CertificateService
+from services.cert.issued_lookup import apply_persisted_revocation, record_serial_clause
 from services.ca_service import CAService
+from services.ca import labels as ca_labels
 from security.encryption import encrypt_private_key
 from . import bp
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_caref(ca_id, cert_info):
-    """The issuing CA's refid: the one the caller named, else the CA whose
-    SKI is the certificate's AKI (cryptographically reliable), else the CA
-    whose subject is the issuer DN; None when UCM does not hold the issuer."""
+class _NotSignedByNamedCa(ValueError):
+    pass
+
+
+# The refusal of a limited holder never names a CA it may not see
+NOT_ISSUED_IN_SCOPE = 'The certificate was not issued by a CA in your scope'
+
+
+def _caref_in_scope(caref) -> bool:
+    """Whether ``write:certificates`` reaches the CA ``caref`` names (None: no CA of UCM)."""
+    scope = scope_of('write:certificates')
+    if scope is ALL:
+        return True
+    ca = CA.query.filter_by(refid=caref).first() if caref else None
+    return ca is not None and ca.id in scope
+
+
+def _resolve_caref(ca_id, cert):
+    """The issuing CA's refid: the CA the caller named, which must have signed
+    *cert*, else the stored CA whose key verifies it; None when UCM holds no
+    CA that signed it (a third-party certificate)."""
     if ca_id:
         ca = db.session.get(CA, ca_id)
-        return ca.refid if ca else None
-    aki = cert_info.get('aki')
-    if aki:
-        ca = CA.query.filter_by(ski=aki).first()
-        if ca:
-            return ca.refid
-    ca = CA.query.filter_by(subject=cert_info['issuer']).first()
+        if ca is None:
+            return None
+        verdict = ca_signature_verdict(ca, cert)
+        if verdict is None:
+            raise _NotSignedByNamedCa(
+                f'The certificate cannot be verified against CA "{ca.descr}": its certificate '
+                'is missing or unreadable, or its key type cannot be checked')
+        if not verdict:
+            raise _NotSignedByNamedCa(f'The certificate was not signed by CA "{ca.descr}"')
+        return ca.refid
+    ca = signing_ca_for(cert)
     return ca.refid if ca else None
 
 
 @bp.route('/api/v2/certificates/import', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def import_certificate():
     """
     Import certificate from file OR pasted PEM content
@@ -58,7 +85,8 @@ def import_certificate():
         file: Certificate file (optional if pem_content provided)
         pem_content: Pasted PEM content (optional if file provided)
         password: Password for PKCS12
-        name: Optional display name
+        name: Optional display name (for a CA: same rules as /api/v2/cas/import, a re-import keeps the stored one)
+        description: Optional free text for a CA certificate (at most 1000 characters)
         ca_id: Optional CA ID to link to
         import_key: Whether to import private key (default: true)
         update_existing: Whether to update if duplicate found (default: true)
@@ -87,6 +115,9 @@ def import_certificate():
     ca_id = request.form.get('ca_id', type=int)
     import_key = request.form.get('import_key', 'true').lower() == 'true'
     update_existing = request.form.get('update_existing', 'true').lower() == 'true'
+    cross_mode = cross_mode_from(request.form.get('cross_mode'))
+    if cross_mode is None:
+        return error_response('cross_mode must be auto, attach, replace or refuse', 400)
 
     try:
         # Parse certificate using shared service
@@ -98,9 +129,6 @@ def import_certificate():
         # it would sign nothing anyone can verify (#347 review)
         if private_key is not None and not private_key_matches(private_key, cert):
             return error_response('Private key does not match the certificate', 400)
-        if is_ca_certificate(cert) and isinstance(private_key, (ed25519.Ed25519PrivateKey, ed448.Ed448PrivateKey)):
-            return error_response('Ed25519 and Ed448 CA keys are not supported: '
-                                  'such a CA could sign neither certificates nor CRLs', 400)
 
         # Extract certificate info
         cert_info = extract_cert_info(cert)
@@ -118,16 +146,36 @@ def import_certificate():
         # Check if this is a CA certificate - auto-route to CA table
         if is_ca_certificate(cert):
             # Check for existing CA
+            if not has_permission('write:cas', g.permissions):
+                return error_response('write:cas permission required to import a CA certificate', 403)
+            # A CA that would sign must clear the RSA floor; without its key it is only read
+            weak = import_key and private_key is not None and weak_ca_key_refusal(private_key)
+            if weak:
+                return error_response(weak, 400)
+            # A CA's labels follow the CA import's rules: blank means none, too long is a 400
+            description = request.form.get('description') or None
+            label_error = (name.strip() and ca_labels.name_error(name)) or ca_labels.description_error(description)
+            if label_error:
+                return error_response(label_error, 400)
+            name = name.strip()
+            description = ca_labels.stored_description(description)
+            username = getattr(getattr(g, 'current_user', None), 'username', None) or 'system'
             try:
-                existing_ca = find_existing_ca(cert_info, cert)
+                existing_ca, attached = find_existing_ca_for_import(cert_info, cert, cross_mode, username)
             except AmbiguousImportTarget as e:
+                return error_response(str(e), 409, e.details)
+            except ImportConflict as e:
+                db.session.rollback()
                 return error_response(str(e), 409)
+            if attached:
+                data = finish_cross_attach(existing_ca, attached, username)
+                return created_response(data=data, message=f'Cross-certificate attached to CA "{existing_ca.descr}"')
 
             if existing_ca:
                 if not update_existing:
                     return error_response(
                         f'CA with subject "{cert_info["cn"]}" already exists (ID: {existing_ca.id})',
-                        409
+                        409, ALREADY_STORED
                     )
 
                 if existing_ca.is_pending or existing_ca.csr:
@@ -137,7 +185,14 @@ def import_certificate():
                     username = getattr(getattr(g, 'current_user', None), 'username', None) or 'system'
                     try:
                         ca_dict, warnings, superseded = install_on_pending_ca(
-                            existing_ca, cert_pem, username, encrypted_prv=encrypted_prv, name=name or None)
+                            existing_ca, cert_pem, username, encrypted_prv=encrypted_prv, name=name or None,
+                            description=description)
+                    except CrossCertificateImport as e:
+                        db.session.rollback()
+                        return error_response(str(e), 409, e.details)
+                    except FipsRestricted:
+                        db.session.rollback()
+                        raise  # the app handler answers with its problem type (cabf-refused, violations)
                     except ValueError as e:
                         db.session.rollback()
                         return error_response(str(e), 400)
@@ -150,63 +205,16 @@ def import_certificate():
                         data['superseded_valid_to'] = superseded['valid_to']
                     return success_response(data=data, message=message)
 
-                # Decide what becomes of the stored key before touching the record:
-                # the HSM lookup may commit its public key cache, and a record already
-                # half-updated would be persisted with the old binding (#347 review)
-                key_dropped = False
-                if key_pem:
-                    # The new certificate's key arrived with it: it replaces whatever
-                    # the record held, an HSM binding included
-                    pass
-                elif existing_ca.hsm_key_id:
-                    # An HSM-backed CA holds no key column: the binding is checked
-                    # against the HSM key's public key, and left untouched when that
-                    # key cannot be reached rather than kept or dropped on a guess
-                    bound = hsm_key_binding_matches(existing_ca.hsm_key_id, cert)
-                    if bound is None:
-                        db.session.rollback()
-                        return error_response(
-                            'Cannot verify the HSM key bound to this CA against the new '
-                            'certificate; the HSM key is unreachable', 409)
-                    key_dropped = bound is False
-                elif existing_ca.prv:
-                    # The new certificate is not the stored key's: keeping the key
-                    # would leave a pair that signs nothing verifiable (re-keyed
-                    # certificate imported without its key). A key that cannot be
-                    # read is not shown to be foreign: the update is refused
-                    matches = stored_private_key_matches(existing_ca.prv, cert, context=f"CA {existing_ca.id}")
-                    if matches is None:
-                        db.session.rollback()
-                        return error_response(
-                            'Cannot verify the stored private key against the new '
-                            'certificate; the stored key could not be read', 409)
-                    key_dropped = matches is False
-
-                # Update existing CA
-                old_serial = stored_certificate_serial(existing_ca)
-                existing_ca.descr = name or cert_info['cn'] or existing_ca.descr
-                existing_ca.crt = base64.b64encode(cert_pem).decode('utf-8')
-                if key_pem:
-                    existing_ca.prv = encrypted_prv
-                    existing_ca.hsm_key_id = None
-                elif key_dropped:
-                    existing_ca.prv = None
-                    existing_ca.hsm_key_id = None
-                existing_ca.issuer = cert_info['issuer']
-                existing_ca.valid_from = cert_info['valid_from']
-                existing_ca.valid_to = cert_info['valid_to']
-                existing_ca.ski = cert_info.get('ski')
-                if old_serial is not None and old_serial != cert.serial_number:
-                    # Revocation is per certificate (RFC 5280): a new certificate is
-                    # not the revoked one, whose serial stays on the parent's list
-                    existing_ca.revoked = False
-                    existing_ca.revoked_at = None
-                    existing_ca.revoke_reason = None
-                    existing_ca.invalidity_at = None
-                existing_ca.serial_number = str(cert.serial_number)
-                existing_ca.caref = relink_parent_caref(cert, existing_ca.caref, exclude_ca_id=existing_ca.id)
-                existing_ca.path_length = path_length_of(cert)
-                CAService.apply_persisted_revocation(existing_ca)
+                old_labels = (existing_ca.descr, existing_ca.description)
+                try:
+                    key_dropped = update_ca_from_import(
+                        existing_ca, cert, cert_pem, cert_info,
+                        key_pem=key_pem, encrypted_prv=encrypted_prv, name=name)
+                    if description:
+                        existing_ca.description = description
+                except ImportConflict as e:
+                    db.session.rollback()
+                    return error_response(str(e), 409)
 
                 ok, err = safe_commit(logger, "Failed to update CA")
                 if not ok:
@@ -216,9 +224,14 @@ def import_certificate():
                     resource_type='ca',
                     resource_id=existing_ca.id,
                     resource_name=existing_ca.descr,
-                    details=f'Updated CA via import: {existing_ca.descr}',
+                    details=ca_labels.audit_details(f'Updated CA via import: {existing_ca.descr}',
+                                                    ca_labels.changes(*old_labels, existing_ca)),
                     success=True
                 )
+                from services.ca import parent_confirmation
+                parent_confirmation.audit_dropped(existing_ca)
+                from services.webhook_service import emit_ca_updated
+                emit_ca_updated(existing_ca.to_dict(), actor=username, changes={'certificate': 'imported'})
 
                 message = f'CA certificate "{existing_ca.descr}" updated (already existed)'
                 if key_dropped:
@@ -231,11 +244,16 @@ def import_certificate():
             # certificates table (an intermediate requested here, signed outside):
             # the request's key becomes the CA's and the request is fulfilled
             pending_request = find_pending_csr_for_certificate(cert)
-            if pending_request is not None and not encrypted_prv:
+            if pending_request is not None and not encrypted_prv and pending_request.prv:
+                # The request's key is the certificate's (matched by SPKI): same RSA floor as a key in the file
+                weak = weak_ca_key_refusal(cert.public_key())
+                if weak:
+                    return error_response(weak, 400)
                 encrypted_prv = pending_request.prv
             ca = CA(
                 refid=refid,
                 descr=name or cert_info['cn'] or filename,
+                description=description,
                 crt=base64.b64encode(cert_pem).decode('utf-8'),
                 prv=encrypted_prv,
                 serial=0,
@@ -245,10 +263,14 @@ def import_certificate():
                 serial_number=str(cert.serial_number),
                 valid_from=cert_info['valid_from'],
                 valid_to=cert_info['valid_to'],
+                caref=relink_parent_caref(cert, None),
                 imported_from='manual'
             )
             # Deleted after its revocation and imported again: still revoked (#343)
             CAService.apply_persisted_revocation(ca)
+            # BR 1.1: a TLS subordinate of a CA in the mode is in it, published as a creation is
+            from services.cabf import activation as cabf_activation
+            cabf_activation.flow_down_linked([ca])
 
             fulfilled = None
             if pending_request is not None:
@@ -266,21 +288,38 @@ def import_certificate():
                 details=f'Imported CA (auto-detected): {ca.descr}',
                 success=True
             )
+            from services.webhook_service import emit_ca_created
+            emit_ca_created(ca.to_dict(), actor=username)
 
             message = f'CA certificate "{ca.descr}" imported successfully (detected as CA)'
             if fulfilled:
                 message += f'; pending request "{fulfilled}" fulfilled, its key is now the CA\'s'
             return created_response(data=ca.to_dict(), message=message)
 
+        # A CA named outside the caller's scope is refused before its name can appear
+        limited = scope_of('write:certificates') is not ALL
+        if ca_id and limited:
+            ca_for(db.session.get(CA, ca_id), 'write:certificates')
+        try:
+            caref = _resolve_caref(ca_id, cert)
+        except _NotSignedByNamedCa as e:
+            return error_response(str(e), 400)
+        # A limited holder stores only certificates of its CAs: one of an unknown issuer would
+        # be a row it could no longer see
+        if not _caref_in_scope(caref):
+            return error_response(NOT_ISSUED_IN_SCOPE, 400)
+
         # A certificate issued elsewhere for a CSR pending here completes
-        # that record instead of creating a keyless duplicate (#341)
+        # that record instead of creating a keyless duplicate (#341); only one the caller may read
         pending_csr = find_pending_csr_for_certificate(cert)
+        if pending_csr is not None and limited and not request_in_scope(pending_csr, 'read:csrs'):
+            pending_csr = None
         if pending_csr:
             username = getattr(getattr(g, 'current_user', None), 'username', None) or 'import'
             try:
                 CertificateService.complete_external_csr(
                     pending_csr, cert, cert_pem,
-                    caref=_resolve_caref(ca_id, cert_info),
+                    caref=caref,
                     descr=name or None,
                     key_pem=key_pem,
                     username=username,
@@ -289,7 +328,7 @@ def import_certificate():
                 db.session.rollback()
                 return error_response(str(e), 400)
             return success_response(
-                data=pending_csr.to_dict(),
+                data=with_readable_related(pending_csr, pending_csr.to_dict()),
                 message=(
                     f'Certificate "{pending_csr.descr}" imported and attached to its '
                     f'pending CSR' + (' (private key kept)' if pending_csr.prv else '')
@@ -300,13 +339,20 @@ def import_certificate():
         try:
             existing_cert = find_existing_certificate(cert_info, cert)
         except AmbiguousImportTarget as e:
-            return error_response(str(e), 409)
+            return error_response(str(e), 409, e.details)
+
+        if existing_cert and not covers_certificate(existing_cert, 'write:certificates'):
+            return error_response(NOT_ISSUED_IN_SCOPE, 400)
+
+        from utils.kept_keys import KEY_KEPT_IMPORT, key_kept
+        if existing_cert and update_existing and key_kept(existing_cert):
+            return error_response(KEY_KEPT_IMPORT, 409)
 
         if existing_cert:
             if not update_existing:
                 return error_response(
                     f'Certificate with subject "{cert_info["cn"]}" already exists (ID: {existing_cert.id})',
-                    409
+                    409, ALREADY_STORED
                 )
 
             # Decide what becomes of the stored key before touching the record
@@ -323,10 +369,11 @@ def import_certificate():
 
             # Update existing certificate
             old_serial = stored_certificate_serial(existing_cert)
+            serial_changed = old_serial is not None and old_serial != cert.serial_number
             first_san = (cert_info.get('san_dns') or [None])[0]
             existing_cert.descr = name or cert_info['cn'] or first_san or existing_cert.descr
             existing_cert.crt = base64.b64encode(cert_pem).decode('utf-8')
-            if old_serial is not None and old_serial != cert.serial_number:
+            if serial_changed:
                 # Revocation is per certificate (RFC 5280): a renewed certificate
                 # is not the revoked one, whose serial stays on the CRL
                 existing_cert.revoked = False
@@ -353,17 +400,34 @@ def import_certificate():
             if cert_info.get('san_uri'):
                 existing_cert.san_uri = json.dumps(cert_info['san_uri'])
 
-            # The issuing CA: the one named, else the one the certificate points to
-            if ca_id:
-                ca = db.session.get(CA, ca_id)
-                if ca:
-                    existing_cert.caref = ca.refid
-            else:
-                existing_cert.caref = _resolve_caref(None, cert_info) or existing_cert.caref
+            # The issuing CA is one whose key signed the new certificate, never
+            # a link kept from the certificate it replaces
+            if not caref and existing_cert.caref:
+                kept = CA.query.filter_by(refid=existing_cert.caref).first()
+                caref = existing_cert.caref if ca_signed(kept, cert) else None
+            existing_cert.caref = caref
+            if serial_changed:
+                # The row now holds another certificate: the old serial's record stays, unlinked
+                RevokedSerial.query.filter(
+                    RevokedSerial.certificate_id == existing_cert.id,
+                    record_serial_clause(old_serial),
+                ).update({RevokedSerial.certificate_id: None}, synchronize_session='fetch')
+            came_back_revoked = apply_persisted_revocation(existing_cert)
 
+            # A key reaching a renewed certificate takes the bindings left behind for it;
+            # a new serial deploys them through its renewal event
+            https_moved = False
+            if key_pem and not came_back_revoked:
+                from services.binding_attention import follow_key
+                user = getattr(g, 'current_user', None)
+                https_moved = follow_key(existing_cert, actor=getattr(user, 'username', None) or 'system',
+                                         queue=not serial_changed)
             ok, err = safe_commit(logger, "Failed to update certificate")
             if not ok:
                 return err
+            if https_moved and not serial_changed:
+                from services.https_binding import apply_bound_now
+                apply_bound_now(existing_cert.refid)
             AuditService.log_action(
                 action='certificate_updated',
                 resource_type='certificate',
@@ -373,13 +437,21 @@ def import_certificate():
                 success=True
             )
 
+            # A new serial is a renewal (deploy bindings, webhooks and HTTPS binding
+            # follow), a first certificate an import; the same serial stays silent
+            cert_dict = existing_cert.to_dict()
+            from services.webhook_service import WebhookService, emit_cert_stored
+            user = getattr(g, 'current_user', None)
+            # A certificate its CA revoked is no renewal of the one it replaces
+            if not (came_back_revoked and serial_changed):
+                emit_cert_stored(cert_dict, old_serial, cert.serial_number,
+                                 first_event=WebhookService.CERT_IMPORTED,
+                                 ca_refid=existing_cert.caref, actor=getattr(user, 'username', None))
+
             message = f'Certificate "{existing_cert.descr}" updated (already existed)'
             if key_dropped:
                 message += '; the stored key did not match the new certificate and was unbound'
-            return success_response(data=existing_cert.to_dict(), message=message)
-
-        # Regular certificate - find parent CA
-        caref = _resolve_caref(ca_id, cert_info)
+            return success_response(data=with_readable_related(existing_cert, dict(cert_dict)), message=message)
 
         # Create certificate record
         refid = str(uuid.uuid4())
@@ -405,6 +477,7 @@ def import_certificate():
             created_by='import'
         )
 
+        apply_persisted_revocation(certificate)
         db.session.add(certificate)
         ok, err = safe_commit(logger, "Failed to import certificate")
         if not ok:
@@ -417,15 +490,25 @@ def import_certificate():
             details=f'Imported certificate: {certificate.descr}',
             success=True
         )
+        cert_dict = certificate.to_dict()
+        from services.webhook_service import emit_cert_imported
+        emit_cert_imported(cert_dict, ca_refid=certificate.caref,
+                           actor=getattr(getattr(g, 'current_user', None), 'username', None))
 
         return created_response(
-            data=certificate.to_dict(),
+            data=cert_dict,
             message=f'Certificate "{certificate.descr}" imported successfully'
         )
 
-    except FipsRestricted:
+    except (FipsRestricted, OutOfScope):
         db.session.rollback()
-        raise  # the app handler answers 400 with the FIPS problem type
+        raise  # the app handlers answer with their own status and problem type
+    except (MalformedKey, KeyPasswordError, UnreadableCertificate) as e:
+        db.session.rollback()
+        return error_response(str(e), 400)
+    except ParentGone:
+        db.session.rollback()
+        return error_response(PARENT_GONE, 409)
     except ValueError as e:
         db.session.rollback()
         logger.error(f"Certificate import validation error: {e}")

@@ -1,0 +1,202 @@
+/**
+ * An approval request in the module dock: what it asks for (protocol, identity,
+ * CSR), its state in the user's language, its log, and the decision buttons that
+ * ask the page for a decision.
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+
+const stable = vi.hoisted(() => ({ i18n: null, canWrite: true, scoped: false, approvesSomewhere: true }))
+vi.mock('react-i18next', () => ({ useTranslation: () => stable.i18n, Trans: ({ children }) => children, initReactI18next: { type: '3rdParty', init: () => {} } }))
+import { frI18n } from '../../../components/work/__tests__/frI18n'
+stable.i18n = frI18n
+
+const notify = { showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn() }
+const openEntity = vi.fn()
+vi.mock('../../../contexts', () => ({ useNotification: () => notify, useInspector: () => ({ openEntity }) }))
+vi.mock('../../../hooks', () => ({
+  usePermission: () => ({
+    canWrite: () => stable.canWrite, canRead: () => true, hasPermission: () => stable.canWrite,
+    // The real hook's shape for an approver limited to CA 1 (#464)
+    ...(stable.scoped ? { canAny: (perm) => perm !== 'write:approvals' || stable.approvesSomewhere, canOnCa: (_perm, caId) => caId === 1 } : {}),
+  }),
+}))
+const api = vi.hoisted(() => ({ approve: vi.fn(), reject: vi.fn(), getById: vi.fn() }))
+const cas = vi.hoisted(() => ({ getAll: vi.fn(async () => ({ data: [{ id: 1, common_name: 'Root CA' }, { id: 4, common_name: 'Services CA G2', parent_id: 1 }] })) }))
+vi.mock('../../../services', () => ({ approvalsService: api, casService: cas }))
+
+import { apiContract } from '../../../test/apiContract'
+import { ApprovalDock } from '../ApprovalDetail'
+
+// The server's answer (contracts/api/approvals_detail.json): a vote's time is UTC, ending in Z
+const ASKED = apiContract('approvals_detail')
+const vote = (fields) => ({ ...ASKED.approvals[0], ...fields })
+
+const PROTOCOL = {
+  id: 51, request_type: 'est_enroll', status: 'pending', requester_username: 'est:basic:device', policy_name: 'Équipements',
+  created_at: new Date(Date.now() - 20 * 3600000).toISOString(), expires_at: new Date(Date.now() + 28 * 3600000).toISOString(), approvals: [], required_approvals: 1,
+  request_summary: {
+    cn: 'device.example', protocol: 'est', operation: 'enroll', identity: 'basic:device',
+    csr: '-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----',
+  },
+}
+const show = (req, section = 'request', props = {}) => render(
+  <MemoryRouter>
+    <div className="atl"><ApprovalDock req={req} section={section} onSection={() => {}} onClose={() => {}} onDecide={() => {}} {...props} /></div>
+  </MemoryRouter>,
+)
+
+beforeEach(() => { vi.clearAllMocks(); stable.canWrite = true; stable.scoped = false; stable.approvesSomewhere = true })
+
+describe('ApprovalDetail', () => {
+  it('says a request that only gives a reason to a revoked CA is that, not a revocation', () => {
+    show({ ...PROTOCOL, id: 52, request_type: 'ca_revocation', requester_username: 'alice',
+      request_summary: { cn: 'Sub CA', ca_id: 1, reason: 'cessationOfOperation', reason_only: true } })
+    expect(screen.getByRole('heading', { level: 2, name: 'Raison d’une AC révoquée : Sub CA' })).toBeInTheDocument()
+    expect(screen.getByText(/^Déjà révoqué : approuver donne cette raison/)).toBeInTheDocument()
+  })
+
+  it('shows the protocol, its identity and the CSR of a held enrolment', () => {
+    show(PROTOCOL)
+    expect(screen.getByRole('heading', { level: 2, name: 'Enrôlement EST : device.example' })).toBeInTheDocument()
+    expect(screen.getAllByText('En attente').length).toBeGreaterThan(0)
+    expect(screen.getByText('EST (enroll)')).toBeInTheDocument()
+    expect(screen.getByText('basic:device')).toBeInTheDocument()
+    expect(screen.getByText(/BEGIN CERTIFICATE REQUEST/)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Demande' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: 'Journal' })).toBeInTheDocument()
+  })
+
+  it('shows a decided request in French, with its decision', () => {
+    show({ ...PROTOCOL, status: 'rejected', resolved_at: '2026-11-08T10:00:00Z',
+      approvals: [vote({ username: 'bob', action: 'reject', comment: 'Mauvais profil', timestamp: '2026-11-08T10:00:00Z' })] })
+    expect(screen.getAllByText('Refusée').length).toBeGreaterThan(0)
+    expect(screen.getByText('Mauvais profil')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Approuver/ })).toBeNull()
+  })
+
+  it('reads a CSR as the mockup: subject with CN=, authority by name and level, one alternative name a line', async () => {
+    show({ ...PROTOCOL, request_type: 'csr', requester_comment: 'Nouveau service de paiement',
+      request_summary: { cn: 'payments.example.com', ca_id: 4, validity_days: 90, extra_san: ['payments.example.com', '192.0.2.7'] } })
+    const value = (term) => screen.getByText(term, { selector: 'dt' }).nextElementSibling
+    expect(value('Type')).toHaveTextContent('CSR à signer')
+    expect(value('État')).toHaveTextContent('En attente')
+    expect(value('Motif')).toHaveTextContent('Nouveau service de paiement')
+    expect(value('Sujet')).toHaveTextContent('CN=payments.example.com')
+    expect(value('Validité')).toHaveTextContent('90 jours')
+    expect(value('Noms alternatifs ajoutés').innerHTML).toContain('<br>')
+    expect(value('Noms alternatifs ajoutés')).toHaveTextContent('DNS : payments.example.comIP : 192.0.2.7')
+    await waitFor(() => expect(value('Autorité')).toHaveTextContent('Services CA G2 · niveau 2'))
+  })
+
+  it('reads a request of four hours in hours, not one day (#477)', () => {
+    show({ ...PROTOCOL, request_type: 'csr', request_summary: { cn: 'short.example.com', ca_id: 4, validity_days: 1, validity_seconds: 14400 } })
+    const value = (term) => screen.getByText(term, { selector: 'dt' }).nextElementSibling
+    expect(value('Validité')).toHaveTextContent('4 heures')
+  })
+
+  it('shows the key usage the approval will grant', () => {
+    show({ ...PROTOCOL, request_type: 'certificate', request_summary: { cn: 'sig.example', key_usage: ['digitalSignature', 'nonRepudiation'] } })
+    const value = (term) => screen.getByText(term, { selector: 'dt' }).nextElementSibling
+    expect(value('Utilisation de la clé')).toHaveTextContent('digitalSignature, nonRepudiation')
+  })
+
+  it('has no key usage row when the request names none', () => {
+    show({ ...PROTOCOL, request_type: 'certificate', request_summary: { cn: 'sig.example', key_usage: [] } })
+    expect(screen.queryByText('Utilisation de la clé', { selector: 'dt' })).toBeNull()
+  })
+
+  it('types its facts: states in pills, the serial a copyable digest, what is missing in grey, sentences long', async () => {
+    const writeText = vi.fn().mockResolvedValue()
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
+    const { container } = show({ ...PROTOCOL, status: 'approved', resolved_at: '2026-11-08T10:00:00Z', requester_comment: 'Renouvellement du serveur de paiement',
+      approvals: [vote({ username: 'bob', action: 'approve', comment: null, timestamp: '2026-11-08T10:00:00Z' })],
+      request_summary: { ...PROTOCOL.request_summary, identity: '', serial_number: '1234', certificate_id: 9 } })
+    expect(container.querySelector('dl.props')).toBeNull()
+    const rows = (term) => screen.getAllByText(term, { selector: 'dt' }).map((dt) => dt.closest('.row'))
+    const [state] = rows('État')
+    expect(state.querySelector('dd.v .badge.good')).toHaveTextContent('Approuvée')
+    expect(rows('Décision')[0].querySelector('dd.v .badge.good')).toHaveTextContent('Approuvée')
+    // The request's reason a sentence on its own row, the decision without one in grey
+    const [asked, decided] = rows('Motif')
+    expect(asked).toHaveClass('long')
+    expect(decided.querySelector('dd.absent')).toHaveTextContent('Aucun')
+    expect(rows('Identité du protocole')[0].querySelector('dd.absent')).toHaveTextContent('—')
+    expect(rows('Sujet')[0]).not.toHaveClass('long')
+    // The serial as the certificate shows it, copied whole
+    const [serial] = rows('Numéro de série')
+    expect(serial.querySelector('.code-value.hex')).toHaveTextContent('04:D2')
+    fireEvent.click(within(serial).getByRole('button', { name: /Numéro de série/ }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('04:D2'))
+  })
+
+  it('lists the log, newest first', () => {
+    // The server's own times: the vote a few milliseconds after the request
+    show({ ...PROTOCOL, created_at: ASKED.created_at, approvals: [vote({ username: 'alice', comment: 'ok' })] }, 'log')
+    const items = screen.getAllByRole('listitem').map((li) => li.querySelector('strong').textContent)
+    expect(items).toEqual(['Demande approuvée', 'Demande déposée'])
+    // The detail under the label, who and when on the right, as the mockup's journal
+    const [approved, submitted] = screen.getAllByRole('listitem')
+    expect(approved).toHaveTextContent('ok')
+    expect(approved.querySelector(':scope > .rl-meta')).toHaveTextContent(/^alice · /)
+    expect(submitted).toHaveTextContent('Enrôlement EST : device.example.')
+  })
+
+  it('offers no decision without write:approvals', () => {
+    stable.canWrite = false
+    show(PROTOCOL)
+    expect(screen.queryByRole('button', { name: /Approuver/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Refuser/ })).toBeNull()
+  })
+
+  it('offers only the decisions the server would take from this user, and says why', () => {
+    const { unmount } = show({ ...PROTOCOL, decision_rights: { approve: 'own_request', reject: null } })
+    expect(screen.queryByRole('button', { name: /^Approuver/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /^Refuser/ })).toBeInTheDocument()
+    expect(screen.getByText(/ne pouvez pas approuver votre propre demande/)).toBeInTheDocument()
+    unmount()
+    for (const code of ['not_in_group', 'already_voted', 'no_permission', 'not_in_scope']) {
+      // every refusal the server may give has its sentence, never the bare key
+      expect(frI18n.t(`approvals.work.cannot.${code}`), code).not.toBe(`approvals.work.cannot.${code}`)
+      const view = show({ ...PROTOCOL, decision_rights: { approve: code, reject: code } })
+      expect(screen.queryByRole('button', { name: /^Approuver/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /^Refuser/ })).toBeNull()
+      expect(screen.getByText(frI18n.t(`approvals.work.cannot.${code}`))).toBeInTheDocument()
+      view.unmount()
+    }
+    show({ ...PROTOCOL, decision_rights: { approve: null, reject: null } })
+    expect(screen.getByRole('button', { name: /^Approuver/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Refuser/ })).toBeInTheDocument()
+  })
+
+  it('asks the page for a decision from its heading, and offers none once the deadline passed', () => {
+    const onDecide = vi.fn()
+    const { unmount } = show(PROTOCOL, 'request', { onDecide })
+    fireEvent.click(screen.getByRole('button', { name: 'Approuver Enrôlement EST : device.example' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refuser Enrôlement EST : device.example' }))
+    expect(onDecide.mock.calls).toEqual([['approve'], ['reject']])
+    unmount()
+    show({ ...PROTOCOL, expires_at: new Date(Date.now() - 60000).toISOString() })
+    expect(screen.getAllByText('Expirée').length).toBeGreaterThan(0)
+    expect(screen.queryByRole('button', { name: /^Approuver/ })).toBeNull()
+    expect(screen.queryByText('À traiter avant', { selector: 'dt' })).toBeNull()
+  })
+
+  it('tells an approver limited to other CAs why, without the buttons', () => {
+    stable.canWrite = false
+    stable.scoped = true
+    show({ ...PROTOCOL, request_summary: { ...PROTOCOL.request_summary, ca_id: 4 }, decision_rights: { approve: 'not_in_scope', reject: 'not_in_scope' } })
+    expect(document.querySelector('[data-refusal="not_in_scope"]')).toBeInTheDocument()
+    expect(document.querySelector('[data-decision]')).toBeNull()
+  })
+
+  it('adds no reason for an account without write:approvals anywhere', () => {
+    stable.canWrite = false
+    stable.scoped = true
+    stable.approvesSomewhere = false
+    show({ ...PROTOCOL, decision_rights: { approve: 'no_permission', reject: 'no_permission' } })
+    expect(document.querySelector('[data-refusal]')).toBeNull()
+  })
+})

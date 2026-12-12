@@ -24,11 +24,12 @@ from sqlalchemy.pool import Pool
 from sqlalchemy.sql import sqltypes
 
 import fips_mode
+from config.paths import env_file
 from config.settings import Config, DATA_DIR
 
 logger = logging.getLogger(__name__)
 
-UCM_ENV_PATH = Path("/etc/ucm/ucm.env")
+UCM_ENV_PATH = env_file()
 BACKUP_DIR = DATA_DIR / "backups" / "db_migration"
 
 try:
@@ -254,7 +255,7 @@ def _pg_dump_env(url) -> dict:
     for attr, var in _PG_CONNECTION_ENV:
         value = getattr(url, attr, None)
         if attr == "host" and not value:
-            # psycopg2 URLs may carry a socket directory as ?host=
+            # libpq URLs may carry a socket directory as ?host=
             query_host = url.query.get("host")
             value = query_host if isinstance(query_host, str) else None
         if value is None or value == "":
@@ -333,6 +334,9 @@ def _dump_sqlite(url, path: Path, reasons: list, details: dict) -> bool:
                                          timeout=_SQLITE_SNAPSHOT_TIMEOUT)
         target = sqlite3.connect(str(path))
         _sqlite_backup(source, target)
+        # A WAL source gives a WAL copy, which a read would grow -wal and -shm files beside:
+        # the snapshot is one self-contained file
+        target.execute("PRAGMA journal_mode=DELETE")
         return True
     except Exception as e:
         reasons.append(f"the SQLite online backup failed: {_short_err(str(e))}")
@@ -419,7 +423,7 @@ def _backup_current_db(reasons: Optional[list] = None,
     return path
 
 
-# Columns of the public schema whose default is nextval(), with the sequence
+# Columns of the current schema whose default is nextval(), with the sequence
 # the column owns (NULL when it owns none). The catalogue quotes the table
 # name itself, so no metadata is concatenated on the Python side.
 _PG_SERIAL_COLUMNS_SQL = text(
@@ -430,7 +434,7 @@ _PG_SERIAL_COLUMNS_SQL = text(
     "FROM information_schema.columns AS c "
     "JOIN information_schema.tables AS t "
     "ON t.table_schema = c.table_schema AND t.table_name = c.table_name "
-    "WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE' "
+    "WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE' "
     "AND strpos(c.column_default, 'nextval(') = 1 "
     "ORDER BY c.table_name, c.column_name"
 )
@@ -452,8 +456,21 @@ def _pg_setval_stmt(schema_name, table_name, column_name):
     )).select_from(tbl)
 
 
-def _reset_pg_sequences(engine):
-    """Realign every serial sequence of the public schema on its table's data."""
+def _pg_raise_stmt(schema_name, table_name, column_name):
+    """setval() to MAX only when the sequence is behind it: no row is returned otherwise."""
+    col = sa_column(column_name)
+    tbl = sa_table(table_name, col, schema=schema_name)
+    seq = cast(bindparam("seq", type_=Text()), REGCLASS)
+    highest = func.max(col)
+    return select(func.setval(seq, highest, True)).select_from(tbl).having(
+        highest > func.coalesce(func.pg_sequence_last_value(seq), 0))
+
+
+def _reset_pg_sequences(engine, raise_only=False):
+    """Realign every serial sequence of the current schema on its table's data.
+
+    ``raise_only`` moves a sequence up to its table's highest id and leaves one already past
+    it alone; a sequence that never handed out a value counts as behind."""
     if not str(getattr(engine.dialect, "name", "")).startswith("postgres"):
         return
     done = failed = 0
@@ -472,7 +489,8 @@ def _reset_pg_sequences(engine):
             try:
                 # One savepoint each: a refused setval() leaves the others intact.
                 with conn.begin_nested():
-                    conn.execute(_pg_setval_stmt(schema_name, table_name, column_name),
+                    stmt = _pg_raise_stmt if raise_only else _pg_setval_stmt
+                    conn.execute(stmt(schema_name, table_name, column_name),
                                  {"seq": sequence_name})
                 done += 1
             except Exception as e:
@@ -480,6 +498,59 @@ def _reset_pg_sequences(engine):
                 logger.warning("Could not reset the sequence of %s.%s: %s",
                                table_name, column_name, _short_err(str(e)))
     logger.info("Reset %d PostgreSQL sequence(s), %d failed", done, failed)
+
+
+# Tables whose ids are never handed out again: a backend switch carries their counter
+NEVER_REUSED_IDS = ('users',)
+_PG_LAST_VALUE_SQL = text(
+    "SELECT pg_sequence_last_value(CAST(pg_get_serial_sequence(:t, 'id') AS regclass))")
+
+
+def read_id_high_water(conn, is_pg) -> dict:
+    """{table: the highest id it ever handed out, deleted rows included}."""
+    high = {}
+    has_sqlite_sequence = not is_pg and conn.execute(text(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")).first()
+    for table in NEVER_REUSED_IDS:
+        values = [conn.execute(select(func.max(sa_column('id'))).select_from(sa_table(table))).scalar()]
+        if is_pg:
+            values.append(conn.execute(_PG_LAST_VALUE_SQL, {'t': table}).scalar())
+        elif has_sqlite_sequence:
+            values.append(conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = :t"),
+                                       {'t': table}).scalar())
+        high[table] = max((int(v) for v in values if v is not None), default=0)
+    return high
+
+
+def carry_id_high_water(engine, high_water, is_pg) -> None:
+    """Move each counter of the target up to the source's high-water mark, never down."""
+    with engine.begin() as conn:
+        for table, highest in high_water.items():
+            if highest <= 0:
+                continue
+            if is_pg:
+                current = conn.execute(_PG_LAST_VALUE_SQL, {'t': table}).scalar() or 0
+                if current < highest:
+                    conn.execute(text("SELECT setval(CAST(pg_get_serial_sequence(:t, 'id') AS regclass), "
+                                      ":n, true)"), {'t': table, 'n': highest})
+                continue
+            current = conn.execute(text("SELECT seq FROM sqlite_sequence WHERE name = :t"),
+                                   {'t': table}).scalar()
+            if current is None:
+                conn.execute(text("INSERT INTO sqlite_sequence (name, seq) VALUES (:t, :n)"),
+                             {'t': table, 'n': highest})
+            elif current < highest:
+                conn.execute(text("UPDATE sqlite_sequence SET seq = :n WHERE name = :t"),
+                             {'t': table, 'n': highest})
+
+
+def raise_ssh_serial_counters(engine) -> None:
+    """Every SSH CA of the target counts past the serials its certificates hold (utils/ssh_serials.py)."""
+    from sqlalchemy import inspect
+    from utils.ssh_serials import raise_counters
+    with engine.begin() as conn:
+        if 'ssh_cas' in inspect(conn).get_table_names():
+            raise_counters(lambda sql, params=None: conn.execute(text(sql), params or {}))
 
 
 def _type_name(col_type) -> str:

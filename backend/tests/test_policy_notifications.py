@@ -14,6 +14,8 @@ from models.group import Group, GroupMember
 from models.policy import ApprovalRequest, CertificatePolicy
 from services import policy_notifications
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates', 'drop_new_users')
+
 
 def _json(client, method, url, payload=None):
     return getattr(client, method)(url, data=json.dumps(payload or {}), content_type='application/json')
@@ -158,7 +160,8 @@ class TestViolation:
     def test_nobody_to_notify_is_not_looked_up_at_every_refusal(
             self, app, create_ca, policies, sent, clock, monkeypatch):
         lookups = []
-        monkeypatch.setattr(policy_notifications, 'recipients', lambda pol: lookups.append(pol.id) or [])
+        monkeypatch.setattr(policy_notifications, 'recipients',
+                            lambda pol, ca_ids=None: lookups.append(pol.id) or [])
         ca = create_ca(cn='notify nobody CA')
         pid, _name = policies(ca['id'])
         for _ in range(3):
@@ -409,7 +412,8 @@ class TestOwnSession:
             self, app, create_ca, policies, smtp_on, threaded, clock, monkeypatch):
         from models.email_notification import SMTPConfig
         lookups, exchanges = [], []
-        monkeypatch.setattr(policy_notifications, 'recipients', lambda pol: lookups.append(pol.id) or [])
+        monkeypatch.setattr(policy_notifications, 'recipients',
+                            lambda pol, ca_ids=None: lookups.append(pol.id) or [])
         monkeypatch.setattr('services.email_service._smtp_connect', lambda *a, **k: exchanges.append(a))
         with app.app_context():
             SMTPConfig.query.first().enabled = False
@@ -462,3 +466,28 @@ def test_a_custom_role_granting_write_approvals_makes_an_approver(app, create_ca
             db.session.delete(db.session.get(Group, group_id))
             db.session.delete(db.session.get(CustomRole, role_id))
             db.session.commit()
+
+
+class TestApprovalLink:
+    """The approvers' link never follows the Host the requester sent."""
+
+    def test_it_uses_the_public_origin(self, app):
+        from models import SystemConfig
+        with app.app_context():
+            SystemConfig.query.filter_by(key='base_url').delete()
+            db.session.add(SystemConfig(key='base_url', value='https://pki.example.test'))
+            db.session.commit()
+        try:
+            with app.test_request_context(base_url='https://attacker.example'):
+                link = policy_notifications._approvals_link(7)
+            assert link.startswith('https://pki.example.test') and link.endswith('/approvals?id=7'), link
+        finally:
+            with app.app_context():
+                SystemConfig.query.filter_by(key='base_url').delete()
+                db.session.commit()
+
+    def test_without_a_public_origin_there_is_no_link(self, app, monkeypatch):
+        from utils import public_endpoints
+        monkeypatch.setattr(public_endpoints, 'get_admin_canonical_origin', lambda: None)
+        with app.test_request_context(base_url='https://attacker.example'):
+            assert policy_notifications._approvals_link(7) is None

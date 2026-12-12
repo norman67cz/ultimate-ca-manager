@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Trash, Plus } from '@phosphor-icons/react'
-import { Button, Input, Select } from '../../components'
+import { Icon, IconBtn, Pill } from '../../components/atelier'
+import { DurationHint, DurationInputs } from '../../components/atelier/DurationField'
+import { durationBody, durationFromStored, durationHintId, durationHintText, durationOwnError, durationSeconds } from '../../lib/duration'
+import { templateValidationType } from '../../lib/templateExtensions'
 
 /**
  * Editor for ACME certificate profiles (draft-ietf-acme-profiles).
  *
- * The API stores a map {name: {description, validity_days, digest, template_id}};
+ * The API stores a map {name: {description, validity_days or validity_seconds, digest, template_id}};
  * rows carry
  * a stable id so editing a profile name neither reorders the list nor collides
  * with another entry mid-typing (same approach as MappingEditor, see #222).
@@ -19,14 +21,17 @@ const toRows = (obj) => Object.entries(obj || {}).map(([name, spec]) => ({
   id: ++nextRowId,
   name,
   description: spec?.description ?? '',
-  validity_days: spec?.validity_days ?? 90,
+  // In days, or in the unit the exact seconds of a shorter profile read in (#477)
+  validity: durationFromStored(spec?.validity_days ?? 90, spec?.validity_seconds),
   digest: spec?.digest ?? 'sha256',
   template_id: spec?.template_id ? String(spec.template_id) : '',
 }))
 
 const toObject = (rows) => Object.fromEntries(rows.map(r => [r.name, {
   description: r.description,
-  validity_days: Number(r.validity_days) || 90,
+  // Whole days clear the exact seconds of a shorter profile; any other unit sends them (#477)
+  ...(r.validity.unit === 'days' || durationSeconds(r.validity) === null
+    ? { validity_days: Number(r.validity.amount) || 90, validity_seconds: null } : durationBody(r.validity)),
   digest: r.digest,
   // A bound template's KU/EKU govern issuance under the profile; null = none
   template_id: Number(r.template_id) || null,
@@ -34,7 +39,7 @@ const toObject = (rows) => Object.fromEntries(rows.map(r => [r.name, {
 
 const DIGESTS = ['sha256', 'sha384', 'sha512']
 
-export default function ProfilesEditor({ value, onChange, disabled, templates = [] }) {
+export default function ProfilesEditor({ value, onChange, disabled, templates = [], saved = {} }) {
   const { t } = useTranslation()
   const [rows, setRows] = useState(() => toRows(value))
   const lastEmitted = useRef(JSON.stringify(value || {}))
@@ -59,76 +64,72 @@ export default function ProfilesEditor({ value, onChange, disabled, templates = 
   const updateRow = (id, patch) => emit(rows.map(r => (r.id === id ? { ...r, ...patch } : r)))
   const removeRow = (id) => emit(rows.filter(r => r.id !== id))
   const addRow = () => emit([...rows, {
-    id: ++nextRowId, name: '', description: '', validity_days: 90, digest: 'sha256', template_id: '',
+    id: ++nextRowId, name: '', description: '', validity: { amount: '90', unit: 'days' }, digest: 'sha256', template_id: '',
   }])
 
-  const templateOptions = [
+  // A deactivated template is refused on a new binding: offered only under the name the server has it bound to,
+  // and kept visible, marked, on a row that still carries it
+  const templateOptions = (row) => [
     { value: '', label: t('acme.noTemplate') },
-    ...templates.map(tpl => ({ value: String(tpl.id), label: tpl.name })),
+    ...templates.filter(tpl => tpl.is_active !== false || String(tpl.id) === row.template_id
+      || String(tpl.id) === String(saved[row.name]?.template_id ?? ''))
+      .map(tpl => ({ value: String(tpl.id), label: tpl.is_active === false ? `${tpl.name} (${t('common.inactive')})` : tpl.name })),
   ]
 
+  // The bound template's CA/B Forum type, read only: ACME validates control of the name, nothing more
+  const validationType = (row) => {
+    const type = templateValidationType(templates.find((tpl) => String(tpl.id) === row.template_id))
+    return type && type !== 'conflict' ? type : null
+  }
+
+  // One row per profile, in the mockup's row list (inputs, then the remove button), labelled for screen readers
   return (
-    <div className="space-y-2">
-      {rows.length > 0 && (
-        <div className="grid grid-cols-[1fr_1.4fr_90px_110px_1.2fr_auto] gap-2 text-xs text-text-secondary">
-          <span>{t('acme.profileName')}</span>
-          <span>{t('common.description')}</span>
-          <span>{t('acme.profileValidity')}</span>
-          <span>{t('acme.profileDigest')}</span>
-          <span>{t('acme.profileTemplate')}</span>
-          <span />
-        </div>
-      )}
-      {rows.map(row => (
-        <div key={row.id} className="grid grid-cols-[1fr_1.4fr_90px_110px_1.2fr_auto] gap-2 items-center">
-          <Input
-            value={row.name}
-            onChange={(e) => updateRow(row.id, { name: e.target.value })}
-            placeholder={t('acme.profileNamePlaceholder')}
-            disabled={disabled}
-          />
-          <Input
-            value={row.description}
-            onChange={(e) => updateRow(row.id, { description: e.target.value })}
-            placeholder={t('acme.profileDescriptionPlaceholder')}
-            disabled={disabled}
-          />
-          <Input
-            type="number"
-            min="1"
-            max="3650"
-            value={row.validity_days}
-            onChange={(e) => updateRow(row.id, { validity_days: e.target.value })}
-            disabled={disabled}
-          />
-          <Select
-            options={DIGESTS.map(d => ({ value: d, label: d }))}
-            value={row.digest}
-            onChange={(val) => updateRow(row.id, { digest: val })}
-            disabled={disabled}
-          />
-          <Select
-            options={templateOptions}
-            value={row.template_id}
-            onChange={(val) => updateRow(row.id, { template_id: val })}
-            placeholder={t('acme.noTemplate')}
-            disabled={disabled}
-          />
-          <Button
-            type="button"
-            variant="danger-soft"
-            size="xs"
-            onClick={() => removeRow(row.id)}
-            disabled={disabled}
-            aria-label={t('common.delete')}
-          >
-            <Trash size={14} />
-          </Button>
-        </div>
-      ))}
-      <Button type="button" variant="secondary" size="xs" onClick={addRow} disabled={disabled}>
-        <Plus size={14} /> {t('acme.addProfile')}
-      </Button>
+    <div className="profiles-editor">
+      <div className="row-list">
+        {rows.map((row, i) => (
+          <div key={row.id} className="profile-row">
+            <label className="sr-only" htmlFor={`acme-profile-name-${i}`}>{t('acme.profileName')} {i + 1}</label>
+            <input id={`acme-profile-name-${i}`} value={row.name} placeholder={t('acme.profileNamePlaceholder')} disabled={disabled || undefined}
+              onChange={(e) => updateRow(row.id, { name: e.target.value })} />
+            <label className="sr-only" htmlFor={`acme-profile-desc-${i}`}>{t('common.description')} {i + 1}</label>
+            <input id={`acme-profile-desc-${i}`} value={row.description} placeholder={t('acme.profileDescriptionPlaceholder')} disabled={disabled || undefined}
+              onChange={(e) => updateRow(row.id, { description: e.target.value })} />
+            <label className="sr-only" htmlFor={`acme-profile-days-${i}`}>{t('acme.profileValidity')} {i + 1}</label>
+            <DurationInputs id={`acme-profile-days-${i}`} value={row.validity} disabled={disabled}
+              inputProps={{
+                'aria-describedby': [durationHintId(row.validity, `acme-profile-days-approx-${i}`), durationOwnError(row.validity, t) && `acme-profile-days-err-${i}`].filter(Boolean).join(' ') || undefined,
+                'aria-invalid': durationOwnError(row.validity, t) ? 'true' : undefined,
+              }}
+              onChange={(validity) => updateRow(row.id, { validity })} />
+            <label className="sr-only" htmlFor={`acme-profile-digest-${i}`}>{t('acme.profileDigest')} {i + 1}</label>
+            <select id={`acme-profile-digest-${i}`} value={row.digest} disabled={disabled || undefined} onChange={(e) => updateRow(row.id, { digest: e.target.value })}>
+              {DIGESTS.map(d => <option key={d} value={d}>{d}</option>)}
+            </select>
+            <label className="sr-only" htmlFor={`acme-profile-template-${i}`}>{t('acme.profileTemplate')} {i + 1}</label>
+            <select id={`acme-profile-template-${i}`} value={row.template_id} disabled={disabled || undefined} onChange={(e) => updateRow(row.id, { template_id: e.target.value })}>
+              {templateOptions(row).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+            <IconBtn icon="close" label={t('acme.removeProfile', { name: row.name || i + 1 })} disabled={disabled || undefined} onClick={() => removeRow(row.id)} />
+            {(validationType(row) || durationHintText(durationSeconds(row.validity), t) || durationOwnError(row.validity, t)) && (
+              <div className="profile-validation">
+                <DurationHint id={`acme-profile-days-approx-${i}`} value={row.validity} />
+                {durationOwnError(row.validity, t) && <small className="field-error" id={`acme-profile-days-err-${i}`}>{durationOwnError(row.validity, t)}</small>}
+                {validationType(row) && (
+                  <>
+                    <span data-testid="acme-profile-validation-type" title={t(`templates.validation.types.${validationType(row)}`)}>
+                      <Pill label={t(`templates.validation.short.${validationType(row)}`)} tone="muted" icon="policy" />
+                    </span>
+                    {validationType(row) !== 'dv' && <small>{t('acme.validationTypeNotice')}</small>}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <button type="button" className="btn quiet add-row" onClick={addRow} disabled={disabled || undefined}>
+        <Icon name="plus" />{t('acme.addProfile')}
+      </button>
     </div>
   )
 }

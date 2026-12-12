@@ -59,6 +59,10 @@ class _StubSession:
     def rollback(self):
         pass
 
+    def refresh(self, *_args, **_kwargs):
+        # The stub objects are their own source of truth
+        pass
+
 
 class _StubDb:
     def __init__(self):
@@ -228,6 +232,9 @@ def test_guard_returns_every_validated_address(dns_two_public):
     'x' * 250 + '.example.com',
     '-leading-hyphen.example.com',
     'a..example.com',
+    'under_score.example.com',   # no underscore in a dNSName (RFC 5280 §4.2.1.6)
+    '_acme-challenge.example.com',
+    'a\n.example.com',
     None,
 ])
 def test_malformed_dns_identifier_is_rejected(value):
@@ -246,7 +253,6 @@ def test_malformed_dns_identifier_is_rejected(value):
     'host-1.internal.lan',
     'EXAMPLE.com',
     'example.com.',            # single trailing root dot
-    '_acme-challenge.example.com',
     'localhost',
 ])
 def test_legitimate_dns_identifier_is_accepted(value):
@@ -709,6 +715,12 @@ def test_a_redirect_hop_is_pinned_under_the_default_policy(monkeypatch, dns_priv
         def __init__(self, status, location=None):
             self.status_code = status
             self.headers = {'Location': location} if location else {}
+
+        def iter_content(self, chunk_size=1):
+            yield b''
+
+        def close(self):
+            pass
 
     def _get(url, **_kw):
         pinned.append(dict(getattr(ssrf_protection._pinned_resolution, 'host_to_ip', None) or {}))

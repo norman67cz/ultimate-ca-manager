@@ -1,91 +1,57 @@
 import { useTranslation } from 'react-i18next'
-import { Key, Database, Globe, Shield, TestTube, Power, PencilSimple, Trash, Plus, ArrowsClockwise } from '@phosphor-icons/react'
-import { Button, Badge, HelpCard, DetailHeader, DetailContent } from '../../components'
+import { Btn, IconBtn, Pill, RecordList, RecordRow, SkeletonPanel } from '../../components/atelier'
+import { SettingsGroup } from '../../components/atelier/SettingsView'
 
+const TYPES = [
+  { type: 'ldap', labelKey: 'sso.ldap', descKey: 'sso.providerDescriptions.ldap' },
+  { type: 'oauth2', labelKey: 'sso.oauth2', descKey: 'sso.providerDescriptions.oauth2' },
+  { type: 'saml', labelKey: 'sso.saml', descKey: 'sso.providerDescriptions.saml' },
+]
+
+/**
+ * The mockup's SSO section holds one OpenID Connect provider; the product has one per protocol,
+ * listed as the mockup's records: the protocol and its provider, its state, then its actions.
+ */
 export default function SsoSection({ ssoProviders, ssoLoading, ssoTesting, handleSsoCreate, handleSsoEdit, handleSsoToggle, handleSsoTest, setSsoConfirmDelete, hasPermission }) {
   const { t } = useTranslation()
+  // Test, enable and edit write a provider (write:sso), deleting one is delete:sso
+  const canWrite = hasPermission('write:sso')
+  const canDelete = hasPermission('delete:sso')
+  if (ssoLoading) return <SkeletonPanel label={t('common.loading')} />
   return (
-    <DetailContent>
-      <DetailHeader
-        icon={Key}
-        title={t('common.sso')}
-        subtitle={t('sso.subtitle')}
-      />
-
-      <HelpCard variant="info" title={t('sso.helpTitle')} className="mb-4">
-        {t('sso.helpDescription')}
-      </HelpCard>
-
-      {ssoLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <div className="w-6 h-6 border-2 border-accent-primary-op30 border-t-accent-primary rounded-full animate-spin" />
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {/* One card per provider type */}
-          {[
-            { type: 'ldap', label: t('sso.ldap'), icon: Database, color: 'icon-bg-blue', desc: t('sso.providerDescriptions.ldap') },
-            { type: 'oauth2', label: t('sso.oauth2'), icon: Globe, color: 'icon-bg-teal', desc: t('sso.providerDescriptions.oauth2') },
-            { type: 'saml', label: t('sso.saml'), icon: Shield, color: 'icon-bg-violet', desc: t('sso.providerDescriptions.saml') },
-          ].map(({ type, label, icon: Icon, color, desc }) => {
-            const provider = ssoProviders.find(p => p.provider_type === type)
-            return (
-              <div key={type} className="flex items-center justify-between p-4 bg-tertiary-50 border border-border rounded-lg">
-                <div className="flex items-center gap-3">
-                  <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${color}`}>
-                    <Icon size={20} weight="bold" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-text-primary">{label}</span>
-                      {provider ? (
-                        <>
-                          <Badge variant={provider.enabled ? 'success' : 'secondary'} size="sm">
-                            {provider.enabled ? t('common.enabled') : t('common.disabled')}
-                          </Badge>
-                          {provider.is_default && (
-                            <Badge variant="primary" size="sm">{t('sso.default')}</Badge>
-                          )}
-                        </>
-                      ) : (
-                        <Badge variant="secondary" size="sm">{t('sso.notConfigured')}</Badge>
-                      )}
-                    </div>
-                    <p className="text-xs text-text-secondary">
-                      {provider ? (provider.display_name || provider.name) : desc}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {provider ? (
-                    <>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => handleSsoTest(provider)} disabled={ssoTesting} title={t('sso.testConnection')}>
-                        {ssoTesting ? <ArrowsClockwise size={14} className="animate-spin" /> : <TestTube size={14} />}
-                      </Button>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => handleSsoToggle(provider)} title={provider.enabled ? t('sso.disable') : t('sso.enable')}>
-                        <Power size={14} />
-                      </Button>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => handleSsoEdit(provider)} title={t('common.edit')}>
-                        <PencilSimple size={14} />
-                      </Button>
-                      <Button type="button" size="sm" variant="danger" onClick={() => setSsoConfirmDelete(provider)} title={t('common.delete')}>
-                        <Trash size={14} />
-                      </Button>
-                    </>
-                  ) : (
-                    hasPermission('admin:system') && (
-                      <Button type="button" size="sm" onClick={() => handleSsoCreate(type)}>
-                        <Plus size={14} />
-                        {t('sso.configure')}
-                      </Button>
-                    )
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </DetailContent>
+    <SettingsGroup legend={t('sso.configuredProviders')} grid={false} wide>
+      <RecordList columns>
+        {TYPES.map(({ type, labelKey, descKey }) => {
+          const label = t(labelKey)
+          const provider = ssoProviders.find(p => p.provider_type === type)
+          const actions = provider ? (
+            <>
+              {canWrite && (
+                <>
+                  <IconBtn icon="send" label={t('sso.testConnection')} disabled={ssoTesting || undefined} onClick={() => handleSsoTest(provider)} />
+                  <IconBtn icon={provider.enabled ? 'block' : 'check'} write label={provider.enabled ? t('sso.disable') : t('sso.enable')}
+                    onClick={() => handleSsoToggle(provider)} />
+                  <IconBtn icon="settings" label={t('common.edit')} onClick={() => handleSsoEdit(provider)} />
+                </>
+              )}
+              {canDelete && <IconBtn icon="close" write label={t('common.delete')} onClick={() => setSsoConfirmDelete(provider)} />}
+            </>
+          ) : hasPermission('admin:system') && (
+            <Btn icon="plus" onClick={() => handleSsoCreate(type)}>{t('sso.configure')}</Btn>
+          )
+          return (
+            <RecordRow key={type} title={label}
+              meta={provider ? (provider.display_name || provider.name) : t(descKey)}
+              badge={provider ? (
+                <span className="row-actions">
+                  <Pill tone={provider.enabled ? 'good' : 'muted'} label={provider.enabled ? t('common.enabled') : t('common.disabled')} />
+                  {provider.is_default && <Pill icon="pin" label={t('sso.default')} />}
+                </span>
+              ) : <Pill tone="muted" label={t('sso.notConfigured')} />}
+              action={actions || null} />
+          )
+        })}
+      </RecordList>
+    </SettingsGroup>
   )
 }

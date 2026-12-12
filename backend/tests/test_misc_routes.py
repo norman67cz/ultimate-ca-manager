@@ -16,7 +16,10 @@ Modules tested:
 Uses shared conftest fixtures: app, client, auth_client, create_ca, create_user.
 """
 import json
-from tests.conftest import get_json, assert_success, assert_error
+from tests.conftest import get_json, assert_success, assert_error, assert_refused
+import pytest
+
+pytestmark = pytest.mark.usefixtures('drop_new_users', 'drop_new_config_rows')
 
 CONTENT_JSON = 'application/json'
 
@@ -59,7 +62,7 @@ class TestSearch:
 
     def test_search_includes_users_with_read_users_api_key(self, auth_client, app):
         """Explicit read:users scope must unlock user category results."""
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'search-read-users',
             'permissions': ['read:certificates', 'read:users'],
         })
@@ -137,7 +140,7 @@ class TestReports:
 
     def test_download_nonexistent_type(self, auth_client):
         r = auth_client.get('/api/v2/reports/download/nonexistent')
-        assert r.status_code in (400, 404, 500)
+        assert_refused(r, 400, 'Unknown report type')
 
 
 # ============================================================
@@ -168,27 +171,20 @@ class TestSmartImport:
 
     def test_analyze_without_content(self, auth_client):
         r = post_json(auth_client, '/api/v2/import/analyze', {})
-        assert r.status_code in (400, 500)
+        assert_refused(r, 400, 'No data provided')
 
     def test_execute_without_content(self, auth_client):
         r = post_json(auth_client, '/api/v2/import/execute', {})
-        assert r.status_code in (400, 500)
+        assert_refused(r, 400, 'No data provided')
 
     def test_execute_ca_import_requires_write_cas(self, auth_client, app, monkeypatch):
         """write:certificates alone must not import CAs present in the content."""
-        from services.smart_import.importer import AnalysisResult
-
-        def fake_analyze(_self, _content, password=None):
-            result = AnalysisResult()
-            result.summary = {'cas': 1}
-            return result
-
         monkeypatch.setattr(
-            'services.smart_import.importer.SmartImporter.analyze',
-            fake_analyze,
+            'services.smart_import.importer.SmartImporter.imports_cas',
+            lambda _self, _content, password=None, options=None: True,
         )
 
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'cert-only-smart-import',
             'permissions': ['read:certificates', 'write:certificates'],
         })
@@ -210,19 +206,12 @@ class TestSmartImport:
 
     def test_execute_cert_only_import_allowed_without_write_cas(self, auth_client, app, monkeypatch):
         """Cert-only smart import must not require write:cas when content has no CAs."""
-        from services.smart_import.importer import AnalysisResult
-
-        def fake_analyze(_self, _content, password=None):
-            result = AnalysisResult()
-            result.summary = {'cas': 0}
-            return result
-
         monkeypatch.setattr(
-            'services.smart_import.importer.SmartImporter.analyze',
-            fake_analyze,
+            'services.smart_import.importer.SmartImporter.imports_cas',
+            lambda _self, _content, password=None, options=None: False,
         )
 
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'cert-only-no-ca-smart-import',
             'permissions': ['read:certificates', 'write:certificates'],
         })
@@ -242,19 +231,12 @@ class TestSmartImport:
 
     def test_execute_ca_import_passes_permission_with_write_cas(self, auth_client, app, monkeypatch):
         """write:cas + write:certificates must pass the CA import permission gate."""
-        from services.smart_import.importer import AnalysisResult
-
-        def fake_analyze(_self, _content, password=None):
-            result = AnalysisResult()
-            result.summary = {'cas': 1}
-            return result
-
         monkeypatch.setattr(
-            'services.smart_import.importer.SmartImporter.analyze',
-            fake_analyze,
+            'services.smart_import.importer.SmartImporter.imports_cas',
+            lambda _self, _content, password=None, options=None: True,
         )
 
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'ca-smart-import',
             'permissions': ['read:certificates', 'write:certificates', 'write:cas'],
         })
@@ -321,7 +303,7 @@ class TestSmartImport:
         ).decode()
         bundle = cert_pem + key_pem
 
-        r = post_json(auth_client, '/api/v2/account/apikeys', {
+        r = post_json(auth_client, '/api/v2/account/apikeys', {'password': 'changeme123',
             'name': 'legacy-ca-bypass-test',
             'permissions': ['read:certificates', 'write:certificates'],
         })
@@ -787,22 +769,25 @@ class TestOPNsense:
     def test_test_without_host(self, auth_client):
         """Test connection without host should fail."""
         r = post_json(auth_client, '/api/v2/import/opnsense/test', {})
-        assert r.status_code in (400, 500)
+        assert_refused(r, 400, 'Missing required fields: host, api_key, api_secret')
 
     def test_import_without_data(self, auth_client):
         """Import without proper data should fail."""
         r = post_json(auth_client, '/api/v2/import/opnsense/import', {})
-        assert r.status_code in (400, 500)
+        assert_refused(r, 400, 'Missing required fields')
 
-    def test_test_with_invalid_host(self, auth_client, monkeypatch):
-        """Test connection with unreachable host.
+    @pytest.mark.parametrize('failure, reason, message', [
+        ('Timeout', 'timeout', 'Connection timeout. Check host and port.'),
+        ('ConnectionError', 'unreachable', 'Connection failed. Check host and port.'),
+    ])
+    def test_test_with_invalid_host(self, auth_client, monkeypatch, failure, reason, message):
+        """An appliance that does not answer, injected: each failure has its own answer."""
+        import requests
 
-        192.0.2.1 (RFC 5737) answers nothing, so the route waits out its own
-        timeout. The wait is what is shortened here, not the path: the request
-        is really attempted and really fails, which is what this pins.
-        """
-        monkeypatch.setattr(
-            'api.v2.import_opnsense.REQUEST_TIMEOUT_SECONDS', 0.5)
+        def unreachable(self, url, **kwargs):
+            raise getattr(requests.exceptions, failure)('injected')
+
+        monkeypatch.setattr(requests.Session, 'get', unreachable)
         r = post_json(auth_client, '/api/v2/import/opnsense/test', {
             'host': '192.0.2.1',
             'port': 443,
@@ -810,7 +795,5 @@ class TestOPNsense:
             'api_secret': 'test',
             'verify_ssl': False
         })
-        # Should fail — unreachable host. Depending on the network, the
-        # connection to 192.0.2.1 either times out (408) or is refused
-        # immediately, which the route maps to 503 (ConnectionError).
-        assert r.status_code in (400, 408, 500, 503)
+        assert_refused(r, 400, message)
+        assert r.get_json()['details']['reason'] == reason

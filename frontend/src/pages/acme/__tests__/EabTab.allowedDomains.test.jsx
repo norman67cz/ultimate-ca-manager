@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key) => key }),
+  useTranslation: () => ({ t: (key) => key, i18n: { language: 'en' } }),
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
@@ -27,6 +27,7 @@ vi.mock('../../../services', () => ({
 }))
 
 vi.mock('../../../contexts', () => ({
+  useMobile: () => ({ isMobile: false }),
   useNotification: () => ({
     showSuccess: mocks.showSuccess,
     showError: mocks.showError,
@@ -37,8 +38,10 @@ vi.mock('../../../contexts', () => ({
 vi.mock('../../../hooks', () => ({
   useClipboard: () => ({ copy: vi.fn() }),
 }))
+vi.mock('../../../stores/timezoneStore', () => ({ getAppTimezone: () => 'UTC' }))
 
 import EabTab from '../EabTab'
+import { WithDockSlot } from '../../protocols/__tests__/withDockSlot'
 
 const cred = (id, allowed_domains) => ({
   id, kid: `kid-${id}`, label: `cred-${id}`, status: 'active', notes: null,
@@ -46,14 +49,18 @@ const cred = (id, allowed_domains) => ({
 })
 
 const renderTab = (props = {}) => render(
-  <EabTab eabRequired={false} onToggleEabRequired={vi.fn()} showCreateModal={false}
-    onCloseCreateModal={vi.fn()} canWrite canDelete {...props} />,
+  <WithDockSlot>
+    <EabTab eabRequired={false} onToggleEabRequired={vi.fn()} showCreateModal={false}
+      onCloseCreateModal={vi.fn()} canWrite canDelete {...props} />
+  </WithDockSlot>,
 )
 
 const domainsRow = async (id) => within(await screen.findByTestId(`eab-domains-${id}`))
 
+// The credential opens its dock; Modifier les domaines opens the dialog
 const openEdit = async (id) => {
-  fireEvent.click((await domainsRow(id)).getByTitle('acme.eab.editDomainsTitle'))
+  fireEvent.click(await screen.findByRole('button', { name: `cred-${id}` }))
+  fireEvent.click(await screen.findByRole('button', { name: 'acme.eab.editDomainsTitle' }))
   return screen.findByRole('dialog')
 }
 
@@ -137,5 +144,80 @@ describe('EabTab allowed domains', () => {
     await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
       allowed_domains: ['*.corp.example.net', 'api.corp.example.net'],
     })))
+  })
+})
+
+describe('EabTab list', () => {
+  const many = () => Array.from({ length: 30 }, (_, i) => ({
+    ...cred(i + 1, ['*']), label: `cred-${i + 1}`, kid: `kid-${String(30 - i).padStart(2, '0')}`,
+    status: i % 3 === 0 ? 'revoked' : 'active', created_at: `2026-10-${String(i + 1).padStart(2, '0')}T00:00:00Z`,
+  }))
+
+  it('searches, sorts from the headers and pages by 25', async () => {
+    mocks.list.mockResolvedValue({ data: many() })
+    const { container } = renderTab()
+    // The newest credential first
+    await screen.findByRole('button', { name: 'cred-30' })
+    const footer = container.querySelector('footer.table-footer')
+    // Header queries stay in the header: a role query over 25 rows is what made this test slow
+    const head = () => within(container.querySelector('thead'))
+    const bodyRows = () => container.querySelectorAll('tbody tr')
+    expect(bodyRows()).toHaveLength(25)
+    expect(footer).toHaveTextContent('1 / 2')
+    fireEvent.click(within(footer).getByRole('button', { name: 'table.nextPage' }))
+    expect(bodyRows()).toHaveLength(5)
+    fireEvent.click(head().getByRole('button', { name: 'acme.eab.kid' }))
+    expect(footer).toHaveTextContent('1 / 2')
+    expect(bodyRows()[0]).toHaveTextContent('kid-01')
+    fireEvent.click(head().getByRole('button', { name: 'atelier.state' }))
+    fireEvent.click(head().getByRole('button', { name: 'atelier.state' }))
+    expect(bodyRows()[0]).toHaveTextContent('acme.eab.statusRevoked')
+    for (const name of ['atelier.name', 'acme.eab.allowedDomains', 'table.fullCreated']) expect(head().getByRole('button', { name })).toBeInTheDocument()
+    // The search reads the key id; the chips count what it kept
+    fireEvent.click(within(footer).getByRole('button', { name: 'table.nextPage' }))
+    fireEvent.change(screen.getByRole('searchbox', { name: 'acme.eab.search' }), { target: { value: 'cred' } })
+    expect(footer).toHaveTextContent('1 / 2')
+    fireEvent.change(screen.getByRole('searchbox', { name: 'acme.eab.search' }), { target: { value: 'kid-0' } })
+    expect(bodyRows()).toHaveLength(9)
+    expect(within(footer).queryByRole('button', { name: 'table.nextPage' })).toBeNull()
+    expect(within(screen.getByRole('group', { name: 'acme.filterByState' })).getByRole('button', { name: /common.all/ })).toHaveTextContent('9')
+    fireEvent.change(screen.getByRole('searchbox', { name: 'acme.eab.search' }), { target: { value: 'nothing' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'table.clearFilters' }))
+    expect(bodyRows()).toHaveLength(25)
+  })
+})
+
+describe('EabTab dock', () => {
+  it('shows the key identifier in a chip and the domains as a long row', async () => {
+    mocks.list.mockResolvedValue({ data: [cred(5, ['a.example.com'])] })
+    renderTab()
+    fireEvent.click(await screen.findByRole('button', { name: 'cred-5' }))
+    const domains = await screen.findByTestId('eab-dock-domains-5')
+    expect(domains.closest('div.row')).toHaveClass('long')
+    const kid = [...document.querySelectorAll('dl.kv > div.row')].find((r) => r.querySelector('dt').textContent === 'acme.eab.kid')
+    expect(kid.querySelector('dd.v .code-value')).toHaveTextContent('kid-5')
+  })
+})
+
+describe('EabTab creation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.list.mockResolvedValue({ data: [] })
+  })
+
+  it('creates one credential for a double click, Generate disabled meanwhile', async () => {
+    let release
+    mocks.create.mockReturnValue(new Promise((r) => { release = r }))
+    renderTab({ showCreateModal: true })
+    const button = await screen.findByRole('button', { name: 'acme.eab.generate' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    fireEvent.submit(button.closest('form'))
+    expect(mocks.create).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(button).toHaveAttribute('aria-busy', 'true')
+    release({ data: { kid: 'new', hmac_key: 'secret' } })
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText('new')).toBeInTheDocument()
   })
 })

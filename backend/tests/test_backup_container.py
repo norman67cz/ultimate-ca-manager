@@ -16,6 +16,12 @@ import pytest
 from services.backup import container
 from services.backup.container import ContainerError
 
+from tests.backup_v3 import as_v3
+from tests.fresh_app import fresh_app_fixtures
+from tests.restore_support import post_to_the_end
+
+app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures()
+
 
 def _service():
     from services.backup_service import BackupService
@@ -26,10 +32,17 @@ PASSWORD = 'Correct-Horse-Battery-9'
 
 
 @pytest.fixture(scope='module')
-def archive(app):
-    """A real v3 archive of the test instance."""
+def written(app):
+    """A real archive of the test instance, as written today."""
     with app.app_context():
         return _service().create_backup(PASSWORD)
+
+
+@pytest.fixture(scope='module')
+def archive(app, written):
+    """A real v3 archive of the test instance: v3 is still read, no longer written."""
+    with app.app_context():
+        return as_v3(written, PASSWORD)
 
 
 def _split(blob):
@@ -47,9 +60,9 @@ def _rebuild(blob: bytes, metadata: dict, ciphertext: bytes, *, version=None):
 
 
 class TestWhatIsWritten:
-    def test_archives_are_written_as_v3(self, archive):
-        assert archive[:4] == container.MAGIC
-        assert archive[4] == container.FORMAT_VERSION_V3
+    def test_archives_are_written_as_v4(self, written):
+        assert written[:4] == container.MAGIC
+        assert written[4] == container.FORMAT_VERSION_V4
 
     def test_the_whole_header_is_authenticated(self, app, archive):
         """Editing any header byte must break the tag, not just the magic."""
@@ -128,9 +141,33 @@ class TestFramingIsRefusedEarly:
             container.parse_header(blob)
         assert expected in str(exc.value)
 
-    def test_an_oversized_container_is_refused_before_parsing(self):
-        with pytest.raises(ContainerError, match='too large'):
-            container.parse_header(b'UCMB' + b'\x00' * (container.MAX_CONTAINER_BYTES + 1))
+    def test_an_oversized_container_is_refused_before_parsing(self, monkeypatch):
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 4096)
+        with pytest.raises(ContainerError, match='too large') as refused:
+            container.parse_header(b'UCMB' + b'\x00' * 4096)
+        assert 'BACKUP_MAX_UPLOAD_MB' in str(refused.value)
+
+    def test_the_ceilings_follow_the_restore_upload_setting(self, monkeypatch):
+        """What a restore route accepts, the reader reads: no second, smaller ceiling."""
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 300 * 1024 * 1024)
+        assert container.max_container_bytes() == 300 * 1024 * 1024
+        assert container.max_plaintext_bytes() == (
+            container.PLAINTEXT_PER_ARCHIVE_BYTE * 300 * 1024 * 1024)
+        with pytest.raises(ContainerError) as refused:
+            container.parse_header(b'UCMB' + b'\x00' * 64)
+        assert 'too large' not in str(refused.value)
+
+    def test_a_payload_past_the_decompressed_ceiling_names_the_setting(self, monkeypatch):
+        import gzip
+        import os
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 1024)
+        payload = gzip.compress(os.urandom(4000).hex().encode())
+        with pytest.raises(ContainerError) as refused:
+            container.decompress_bounded(payload)
+        assert 'BACKUP_MAX_UPLOAD_MB' in str(refused.value)
 
 
 class TestKdfProfilesAreBounded:
@@ -226,11 +263,20 @@ class TestPayloadBombsAreRefused:
         with pytest.raises(ContainerError, match='nests deeper'):
             container.json_loads_bounded(payload)
 
-    def test_too_many_objects_are_refused(self, monkeypatch):
-        monkeypatch.setattr(container, 'MAX_JSON_CONTAINERS', 100)
+    def test_too_many_objects_are_refused_naming_the_setting(self, monkeypatch):
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit',
+                            lambda: 100 * container.ARCHIVE_BYTES_PER_JSON_CONTAINER)
+        assert container.max_json_containers() == 100
         payload = json.dumps([{} for _ in range(200)]).encode()
-        with pytest.raises(ContainerError, match='more objects'):
+        with pytest.raises(ContainerError, match='more than 100 objects') as refused:
             container.json_loads_bounded(payload)
+        assert 'BACKUP_MAX_UPLOAD_MB' in str(refused.value)
+
+    def test_objects_are_counted_as_the_reader_counts_them(self):
+        payload = {'a': [{}, {'b': []}], 'c': 'x'}
+        text = json.dumps(payload).encode()
+        assert container.count_containers(payload) == text.count(b'{') + text.count(b'[')
 
     def test_braces_inside_strings_do_not_count(self):
         payload = json.dumps({'descr': '{' * 200, 'note': '\\"[[['}).encode()
@@ -376,8 +422,8 @@ class TestReviewOfTheReader:
                 json.dumps(payload, indent=2, sort_keys=True).encode())
             blob = header + AESGCM(key).encrypt(nonce, plaintext, header)
 
-        response = auth_client.post(
-            '/api/v2/system/restore',
+        response = post_to_the_end(
+            auth_client, '/api/v2/system/restore',
             data={'password': PASSWORD, 'file': (io.BytesIO(blob), 'future.ucmbkp')},
             content_type='multipart/form-data')
 

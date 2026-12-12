@@ -13,6 +13,7 @@ from asn1crypto import core as asn1_core
 from asn1crypto import ocsp as asn1_ocsp
 from asn1crypto import x509 as asn1_x509
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.x509 import ocsp
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
@@ -48,6 +49,34 @@ _HASH_ALGORITHMS = {
 
 
 from utils.signing_hash import pss_algorithm_identifier, pss_padding, signing_hash_for, signs_pss
+
+
+class _SubjectPublicKeyInfo(asn1_core.Sequence):
+    """SPKI whose algorithm stays uninterpreted: asn1crypto cannot parse an ML-DSA key."""
+    _fields = [('algorithm', asn1_core.Any), ('public_key', asn1_core.BitString)]
+
+
+class _TbsCertificate(asn1_x509.TbsCertificate):
+    """TBSCertificate whose SPKI stays as the certificate carries it (v1 or v3)."""
+    _fields = [(name, _SubjectPublicKeyInfo) if name == 'subject_public_key_info' else (name, *rest)
+               for name, *rest in asn1_x509.TbsCertificate._fields]
+
+
+class _OpaqueCertificates(asn1_core.SequenceOf):
+    _child_spec = asn1_core.Any
+
+
+class _BasicOCSPResponse(asn1_ocsp.BasicOCSPResponse):
+    """BasicOCSPResponse whose certificates are copied as DER, never parsed (ML-DSA keys)."""
+    _fields = [*asn1_ocsp.BasicOCSPResponse._fields[:3],
+               ('certs', _OpaqueCertificates, {'explicit': 0, 'optional': True})]
+
+
+def _subject_public_key_bits(cert: x509.Certificate) -> bytes:
+    """Contents of the subjectPublicKey BIT STRING, which RFC 6960 KeyHash covers,
+    read from the certificate: re-encoding the key would decompress an EC point."""
+    tbs = _TbsCertificate.load(cert.tbs_certificate_bytes)
+    return tbs['subject_public_key_info']['public_key'].contents[1:]
 
 
 @dataclass(frozen=True)
@@ -86,6 +115,20 @@ def _record_holds_serial(record, cert_serial: int):
         return None
 
 
+def twin_ca_ids(ca_id: int) -> list:
+    """Ids of every CA record with *ca_id*'s subject and key, *ca_id* included.
+
+    /ocsp caches an answer under the twin it matched, which need not be the
+    certificate's caref: an invalidation covers them all."""
+    from utils.cert_issuer import same_key_refids
+    ca = db.session.get(CA, ca_id)
+    if ca is None:
+        return [ca_id]
+    refids = same_key_refids(ca)
+    ids = [row.id for row in CA.query.filter(CA.refid.in_(refids)).all()]
+    return ids if ca_id in ids else ids + [ca_id]
+
+
 def _cache_key_forms(serial, serial_hex: str) -> set:
     """The cache keys a stored serial may have been cached under.
 
@@ -121,8 +164,9 @@ def _child_ca_for_serial(issuer: CA, cert_serial: int, variants) -> Optional[CA]
     names its real issuer (renewed or cross-signed under another record) is
     found by its certificate: same serial, issued by and verifying against
     this issuer, as revocation resolves the issuer (self-review of #347)."""
+    from utils.cert_issuer import same_key_refids
     for child in CA.query.filter(
-        CA.caref == issuer.refid,
+        CA.caref.in_(same_key_refids(issuer)),
         CA.serial_number.in_(variants),
     ).all():
         if _record_holds_serial(child, cert_serial) is not False:
@@ -148,6 +192,15 @@ def _child_ca_for_serial(issuer: CA, cert_serial: int, variants) -> Optional[CA]
                 return candidate
         except Exception:
             continue
+    return None
+
+
+def _cross_certificate_for_serial(issuer: CA, cert_serial: int, variants):
+    """The cross-certificate *issuer* signed that carries *cert_serial*, or None."""
+    from services.ca import cross_certs
+    for row in cross_certs.rows_of_issuer(issuer, variants):
+        if _record_holds_serial(row, cert_serial) is not False:
+            return row
     return None
 
 
@@ -191,9 +244,9 @@ def _build_unknown_certificate(serial: int, issuer: x509.Certificate) -> x509.Ce
 
 
 # The shared reason table, minus the one entry a responder cannot mean:
-# ``removeFromCRL`` is a delta-CRL instruction (RFC 5280 §5.3.1) and an
-# unhold stages it on the row for the moment it takes to publish that delta.
-# Answering ``unspecified`` for it is this responder's own rule and stays.
+# ``removeFromCRL`` is a delta-CRL instruction (RFC 5280 §5.3.1). A row an
+# unhold staged so is answered as its hold (``answered_revocation``); only a
+# row and its record both in reason 8 (an old ACME revocation) say unspecified.
 #
 # The copy this replaces had drifted from the CRL builder's on the spelling
 # the revoke API stores: ``cACompromise`` was absent, so the same
@@ -201,6 +254,19 @@ def _build_unknown_certificate(serial: int, issuer: x509.Certificate) -> x509.Ce
 _REASON_MAP = {
     name: flag for name, flag in REASON_FLAGS.items() if name != 'removeFromCRL'
 }
+
+
+def _answered(ca: CA, row, serial=None):
+    """``(revocationTime, reason)`` the responder answers for the revoked *row* of *serial*: as the
+    CRL of *ca* lists it, which in CA/Browser Forum mode omits a reason outside the BR table (#483)."""
+    from services.cabf.revocation import in_mode, published_entry
+    revoked_at, reason, _ = published_entry(
+        ca, row.revoked_at or utc_now(), row.revoke_reason, getattr(row, 'invalidity_at', None), serial=serial)
+    if in_mode(ca):
+        # BR 4.9.13, 7.3: never "suspended"; a hold left by a restore is answered revoked, no reason
+        from utils.revocation_reasons import HOLD_REASONS
+        return revoked_at, _REASON_MAP.get(reason) if reason and reason not in HOLD_REASONS else None
+    return revoked_at, _REASON_MAP.get(reason, x509.ReasonFlags.unspecified)
 
 
 class OCSPSigningUnavailable(ValueError):
@@ -448,7 +514,7 @@ class OCSPService:
         from utils.cert_issuer import private_key_matches
         if not private_key_matches(key, resp_cert):
             return 'private key does not match the certificate'
-        if fips_mode.enabled() and not key_algorithms.fips_approved(key_algorithms.label_for_private_key(key)):
+        if fips_mode.enabled() and not key_algorithms.fips_approved_for_key(key):
             return 'key is not approved in FIPS mode'
         return None
 
@@ -515,39 +581,21 @@ class OCSPService:
     def _verify_certificate_signature(
         certificate: x509.Certificate, issuer: x509.Certificate
     ) -> None:
-        public_key = issuer.public_key()
-        signature_hash = certificate.signature_hash_algorithm
-        if isinstance(public_key, rsa.RSAPublicKey):
-            signature_padding = getattr(
-                certificate, 'signature_algorithm_parameters', None
-            ) or padding.PKCS1v15()
-            public_key.verify(
-                certificate.signature,
-                certificate.tbs_certificate_bytes,
-                signature_padding,
-                signature_hash,
-            )
-        elif isinstance(public_key, ec.EllipticCurvePublicKey):
-            public_key.verify(
-                certificate.signature,
-                certificate.tbs_certificate_bytes,
-                ec.ECDSA(signature_hash),
-            )
-        elif isinstance(public_key, dsa.DSAPublicKey):
-            public_key.verify(
-                certificate.signature,
-                certificate.tbs_certificate_bytes,
-                signature_hash,
-            )
-        elif isinstance(public_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
-            public_key.verify(
-                certificate.signature, certificate.tbs_certificate_bytes
-            )
-        else:
-            raise ValueError('Unsupported delegated responder issuer key type')
+        from utils.cert_issuer import UnsupportedIssuerKey, verify_certificate_signature
+        try:
+            verify_certificate_signature(certificate, issuer.public_key())
+        except (UnsupportedIssuerKey, UnsupportedAlgorithm) as e:
+            raise ValueError('Unsupported delegated responder issuer key type') from e
 
     @staticmethod
-    def _response_validity_hours() -> int:
+    def _response_validity_hours(ca: Optional[CA] = None) -> int:
+        """The configured validity of a response, 8 hours at least for a CA in CA/Browser Forum
+        mode (BR 4.9.9)."""
+        from services.cabf.revocation import ocsp_validity_hours
+        return ocsp_validity_hours(ca, OCSPService._configured_validity_hours())
+
+    @staticmethod
+    def _configured_validity_hours() -> int:
         config = SystemConfig.query.filter_by(
             key='ocsp_response_validity_hours'
         ).first()
@@ -581,8 +629,9 @@ class OCSPService:
     def _certificates_with_serial(ca: CA, variants) -> list:
         """Certificates of *ca* whose column is one of *variants*, revoked
         rows first so a duplicate never hides a revocation the CRL lists."""
+        from utils.cert_issuer import same_key_refids
         return Certificate.query.filter(
-            Certificate.caref == ca.refid,
+            Certificate.caref.in_(same_key_refids(ca)),
             Certificate.serial_number.in_(list(variants)),
         ).order_by(
             case((Certificate.revoked == True, 0), else_=1),  # noqa: E712
@@ -590,19 +639,14 @@ class OCSPService:
         ).all()
 
     @staticmethod
-    def _persisted_revocation(ca: CA, variants):
-        """``(revoked_at, reason)`` from the earliest persistent revocation
-        record of *ca* for one of *variants*, else None; ``valid_to`` is not
-        consulted."""
-        from models.revoked_serial import RevokedSerial
-        row = RevokedSerial.query.filter(
-            RevokedSerial.caref == ca.refid,
-            RevokedSerial.serial_number.in_(list(variants)),
-        ).order_by(RevokedSerial.revoked_at, RevokedSerial.id).first()
+    def _persisted_revocation(ca: CA, cert_serial: int):
+        """``(revoked_at, reason)`` from the record that says *cert_serial* is revoked
+        under *ca* (``persisted_revocation``), else None; ``valid_to`` is not consulted."""
+        from services.cert.issued_lookup import persisted_revocation
+        row = persisted_revocation(ca, cert_serial)
         if row is None:
             return None
-        reason = _REASON_MAP.get(row.revoke_reason, x509.ReasonFlags.unspecified)
-        return row.revoked_at or utc_now(), reason
+        return _answered(ca, row, cert_serial)
 
     @staticmethod
     def _status_for_serial(ca: CA, cert_serial: int):
@@ -613,14 +657,10 @@ class OCSPService:
                 certificate = row
                 break
         if certificate and certificate.revoked:
-            return (
-                certificate,
-                'revoked',
-                certificate.revoked_at or utc_now(),
-                _REASON_MAP.get(
-                    certificate.revoke_reason, x509.ReasonFlags.unspecified
-                ),
-            )
+            from services.cert.issued_lookup import answered_revocation
+            # A held row under a final record of its serial answers the graver reason, as the CRL
+            holder = answered_revocation(certificate, ca)
+            return (certificate, 'revoked', *_answered(ca, holder, cert_serial))
         if not certificate:
             # The certificate of a CA signed by this issuer lives in the CA
             # table, not with the end-entity certificates (#344): answer for
@@ -629,23 +669,28 @@ class OCSPService:
             child_ca = _child_ca_for_serial(ca, cert_serial, variants)
             if child_ca is not None:
                 if child_ca.revoked:
-                    return (
-                        child_ca,
-                        'revoked',
-                        child_ca.revoked_at or utc_now(),
-                        _REASON_MAP.get(
-                            child_ca.revoke_reason, x509.ReasonFlags.unspecified
-                        ),
-                    )
+                    # Listed for good by this issuer's served external CRL: answered as that entry,
+                    # with no reason when the entry has none (RFC 5280 5.3.1, #494); a hold
+                    # made final in UCM answers from its record
+                    from services.crl_service import CRLService
+                    ext = CRLService.get_external_revocation(ca.id, cert_serial)
+                    if ext and ext[1] not in (x509.ReasonFlags.remove_from_crl, x509.ReasonFlags.certificate_hold):
+                        return child_ca, 'revoked', ext[0] or utc_now(), ext[1]
+                    return (child_ca, 'revoked', *_answered(ca, child_ca, cert_serial))
                 certificate = child_ca
-        if certificate is None or isinstance(certificate, CA):
-            # Persistent revocation table: deleted certificates, and a CA
-            # deleted after its revocation and imported again (its row is
-            # new, the parent's record is not)
-            persisted = OCSPService._persisted_revocation(ca, variants)
-            if persisted:
-                revoked_at, reason = persisted
-                return certificate, 'revoked', revoked_at, reason
+            else:
+                # A cross-certificate of another CA's key lives in its own table (#400)
+                cross = _cross_certificate_for_serial(ca, cert_serial, variants)
+                if cross is not None and cross.revoked:
+                    return (cross, 'revoked', *_answered(ca, cross, cert_serial))
+                certificate = cross
+        # Persistent revocation table: deleted certificates, a CA deleted after
+        # its revocation and imported again, and a non-revoked row holding a
+        # serial this CA revoked (reimported, or left by an earlier release)
+        persisted = OCSPService._persisted_revocation(ca, cert_serial)
+        if persisted:
+            revoked_at, reason = persisted
+            return certificate, 'revoked', revoked_at, reason
         # Externally-signed CRL uploaded for a key-less/offline CA (#302):
         # revocations decided next to the offline key exist only on that CRL,
         # so it overrides a 'good'/absent local record for this issuer.
@@ -708,6 +753,10 @@ class OCSPService:
             # sign the multi-CertID answer too (#347 review)
             signature = signing_key.sign(response_data_der, hashes.SHA256())
             return signature, {'algorithm': 'sha256_dsa'}
+        alg = key_algorithms.get(key_algorithms.label_for_public_key(public_key))
+        if alg is not None and alg.family == 'ML-DSA':
+            # RFC 9881: pure ML-DSA over the DER, under the parameter set's OID, parameters absent
+            return signing_key.sign(response_data_der), {'algorithm': alg.oid}
         raise ValueError('Unsupported OCSP response signing key type')
 
     @staticmethod
@@ -743,15 +792,15 @@ class OCSPService:
 
             this_update = utc_now().replace(microsecond=0)
             next_update = this_update + timedelta(
-                hours=self._response_validity_hours()
+                hours=self._response_validity_hours(ca)
             )
             next_update = self._bound_next_update(next_update, signing_cert, use_delegated)
             single_responses = []
             statuses = []
-            for item in request_items:
-                _, status, revoked_at, revoked_reason = self._status_for_serial(
-                    ca, item.serial_number
-                )
+            from services.cabf.revocation import serials_read_once
+            with serials_read_once():  # one read of the CA serials per response
+                looked_up = [self._status_for_serial(ca, item.serial_number) for item in request_items]
+            for item, (_, status, revoked_at, revoked_reason) in zip(request_items, looked_up):
                 single_responses.append(asn1_ocsp.SingleResponse({
                     'cert_id': asn1_ocsp.CertId.load(
                         item.cert_id_der, strict=True
@@ -764,15 +813,10 @@ class OCSPService:
                 }))
                 statuses.append(status)
 
-            signing_cert_asn1 = asn1_x509.Certificate.load(
-                signing_cert.public_bytes(serialization.Encoding.DER)
-            )
-            subject_public_key = signing_cert_asn1[
-                'tbs_certificate'
-            ]['subject_public_key_info']['public_key'].contents[1:]
             response_data_fields = {
                 'responder_id': {
-                    'by_key': hashlib.sha1(subject_public_key).digest()
+                    # RFC 6960 §4.2.1: KeyHash is the SHA-1 of the key, an identifier
+                    'by_key': hashlib.sha1(_subject_public_key_bits(signing_cert), usedforsecurity=False).digest()
                 },
                 'produced_at': self._asn1_time(this_update),
                 'responses': single_responses,
@@ -795,8 +839,9 @@ class OCSPService:
                 'signature': signature,
             }
             if use_delegated:
-                basic_response_fields['certs'] = [signing_cert_asn1]
-            basic_response = asn1_ocsp.BasicOCSPResponse(basic_response_fields)
+                basic_response_fields['certs'] = [
+                    asn1_core.Any.load(signing_cert.public_bytes(serialization.Encoding.DER))]
+            basic_response = _BasicOCSPResponse(basic_response_fields)
             response = asn1_ocsp.OCSPResponse({
                 'response_status': 'successful',
                 'response_bytes': {
@@ -884,7 +929,7 @@ class OCSPService:
             # Build OCSP response
             this_update = utc_now()
             next_update = this_update + timedelta(
-                hours=self._response_validity_hours()
+                hours=self._response_validity_hours(ca)
             )
             next_update = self._bound_next_update(next_update, signing_cert, use_delegated)
             
@@ -921,22 +966,7 @@ class OCSPService:
                     h_name.update(ca_cert.subject.public_bytes(
                         serialization.Encoding.DER))
                     issuer_name_hash = h_name.finalize()
-                    pubkey = ca_cert.public_key()
-                    if isinstance(pubkey, rsa.RSAPublicKey):
-                        spki_value = pubkey.public_bytes(
-                            encoding=serialization.Encoding.DER,
-                            format=serialization.PublicFormat.PKCS1,
-                        )
-                    elif isinstance(pubkey, ec.EllipticCurvePublicKey):
-                        spki_value = pubkey.public_bytes(
-                            encoding=serialization.Encoding.X962,
-                            format=serialization.PublicFormat.UncompressedPoint,
-                        )
-                    else:
-                        spki_value = pubkey.public_bytes(
-                            encoding=serialization.Encoding.Raw,
-                            format=serialization.PublicFormat.Raw,
-                        )
+                    spki_value = _subject_public_key_bits(ca_cert)
                     h_key = hashes.Hash(algo)
                     h_key.update(spki_value)
                     issuer_key_hash = h_key.finalize()
@@ -1040,7 +1070,7 @@ class OCSPService:
         """
         try:
             deleted = OCSPResponse.query.filter(
-                OCSPResponse.ca_id == ca_id
+                OCSPResponse.ca_id.in_(twin_ca_ids(ca_id))
             ).delete(synchronize_session=False)
             db.session.commit()
             logger.info(f"Invalidated {deleted} OCSP cache entries for CA {ca_id}")
@@ -1076,7 +1106,7 @@ class OCSPService:
         try:
             query = OCSPResponse.query
             if ca_id is not None:
-                query = query.filter(OCSPResponse.ca_id == ca_id)
+                query = query.filter(OCSPResponse.ca_id.in_(twin_ca_ids(ca_id)))
             conditions = []
             for form in forms:
                 conditions.append(OCSPResponse.cert_serial == form)
@@ -1105,6 +1135,9 @@ class OCSPService:
         revocation_reason: Optional[int]
     ):
         """Cache OCSP response in database"""
+        from services.cluster_maintenance import blocks_writes
+        if blocks_writes():
+            return  # HA maintenance: answered from the state before it, never stored
         try:
             # Check if response already exists
             existing = OCSPResponse.query.filter_by(
@@ -1176,6 +1209,10 @@ class OCSPService:
             if cached.next_update and cached.next_update < utc_now():
                 logger.debug(f"Cached OCSP response expired for serial {cert_serial}")
                 return None
+            from services.cabf.revocation import in_mode, ocsp_refresh_at
+            if cached.this_update and cached.next_update and in_mode(db.session.get(CA, ca_id)) \
+                    and ocsp_refresh_at(cached.this_update, cached.next_update) <= utc_now():
+                return None  # signed afresh: the mode's update deadline has come
             
             logger.debug(f"Using cached OCSP response for serial {cert_serial}")
             return cached.response_der

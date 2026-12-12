@@ -5,11 +5,9 @@ CAs Bulk Operations
 from . import bp
 from flask import request, g, Response
 import base64
-import subprocess
-import tempfile
-import os
 import logging
 
+from auth import ca_scope
 from auth.unified import require_auth
 from utils.response import success_response, error_response
 from services.audit_service import AuditService
@@ -19,6 +17,8 @@ from services.deletion_blockers import (
 )
 from models import CA, db
 from utils.cert_status import holds_certificate
+from utils.p7b import p7b_from_pems
+from utils.export_pems import readable_pems, skipped_headers, nothing_readable
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ def bulk_delete_cas():
 
 
 @bp.route('/api/v2/cas/bulk/export', methods=['POST'])
-@require_auth(['read:cas'])
+@require_auth(['read:cas'], ca_scoped=True)
 def bulk_export_cas():
     """Export selected CAs"""
 
@@ -84,40 +84,25 @@ def bulk_export_cas():
     export_format = data.get('format', 'pem').lower()
     # A CA awaiting its external certificate holds the empty sentinel,
     # which is not a certificate to export (#298)
-    cas = CA.query.filter(CA.id.in_(ids), holds_certificate(CA)).all()
+    cas = CA.query.filter(CA.id.in_(ids), holds_certificate(CA), ca_scope.ca_filter('read:cas')).all()
 
     if not cas:
         return error_response('No CAs found', 404)
 
+    if export_format not in ('pem', 'pkcs7', 'p7b'):
+        return error_response('Supported formats: pem, p7b', 400)
     try:
+        pems, skipped = readable_pems(((ca.id, ca.crt) for ca in cas), 'CA')
+        if not pems:
+            return nothing_readable(skipped, 'CA')
+        headers = skipped_headers(skipped, 'CAs')
+        headers['X-Exported-Count'] = str(len(pems))
         if export_format == 'pem':
-            pem_data = b''
-            for ca in cas:
-                if not ca.crt:
-                    continue  # pending external-CSR CA — nothing to export
-                pem_data += base64.b64decode(ca.crt)
-                if not pem_data.endswith(b'\n'):
-                    pem_data += b'\n'
-            return Response(pem_data, mimetype='application/x-pem-file',
-                headers={'Content-Disposition': 'attachment; filename="ca-certificates.pem"'})
-        elif export_format in ('pkcs7', 'p7b'):
-            with tempfile.NamedTemporaryFile(mode='wb', suffix='.pem', delete=False) as f:
-                for ca in cas:
-                    if not ca.crt:
-                        continue  # pending external-CSR CA — nothing to export
-                    f.write(base64.b64decode(ca.crt))
-                    f.write(b'\n')
-                pem_file = f.name
-            try:
-                p7b_output = subprocess.check_output(
-                    ['openssl', 'crl2pkcs7', '-nocrl', '-certfile', pem_file, '-outform', 'DER'],
-                    stderr=subprocess.DEVNULL, timeout=30)
-                return Response(p7b_output, mimetype='application/x-pkcs7-certificates',
-                    headers={'Content-Disposition': 'attachment; filename="ca-certificates.p7b"'})
-            finally:
-                os.unlink(pem_file)
-        else:
-            return error_response('Supported formats: pem, p7b', 400)
+            headers['Content-Disposition'] = 'attachment; filename="ca-certificates.pem"'
+            return Response(b''.join(p if p.endswith(b'\n') else p + b'\n' for p in pems),
+                            mimetype='application/x-pem-file', headers=headers)
+        headers['Content-Disposition'] = 'attachment; filename="ca-certificates.p7b"'
+        return Response(p7b_from_pems(pems), mimetype='application/x-pkcs7-certificates', headers=headers)
     except Exception as e:
         logger.error(f"Export failed: {e}")
         return error_response('Export failed', 500)

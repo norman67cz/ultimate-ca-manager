@@ -1,7 +1,11 @@
 import logging
 
+from sqlalchemy import or_, update
+from sqlalchemy.orm.attributes import set_committed_value
+
 from models import db
 from models.ssh import SSHCertificateAuthority, SSHCertificate
+from services.ssh_ca_service import SSHCAService
 from utils.datetime_utils import utc_now
 
 logger = logging.getLogger(__name__)
@@ -15,12 +19,50 @@ class SSHCertificateManagementMixin:
         if not cert:
             raise ValueError(f"SSH certificate not found: {cert_id}")
 
+        # The CA row before the search: an issuance or import under it waits, then sees this
+        # revocation; one that wrote first is committed when the search below reads it
+        SSHCAService.lock_ca(cert.ssh_ca_id)
+        cert = db.session.get(SSHCertificate, cert_id, populate_existing=True)
+        if not cert:
+            raise ValueError(f"SSH certificate not found: {cert_id}")
         if cert.revoked:
             raise ValueError("Certificate is already revoked")
 
-        cert.revoked = True
-        cert.revoked_at = utc_now()
-        cert.revoke_reason = reason
+        # A conditional write: a revocation committed since the read above (SQLite locks no
+        # row) is refused as already revoked, its date and reason kept
+        now = utc_now()
+        table = SSHCertificate.__table__
+        written = db.session.execute(update(table).where(
+            table.c.id == cert.id, or_(table.c.revoked.is_(False), table.c.revoked.is_(None))
+        ).values(revoked=True, revoked_at=now, revoke_reason=reason))
+        if written.rowcount != 1:
+            db.session.rollback()
+            raise ValueError("Certificate is already revoked")
+        for name, value in (('revoked', True), ('revoked_at', now), ('revoke_reason', reason)):
+            set_committed_value(cert, name, value)
+        # The KRL revokes a non-zero serial, and the key ID of a serial 0 certificate under its CA
+        # (ssh-keygen -k): every certificate it revokes is revoked; `revoked_with` names only those
+        # this revocation turned from valid to revoked, `revoked_through` the KRL entry of each
+        siblings, pending, through = [], [cert], {}
+        while pending:
+            held = pending.pop(0)
+            entry = {'serial': int(held.serial)} if held.serial else {'key_id': held.key_id}
+            match = (SSHCertificate.serial == held.serial if held.serial
+                     else SSHCertificate.key_id == held.key_id)
+            for sibling in (SSHCertificate.query.filter(SSHCertificate.ssh_ca_id == cert.ssh_ca_id, match,
+                                                        SSHCertificate.id != held.id)
+                            .order_by(SSHCertificate.id).populate_existing().all()):
+                if sibling.revoked:
+                    continue
+                sibling.revoked = True
+                sibling.revoked_at = cert.revoked_at
+                sibling.revoke_reason = reason
+                siblings.append(sibling)
+                through[sibling.id] = entry
+                pending.append(sibling)
+        siblings.sort(key=lambda s: s.id)
+        cert.revoked_with = siblings
+        cert.revoked_through = through
 
         try:
             db.session.commit()
@@ -30,6 +72,9 @@ class SSHCertificateManagementMixin:
             raise
 
         logger.info(f"Revoked SSH certificate #{cert.serial} ({cert.key_id}): {reason}")
+        # The public KRL takes the revocation now, not at its next download
+        from services.ssh_krl_service import SSHKRLService
+        SSHKRLService.publish(cert.ssh_ca_id)
         return cert
 
     @staticmethod
@@ -38,13 +83,20 @@ class SSHCertificateManagementMixin:
         if not cert:
             raise ValueError(f"SSH certificate not found: {cert_id}")
 
-        # A valid (not revoked, not expired) certificate cannot be deleted
-        if not cert.revoked and cert.valid_to > utc_now():
+        # The KRL is built from these rows: an unexpired certificate stays until it expires,
+        # or a revoked one would drop out of the KRL and be accepted again
+        if cert.valid_to > utc_now():
+            if not cert.revoked:
+                raise ValueError(
+                    "Cannot delete a valid, non-revoked SSH certificate. Revoke it first.")
             raise ValueError(
-                "Cannot delete a valid, non-revoked SSH certificate. Revoke it first.")
+                "A revoked SSH certificate stays in the KRL until it expires: "
+                f"it can be deleted after {cert.valid_to:%Y-%m-%d %H:%M} UTC.")
 
         cert_name = cert.key_id
         try:
+            from models.ssh import SSHHost
+            SSHHost.query.filter_by(certificate_id=cert.id).update({'certificate_id': None})
             db.session.delete(cert)
             db.session.commit()
         except Exception as e:

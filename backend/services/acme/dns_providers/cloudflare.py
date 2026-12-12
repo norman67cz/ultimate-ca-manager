@@ -30,11 +30,17 @@ class CloudflareDnsProvider(BaseDnsProvider):
     PROVIDER_TYPE = "cloudflare"
     PROVIDER_NAME = "Cloudflare"
     PROVIDER_DESCRIPTION = "Cloudflare DNS API"
-    REQUIRED_CREDENTIALS = ["api_token"]  # We'll handle legacy auth separately
+    REQUIRED_CREDENTIALS: List[str] = []  # a token OR key and email: see validate_credentials
     OPTIONAL_CREDENTIALS = ["api_key", "email"]
     
     BASE_URL = "https://api.cloudflare.com/client/v4"
     
+    @classmethod
+    def validate_credentials(cls, credentials: Dict[str, Any]) -> None:
+        if not credentials.get('api_token') and not (
+                credentials.get('api_key') and credentials.get('email')):
+            raise ValueError("Either api_token OR both api_key and email are required")
+
     def __init__(self, credentials: Dict[str, Any]):
         # Custom validation - either api_token OR (api_key + email)
         self.credentials = credentials or {}
@@ -77,7 +83,9 @@ class CloudflareDnsProvider(BaseDnsProvider):
                 headers=self._get_headers(),
                 json=data,
                 params=params,
-                timeout=30
+                timeout=30,
+                # requests keeps X-Auth-Key on a redirect to another host
+                allow_redirects=False,
             )
             
             result = response.json()
@@ -139,7 +147,7 @@ class CloudflareDnsProvider(BaseDnsProvider):
         logger.info(f"Cloudflare: Created TXT record {record_name} (ID: {record_id})")
         return True, f"Record created successfully (ID: {record_id})"
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         """Delete TXT record via Cloudflare API"""
         zone_id = self._get_zone_id(domain)
         if not zone_id:
@@ -158,14 +166,19 @@ class CloudflareDnsProvider(BaseDnsProvider):
         if not records:
             return True, "Record not found (already deleted?)"
         
-        # Delete all matching records
-        deleted = 0
+        deleted, refused = 0, []
         for record in records:
-            success, _ = self._request('DELETE', f'/zones/{zone_id}/dns_records/{record["id"]}')
+            if not self.txt_matches(record.get('content'), record_value):
+                continue
+            success, result = self._request('DELETE', f'/zones/{zone_id}/dns_records/{record["id"]}')
             if success:
                 deleted += 1
-        
+            else:
+                refused.append(str(result))
+
         logger.info(f"Cloudflare: Deleted {deleted} TXT record(s) for {record_name}")
+        if refused:
+            return False, f"Failed to delete record: {'; '.join(refused)}"
         return True, f"Deleted {deleted} record(s)"
     
     def test_connection(self) -> Tuple[bool, str]:

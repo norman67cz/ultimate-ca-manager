@@ -10,6 +10,8 @@ import pytest
 from models import CA, SystemConfig, db
 from services.acme import profiles as acme_profiles
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 def patch_json(client, url, payload):
     return client.patch(url, data=json.dumps(payload),
@@ -42,7 +44,7 @@ class TestAcmeProfilesSettings:
 
         body = auth_client.get(self.URL).get_json()['data']
         assert body['profiles']['short'] == {
-            'description': '7-day', 'validity_days': 7, 'digest': 'sha384',
+            'description': '7-day', 'validity_days': 7, 'validity_seconds': 7 * 86400, 'digest': 'sha384',
             'template_id': None,
         }
 

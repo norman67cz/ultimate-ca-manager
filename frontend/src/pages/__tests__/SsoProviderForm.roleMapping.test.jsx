@@ -54,4 +54,24 @@ describe('SsoProviderForm role mapping', () => {
     expect(screen.getAllByPlaceholderText('e.g., pki-admins')).toHaveLength(3)
     expect(screen.getAllByText('sso.customRole').length).toBeGreaterThan(0)
   })
+
+  it('offers the No access role (#464) as a mapped and a default role', () => {
+    render(<SsoProviderForm provider={PROVIDER} onSave={vi.fn()} onCancel={vi.fn()} />)
+    const offered = screen.getAllByRole('option', { name: 'common.noAccess', hidden: true })
+    // the default role and each of the three mapping rows
+    expect(offered.length).toBeGreaterThanOrEqual(4)
+    expect(offered.every((o) => o.value === 'none')).toBe(true)
+  })
+
+  it('names the empty choices for what the server does with them, apart from No access', () => {
+    render(<SsoProviderForm provider={PROVIDER} onSave={vi.fn()} onCancel={vi.fn()} />)
+    // no default role: refused without a matching rule, Viewer under a rule without base role
+    const none = screen.getAllByRole('option', { name: 'sso.defaultRoleNone', hidden: true })
+    expect(none.map((o) => o.value)).toEqual([''])
+    // a rule's empty base role gives the provider's default role to a new account
+    const byDefault = screen.getAllByRole('option', { name: 'sso.ruleDefaultRole', hidden: true })
+    expect(byDefault).toHaveLength(3)
+    expect(byDefault.every((o) => o.value === '')).toBe(true)
+    expect(screen.queryAllByRole('option', { name: /sso\.(denySignIn|noBaseRole)/, hidden: true })).toHaveLength(0)
+  })
 })

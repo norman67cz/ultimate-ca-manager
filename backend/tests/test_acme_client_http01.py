@@ -14,6 +14,7 @@ from models.acme_models import AcmeClientOrder, DnsProvider
 from protocol_http_server import ProtocolOnlyMiddleware
 from services import acme_renewal_service as renew_mod
 from services.acme import http01
+from tests.db_write_probe import watching_writes
 
 
 def post_json(client, url, data=None):
@@ -145,6 +146,7 @@ def test_challenge_reachable(responses, ok):
     (ValueError('Cannot resolve host'), 'not resolvable'),
     (requests.ConnectionError('refused'), 'connection failed'),
     (requests.Timeout('slow'), 'timed out'),
+    (http01.IncorrectResponse('x'), 'unexpected content encoding'),
 ])
 def test_unreachable_reason_names_the_failure(exc, reason):
     with patch.object(http01, 'fetch_following_redirects', side_effect=exc):
@@ -203,6 +205,7 @@ def _renew(app, order_id, new_order_id, probe_response, client=None):
             client.account = None
         client.create_order.return_value = (True, 'ok', new_order)
         client.verify_challenge.return_value = (True, 'ok')
+        client.wait_for_order.return_value = ('ready', {})
         client.finalize_order.side_effect = RuntimeError('STOP_AFTER_SUBMIT')
         client._fetch_directory.return_value = {}
         with patch.object(renew_mod.AcmeClientService, 'for_order', return_value=client), \
@@ -233,6 +236,25 @@ def test_http01_renewal_stops_before_the_ca_when_the_file_is_unreachable(app, ma
         new_order = db.session.get(AcmeClientOrder, new_id)
         assert new_order.status == 'pending'
         assert 'not reachable' in new_order.error_message
+
+
+def test_a_retried_renewal_holds_no_pending_write_when_it_calls_the_ca(app, make_order, acme_email):
+    # The earlier attempt left an error on the order: clearing it must not cross the CA call
+    order_id, _ = make_order(status='issued')
+    pending_id, token = make_order()
+    with pytest.raises(renew_mod.RenewalBlocked):
+        _renew(app, order_id, pending_id, _Resp(404))
+    seen = []
+    client = MagicMock()
+    client.account = None
+    with app.app_context(), watching_writes() as pending_writes:
+        def verify(_order, _domain):
+            seen.append(pending_writes())
+            return True, 'ok'
+
+        client.verify_challenge.side_effect = verify
+        _renew(app, order_id, pending_id, _Resp(200, f'{token}.thumbprint'), client=client)
+    assert seen == [[]]
 
 
 def test_blocked_http01_renewal_reuses_the_pending_order(app, make_order, acme_email):
@@ -319,19 +341,25 @@ def test_challenge_path_has_its_own_rate_limit_bucket():
 
 
 def test_selfcheck_probes_identifiers_in_parallel_with_a_short_timeout():
-    import time as _time
+    import threading
     timeouts = []
+    # Each probe waits for the four to be in flight at once: sequential probes break the barrier
+    barrier = threading.Barrier(4, timeout=10)
+    met = []
 
-    def slow_get(url, pin, timeout=10):
+    def gathered_get(url, pin, timeout=10, deadline=None):
         timeouts.append(timeout)
-        _time.sleep(0.3)
+        try:
+            barrier.wait()
+            met.append(url)
+        except threading.BrokenBarrierError:
+            pass
         return _Resp(404)
 
     challenges = {f'host{i}.example.com': {'token': f'tok{i}', 'key_authorization': 'k'} for i in range(4)}
-    started = _time.monotonic()
-    with patch.object(http01, '_get', side_effect=slow_get):
+    with patch.object(http01, '_get', side_effect=gathered_get):
         result = http01.wait_for_http01(challenges, 0)
-    assert _time.monotonic() - started < 0.9
+    assert len(met) == 4, 'the probes did not run in parallel'
     assert sorted(result['missing']) == sorted(challenges)
     assert timeouts == [http01.SELFCHECK_TIMEOUT] * 4
 
@@ -371,6 +399,7 @@ def test_reused_order_drops_the_earlier_block_message(app, make_order, acme_emai
         client = MagicMock()
         client.account = None
         client.verify_challenge.return_value = (True, 'ok')
+        client.wait_for_order.return_value = ('ready', {})
         client.finalize_order.side_effect = RuntimeError('STOP_AFTER_SUBMIT')
         with patch.object(renew_mod.AcmeClientService, 'for_order', return_value=client), \
              patch.object(http01, '_get', return_value=_Resp(200, f'{token}.thumbprint')), \

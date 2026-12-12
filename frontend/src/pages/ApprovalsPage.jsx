@@ -1,519 +1,192 @@
 /**
- * ApprovalsPage — Approval Request Management
- * View, approve, and reject certificate approval requests.
+ * Approvals: the mockup's approvals module, a workView() (the open requests grouped by their
+ * deadline, decided one by one or together, the decided ones in the folded history) and its
+ * moduleInspector() dock, over every source of requests (issue form, CSR signing, renewals,
+ * revocations, ACME, EST, SCEP, WSTEP). A subject opens the request in the dock.
  */
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSearchParams } from 'react-router-dom'
-import {
-  Stamp, CheckCircle, XCircle, Clock, Warning, User,
-  ChatText, Gavel, Certificate, Funnel
-} from '@phosphor-icons/react'
-import {
-  ResponsiveLayout, ResponsiveDataTable, Card, Button, Badge,
-  Input, Modal, LoadingSpinner, Textarea
-} from '../components'
+import { Zone, PageHead, WorkView, Btn, Pill, RecordRow, LoadError, LoadCause, workSpot, focusWork } from '../components/atelier'
 import { approvalsService } from '../services'
 import { useNotification } from '../contexts'
 import { usePermission } from '../hooks'
-import { useOpenEntity } from '../hooks/useOpenEntity'
-import { formatDate, cn } from '../lib/utils'
-import { showNotices } from '../lib/notices'
+import { useLinkedId } from '../hooks/useLinkedId'
+import { useDockParam, asId } from '../components/atelier/useDockParam'
+import { formatDate } from '../lib/utils'
+import { stateLabel } from '../lib/stateLabel'
+import {
+  approvalGroups, requestTitle, subjectOf, requestKind, requestFacts, requestDeadline,
+  stateOf, decisionMeta, loadCaIndex, isLapsed,
+} from './approvals/approvalModel'
+import { ApprovalDock, DecisionButtons } from './approvals/ApprovalDetail'
+import { useApprovalDecision } from './approvals/useApprovalDecision'
+import { decidesOn, refusalOf } from '../lib/caScope'
 
-// What a request asks for: labels resolved via t() inside component
-const REQUEST_TYPES = {
-  certificate: { labelKey: 'approvals.requestType.certificate', variant: 'info' },
-  csr: { labelKey: 'approvals.requestType.csr', variant: 'info' },
-  renewal: { labelKey: 'approvals.requestType.renewal', variant: 'success' },
-  revocation: { labelKey: 'approvals.requestType.revocation', variant: 'danger' },
-  ca_revocation: { labelKey: 'approvals.requestType.ca_revocation', variant: 'danger' },
-}
+// The decided requests the history shows, newest first
+const HISTORY_SIZE = 100
 
-function RequestTypeBadge({ type, t }) {
-  const known = REQUEST_TYPES[type]
-  return <Badge variant={known?.variant || 'default'}>{known ? t(known.labelKey) : type}</Badge>
-}
-
-const STATUS_VARIANTS = {
-  pending: 'warning',
-  approved: 'success',
-  rejected: 'danger',
-  expired: 'default',
-  cancelled: 'default',
-}
-
-const STATUS_ICONS = {
-  pending: Clock,
-  approved: CheckCircle,
-  rejected: XCircle,
-  expired: Warning,
-  cancelled: XCircle,
-}
+const APPROVAL_SECTIONS = ['request', 'log']
 
 export default function ApprovalsPage() {
   const { t } = useTranslation()
-  const { showSuccess, showError, showWarning } = useNotification()
-  const { canWrite } = usePermission()
-  const openEntity = useOpenEntity()
+  const { showError, showInfo } = useNotification()
+  const { canWrite, canRead, hasPermission, canAny, canOnCa } = usePermission()
+  // write:approvals held on some CAs only (#464): a request is decided on its own CA
+  const mayDecideOn = (req) => (canOnCa ? decidesOn(req, { canAny, canOnCa }) : canWrite('approvals'))
 
-  // Data
   const [requests, setRequests] = useState([])
-  const [stats, setStats] = useState({ pending: 0, approved: 0, rejected: 0, total: 0 })
-  const [loading, setLoading] = useState(true)
+  const [state, setState] = useState('loading')
+  const [failure, setFailure] = useState(null)
+  const [linked, setLinked] = useState(null)
+  const [caNames, setCaNames] = useState({})
+  // The open request and its section live in the URL (`item`, `section`); the work queue's ?request= and the
+  // e-mails' ?id= open it too
+  const reqDock = useDockParam({ sections: APPROVAL_SECTIONS, fallback: 'request', aliases: ['request', 'id'] })
+  const openId = reqDock.item == null ? null : asId(reqDock.item)
+  const { section, setSection } = reqDock
+  const spot = useRef(-1)
 
-  // Filters
-  const [statusFilter, setStatusFilter] = useState('pending')
-
-  // Detail
-  const [selectedRequest, setSelectedRequest] = useState(null)
-
-  // Action modals
-  const [actionModal, setActionModal] = useState(null) // { type: 'approve'|'reject', request }
-  const [comment, setComment] = useState('')
-  const [actionLoading, setActionLoading] = useState(false)
-
-  const loadData = useCallback(async () => {
+  const load = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) setState((s) => (s === 'ready' ? s : 'loading'))
     try {
-      setLoading(true)
-      const [reqRes, statsRes] = await Promise.all([
-        approvalsService.list(statusFilter),
-        approvalsService.getStats(),
-      ])
-      setRequests(reqRes.data || [])
-      setStats(statsRes.data || { pending: 0, approved: 0, rejected: 0, total: 0 })
+      const res = await approvalsService.list('all')
+      setRequests(Array.isArray(res?.data) ? res.data : [])
+      setState('ready')
     } catch (err) {
-      showError(t('approvals.loadFailed'))
-    } finally {
-      setLoading(false)
+      setFailure(err || null)
+      setState('error')
     }
-  }, [statusFilter, showError, t])
+  }, [])
 
-  useEffect(() => { loadData() }, [loadData])
+  useEffect(() => { load() }, [load])
 
-  // Deep link from a notification e-mail: /approvals?id=N opens that request
-  const [searchParams] = useSearchParams()
-  const linkedId = searchParams.get('id')
+  // A decision taken elsewhere reloads the queue
   useEffect(() => {
-    if (!linkedId || !/^\d+$/.test(linkedId)) return
+    const onChange = (e) => { if (e.detail?.type === 'approval') load({ quiet: true }) }
+    window.addEventListener('ucm:data-changed', onChange)
+    return () => window.removeEventListener('ucm:data-changed', onChange)
+  }, [load])
+
+  // Authority names of the facts line, for a reader of the CAs
+  const needCas = (canAny ? canAny('read:cas') : canRead('cas')) && requests.some((r) => r.status === 'pending' && r.request_summary?.ca_id)
+  useEffect(() => {
+    if (!needCas) return undefined
+    let cancelled = false
+    loadCaIndex().then((index) => {
+      if (!cancelled) setCaNames(Object.fromEntries([...index].map(([id, ca]) => [id, ca.name])))
+    })
+    return () => { cancelled = true }
+  }, [needCas])
+
+  // /approvals?request=N (work queue) and ?id=N (e-mails already sent) open that request
+  const linkedId = useLinkedId('request', 'id')
+  useEffect(() => {
+    if (!linkedId) return undefined
     let cancelled = false
     approvalsService.getById(linkedId)
-      .then(res => { if (!cancelled && res?.data) setSelectedRequest(res.data) })
-      .catch(() => { if (!cancelled) showError(t('approvals.loadFailed')) })
-    return () => { cancelled = true }
-  }, [linkedId, showError, t])
-
-  // Stats bar
-  const statItems = useMemo(() => [
-    {
-      icon: Clock,
-      label: t('approvals.pending'),
-      value: stats.pending,
-      variant: 'warning',
-      filterValue: 'pending',
-    },
-    {
-      icon: CheckCircle,
-      label: t('approvals.approved'),
-      value: stats.approved,
-      variant: 'success',
-      filterValue: 'approved',
-    },
-    {
-      icon: XCircle,
-      label: t('approvals.rejected'),
-      value: stats.rejected,
-      variant: 'danger',
-      filterValue: 'rejected',
-    },
-    {
-      icon: Stamp,
-      label: t('approvals.total'),
-      value: stats.total,
-      variant: 'default',
-      filterValue: 'all',
-    },
-  ], [stats, t])
-
-  // Columns
-  const columns = useMemo(() => [
-    {
-      key: 'id',
-      header: '#',
-      priority: 2,
-      sortable: true,
-      render: (val) => <span className="font-mono text-text-muted text-sm">#{val}</span>,
-    },
-    {
-      key: 'request_type',
-      header: t('common.type'),
-      priority: 1,
-      sortable: true,
-      render: (val, row) => (
-        <div>
-          <RequestTypeBadge type={val} t={t} />
-          {row.request_summary?.cn && (
-            <div className="text-xs text-text-muted mt-0.5 font-mono truncate max-w-48">{row.request_summary.cn}</div>
-          )}
-        </div>
-      ),
-    },
-    {
-      key: 'requester_username',
-      header: t('approvals.requester'),
-      priority: 1,
-      sortable: true,
-      render: (val) => (
-        <div className="flex items-center gap-1.5">
-          <User size={14} className="text-text-muted" />
-          <span className="text-text-primary">{val || '—'}</span>
-        </div>
-      ),
-    },
-    {
-      key: 'policy_name',
-      header: t('approvals.policy'),
-      priority: 2,
-      render: (val) => val ? (
-        <div className="flex items-center gap-1.5">
-          <Gavel size={14} className="text-text-muted" />
-          <span className="text-text-secondary text-sm">{val}</span>
-        </div>
-      ) : <span className="text-text-muted">—</span>,
-    },
-    {
-      key: 'status',
-      header: t('common.status'),
-      priority: 1,
-      sortable: true,
-      render: (val) => {
-        const Icon = STATUS_ICONS[val] || Clock
-        return (
-          <Badge variant={STATUS_VARIANTS[val] || 'default'}>
-            <Icon size={12} weight="fill" className="mr-1" />
-            {val}
-          </Badge>
-        )
-      },
-    },
-    {
-      key: 'created_at',
-      header: t('common.createdAt'),
-      priority: 2,
-      sortable: true,
-      render: (val) => <span className="text-text-secondary text-sm">{formatDate(val)}</span>,
-    },
-  ], [t])
-
-  // Row actions
-  const rowActions = useCallback((row) => {
-    if (row.status !== 'pending' || !canWrite('approvals')) return []
-    return [
-      {
-        label: t('approvals.approve'),
-        icon: CheckCircle,
-        onClick: () => { setActionModal({ type: 'approve', request: row }); setComment('') },
-      },
-      {
-        label: t('approvals.reject'),
-        icon: XCircle,
-        variant: 'danger',
-        onClick: () => { setActionModal({ type: 'reject', request: row }); setComment('') },
-      },
-    ]
-  }, [canWrite, t])
-
-  // Handle approve/reject
-  const handleAction = async () => {
-    if (!actionModal) return
-    const { type, request: req } = actionModal
-
-    if (type === 'reject' && !comment.trim()) {
-      showError(t('approvals.commentRequired'))
-      return
-    }
-
-    try {
-      setActionLoading(true)
-      let result
-      if (type === 'approve') {
-        result = await approvalsService.approve(req.id, comment || undefined)
-        if (result?.data?.certificate_issued && result.data.certificate?.revoked) {
-          showSuccess(t('approvals.revocationPerformed'))
-        } else if (result?.data?.certificate_issued) {
-          showSuccess(t('approvals.certificateIssued'))
-          showNotices(result, showWarning)
-        } else if (result?.data?.request_closed) {
-          // Nothing can satisfy the request any more: it was closed
-          showError(t('approvals.requestClosed', { reason: result.data.issue_error || '' }))
-        } else if (result?.data?.certificate_issued === false) {
-          // The vote was not kept: the request stays pending for a retry
-          showError(t('approvals.issuanceFailed', { reason: result.data.issue_error || '' }))
-        } else {
-          showSuccess(t('approvals.approvedSuccess'))
+      .then((res) => {
+        if (cancelled || !res?.data) return
+        setLinked(res.data)
+        if (res.data.status !== 'pending') {
+          showInfo(t('overview.link.handled', { id: res.data.id, status: stateLabel(t, res.data.status) }))
         }
-      } else {
-        await approvalsService.reject(req.id, comment)
-        showSuccess(t('approvals.rejectedSuccess'))
-      }
-      setActionModal(null)
-      setComment('')
-      loadData()
-      // What the approval issued: a certificate, or a CA for an intermediate request
-      const issued = type === 'approve' && result?.data?.certificate_issued ? result.data.certificate : null
-      if (issued?.id) openEntity('certificate', issued.id)
-      else if (issued?.ca_id) openEntity('ca', issued.ca_id)
-    } catch (err) {
-      // The server says why (already closed by someone else, expired...);
-      // the list is reloaded so the request shows its real state
-      showError(err?.message || t('approvals.actionFailed'))
-      loadData()
-    } finally {
-      setActionLoading(false)
-    }
+      })
+      .catch((err) => {
+        if (cancelled) return
+        if (err?.status === 404) showInfo(t('overview.link.gone', { id: linkedId }))
+        else showError(t('approvals.loadFailed'))
+      })
+    return () => { cancelled = true }
+  }, [linkedId, showError, showInfo, t])
+
+  // The linked request is shown even when the list does not hold it; the listed copy wins
+  const all = useMemo(() => {
+    if (!linked || requests.some((r) => r.id === linked.id)) return requests
+    return [linked, ...requests]
+  }, [requests, linked])
+  const pending = all.filter((r) => r.status === 'pending' && !isLapsed(r))
+  const decided = all.filter((r) => r.status !== 'pending' || isLapsed(r))
+    .sort((a, b) => new Date(b.resolved_at || b.created_at) - new Date(a.resolved_at || a.created_at))
+  const opened = all.find((r) => r.id === openId) || null
+
+  // After a decision the focus goes to the action of the row now at the same place
+  const decision = useApprovalDecision({
+    onDone: () => load({ quiet: true }),
+    refocus: () => focusWork(spot.current),
+  })
+  const ask = (kind, reqs) => {
+    spot.current = workSpot(reqs.map((r) => r.id))
+    decision.open(kind, reqs)
   }
+  const mayDecide = canAny ? canAny('write:approvals') : canWrite('approvals')
+  const open = (req) => reqDock.open(req.id)
+  // An open request the list does not hold (a reload) is read by id; one that no longer exists leaves the URL
+  useEffect(() => {
+    if (state !== 'ready' || openId == null || linkedId || requests.some((r) => r.id === openId) || linked?.id === openId) return undefined
+    let cancelled = false
+    approvalsService.getById(openId).then((res) => {
+      if (cancelled) return
+      if (res?.data) setLinked(res.data)
+      else reqDock.close()
+    }, () => { if (!cancelled) reqDock.close() })
+    return () => { cancelled = true }
+  }, [state, openId, linkedId, requests, linked]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Slide-over detail
-  const slideOverContent = selectedRequest ? (
-    <div className="p-4 space-y-4">
-      {/* Status */}
-      <div className="flex items-center gap-2">
-        <Badge variant={STATUS_VARIANTS[selectedRequest.status]} size="lg">
-          {selectedRequest.status}
-        </Badge>
-        <RequestTypeBadge type={selectedRequest.request_type} t={t} />
-      </div>
+  const groups = approvalGroups(pending, t).map((g) => ({
+    ...g,
+    items: g.requests.map((req) => ({
+      id: req.id,
+      title: requestTitle(req, t),
+      kind: requestKind(req, t),
+      facts: requestFacts(req, t, { caName: caNames[String(req.request_summary?.ca_id)] }),
+      due: requestDeadline(req),
+      dueDate: formatDate(requestDeadline(req), { time: true }),
+      onOpen: () => open(req),
+      actions: mayDecideOn(req) || refusalOf(req) ? (disabled) => <DecisionButtons onDecide={(kind) => ask(kind, [req])} disabled={disabled} name={requestTitle(req, t)} refused={req.decision_rights} /> : undefined,
+    })),
+  }))
 
-      {/* Request Info */}
-      <div className="border-t border-border pt-3">
-        <h4 className="text-sm font-semibold text-text-primary mb-2">{t('approvals.requestDetails')}</h4>
-        <div className="grid grid-cols-2 gap-2 text-sm">
-          <div className="text-text-muted">{t('approvals.requester')}</div>
-          <div className="text-text-primary">{selectedRequest.requester_username || '—'}</div>
-          <div className="text-text-muted">{t('approvals.policy')}</div>
-          <div className="text-text-primary">{selectedRequest.policy_name || '—'}</div>
-          {selectedRequest.request_summary && (
-            <>
-              <div className="text-text-muted">{t('approvals.summaryTarget')}</div>
-              <div className="text-text-primary font-mono">
-                {selectedRequest.request_summary.csr_id
-                  ? `CSR #${selectedRequest.request_summary.csr_id}`
-                  : selectedRequest.request_summary.target_ca_id
-                    ? `CA #${selectedRequest.request_summary.target_ca_id}`
-                    : selectedRequest.request_summary.certificate_id
-                    ? `#${selectedRequest.request_summary.certificate_id}`
-                    : (selectedRequest.request_summary.cn || '—')}
-                {selectedRequest.request_summary.cn && (selectedRequest.request_summary.csr_id || selectedRequest.request_summary.certificate_id || selectedRequest.request_summary.target_ca_id)
-                  ? ` (${selectedRequest.request_summary.cn})` : ''}
-              </div>
-              {selectedRequest.request_summary.serial_number && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summarySerial')}</div>
-                  <div className="text-text-primary font-mono break-all">{selectedRequest.request_summary.serial_number}</div>
-                </>
-              )}
-              {selectedRequest.request_summary.reason && (
-                <>
-                  <div className="text-text-muted">{t('revocation.reasonLabel')}</div>
-                  <div className="text-text-primary">
-                    {t(`revocation.reasons.${selectedRequest.request_summary.reason}`, selectedRequest.request_summary.reason)}
-                  </div>
-                </>
-              )}
-              {selectedRequest.request_summary.invalidity_at && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summaryInvalidity')}</div>
-                  <div className="text-text-primary">{formatDate(selectedRequest.request_summary.invalidity_at)}</div>
-                </>
-              )}
-              {selectedRequest.request_summary.trigger === 'auto' && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summaryTrigger')}</div>
-                  <div className="text-text-primary">{t('approvals.triggerScheduler')}</div>
-                </>
-              )}
-              {selectedRequest.request_summary.validity_days && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summaryValidity')}</div>
-                  <div className="text-text-primary">{selectedRequest.request_summary.validity_days}</div>
-                </>
-              )}
-              {selectedRequest.request_summary.extra_ekus?.length > 0 && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summaryExtraEkus')}</div>
-                  <div className="text-text-primary font-mono break-all">{selectedRequest.request_summary.extra_ekus.join(', ')}</div>
-                </>
-              )}
-              {selectedRequest.request_summary.extra_san?.length > 0 && (
-                <>
-                  <div className="text-text-muted">{t('approvals.summaryExtraSan')}</div>
-                  <div className="text-text-primary font-mono break-all">{selectedRequest.request_summary.extra_san.join(', ')}</div>
-                </>
-              )}
-            </>
-          )}
-          {selectedRequest.certificate_id && (
-            <>
-              <div className="text-text-muted">{t('approvals.certificateId')}</div>
-              <div className="text-text-primary font-mono">#{selectedRequest.certificate_id}</div>
-            </>
-          )}
-          <div className="text-text-muted">{t('common.createdAt')}</div>
-          <div className="text-text-primary">{formatDate(selectedRequest.created_at)}</div>
-          {selectedRequest.expires_at && (
-            <>
-              <div className="text-text-muted">{t('approvals.expiresAt')}</div>
-              <div className="text-text-primary">{formatDate(selectedRequest.expires_at)}</div>
-            </>
-          )}
-          {selectedRequest.resolved_at && (
-            <>
-              <div className="text-text-muted">{t('approvals.resolvedAt')}</div>
-              <div className="text-text-primary">{formatDate(selectedRequest.resolved_at)}</div>
-            </>
-          )}
-        </div>
-      </div>
+  const byId = new Map(pending.map((r) => [r.id, r]))
+  const bulk = mayDecide ? (ids) => <DecisionButtons onDecide={(kind) => ask(kind, ids.map((id) => byId.get(id)).filter((r) => r && mayDecideOn(r)))} /> : undefined
 
-      {/* Requester Comment */}
-      {selectedRequest.requester_comment && (
-        <div className="border-t border-border pt-3">
-          <h4 className="text-sm font-semibold text-text-primary mb-2">{t('approvals.requesterComment')}</h4>
-          <p className="text-sm text-text-secondary bg-bg-tertiary rounded-lg p-3">
-            {selectedRequest.requester_comment}
-          </p>
-        </div>
-      )}
-
-      {/* Approval History */}
-      {selectedRequest.approvals?.length > 0 && (
-        <div className="border-t border-border pt-3">
-          <h4 className="text-sm font-semibold text-text-primary mb-2">{t('approvals.approvalHistory')}</h4>
-          <div className="space-y-2">
-            {selectedRequest.approvals.map((approval, idx) => (
-              <div key={idx} className="flex items-start gap-2 text-sm bg-bg-tertiary rounded-lg p-3">
-                {approval.action === 'approve'
-                  ? <CheckCircle size={16} className="text-green-500 mt-0.5 shrink-0" weight="fill" />
-                  : <XCircle size={16} className="text-red-500 mt-0.5 shrink-0" weight="fill" />
-                }
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-text-primary">{approval.username}</span>
-                    <span className="text-text-muted text-xs">{formatDate(approval.timestamp)}</span>
-                  </div>
-                  {approval.comment && (
-                    <p className="text-text-secondary mt-0.5">{approval.comment}</p>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Actions */}
-      {selectedRequest.status === 'pending' && canWrite('approvals') && (
-        <div className="border-t border-border pt-3 flex gap-2">
-          <Button
-            size="sm"
-            onClick={() => { setActionModal({ type: 'approve', request: selectedRequest }); setComment('') }}
-          >
-            <CheckCircle size={14} className="mr-1" /> {t('approvals.approve')}
-          </Button>
-          <Button
-            size="sm"
-            variant="danger"
-            onClick={() => { setActionModal({ type: 'reject', request: selectedRequest }); setComment('') }}
-          >
-            <XCircle size={14} className="mr-1" /> {t('approvals.reject')}
-          </Button>
-        </div>
-      )}
-    </div>
-  ) : null
+  const dock = opened && (
+    <ApprovalDock req={opened} section={section} onSection={setSection} onClose={reqDock.close}
+      onDecide={(kind) => ask(kind, [opened])} />
+  )
 
   return (
-    <>
-      <ResponsiveLayout
-        title={t('approvals.title')}
-        subtitle={t('approvals.subtitle')}
-        icon={Stamp}
-        stats={statItems}
-        activeStatFilter={statusFilter}
-        onStatClick={(stat) => setStatusFilter(stat.filterValue || 'pending')}
-        helpPageKey="approvals"
-        slideOverOpen={!!selectedRequest}
-        slideOverTitle={selectedRequest ? `#${selectedRequest.id}: ${REQUEST_TYPES[selectedRequest.request_type] ? t(REQUEST_TYPES[selectedRequest.request_type].labelKey) : selectedRequest.request_type}` : ''}
-        slideOverContent={slideOverContent}
-        onSlideOverClose={() => setSelectedRequest(null)}
-        loading={loading}
-      >
-        <ResponsiveDataTable
-          data={requests}
-          columns={columns}
-          loading={loading}
-          selectedId={selectedRequest?.id}
-          onRowClick={setSelectedRequest}
-          rowActions={rowActions}
-          searchable
-          searchPlaceholder={t('approvals.searchPlaceholder')}
-          searchKeys={['requester_username', 'policy_name', 'request_type', 'status']}
-          sortable
-          defaultSort={{ key: 'created_at', direction: 'desc' }}
-          emptyIcon={Stamp}
-          emptyTitle={t('approvals.noRequests')}
-          emptyDescription={t('approvals.noRequestsDesc')}
-        />
-      </ResponsiveLayout>
-
-      {/* Approve/Reject Modal */}
-      <Modal
-        open={!!actionModal}
-        onOpenChange={(open) => { if (!open) { setActionModal(null); setComment('') } }}
-        title={actionModal?.type === 'approve' ? t('approvals.approveRequest') : t('approvals.rejectRequest')}
-        size="sm"
-      >
-        <div className="p-4 space-y-4">
-          <div className="flex items-center gap-2 text-sm">
-            {actionModal?.type === 'approve'
-              ? <CheckCircle size={20} className="text-green-500" weight="fill" />
-              : <XCircle size={20} className="text-red-500" weight="fill" />
-            }
-            <span className="text-text-primary">
-              {actionModal?.type === 'approve'
-                ? t('approvals.approveConfirm', { id: actionModal?.request?.id })
-                : t('approvals.rejectConfirm', { id: actionModal?.request?.id })
-              }
-            </span>
-          </div>
-
-          <Textarea
-            label={t('approvals.comment')}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder={actionModal?.type === 'reject'
-              ? t('approvals.rejectReasonPlaceholder')
-              : t('approvals.commentPlaceholder')
-            }
-            rows={3}
-            required={actionModal?.type === 'reject'}
-          />
-
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="secondary" onClick={() => { setActionModal(null); setComment('') }}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant={actionModal?.type === 'approve' ? 'primary' : 'danger'}
-              onClick={handleAction}
-              disabled={actionLoading || (actionModal?.type === 'reject' && !comment.trim())}
-            >
-              {actionLoading ? <LoadingSpinner size="sm" /> : (
-                actionModal?.type === 'approve' ? t('approvals.approve') : t('approvals.reject')
-              )}
-            </Button>
-          </div>
-        </div>
-      </Modal>
-    </>
+    <Zone dock={dock} after={decision.dialog}>
+      <PageHead title={t('common.approvals')} total={state === 'ready' ? t('approvals.work.total', { count: pending.length }) : ''}
+        intent={t('approvals.work.intent')} />
+      <WorkView
+        state={state}
+        error={(
+          <LoadError id="approvals" title={t('approvals.loadFailed')} onRetry={() => load()} journal={hasPermission('read:audit') && '/audit'}
+            cause={failure && <LoadCause error={{ status: failure.status, request: failure.status && 'GET /api/v2/approvals', message: failure.message }} />} />
+        )}
+        hint={mayDecide ? t('approvals.work.hint') : t('approvals.work.hintRead')}
+        groups={groups}
+        bulk={bulk}
+        openedId={openId}
+        empty={{
+          title: t('approvals.work.emptyTitle'),
+          text: t('approvals.work.emptyText'),
+          action: canRead('policies') && <Btn to="/policies" icon="policy" data-module="policies">{t('approvals.work.seePolicies')}</Btn>,
+        }}
+        history={{
+          label: t('approvals.work.history'),
+          count: decided.length,
+          children: decided.slice(0, HISTORY_SIZE).map((req) => {
+            const s = stateOf(req, t)
+            return (
+              <RecordRow key={req.id}
+                title={<button type="button" className="text-link" data-item={req.id} data-open={req.id} onClick={() => open(req)}>#{req.id} · {subjectOf(req)}</button>}
+                meta={decisionMeta(req) || formatDate(req.created_at, { time: true })}
+                badge={<Pill label={s.label} tone={s.tone} />} />
+            )
+          }),
+        }}
+      />
+    </Zone>
   )
 }

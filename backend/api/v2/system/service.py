@@ -3,17 +3,18 @@ System Service Operations (HSM, Chain Repair, Service Status)
 """
 
 from . import bp
-from flask import request
-from auth.unified import require_auth
+from flask import g, request
+from auth.unified import has_permission, require_auth
 from utils.response import success_response, error_response
 from services.audit_service import AuditService
-from services.ski_aki_backfill import get_last_run_stats as get_backfill_stats
+from services.ski_aki_backfill import get_last_run, note_requested, requested_running
 from services.scheduler_service import get_scheduler
 from services.updates import get_current_version
 from services import compliance_preflight, fips_preflight
 import compliance_profiles
 from models import db
-from config.settings import is_docker
+from config.settings import CONTAINER_RESTART_REFUSAL, is_docker
+from utils.ha import ha_enabled
 import os
 import psutil
 import fips_mode
@@ -43,14 +44,19 @@ _TASK_LABELS = {
     'audit_log_cleanup': 'Audit log cleanup',
     'cert_expiry_alerts': 'Certificate expiry alerts',
     'acme_auto_renewal': 'ACME auto-renewal',
+    'acme_order_recovery': 'ACME interrupted orders',
     'ski_aki_backfill': 'Certificate chain repair',
     'cert_auto_renewal': 'Certificate auto-renewal',
     'ocsp_cache_cleanup': 'OCSP cache cleanup',
     'update_check': 'Update check',
+    'update_result': 'Update result',
+    'files_reconcile': 'Certificate and key files',
+    'sqlite_statistics': 'Database statistics',
     'discovery_scan': 'Discovery scans',
     'scheduled_reports': 'Scheduled reports',
     'scheduled_backup': 'Scheduled backups',
     'session_cleanup': 'Session cleanup',
+    'validation_type_catch_up': 'Validation type catch-up',
 }
 
 
@@ -66,11 +72,12 @@ def get_scheduler_tasks():
             st['label'] = _TASK_LABELS.get(name, (st.get('description') or name.replace('_', ' ').title()))
             tasks.append(st)
         tasks.sort(key=lambda t: t['label'].lower())
-        warnings = sum(1 for t in tasks if t.get('last_error'))
+        warnings = sum(1 for t in tasks if t.get('last_error') or t.get('last_status') == 'warning')
         return success_response(data={
             'tasks': tasks,
             'total': len(tasks),
             'warnings': warnings,
+            'stale': any(t.get('stale') for t in tasks),
         })
     except Exception as e:
         logger.error(f"Failed to list scheduler tasks: {e}")
@@ -88,16 +95,39 @@ def run_scheduler_task(task_name):
         result = scheduler.run_task_now(task_name)
         if result is None:
             return error_response("Task not found", 404)
+        queued = bool(result.get('queued'))
+        if queued and task_name == 'ski_aki_backfill':
+            # The CAs page reads a chain repair asked here as running, as one asked from that page
+            note_requested(result)
+        # A run still going has no outcome yet: its last_error is the previous run's
         AuditService.log_action(
-            action='scheduler_task_run', resource_type='system',
-            resource_name=task_name, details=f"Manually ran scheduler task: {task_name}",
-            success=not bool(result.get('last_error')),
+            action='scheduler_task_run', resource_type='system', resource_name=task_name,
+            details=(f"Started scheduler task: {task_name} (still running)" if queued
+                     else f"Manually ran scheduler task: {task_name}"),
+            success=True if queued else not bool(result.get('last_error')),
         )
         result['label'] = _TASK_LABELS.get(task_name, task_name.replace('_', ' ').title())
+        if queued:  # still running in the scheduler process
+            return success_response(data=result, message=f"Task '{task_name}' started")
         return success_response(data=result, message=f"Task '{task_name}' executed")
     except Exception as e:
         logger.error(f"Failed to run scheduler task {task_name}: {e}")
         return error_response("Failed to run scheduler task", 500)
+
+
+def _chain_repair_payload(task_status, running=False):
+    """The task's status and the counts its last run stored; `stats` is None before the first run.
+
+    `error` is the last run's failure, None once a run succeeds or while one is still going."""
+    last = get_last_run() or {}
+    failed = not running and (task_status or {}).get('last_status') == 'failed'
+    return {
+        'task': task_status,
+        'stats': last.get('stats'),
+        'stats_at': last.get('finished_at'),
+        'running': running,
+        'error': ((task_status.get('last_error') or 'failed') if failed else None),
+    }
 
 
 @bp.route('/api/v2/system/chain-repair', methods=['GET'])
@@ -106,11 +136,8 @@ def get_chain_repair_status():
     """Get chain repair task status and last run stats"""
     try:
         task_status = get_scheduler().get_task_status('ski_aki_backfill') or {}
-        stats = get_backfill_stats()
-        return success_response(data={
-            'task': task_status,
-            'stats': stats
-        })
+        # A run asked of the scheduler process and not over, from any worker or node
+        return success_response(data=_chain_repair_payload(task_status, running=requested_running(task_status)))
     except Exception as e:
         logger.error(f"Failed to get chain repair status: {e}")
         return error_response("Failed to get chain repair status", 500)
@@ -124,13 +151,22 @@ def run_chain_repair():
         result = get_scheduler().run_task_now('ski_aki_backfill')
         if result is None:
             return error_response("Chain repair task not found", 404)
-        return success_response(data={
-            'task': result,
-            'stats': get_backfill_stats()
-        })
+        # Still going in the scheduler process: the stored counts are the previous run's
+        running = bool(result.get('queued'))
+        if running:
+            note_requested(result)
+        return success_response(data=_chain_repair_payload(result, running=running))
     except Exception as e:
         logger.error(f"Chain repair failed: {e}")
         return error_response("Chain repair failed", 500)
+
+
+def _visible_blockers():
+    """Startup blockers; their examples name users and objects, so only admin:system sees them."""
+    blockers = fips_preflight.startup_blockers()
+    if blockers is None or has_permission('admin:system', getattr(g, 'permissions', None) or []):
+        return blockers
+    return [{k: f[k] for k in ('id', 'severity', 'title', 'count')} for f in blockers]
 
 
 @bp.route('/api/v2/system/service/status', methods=['GET'])
@@ -153,7 +189,7 @@ def get_service_status():
         # Check if running in Docker
         is_docker_env = os.path.exists('/.dockerenv') or os.path.exists('/run/.containerenv') or os.environ.get('UCM_DOCKER') == '1'
 
-        return success_response(data={
+        data = {
             'version': get_current_version(),
             'pid': main_proc.pid,
             'uptime_seconds': uptime_seconds,
@@ -161,8 +197,16 @@ def get_service_status():
             'memory_mb': memory_mb,
             'is_docker': is_docker_env,
             'python_version': f"{os.sys.version_info.major}.{os.sys.version_info.minor}.{os.sys.version_info.micro}",
-            'crypto': fips_mode.status(),
-        })
+            'crypto': {**fips_mode.status(), 'blockers': _visible_blockers(),
+                       'blockers_checked_at': fips_preflight.startup_state()['checked_at']},
+        }
+        if ha_enabled():
+            # Per-node detail stays behind authentication; /health names no other node
+            from services.scheduler_leader import cluster_nodes_detail
+            from config.settings import Config
+            data['cluster'] = {'node_id': Config.NODE_ID,
+                               'nodes': cluster_nodes_detail(get_scheduler().wake_interval)}
+        return success_response(data=data)
     except Exception as e:
         logger.error(f"Failed to get service status: {e}")
         return error_response("Failed to get service status", 500)
@@ -212,9 +256,9 @@ def get_compliance_preflight():
 @bp.route('/api/v2/system/service/restart', methods=['POST'])
 @require_auth(['write:settings'])
 def restart_service():
-    """Restart the UCM service"""
-    if is_docker():
-        return error_response("Service restart is not available in Docker. Restart the container instead.", 400)
+    """Restart the UCM service; in HA mode, every node in turn"""
+    if is_docker() and not ha_enabled():
+        return error_response(CONTAINER_RESTART_REFUSAL, 400)
 
     try:
         AuditService.log_action(

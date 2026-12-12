@@ -2,10 +2,15 @@
  * CRL (Certificate Revocation List) Service
  */
 import { apiClient } from './apiClient'
+import { peekRead } from '../lib/sharedRequest'
 
 export const crlService = {
   async getAll() {
     return apiClient.get('/crl')
+  },
+
+  peekAll() {
+    return peekRead('/crl')
   },
 
   async getById(id) {
@@ -18,12 +23,6 @@ export const crlService = {
 
   async generate(caId) {
     return apiClient.post(`/crl/${caId}/regenerate`)
-  },
-
-  async download(id) {
-    return apiClient.get(`/crl/${id}/download`, {
-      responseType: 'blob'
-    })
   },
 
   async regenerate(caId) {

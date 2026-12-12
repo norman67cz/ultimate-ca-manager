@@ -9,6 +9,11 @@ services:
       # UCM listens inside the container on UCM_HTTPS_PORT
       - "${UCM_HTTPS_PORT:-8443}:${UCM_HTTPS_PORT:-8443}"
       - "${UCM_HTTP_PORT:-8080}:8080"
+      # Optional: DNS UPDATE (RFC 2136) listener of the ACME proxy. Internal
+      # network only. Also enable the commented UCM_DNS_UPDATE_PORT below.
+      # The container cannot bind port 53, so map the host port 53 to 8053.
+      # - "53:8053/udp"
+      # - "53:8053/tcp"
     
     volumes:
       # Persistent data volume (REQUIRED)
@@ -35,6 +40,9 @@ services:
       # Ports
       - UCM_HTTPS_PORT=${UCM_HTTPS_PORT:-8443}
       - UCM_HTTP_PORT=${UCM_HTTP_PORT:-8080}
+      # DNS UPDATE listener (off when unset or 0). 1024..65535 only.
+      # - UCM_DNS_UPDATE_PORT=8053
+      # - UCM_DNS_UPDATE_HOST=0.0.0.0   # address inside the container (default: HOST)
       
       # Debug & Logging
       - UCM_DEBUG=${UCM_DEBUG:-false}
@@ -44,8 +52,15 @@ services:
       # SECURITY (REQUIRED)
       # ========================================
       
-      # Auto-generated if not provided
+      # Unset: generated at the first start and kept in /etc/ucm/secret.key (the ucm-config volume)
       - UCM_SECRET_KEY=${UCM_SECRET_KEY:-}
+
+      # Initial admin password (first start only). Unset: generated, read it with
+      #   docker compose exec ucm cat /opt/ucm/data/initial-admin-password
+      # To choose it, prefer a secret (uncomment the secrets blocks too):
+      # - UCM_INITIAL_ADMIN_PASSWORD_FILE=/run/secrets/ucm_admin_password
+      # Second choice, visible in docker inspect:
+      # - UCM_INITIAL_ADMIN_PASSWORD=change-me
       
       # ========================================
       # DATABASE
@@ -54,6 +69,7 @@ services:
       - UCM_DATABASE_PATH=${UCM_DATABASE_PATH:-/opt/ucm/data/ucm.db}
       - UCM_BACKUP_ENABLED=${UCM_BACKUP_ENABLED:-true}
       - UCM_BACKUP_RETENTION_DAYS=${UCM_BACKUP_RETENTION_DAYS:-30}
+      - UCM_BACKUP_KEEP=${UCM_BACKUP_KEEP:-5}
 
       # SMTP, ACME, mTLS, session timeout and certificate defaults are set
       # in the web interface and stored in the database, not here.
@@ -104,6 +120,9 @@ services:
           cpus: '0.5'
           memory: 512M
     
+    # secrets:
+    #   - ucm_admin_password
+
     networks:
       - ucm-network
     
@@ -117,6 +136,10 @@ networks:
     ipam:
       config:
         - subnet: 172.20.0.0/16
+
+# secrets:
+#   ucm_admin_password:
+#     file: ./ucm_admin_password.txt   # one line, the password; keep it out of version control
 
 volumes:
   ucm-data:

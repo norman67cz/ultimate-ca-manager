@@ -1,56 +1,22 @@
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
-import { lazy, Suspense } from 'react'
-import { AuthProvider, ThemeProvider, NotificationProvider, MobileProvider, WindowManagerProvider, useAuth } from './contexts'
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router'
+import { Suspense } from 'react'
+import { AuthProvider, ThemeProvider, NotificationProvider, MobileProvider, InspectorProvider, useAuth } from './contexts'
 import { WebSocketProvider } from './hooks/useWebSocket'
-import { AppShell, ErrorBoundary, LoadingSpinner, SessionWarning, ForcePasswordChange, ForceEnroll2FA, SafeModeOverlay, DetailWindowLayer } from './components'
+import { MODULES, REDIRECTS } from './navigation/registry'
+import { loginUrl, safeNext } from './navigation/safeNext'
+import { pages, lazyWithRetry, GuidePage } from './navigation/pages'
+import { isServedPage, servedAtBoot } from './lib/servedPage'
+import { AppShell, ErrorBoundary, LoadingSpinner, SessionWarning, ForcePasswordChange, ForceEnroll2FA, SafeModeOverlay, InspectorCloseOnNavigate } from './components'
 
-// Auto-reload on chunk load failure (stale cache after update)
-function lazyWithRetry(importFn) {
-  return lazy(() => importFn().catch(() => {
-    // Chunk failed to load (likely 404 after update) — reload once
-    const key = 'chunk_reload'
-    if (!sessionStorage.getItem(key)) {
-      sessionStorage.setItem(key, '1')
-      window.location.reload()
-    }
-    sessionStorage.removeItem(key)
-    return importFn()
-  }))
-}
-
-// Lazy load pages for code splitting
+// Lazy load pages for code splitting (module pages are bound in navigation/pages.js)
 const LoginPage = lazyWithRetry(() => import('./pages/LoginPage'))
 const ForgotPasswordPage = lazyWithRetry(() => import('./pages/ForgotPasswordPage'))
 const ResetPasswordPage = lazyWithRetry(() => import('./pages/ResetPasswordPage'))
-const DashboardPage = lazyWithRetry(() => import('./pages/DashboardPage'))
-const CertificatesPage = lazyWithRetry(() => import('./pages/CertificatesPage'))
-const UserCertificatesPage = lazyWithRetry(() => import('./pages/UserCertificatesPage'))
-const CAsPage = lazyWithRetry(() => import('./pages/CAsPage'))
-const CSRsPage = lazyWithRetry(() => import('./pages/CSRsPage'))
-const TemplatesPage = lazyWithRetry(() => import('./pages/TemplatesPage'))
-const UsersGroupsPage = lazyWithRetry(() => import('./pages/UsersGroupsPage'))
-const ACMEPage = lazyWithRetry(() => import('./pages/ACMEPage'))
-const SCEPPage = lazyWithRetry(() => import('./pages/SCEPPage'))
-const ESTPage = lazyWithRetry(() => import('./pages/ESTPage'))
-const TSAPage = lazyWithRetry(() => import('./pages/TSAPage'))
-const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'))
-const OperationsPage = lazyWithRetry(() => import('./pages/OperationsPage'))
-const CertificateToolsPage = lazyWithRetry(() => import('./pages/CertificateToolsPage'))
-const AccountPage = lazyWithRetry(() => import('./pages/AccountPage'))
-const AuditLogsPage = lazyWithRetry(() => import('./pages/AuditLogsPage'))
-const SystemLogsPage = lazyWithRetry(() => import('./pages/SystemLogsPage'))
-const CRLOCSPPage = lazyWithRetry(() => import('./pages/CRLOCSPPage'))
-const TrustStorePage = lazyWithRetry(() => import('./pages/TrustStorePage'))
-const RBACPage = lazyWithRetry(() => import('./pages/RBACPage'))
-const HSMPage = lazyWithRetry(() => import('./pages/HSMPage'))
-const DevShowcasePage = lazyWithRetry(() => import('./pages/DevShowcasePage'))
-const PoliciesPage = lazyWithRetry(() => import('./pages/PoliciesPage'))
-const ApprovalsPage = lazyWithRetry(() => import('./pages/ApprovalsPage'))
-const KeyRecoveryPage = lazyWithRetry(() => import('./pages/KeyRecoveryPage'))
-const ReportsPage = lazyWithRetry(() => import('./pages/ReportsPage'))
-const DiscoveryPage = lazyWithRetry(() => import('./pages/DiscoveryPage'))
-const SSHCAsPage = lazyWithRetry(() => import('./pages/SSHCAsPage'))
-const SSHCertificatesPage = lazyWithRetry(() => import('./pages/SSHCertificatesPage'))
+// The Atelier gabarits drawn with the mockup's records: a development build only (dev server, or `vite build --mode gabarits`)
+const GABARITS = import.meta.env.DEV || import.meta.env.MODE === 'gabarits'
+const GabaritsPage = GABARITS ? lazyWithRetry(() => import('./pages/dev/GabaritsPage')) : null
+const SsoTestCompletePage = lazyWithRetry(() => import('./pages/SsoTestCompletePage'))
+const SsoTestLaunchPage = lazyWithRetry(() => import('./pages/SsoTestLaunchPage'))
 
 // Loading fallback for lazy components
 function PageLoader() {
@@ -61,35 +27,88 @@ function PageLoader() {
   )
 }
 
+// Signed in on the sign-in page: the page its ?next= names (checked), else the landing page
+function SignedIn() {
+  const { search } = useLocation()
+  return <Navigate to={safeNext(new URLSearchParams(search).get('next')) || '/'} replace />
+}
+
 function ProtectedRoute({ children }) {
-  const { isAuthenticated, loading } = useAuth()
+  const { pathname, search, hash } = useLocation()
+  const toLogin = loginUrl(pathname, search, hash)
+  const { isAuthenticated, loading, sessionChecked } = useAuth()
   
   if (loading) {
-    return <PageLoader />
+    // The page the server drew for a valid session stays while the session is first checked
+    return !sessionChecked && isServedPage(pathname) ? children : <PageLoader />
   }
   
-  return isAuthenticated ? children : <Navigate to="/login" replace />
+  return isAuthenticated ? children : <Navigate to={toLogin} replace />
 }
 
 function AdminRoute({ children }) {
+  const { pathname, search, hash } = useLocation()
+  const toLogin = loginUrl(pathname, search, hash)
   const { isAuthenticated, loading, permissions } = useAuth()
   
   if (loading) return <PageLoader />
-  if (!isAuthenticated) return <Navigate to="/login" replace />
+  if (!isAuthenticated) return <Navigate to={toLogin} replace />
   if (!permissions?.includes('*')) return <Navigate to="/" replace />
   
   return children
 }
 
-function PermissionRoute({ children, permission }) {
-  const { isAuthenticated, loading, permissions } = useAuth()
-  
+function PermissionRoute({ children, guard }) {
+  const { pathname, search, hash } = useLocation()
+  const toLogin = loginUrl(pathname, search, hash)
+  const { isAuthenticated, loading, permissions, caScopes } = useAuth()
+
   if (loading) return <PageLoader />
-  if (!isAuthenticated) return <Navigate to="/login" replace />
+  if (!isAuthenticated) return <Navigate to={toLogin} replace />
   if (permissions?.includes('*')) return children
-  if (permission && !permissions?.includes(permission)) return <Navigate to="/" replace />
-  
+  const { permission, scoped } = guard
+  // A scoped guard also opens on a permission held on some CAs only (#464)
+  const held = permissions?.includes(permission) || (scoped && (caScopes?.[permission] || []).length > 0)
+  if (permission && !held) return <Navigate to="/" replace />
+
   return children
+}
+
+export function guarded(guard, element) {
+  if (guard === 'admin') return <AdminRoute>{element}</AdminRoute>
+  if (guard && guard.permission) return <PermissionRoute guard={guard}>{element}</PermissionRoute>
+  if (guard === 'auth') return <ProtectedRoute>{element}</ProtectedRoute>
+  // A mistyped guard must not open the route to every signed-in user
+  throw new Error(`navigation: unknown guard ${JSON.stringify(guard)}`)
+}
+
+// Routes of every registry module and legacy redirect, under the app shell
+export function moduleRoutes() {
+  const routes = []
+  for (const m of MODULES) {
+    const Page = pages[m.id]
+    if (!Page) throw new Error(`navigation: no page bound to module '${m.id}'`)
+    for (const path of [m.path, ...m.paths]) {
+      routes.push(<Route key={path} path={path} element={guarded(m.guard, <Page />)} />)
+    }
+  }
+  for (const r of REDIRECTS) {
+    routes.push(<Route key={r.from} path={r.from} element={<Navigate to={r.to} replace />} />)
+  }
+  return routes
+}
+
+// The pages outside the console's frame, loaded on demand
+function Loading() {
+  return <Suspense fallback={<PageLoader />}><Outlet /></Suspense>
+}
+
+// A guide chapter the server drew is taken over with no Suspense boundary around it: React leaves a
+// boundary dehydrated after the first pass and draws it again at the first context update. The page is
+// loaded before React takes over, so it never suspends.
+function GuideRoute() {
+  const page = <ProtectedRoute><GuidePage /></ProtectedRoute>
+  return servedAtBoot() ? page : <Suspense fallback={<PageLoader />}>{page}</Suspense>
 }
 
 export function AppRoutes() {
@@ -98,7 +117,7 @@ export function AppRoutes() {
   const gated = isAuthenticated && (mustEnroll2fa || forcePasswordChange)
 
   return (
-    <Suspense fallback={<PageLoader />}>
+    <>
       {/* Global session warning (when logged in) */}
       {isAuthenticated && <SessionWarning onLogout={logout} />}
 
@@ -117,91 +136,62 @@ export function AppRoutes() {
           A login URL is left now, or a logout from the prompt would land back on it. */}
       {gated && pathname.startsWith('/login') && <Navigate to="/" replace />}
       {!gated && <Routes>
-        <Route 
-          path="/login" 
-          element={
-            loading ? <PageLoader /> :
-            isAuthenticated ? <Navigate to="/" replace /> : 
-            <LoginPage />
-          } 
-        />
-        <Route 
-          path="/login/sso-complete" 
-          element={<LoginPage />} 
-        />
-        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-        <Route path="/reset-password" element={<ResetPasswordPage />} />
-        
-        <Route element={<AppShell />}>
-          <Route path="/" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
-          <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
-          <Route path="/certificates" element={<ProtectedRoute><CertificatesPage /></ProtectedRoute>} />
-          <Route path="/certificates/:id" element={<ProtectedRoute><CertificatesPage /></ProtectedRoute>} />
-          <Route path="/user-certificates" element={<PermissionRoute permission="read:user_certificates"><UserCertificatesPage /></PermissionRoute>} />
-          <Route path="/cas" element={<ProtectedRoute><CAsPage /></ProtectedRoute>} />
-          <Route path="/cas/:id" element={<ProtectedRoute><CAsPage /></ProtectedRoute>} />
-          <Route path="/csrs" element={<ProtectedRoute><CSRsPage /></ProtectedRoute>} />
-          <Route path="/templates" element={<ProtectedRoute><TemplatesPage /></ProtectedRoute>} />
-          <Route path="/users" element={<AdminRoute><UsersGroupsPage /></AdminRoute>} />
-          <Route path="/acme" element={<PermissionRoute permission="read:acme"><ACMEPage /></PermissionRoute>} />
-          <Route path="/scep-config" element={<PermissionRoute permission="read:scep"><SCEPPage /></PermissionRoute>} />
-          <Route path="/est-config" element={<PermissionRoute permission="read:est"><ESTPage /></PermissionRoute>} />
-          <Route path="/tsa-config" element={<PermissionRoute permission="read:settings"><TSAPage /></PermissionRoute>} />
-          <Route path="/settings" element={<AdminRoute><SettingsPage /></AdminRoute>} />
-          <Route path="/audit" element={<PermissionRoute permission="read:audit"><AuditLogsPage /></PermissionRoute>} />
-          <Route path="/logs" element={<AdminRoute><SystemLogsPage /></AdminRoute>} />
-          <Route path="/operations" element={<AdminRoute><OperationsPage /></AdminRoute>} />
-          <Route path="/import" element={<Navigate to="/operations" replace />} />
-          <Route path="/tools" element={<ProtectedRoute><CertificateToolsPage /></ProtectedRoute>} />
-          <Route path="/account" element={<ProtectedRoute><AccountPage /></ProtectedRoute>} />
-          <Route path="/crl-ocsp" element={<PermissionRoute permission="read:crl"><CRLOCSPPage /></PermissionRoute>} />
-          <Route path="/truststore" element={<PermissionRoute permission="read:truststore"><TrustStorePage /></PermissionRoute>} />
-          <Route path="/truststore/:id" element={<PermissionRoute permission="read:truststore"><TrustStorePage /></PermissionRoute>} />
-          
-          {/* Security & Administration */}
-          <Route path="/groups" element={<Navigate to="/users?tab=groups" replace />} />
-          <Route path="/rbac" element={<AdminRoute><RBACPage /></AdminRoute>} />
-          <Route path="/sso" element={<Navigate to="/settings?tab=sso" replace />} />
-          <Route path="/hsm" element={<PermissionRoute permission="read:hsm"><HSMPage /></PermissionRoute>} />
-          <Route path="/security" element={<Navigate to="/settings?tab=security" replace />} />
-          {/* Governance */}
-          <Route path="/policies" element={<PermissionRoute permission="read:policies"><PoliciesPage /></PermissionRoute>} />
-          <Route path="/approvals" element={<PermissionRoute permission="read:approvals"><ApprovalsPage /></PermissionRoute>} />
-          <Route path="/key-recovery" element={<PermissionRoute permission="read:key_recovery"><KeyRecoveryPage /></PermissionRoute>} />
-          <Route path="/reports" element={<PermissionRoute permission="read:audit"><ReportsPage /></PermissionRoute>} />
-          <Route path="/discovery" element={<PermissionRoute permission="read:certificates"><DiscoveryPage /></PermissionRoute>} />
-          {/* SSH */}
-          <Route path="/ssh/cas" element={<PermissionRoute permission="read:ssh"><SSHCAsPage /></PermissionRoute>} />
-          <Route path="/ssh/certificates" element={<PermissionRoute permission="read:ssh"><SSHCertificatesPage /></PermissionRoute>} />
-          {/* Component showcase — accessible by URL only, not in sidebar */}
-          <Route path="/dev/components" element={<ProtectedRoute><DevShowcasePage /></ProtectedRoute>} />
+        {/* The whole guide, read in a tab of its own: signed in, outside the console's frame */}
+        <Route path="/guide" element={<GuideRoute />} />
+        <Route path="/guide/:chapter" element={<GuideRoute />} />
+
+        <Route element={<Loading />}>
+          <Route
+            path="/login"
+            element={
+              loading ? <PageLoader /> :
+              isAuthenticated ? <SignedIn /> :
+              <LoginPage />
+            }
+          />
+          <Route
+            path="/login/sso-complete"
+            element={<LoginPage />}
+          />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          {/* An SSO sign-in test's landing: no application shell, whoever signed in at the IdP */}
+          <Route path="/sso-test-complete" element={<SsoTestCompletePage />} />
+          <Route path="/sso-test-launch" element={<SsoTestLaunchPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
+
+          <Route element={<AppShell />}>
+            {moduleRoutes()}
+            {/* The Atelier gabarits: accessible by URL only, not a module */}
+            {GabaritsPage && <Route path="/dev/gabarits" element={<ProtectedRoute><GabaritsPage /></ProtectedRoute>} />}
+          </Route>
+
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
-        
-        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>}
-    </Suspense>
+    </>
   )
 }
 
-export default function App() {
+// Router: BrowserRouter in the browser; the build draws the guide's chapters through a StaticRouter
+export default function App({ Router = BrowserRouter, location }) {
   return (
     <ErrorBoundary>
       <ThemeProvider>
-        <BrowserRouter>
+        <Router location={location}>
           <AuthProvider>
             <NotificationProvider>
             <WebSocketProvider>
               <MobileProvider>
-                <WindowManagerProvider>
+                <InspectorProvider>
                   <SafeModeOverlay />
                   <AppRoutes />
-                  <DetailWindowLayer />
-                </WindowManagerProvider>
+                  <InspectorCloseOnNavigate />
+                </InspectorProvider>
               </MobileProvider>
             </WebSocketProvider>
             </NotificationProvider>
           </AuthProvider>
-        </BrowserRouter>
+        </Router>
       </ThemeProvider>
     </ErrorBoundary>
   )

@@ -1,10 +1,10 @@
 /**
  * Settings reserved to admin:settings: without it the field keeps its value
- * but is disabled (padlock beside a text or number label), and the cards keep
- * a save button for the fields write:settings may change.
+ * but is disabled (padlock beside a text or number label); the page's save bar,
+ * not a card button, stores the fields write:settings may change.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key) => key }),
@@ -18,27 +18,15 @@ vi.mock('../../../components', () => ({
   Textarea: ({ label, value, disabled }) => (
     <div data-field="">{label}<textarea readOnly value={value ?? ''} disabled={disabled} /></div>
   ),
-  Select: ({ label, value, disabled }) => (
-    <div data-field="">{label}<select value={value ?? ''} disabled={disabled} onChange={() => {}}><option value={value ?? ''} /></select></div>
-  ),
   FileUpload: () => <div />,
   Badge: ({ children }) => <span>{children}</span>,
   LoadingSpinner: () => <span>loading</span>,
   ExperimentalBadge: () => <span>experimental</span>,
-  DetailHeader: ({ title }) => <header>{title}</header>,
-  DetailSection: ({ title, children }) => <section><h2>{title}</h2>{children}</section>,
-  DetailGrid: ({ children }) => <div>{children}</div>,
-  DetailContent: ({ children }) => <div>{children}</div>,
 }))
 
-vi.mock('../../../components/ui/ToggleSwitch', () => ({
-  ToggleSwitch: ({ label, checked, disabled }) => (
-    <button type="button" role="switch" aria-label={label} aria-checked={checked} disabled={disabled} />
-  ),
-}))
 vi.mock('../../../contexts', () => ({ useNotification: () => ({ showSuccess: vi.fn(), showError: vi.fn() }) }))
 vi.mock('../../../services', () => ({
-  certificatesService: { getAll: vi.fn() },
+  certificatesService: { getAll: vi.fn(), getById: vi.fn(() => Promise.resolve({ data: null })) },
   settingsService: { updateBulk: vi.fn() },
 }))
 vi.mock('../../../lib/fetchAllPages', () => ({ fetchAllPages: () => Promise.resolve([]) }))
@@ -49,6 +37,7 @@ import GeneralSection from '../GeneralSection'
 import SecuritySection from '../SecuritySection'
 import BackupSection from '../BackupSection'
 import AuditSection from '../AuditSection'
+import { blockedWhileSuspended } from '../../../components/shell/__tests__/writeGuardProbe'
 
 const OPERATOR = ['read:settings', 'write:settings']
 const ADMIN = [...OPERATOR, 'admin:settings', 'admin:system']
@@ -56,14 +45,16 @@ const granting = (perms) => (p) => perms.includes(p)
 
 // The field a label belongs to, its control and whether it shows a padlock
 function field(labelKey) {
-  const box = screen.getByText(labelKey).closest('[data-field]')
+  // A product field (mocked) or a field of the mockup (`.field`)
+  const box = screen.getByText(labelKey).closest('[data-field], .field')
   return {
     control: box.querySelector('input, select, textarea'),
     locked: box.querySelector('[data-testid="admin-lock"]') !== null,
   }
 }
 
-const toggle = (labelKey) => screen.getByRole('switch', { name: labelKey })
+// A product switch (mocked) or the mockup's checkbox line
+const toggle = (labelKey) => screen.queryByRole('switch', { name: labelKey }) || screen.getByRole('checkbox', { name: labelKey })
 const saveButtons = () => screen.queryAllByText('common.saveChanges')
 
 describe('GeneralSection', () => {
@@ -97,18 +88,10 @@ describe('GeneralSection', () => {
     expect(screen.getByText('settings.adminFieldsLocked')).toBeInTheDocument()
   })
 
-  it('keeps both save buttons for an operator', () => {
-    const handleSave = vi.fn()
-    renderGeneral({ hasPermission: granting(OPERATOR), handleSave })
-    expect(saveButtons()).toHaveLength(2)
-    fireEvent.click(saveButtons()[1])
-    expect(handleSave).toHaveBeenCalledWith('general')
-  })
-
-  it('puts the notice under the main card save button', () => {
+  it('leaves the save to the page bar: no card button for an operator', () => {
     renderGeneral({ hasPermission: granting(OPERATOR) })
-    const notice = screen.getByText('settings.adminFieldsLocked')
-    expect(notice.parentElement).toBe(saveButtons()[0].parentElement)
+    expect(saveButtons()).toHaveLength(0)
+    expect(field('settings.systemName').control.disabled).toBeFalsy()
   })
 
   it('treats a missing hasPermission as no admin:settings', () => {
@@ -164,38 +147,31 @@ describe('SecuritySection', () => {
     expect(field('settings.ocspResponseValidity').locked).toBe(false)
   })
 
-  it('keeps the save buttons of the mixed cards only', () => {
-    const handleSave = vi.fn()
+  it('has no card save button for an operator: the page bar saves', () => {
     render(
       <SecuritySection
-        settings={{ hsts_env_locked: [] }} updateSetting={vi.fn()} handleSave={handleSave} saving={false}
+        settings={{ hsts_env_locked: [] }} updateSetting={vi.fn()}
         hasPermission={granting(OPERATOR)} encryptionStatus={null}
         anomalies={[]} anomaliesLoading={false} loadAnomalies={vi.fn()}
-        mtlsSettings={{}} setMtlsSettings={vi.fn()} mtlsLoading={false} mtlsSaving={false}
-        handleMtlsSave={vi.fn()} cas={[]}
+        mtlsSettings={{}} setMtlsSettings={vi.fn()} mtlsLoading={false} cas={[]}
       />
     )
-    saveButtons().forEach((b) => fireEvent.click(b))
-    expect(handleSave.mock.calls.map((c) => c[0]).sort()).toEqual(['securityHsts', 'securitySession'])
+    expect(saveButtons()).toHaveLength(0)
+    expect(field('settings.ocspResponseValidity').control.disabled).toBeFalsy()
   })
 
-  it('gives a settings administrator every field and button', () => {
-    const handleSave = vi.fn()
+  it('gives a settings administrator every field', () => {
     render(
       <SecuritySection
-        settings={{ hsts_env_locked: [] }} updateSetting={vi.fn()} handleSave={handleSave} saving={false}
+        settings={{ hsts_env_locked: [] }} updateSetting={vi.fn()}
         hasPermission={granting(['read:settings', 'write:settings', 'admin:settings'])} encryptionStatus={null}
         anomalies={[]} anomaliesLoading={false} loadAnomalies={vi.fn()}
-        mtlsSettings={{}} setMtlsSettings={vi.fn()} mtlsLoading={false} mtlsSaving={false}
-        handleMtlsSave={vi.fn()} cas={[]}
+        mtlsSettings={{}} setMtlsSettings={vi.fn()} mtlsLoading={false} cas={[]}
       />
     )
     for (const key of LOCKED_SWITCHES) expect(toggle(key).disabled, key).toBeFalsy()
     for (const key of LOCKED_FIELDS) expect(field(key).locked, key).toBe(false)
-    saveButtons().forEach((b) => fireEvent.click(b))
-    expect(handleSave.mock.calls.map((c) => c[0]).sort()).toEqual([
-      'security2fa', 'securityAdminAllowlist', 'securityHsts', 'securityKeyRecovery',
-      'securityPassword', 'securitySession'])
+    expect(saveButtons()).toHaveLength(0)
   })
 
   it('keeps the environment locks for an administrator', () => {
@@ -216,18 +192,17 @@ describe('BackupSection', () => {
     />
   )
 
-  it('locks the password only, and keeps the save and create buttons', () => {
+  it('locks the whole schedule, and keeps the create button (the page bar saves)', () => {
     renderBackup(OPERATOR)
     expect(field('settings.autoBackupPassword').control.disabled).toBe(true)
     expect(field('settings.autoBackupPassword').locked).toBe(true)
-    expect(toggle('settings.enableAutoBackups').disabled).toBeFalsy()
-    expect(field('settings.backupFrequency').control.disabled).toBeFalsy()
+    // The mockup's frequency carries the off entry: locked with the rest of the schedule
+    expect(field('settings.backupFrequency').control.disabled).toBe(true)
     expect(field('settings.backupFrequency').control.value).toBe('weekly')
-    const retention = screen.getAllByText('settings.retentionPeriod')
-      .map((n) => n.closest('[data-field]')).find(Boolean).querySelector('input')
-    expect(retention.disabled).toBeFalsy()
-    expect(retention.value).toBe('14')
-    expect(screen.getAllByText('settings.saveSettings')).toHaveLength(2)
+    expect(field('settings.retentionPeriod').control.disabled).toBe(true)
+    expect(field('settings.retentionPeriod').control.value).toBe('14')
+    expect(field('settings.retentionPeriod').locked).toBe(true)
+    expect(screen.queryAllByText('settings.saveSettings')).toHaveLength(0)
     expect(screen.getByText('settings.createBackup')).toBeInTheDocument()
     expect(screen.queryByText('settings.backupCleanupNow')).not.toBeInTheDocument()
   })
@@ -242,6 +217,8 @@ describe('BackupSection', () => {
     renderBackup(ADMIN)
     expect(field('settings.autoBackupPassword').control.disabled).toBeFalsy()
     expect(field('settings.autoBackupPassword').locked).toBe(false)
+    expect(field('settings.backupFrequency').control.disabled).toBeFalsy()
+    expect(field('settings.retentionPeriod').locked).toBe(false)
   })
 })
 
@@ -256,9 +233,9 @@ describe('AuditSection', () => {
     />
   )
 
-  it('keeps the save button for write:settings, retention locked', () => {
+  it('locks the retention for write:settings, no card save button', () => {
     renderAudit(OPERATOR)
-    expect(saveButtons().length).toBeGreaterThan(0)
+    expect(saveButtons()).toHaveLength(0)
     expect(field('settings.logRetention').control.disabled).toBe(true)
     expect(field('settings.logRetention').control.value).toBe('90')
   })
@@ -266,5 +243,13 @@ describe('AuditSection', () => {
   it('hides it without write:settings', () => {
     renderAudit(['read:settings'])
     expect(saveButtons()).toHaveLength(0)
+  })
+})
+
+describe('GeneralSection write guard', () => {
+  it('suspends Generate (metrics token) with the other writes', () => {
+    render(<GeneralSection settings={{}} updateSetting={vi.fn()} handleSave={vi.fn()} saving={false}
+      canWrite={() => true} hasPermission={granting(ADMIN)} />)
+    expect(blockedWhileSuspended(screen.getByText('settings.metrics.generate').closest('button'))).toBe(true)
   })
 })

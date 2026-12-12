@@ -6,16 +6,19 @@ Certificate Templates Management Routes v2.0
 from flask import Blueprint, request, g, Response
 import logging
 from auth.unified import require_auth
-from utils.qc_statements import validate_policy_oids, validate_qc_statements
+from utils.qc_statements import reserved_policy_error, validate_policy_oids, validate_qc_statements
+from utils.custom_extensions import validate_custom_extensions
 from utils.response import success_response, error_response, created_response, no_content_response
 from utils.validity import DEFAULT_TEMPLATE_VALIDITY_DAYS
+from utils.issuance_defaults import default_issue_key_type
 from utils.db_transaction import safe_commit
 from utils.file_validation import validate_upload, JSON_EXTENSIONS
-from utils.sanitize import sanitize_filename
+from utils.sanitize import content_disposition
 from models import db, Certificate, CA
 from models.certificate_template import CertificateTemplate
 from models.policy import CertificatePolicy
 from services.audit_service import AuditService
+from services.policy_service import PolicyViolation
 from services.deletion_blockers import (
     first_blocker, parse_bulk_ids, template_deletion_blockers,
 )
@@ -25,11 +28,18 @@ from datetime import datetime
 import traceback
 
 
+def _stored_custom_extensions(entries):
+    """Column value for a validated list: NULL when empty."""
+    return json.dumps(entries) if entries else None
+
+
 def _template_usage_counts():
-    """Issued-certificate count per template_id, one grouped query."""
+    """Issued-certificate count per template_id, one grouped query, over the certificates the
+    caller reads (#464)."""
+    from auth.ca_scope import certificate_filter
     rows = (
         db.session.query(Certificate.template_id, db.func.count(Certificate.id))
-        .filter(Certificate.template_id.isnot(None))
+        .filter(Certificate.template_id.isnot(None), certificate_filter('read:certificates'))
         .group_by(Certificate.template_id)
         .all()
     )
@@ -44,7 +54,19 @@ bp = Blueprint('templates_v2', __name__)
 
 from utils.validity import (MAX_VALIDITY_DAYS as _MAX_VALIDITY_DAYS,
                             MIN_VALIDITY_DAYS as _MIN_VALIDITY_DAYS,
-                            coerce_validity_days)
+                            coerce_validity_days, requested_seconds, stored_pair)
+
+
+def _apply_validity(template, data):
+    """Write the duration *data* names (#477). ``validity_days`` alone and equal to the
+    stored day count keeps the exact seconds a client that knows only days sent back."""
+    if data.get('validity_seconds') is not None:
+        template.validity_days, template.validity_seconds = data['validity_days'], data['validity_seconds']
+    elif 'validity_seconds' in data or (
+            'validity_days' in data and data['validity_days'] != template.validity_days):
+        template.validity_seconds = None
+        if 'validity_days' in data:
+            template.validity_days = data['validity_days']
 _VALID_DIGESTS = {'sha256', 'sha384', 'sha512'}
 _VALID_TEMPLATE_TYPES = {
     'web_server', 'email', 'vpn_server', 'vpn_client',
@@ -104,16 +126,46 @@ def _coerce_json_object_fields(tpl_data):
     return None
 
 
+# bool("false") is True: a switch sent as text would silently turn on
+_BOOLEAN_FIELDS = ('is_active', 'enforce_san_types', 'ad_derived_subject', 'autoenroll_enabled',
+                   'subject_cn_keep_path')
+
+
+def _cn_pattern_error(data, template=None):
+    """Why the common name pattern of ``template`` once ``data`` is applied cannot be saved,
+    else None: judged on the resulting type and subject source, whichever field changes."""
+    from services.wstep import cn_pattern
+
+    def effective(key, default):
+        return data[key] if key in data else (getattr(template, key) if template is not None else default)
+    return cn_pattern.template_error(effective('template_type', 'custom'),
+                                     effective('ad_derived_subject', False),
+                                     effective('subject_cn_pattern', None))
+
+
 def _validate_template_payload(data, *, partial=False):
     """Returns (ok, err_msg). Sanitises validity_days/key_type/digest/template_type."""
     err = _coerce_json_object_fields(data)
     if err:
         return False, err
+    for field in _BOOLEAN_FIELDS:
+        if field in data and not isinstance(data[field], bool):
+            return False, f'{field} must be true or false'
     if 'pinned_subject_fields' in data:
         cleaned, err = _clean_pinned_subject_fields(data['pinned_subject_fields'])
         if err:
             return False, err
         data['pinned_subject_fields'] = cleaned
+    if 'subject_cn_pattern' in data:
+        pattern = data['subject_cn_pattern']
+        if pattern is not None and not isinstance(pattern, str):
+            return False, 'subject_cn_pattern must be text'
+        data['subject_cn_pattern'] = (pattern or '').strip() or None
+    if 'custom_extensions' in data:
+        cleaned, err = validate_custom_extensions(data['custom_extensions'])
+        if err:
+            return False, err
+        data['custom_extensions'] = cleaned
     if 'validity_days' in data:
         v = coerce_validity_days(data['validity_days'])
         if v is None:
@@ -124,6 +176,14 @@ def _validate_template_payload(data, *, partial=False):
     elif not partial:
         # default applied at object creation, no-op
         pass
+    if 'validity_seconds' in data:
+        if data['validity_seconds'] in (None, ''):
+            data['validity_seconds'] = None   # the days alone
+        else:
+            seconds, err = requested_seconds(data, data.get('validity_days'))
+            if err:
+                return False, err
+            data['validity_days'], data['validity_seconds'] = stored_pair(seconds)
     if 'key_type' in data:
         if not data['key_type']:
             data.pop('key_type')    # unset: the default on create, unchanged on update
@@ -155,13 +215,16 @@ def _validate_template_payload(data, *, partial=False):
                   + validate_policy_oids(ext.get('certificate_policies')))
         if errors:
             return False, '; '.join(errors)
+        err = reserved_policy_error(ext.get('certificate_policies'))
+        if err:
+            return False, err
         if isinstance(ext.get('certificate_policies'), list):
             ext['certificate_policies'] = [o.strip() for o in ext['certificate_policies']]
     return True, None
 
 
 @bp.route('/api/v2/templates', methods=['GET'])
-@require_auth(["read:templates"])
+@require_auth(["read:templates"], ca_scoped=True)
 def list_templates():
     """
     List all certificate templates
@@ -220,8 +283,8 @@ def list_templates():
         search_pattern = f'%{safe_search}%'
         query = query.filter(
             db.or_(
-                CertificateTemplate.name.ilike(search_pattern),
-                CertificateTemplate.description.ilike(search_pattern)
+                CertificateTemplate.name.ilike(search_pattern, escape='\\'),
+                CertificateTemplate.description.ilike(search_pattern, escape='\\')
             )
         )
     
@@ -279,6 +342,9 @@ def create_template():
     ok, err = _validate_template_payload(data)
     if not ok:
         return error_response(err, 400)
+    err = _cn_pattern_error(data)
+    if err:
+        return error_response(err, 400)
     
     # Prepare extensions template
     extensions = data.get('extensions_template', {})
@@ -309,14 +375,20 @@ def create_template():
                 "basic_constraints": {"ca": False}
             }
     
+    try:
+        key_type = data.get('key_type') or default_issue_key_type()
+    except PolicyViolation as exc:
+        return error_response(str(exc), 400)
+
     # Create template
     template = CertificateTemplate(
         name=data['name'],
         description=data.get('description', ''),
         template_type=data['template_type'],
-        key_type=data.get('key_type', 'RSA-2048'),
+        key_type=key_type,
         validity_days=data.get('validity_days',
                                 DEFAULT_TEMPLATE_VALIDITY_DAYS),
+        validity_seconds=data.get('validity_seconds'),
         digest=data.get('digest', 'sha256'),
         dn_template=json.dumps(data.get('dn_template', {})),
         extensions_template=json.dumps(extensions),
@@ -327,6 +399,9 @@ def create_template():
         autoenroll_enabled=bool(data.get('autoenroll_enabled', False)),
         allowed_ad_group=(data.get('allowed_ad_group') or '').strip()[:255] or None,
         pinned_subject_fields=json.dumps(data.get('pinned_subject_fields') or {}),
+        subject_cn_pattern=data.get('subject_cn_pattern'),
+        subject_cn_keep_path=data.get('subject_cn_keep_path', False),
+        custom_extensions=_stored_custom_extensions(data.get('custom_extensions')),
         created_by=g.current_user.username
     )
 
@@ -354,7 +429,7 @@ def create_template():
 
 
 @bp.route('/api/v2/templates/<int:template_id>', methods=['GET'])
-@require_auth(["read:templates"])
+@require_auth(["read:templates"], ca_scoped=True)
 def get_template(template_id):
     """Get single template details"""
     template = db.session.get(CertificateTemplate, template_id)
@@ -362,10 +437,33 @@ def get_template(template_id):
         return error_response('Template not found', 404)
 
     data = template.to_dict()
+    from auth.ca_scope import certificate_filter
     data['usage_count'] = (
-        Certificate.query.filter_by(template_id=template.id).count()
+        Certificate.query.filter_by(template_id=template.id).filter(certificate_filter('read:certificates')).count()
     )
     return success_response(data=data)
+
+
+def _set_template_active(template, active):
+    template.is_active = active
+    template.updated_by = g.current_user.username
+    template.updated_at = utc_now()
+    try:
+        db.session.commit()
+        AuditService.log_action(
+            action='template_update',
+            resource_type='template',
+            resource_id=str(template.id),
+            resource_name=template.name,
+            details=f"{'Activated' if active else 'Deactivated'} template: {template.name}",
+            success=True
+        )
+        return success_response(data=template.to_dict(),
+                                message=f"Template {template.name} {'activated' if active else 'deactivated'}")
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f'Failed to update template: {e}')
+        return error_response('Failed to update template', 500)
 
 
 @bp.route('/api/v2/templates/<int:template_id>', methods=['PUT'])
@@ -385,15 +483,20 @@ def update_template(template_id):
     if not template:
         return error_response('Template not found', 404)
     
-    # Prevent updating system templates
-    if template.is_system:
-        return error_response('Cannot modify system templates', 403)
-    
     data = request.get_json()
+
+    # A system template stays UCM's to update: it can only be switched off and on
+    if template.is_system:
+        if not isinstance(data, dict) or set(data) != {'is_active'} or not isinstance(data['is_active'], bool):
+            return error_response('Cannot modify system templates; duplicate one to change it', 403)
+        return _set_template_active(template, data['is_active'])
 
     # Validate any provided fields (validity bounds + enums)
     ok, err = _validate_template_payload(data, partial=True)
     if not ok:
+        return error_response(err, 400)
+    err = _cn_pattern_error(data, template)
+    if err:
         return error_response(err, 400)
 
     # Update fields
@@ -416,8 +519,8 @@ def update_template(template_id):
     if 'key_type' in data:
         template.key_type = data['key_type']
 
-    if 'validity_days' in data:
-        template.validity_days = data['validity_days']  # already coerced to int by _validate_template_payload
+    # Already coerced by _validate_template_payload
+    _apply_validity(template, data)
 
     if 'digest' in data:
         template.digest = data['digest']  # already lowercased
@@ -429,7 +532,7 @@ def update_template(template_id):
         template.extensions_template = json.dumps(data['extensions_template'])
     
     if 'is_active' in data:
-        template.is_active = bool(data['is_active'])
+        template.is_active = data['is_active']
 
     if 'enforce_san_types' in data:
         template.enforce_san_types = bool(data['enforce_san_types'])
@@ -445,6 +548,15 @@ def update_template(template_id):
 
     if 'pinned_subject_fields' in data:
         template.pinned_subject_fields = json.dumps(data['pinned_subject_fields'] or {})
+
+    if 'subject_cn_pattern' in data:
+        template.subject_cn_pattern = data['subject_cn_pattern']
+
+    if 'subject_cn_keep_path' in data:
+        template.subject_cn_keep_path = data['subject_cn_keep_path']
+
+    if 'custom_extensions' in data:
+        template.custom_extensions = _stored_custom_extensions(data['custom_extensions'])
 
     template.updated_by = g.current_user.username
     template.updated_at = utc_now()
@@ -580,16 +692,21 @@ def duplicate_template(template_id):
         template_type=template.template_type,
         key_type=template.key_type,
         validity_days=template.validity_days,
+        validity_seconds=template.validity_seconds,
         digest=template.digest,
         dn_template=template.dn_template,
         extensions_template=template.extensions_template,
         is_system=False,
-        is_active=template.is_active,
+        # A copy is made to be edited and used, whatever the original's state
+        is_active=True,
         enforce_san_types=template.enforce_san_types,
         ad_derived_subject=template.ad_derived_subject,
         autoenroll_enabled=template.autoenroll_enabled,
         allowed_ad_group=template.allowed_ad_group,
         pinned_subject_fields=template.pinned_subject_fields,
+        subject_cn_pattern=template.subject_cn_pattern,
+        subject_cn_keep_path=bool(template.subject_cn_keep_path),
+        custom_extensions=template.custom_extensions,
         created_by=g.current_user.username
     )
 
@@ -625,6 +742,8 @@ def _template_export_dict(template):
         'template_type': template.template_type,
         'key_type': template.key_type,
         'validity_days': template.validity_days,
+        # NULL for days alone; an older version reads validity_days, the ceiling in days
+        'validity_seconds': template.validity_seconds,
         'digest': template.digest,
         'dn_template': template.dn_template,
         'extensions_template': template.extensions_template,
@@ -638,6 +757,9 @@ def _template_export_dict(template):
             json.loads(template.pinned_subject_fields)
             if template.pinned_subject_fields else {}
         ),
+        'subject_cn_pattern': template.subject_cn_pattern,
+        'subject_cn_keep_path': bool(template.subject_cn_keep_path),
+        'custom_extensions': template.custom_extensions_list(),
     }
 
 
@@ -659,7 +781,7 @@ def export_template(template_id):
     return Response(
         json.dumps(export_data, indent=2),
         mimetype='application/json',
-        headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(template.name)}.json"'}
+        headers={'Content-Disposition': content_disposition(template.name, '.json', fallback=f'template-{template.id}')}
     )
 
 
@@ -748,12 +870,16 @@ def import_template():
                 if not update_existing:
                     skipped.append(f"{tpl_data['name']} (already exists)")
                     continue
+                err = _cn_pattern_error(tpl_data, existing)
+                if err:
+                    skipped.append(f"{tpl_data['name']} ({err})")
+                    continue
                 
                 # Update existing
                 existing.description = tpl_data.get('description', existing.description)
                 existing.template_type = tpl_data.get('template_type', existing.template_type)
                 existing.key_type = tpl_data.get('key_type', existing.key_type)
-                existing.validity_days = tpl_data.get('validity_days', existing.validity_days)
+                _apply_validity(existing, tpl_data)
                 existing.digest = tpl_data.get('digest', existing.digest)
                 if 'dn_template' in tpl_data:
                     existing.dn_template = json.dumps(tpl_data['dn_template'])
@@ -770,17 +896,28 @@ def import_template():
                     existing.allowed_ad_group = (tpl_data['allowed_ad_group'] or '').strip()[:255] or None
                 if 'pinned_subject_fields' in tpl_data:
                     existing.pinned_subject_fields = json.dumps(tpl_data['pinned_subject_fields'] or {})
+                if 'subject_cn_pattern' in tpl_data:
+                    existing.subject_cn_pattern = tpl_data['subject_cn_pattern']
+                if 'subject_cn_keep_path' in tpl_data:
+                    existing.subject_cn_keep_path = tpl_data['subject_cn_keep_path']
+                if 'custom_extensions' in tpl_data:
+                    existing.custom_extensions = _stored_custom_extensions(tpl_data['custom_extensions'])
                 updated.append(existing.name)
             else:
+                err = _cn_pattern_error(tpl_data)
+                if err:
+                    skipped.append(f"{tpl_data['name']} ({err})")
+                    continue
                 # Create new — _validate_template_payload already enforced enums + bounds.
                 # Default template_type=custom (was 'server', not in valid set).
                 template = CertificateTemplate(
                     name=tpl_data['name'],
                     description=tpl_data.get('description', ''),
                     template_type=tpl_data.get('template_type', 'custom'),
-                    key_type=tpl_data.get('key_type', 'RSA-2048'),
+                    key_type=tpl_data.get('key_type') or default_issue_key_type(),
                     validity_days=tpl_data.get(
                         'validity_days', DEFAULT_TEMPLATE_VALIDITY_DAYS),
+                    validity_seconds=tpl_data.get('validity_seconds'),
                     digest=tpl_data.get('digest', 'sha256'),
                     dn_template=json.dumps(tpl_data.get('dn_template') or {}),
                     extensions_template=json.dumps(tpl_data.get('extensions_template') or {}),
@@ -792,6 +929,9 @@ def import_template():
                     autoenroll_enabled=bool(tpl_data.get('autoenroll_enabled', False)),
                     allowed_ad_group=(tpl_data.get('allowed_ad_group') or '').strip()[:255] or None,
                     pinned_subject_fields=json.dumps(tpl_data.get('pinned_subject_fields') or {}),
+                    subject_cn_pattern=tpl_data.get('subject_cn_pattern'),
+                    subject_cn_keep_path=tpl_data.get('subject_cn_keep_path', False),
+                    custom_extensions=_stored_custom_extensions(tpl_data.get('custom_extensions')),
                 )
                 db.session.add(template)
                 imported.append(template.name)
@@ -834,6 +974,9 @@ def import_template():
         db.session.rollback()
         logger.error(f'Template import invalid JSON: {e}')
         return error_response('Invalid JSON format', 400)
+    except PolicyViolation as e:
+        db.session.rollback()
+        return error_response(str(e), 400)
     except Exception as e:
         db.session.rollback()
         logger.error(f"Template Import Error: {str(e)}")
@@ -847,7 +990,7 @@ def import_template():
 # ============================================================================
 
 @bp.route('/api/v2/cas/<int:ca_id>/templates', methods=['GET'])
-@require_auth(['read:cas', 'read:templates'])
+@require_auth(['read:cas', 'read:templates'], ca_scoped=True)
 def list_templates_with_pin_status(ca_id):
     """
     List all templates with pin status for a specific CA
@@ -856,11 +999,9 @@ def list_templates_with_pin_status(ca_id):
     
     Returns all templates with is_pinned flag indicating which are pinned to this CA.
     """
-    # Verify CA exists
-    ca = db.session.get(CA, ca_id)
-    if not ca:
-        return error_response('CA not found', 404)
-    
+    from auth import ca_scope
+    ca = ca_scope.usable_ca(ca_id, 'read:cas')
+
     try:
         templates = TemplateService.get_templates_with_pin_status(ca_id)
         

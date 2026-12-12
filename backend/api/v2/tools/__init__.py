@@ -2,9 +2,6 @@
 Certificate Tools API endpoints
 SSL checker, decoders, converters, key matcher
 """
-import os
-import socket
-import ipaddress
 from datetime import datetime, timezone
 from utils.days_remaining import days_remaining as compute_days_remaining
 
@@ -18,20 +15,29 @@ from cryptography.x509.oid import NameOID, ExtensionOID
 
 import logging
 
+from utils.cert_extensions import san_texts
+from utils.csr_extensions import csr_extensions
 from utils.datetime_utils import utc_isoformat
 from utils.foreign_algorithms import describe_public_key, spki_der
+from utils.key_facts import key_facts
 from utils.signature_label import signature_algorithm_label
 
 logger = logging.getLogger(__name__)
 
 tools_bp = Blueprint('tools', __name__, url_prefix='/api/v2/tools')
 
+# An API key reaches the tools with a certificate or CSR scope; sessions need none
+TOOL_KEY_SCOPES = ['read:certificates', 'write:certificates', 'read:csrs', 'write:csrs']
+
 
 def get_extension_value(cert, oid):
     """Get extension value safely"""
+    return get_extension_value_from(cert.extensions, oid)
+
+
+def get_extension_value_from(extensions, oid):
     try:
-        ext = cert.extensions.get_extension_for_oid(oid)
-        return ext.value
+        return extensions.get_extension_for_oid(oid).value
     except x509.ExtensionNotFound:
         return None
 
@@ -40,8 +46,8 @@ def format_name(name):
     """Format X.509 Name to dict"""
     result = {}
     for attr in name:
-        oid_name = attr.oid._name
-        result[oid_name] = attr.value
+        # A repeated attribute keeps its last value: the most specific CN, as Certificate.common_name
+        result[attr.oid._name] = attr.value
     return result
 
 
@@ -74,7 +80,12 @@ def cert_to_dict(cert):
     # Public key info
     foreign = describe_public_key(cert)
     pub_key = None if foreign else cert.public_key()
-    if foreign:
+    facts = key_facts(cert)
+    if facts['post_quantum']:
+        result['public_key'] = {'type': facts['key_algorithm'], 'size': None}
+        if foreign:
+            result['public_key']['oid'] = foreign['oid']
+    elif foreign:
         result['public_key'] = _foreign_key_dict(foreign)
     elif isinstance(pub_key, rsa.RSAPublicKey):
         result['public_key'] = {
@@ -90,6 +101,7 @@ def cert_to_dict(cert):
         }
     else:
         result['public_key'] = {'type': type(pub_key).__name__}
+    result['public_key'].update(security_level=facts['security_level'], post_quantum=facts['post_quantum'])
 
     # Fingerprints
     result['fingerprints'] = {
@@ -103,7 +115,7 @@ def cert_to_dict(cert):
     # SANs
     san = get_extension_value(cert, ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
     if san:
-        result['extensions']['subject_alt_names'] = [str(name) for name in san]
+        result['extensions']['subject_alt_names'] = san_texts(san)
 
     # Key Usage
     ku = get_extension_value(cert, ExtensionOID.KEY_USAGE)
@@ -166,7 +178,12 @@ def csr_to_dict(csr):
     # Public key info
     foreign = describe_public_key(csr)
     pub_key = None if foreign else csr.public_key()
-    if foreign:
+    facts = key_facts(csr)
+    if facts['post_quantum']:
+        result['public_key'] = {'type': facts['key_algorithm'], 'size': None}
+        if foreign:
+            result['public_key']['oid'] = foreign['oid']
+    elif foreign:
         result['public_key'] = _foreign_key_dict(foreign)
     elif isinstance(pub_key, rsa.RSAPublicKey):
         result['public_key'] = {
@@ -182,18 +199,17 @@ def csr_to_dict(csr):
         }
     else:
         result['public_key'] = {'type': type(pub_key).__name__}
+    result['public_key'].update(security_level=facts['security_level'], post_quantum=facts['post_quantum'])
 
-    # Extensions from CSR attributes
+    # Requested extensions; ones that cannot be decoded leave the rest of the CSR readable
     result['extensions'] = {}
     try:
-        for attr in csr.attributes:
-            if attr.oid == x509.oid.AttributeOID.EXTENSION_REQUEST:
-                for ext in attr.value:
-                    if ext.oid == ExtensionOID.SUBJECT_ALTERNATIVE_NAME:
-                        san = ext.value
-                        result['extensions']['subject_alt_names'] = [str(name) for name in san]
-    except Exception:
-        pass
+        san = get_extension_value_from(csr_extensions(csr), ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+    except (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType) as exc:
+        logger.info(f'CSR extensions cannot be read: {exc}')
+        san = None
+    if san:
+        result['extensions']['subject_alt_names'] = san_texts(san)
 
     return result
 
@@ -214,35 +230,6 @@ def get_public_key_bytes(obj):
         encoding=serialization.Encoding.DER,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-
-
-def is_safe_host(hostname):
-    """
-    Check if hostname is safe to connect to (SSRF protection)
-    UCM is a self-hosted PKI tool — private/local network access is allowed
-    since users need to check certificates on their own infrastructure.
-    Only link-local and multicast addresses are blocked.
-    """
-    ALLOWED_DOMAINS = os.getenv('SSRF_ALLOWED_DOMAINS', '').split(',')
-    if hostname in ALLOWED_DOMAINS:
-        return True
-
-    try:
-        ip = ipaddress.ip_address(hostname)
-        if ip.is_link_local or ip.is_multicast:
-            return False
-        return True
-    except ValueError:
-        # It's a hostname - resolve it (supports both IPv4 and IPv6)
-        try:
-            results = socket.getaddrinfo(hostname, None)
-            for family, _, _, _, sockaddr in results:
-                ip = ipaddress.ip_address(sockaddr[0])
-                if ip.is_link_local or ip.is_multicast:
-                    return False
-            return True
-        except (socket.gaierror, ValueError):
-            return False
 
 
 from . import ssl_checker, decoder, key_matcher, converter  # noqa: F401, E402

@@ -26,10 +26,64 @@ def policy_validity_reason(policy_name: str, max_days: int) -> str:
     return f'policy "{policy_name}" caps validity at {max_days} day(s)'
 
 
+def duration_shortened(requested_seconds: int, granted_seconds: int, reason: str) -> str:
+    """validity_shortened for durations in seconds; whole days keep its wording, in whole days."""
+    from utils.validity import SECONDS_PER_DAY, format_duration
+    if requested_seconds % SECONDS_PER_DAY == 0 and granted_seconds % SECONDS_PER_DAY == 0 \
+            and granted_seconds >= SECONDS_PER_DAY:
+        return validity_shortened(requested_seconds // SECONDS_PER_DAY,
+                                  granted_seconds // SECONDS_PER_DAY, reason)
+    return (f'Issued for {format_duration(granted_seconds)} instead of the '
+            f'{format_duration(requested_seconds)} requested: {reason}.')
+
+
+def policy_duration_reason(policy_name: str, max_seconds: int) -> str:
+    """policy_validity_reason for a cap in seconds; a cap in whole days keeps its wording."""
+    from utils.validity import SECONDS_PER_DAY, format_duration
+    if max_seconds % SECONDS_PER_DAY == 0:
+        return policy_validity_reason(policy_name, max_seconds // SECONDS_PER_DAY)
+    return f'policy "{policy_name}" caps validity at {format_duration(max_seconds)}'
+
+
 def issuer_expiry_reason(not_after) -> str:
     """Why the issuing CA shortened it."""
     return (f'the issuing CA certificate expires on '
             f'{not_after.strftime("%Y-%m-%d")} and no certificate may outlive it')
+
+
+def digest_ignored(requested: str, key_label: str) -> str:
+    """A digest was asked for a key whose signature scheme fixes its own hash."""
+    return (f'Digest {requested} ignored: {key_label} signs without a '
+            f'separate digest.')
+
+
+def digest_replaced(requested: str, granted: str, policy_name: str) -> str:
+    """A policy moved the signature off the template's digest."""
+    return (f'Signature digest {requested.upper()} replaced by {granted.upper()} '
+            f'by policy "{policy_name}".')
+
+
+def key_usage_dropped(bits, key_label: str, family=None, signature_added=False) -> str:
+    """KeyUsage bits that were asked for and that the certified key cannot honour."""
+    reason = {'EC': 'encrypt only through keyAgreement',
+              'RSA': 'transport keys and do not agree on them (RFC 3279 §2.3.1)'}.get(family, 'only sign')
+    text = f'{", ".join(bits)} removed from the key usage: {key_label} keys {reason}.'
+    if signature_added:
+        text += ' digitalSignature is set instead, since a key usage cannot be empty.'
+    return text
+
+
+def related_certificate_dropped(cert_id, why: str) -> str:
+    """A renewal left out the RelatedCertificate extension the original carried."""
+    return (f'Certificate {cert_id} was renewed without its RelatedCertificate extension '
+            f'(RFC 9763): the certificate it named {why}, and a CA names only a certificate '
+            f'the request lists.')
+
+
+def validation_type_dropped(cert_id, oids) -> str:
+    """A renewal left out the CA/B Forum validation type the original carried."""
+    return (f'Certificate {cert_id} was renewed without its CA/Browser Forum validation type '
+            f'{", ".join(oids)}: it is no longer listed by its template or its CA.')
 
 
 def collect(*notices) -> List[str]:
@@ -55,6 +109,12 @@ __all__ = [
     'validity_shortened',
     'policy_validity_reason',
     'issuer_expiry_reason',
+    'duration_shortened',
+    'policy_duration_reason',
+    'digest_ignored',
+    'digest_replaced',
+    'key_usage_dropped',
+    'related_certificate_dropped',
     'collect',
     'meta_with_notices',
 ]

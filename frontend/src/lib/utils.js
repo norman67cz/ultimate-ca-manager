@@ -1,7 +1,11 @@
 import { clsx } from 'clsx'
+import i18next from 'i18next'
 import { twMerge } from 'tailwind-merge'
 import { getAppTimezone } from '../stores/timezoneStore'
 import { getDateFormat, getShowTime } from '../stores/dateFormatStore'
+import { sanitizeDownloadName } from './filename'
+import { csvCell } from './csv'
+import { serverDate } from './serverTime'
 
 export function cn(...inputs) {
   return twMerge(clsx(inputs))
@@ -21,12 +25,42 @@ export function safeJsonParse(json, fallback = []) {
 }
 
 /**
- * Extract Common Name from subject DN
+ * Extract Common Name from subject DN. A subject dict (decode-csr, the tools) gives its
+ * commonName; any other value that is not a string gives ''.
  */
 export function extractCN(subject) {
   if (!subject) return ''
+  if (typeof subject === 'object') return Array.isArray(subject) ? '' : String(subject.commonName || subject.CN || '')
+  if (typeof subject !== 'string') return ''
   const match = subject.match(/CN=([^,]+)/)
   return match ? match[1] : subject
+}
+
+const DN_SHORT = [
+  ['commonName', 'CN'], ['organizationalUnitName', 'OU'], ['organizationName', 'O'], ['localityName', 'L'],
+  ['stateOrProvinceName', 'ST'], ['countryName', 'C'], ['emailAddress', 'E'],
+]
+
+/** An attribute value escaped as RFC 4514 section 2.4 requires, so a DN of them reads back unambiguously. */
+export function escapeDnValue(value) {
+  const chars = [...String(value)]
+  return chars.map((c, i) => {
+    if ('"+,;<>\\'.includes(c)) return `\\${c}`
+    if (c === '\0') return '\\00'
+    if ((i === 0 && (c === ' ' || c === '#')) || (i === chars.length - 1 && c === ' ')) return `\\${c}`
+    return c
+  }).join('')
+}
+
+/** A subject as a readable DN: a dict of attribute names in a fixed order (CN first), a string as it is. */
+export function subjectText(subject) {
+  if (typeof subject === 'string') return subject
+  if (!subject || typeof subject !== 'object' || Array.isArray(subject)) return ''
+  const known = new Map(DN_SHORT)
+  const rdn = (type, value) => `${type}=${escapeDnValue(value)}`
+  const parts = DN_SHORT.filter(([name]) => subject[name]).map(([name, short]) => rdn(short, subject[name]))
+  for (const [name, value] of Object.entries(subject)) if (!known.has(name) && value) parts.push(rdn(name, value))
+  return parts.join(', ')
 }
 
 /**
@@ -64,13 +98,14 @@ export function extractData(obj, key, fallback = null) {
 /**
  * Format date for display
  */
-export function formatDate(date, options = {}) {
+export function formatDate(date, { time, ...options } = {}) {
   if (!date) return '-'
   try {
     const tz = getAppTimezone()
     const fmt = getDateFormat()
-    const showTime = getShowTime()
-    const d = new Date(date)
+    // `time` (true or false) overrides the user's "show time" preference for one call
+    const showTime = typeof time === 'boolean' ? time : getShowTime()
+    const d = serverDate(date)
 
     const timeOpts = showTime ? { hour: '2-digit', minute: '2-digit' } : {}
 
@@ -100,7 +135,15 @@ export function formatDate(date, options = {}) {
       return parts.map(p => p.value).join('')
     }
 
-    return new Intl.DateTimeFormat(fmt === 'us' ? 'en-US' : undefined, formatMap[fmt] || formatMap.short).format(d)
+    // Month names in the language shown (i18next), the browser's only before it is ready
+    const locale = fmt === 'us' ? 'en-US' : (i18next.resolvedLanguage || i18next.language || undefined)
+    const opts = formatMap[fmt] || formatMap.short
+    try {
+      return new Intl.DateTimeFormat(locale, opts).format(d)
+    } catch (err) {
+      if (!(err instanceof RangeError) || !locale) throw err
+      return new Intl.DateTimeFormat(undefined, opts).format(d)
+    }
   } catch {
     return '-'
   }
@@ -115,23 +158,10 @@ export function formatDate(date, options = {}) {
 export function exportToCSV(data, columns, filename = 'export') {
   if (!data || data.length === 0) return
   
-  // Build CSV headers
-  const headers = columns.map(col => col.header || col.key)
-  
-  // Build CSV rows
-  const rows = data.map(row => 
-    columns.map(col => {
-      let value = row[col.key]
-      // Handle nested values
-      if (col.accessor) value = col.accessor(row)
-      // Escape quotes and wrap in quotes if contains comma
-      if (value === null || value === undefined) value = ''
-      value = String(value)
-      if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-        value = `"${value.replace(/"/g, '""')}"`
-      }
-      return value
-    }).join(',')
+  const headers = columns.map(col => csvCell(col.header || col.key))
+  // A cell a spreadsheet would run as a formula starts with a quote (csvCell)
+  const rows = data.map(row =>
+    columns.map(col => csvCell(col.accessor ? col.accessor(row) : row[col.key])).join(',')
   )
   
   // Combine and download
@@ -139,7 +169,7 @@ export function exportToCSV(data, columns, filename = 'export') {
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download = `${filename}-${new Date().toISOString().split('T')[0]}.csv`
+  link.download = sanitizeDownloadName(`${filename}-${new Date().toISOString().split('T')[0]}.csv`)
   link.click()
   URL.revokeObjectURL(link.href)
 }
@@ -157,10 +187,20 @@ export function exportToJSON(data, filename = 'export') {
   const blob = new Blob([json], { type: 'application/json' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download = `${filename}-${new Date().toISOString().split('T')[0]}.json`
+  link.download = sanitizeDownloadName(`${filename}-${new Date().toISOString().split('T')[0]}.json`)
   link.click()
   URL.revokeObjectURL(link.href)
 }
+/**
+ * Warn that an export left unreadable rows out of its file; the client sets blob.skippedCount
+ * from the X-Skipped-*-Count header. Returns the count.
+ */
+export function warnSkippedExport(blob, t, showWarning) {
+  const count = blob?.skippedCount || 0
+  if (count) showWarning(t('export.skippedUnreadable', { count }))
+  return count
+}
+
 /**
  * Trigger a browser file download from a Blob
  * @param {Blob} blob - The blob to download
@@ -170,7 +210,7 @@ export function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = filename
+  a.download = sanitizeDownloadName(filename)
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
@@ -233,24 +273,12 @@ export function publicBaseUrl(configured, fallbackPath) {
  * between the 7-day and 30-day bands. Prefer the server's field when the
  * payload has one; CA payloads do not.
  */
-export function daysRemaining(validTo) {
+export function daysRemaining(validTo, now = new Date()) {
   if (!validTo) return null
-  const end = new Date(validTo)
+  const end = serverDate(validTo)
   if (Number.isNaN(end.getTime())) return null
-  const millis = end - new Date()
+  const millis = end - new Date(now)
   return millis > 0 ? Math.ceil(millis / 86400000) : Math.floor(millis / 86400000)
-}
-
-/**
- * Parse a date string ensuring UTC interpretation.
- * Backend stores UTC timestamps without 'Z' suffix — JS would parse as local time.
- */
-function parseUTC(date) {
-  if (date instanceof Date) return date
-  if (typeof date === 'string' && !date.endsWith('Z') && !date.includes('+') && !date.includes('-', 10)) {
-    return new Date(date + 'Z')
-  }
-  return new Date(date)
 }
 
 /**
@@ -271,7 +299,7 @@ export function formatRelativeTime(date, t) {
   if (!date) return '-'
 
   const now = new Date()
-  const then = parseUTC(date)
+  const then = serverDate(date)
   const diffMs = now - then
   if (diffMs < 0) return formatDate(date)
   const diffSecs = Math.floor(diffMs / 1000)
@@ -307,3 +335,7 @@ export function formatRelativeTime(date, t) {
 
   return formatDate(date)
 }
+
+// On hold: still revocable for good, never held again (RFC 5280 §5.2.4)
+export const isOnHold = (cert) => !!cert?.revoked
+  && (cert.revoke_reason === 'certificateHold' || cert.revoke_reason === 'certificate_hold')

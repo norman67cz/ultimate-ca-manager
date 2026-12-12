@@ -39,14 +39,6 @@ vi.mock('../../../components', () => ({
   Modal: ({ open, children }) => (open ? <div>{children}</div> : null),
   Button: ({ children, ...props }) => <button {...props}>{children}</button>,
   Input: ({ label, ...props }) => <input aria-label={label || props.name} {...props} />,
-  Select: ({ label, options = [], value, onChange, helperText }) => (
-    <>
-      <select aria-label={label} value={value ?? ''} onChange={(e) => onChange?.(e.target.value)}>
-        {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-      {helperText && <span>{helperText}</span>}
-    </>
-  ),
 }))
 
 import { CreateCAModal } from '../CreateCAModal'
@@ -68,7 +60,7 @@ describe('CreateCAModal policy algorithms (#397)', () => {
     renderModal({ allowed_key_types: null, allowed_digests: null })
     await waitFor(() => {
       expect(mocks.getEffective).toHaveBeenCalled()
-      expect(optionValues('common.keyAlgorithm')).toEqual(['RSA', 'ECDSA'])
+      expect(optionValues('common.keyAlgorithm')).toEqual(['RSA', 'ECDSA', 'EdDSA', 'ML-DSA'])
       expect(optionValues('common.signatureAlgorithm')).toEqual(['auto', 'sha256', 'sha384', 'sha512'])
     })
   })
@@ -98,7 +90,7 @@ describe('CreateCAModal policy algorithms (#397)', () => {
   })
 
   it('blocks creation when the policies allow no key type', async () => {
-    renderModal({ allowed_key_types: ['ED25519'], allowed_digests: null })
+    renderModal({ allowed_key_types: ['DSA-1024'], allowed_digests: null })
     expect(await screen.findByText('cas.create.noKeyTypeAllowedByPolicy')).toBeTruthy()
     expect(screen.getByText('common.createCA').closest('button').disabled).toBe(true)
   })

@@ -25,6 +25,7 @@ _OPERATION_LABELS = {
     'issuance': 'Issuance', 'renewal': 'Renewal', 'revocation': 'Revocation',
     'certificate': 'Issuance', 'csr': 'CSR signing',
     'ca_revocation': 'CA revocation', 'ca_creation': 'CA creation',
+    'cross_revocation': 'Cross-certificate revocation',
 }
 
 
@@ -48,9 +49,16 @@ def validated_emails(value):
     return emails, None
 
 
-def recipients(policy) -> list:
+def _ca_ids(value) -> frozenset:
+    """The CA ids an operation names: one id, or the ids of a revocation's scope."""
+    values = value if isinstance(value, (list, tuple, set, frozenset)) else [value]
+    return frozenset(v for v in values if isinstance(v, int) and not isinstance(v, bool))
+
+
+def recipients(policy, ca_ids=None) -> list:
     """The policy's own addresses, else the e-mails of its approvers: the
-    members of its approval group, or without one every user who may approve."""
+    members of its approval group, or without one every user who may approve.
+    An approver limited to some CAs is told only of an operation on one of them (*ca_ids*, #464)."""
     try:
         own = json.loads(policy.notification_emails) if policy.notification_emails else []
     except (TypeError, ValueError):
@@ -58,8 +66,9 @@ def recipients(policy) -> list:
     own, _err = validated_emails(own if isinstance(own, list) else [])
     if own:
         return own
-    from auth.permissions import get_effective_permissions
+    from auth.permissions import get_access
     from auth.unified import has_permission
+    named = _ca_ids(ca_ids)
     from models import User
     if policy.approval_group_id:
         from models.group import GroupMember
@@ -71,7 +80,9 @@ def recipients(policy) -> list:
     for user in users:
         if not user.active or not user.email or user.email in found:
             continue
-        if has_permission('write:approvals', get_effective_permissions(user)):
+        access = get_access(user)
+        if has_permission('write:approvals', access.global_perms) or (
+                named & access.scoped.get('write:approvals', frozenset())):
             found.append(user.email)
     return found[:MAX_RECIPIENTS]
 
@@ -108,6 +119,7 @@ def violation(policies, reasons_by_policy: dict, context: dict = None):
             'operation': context.get('operation') or 'issuance',
             'subject': context.get('subject'),
             'ca': context.get('ca') or _ca_name(context.get('ca_id')),
+            'ca_ids': sorted(_ca_ids(context.get('ca_id'))),
             'requester': context.get('requester'),
             'reasons': list(reasons),
         })
@@ -128,6 +140,7 @@ def approval_queued(policy, approval, request_data: dict):
         'operation': approval.request_type,
         'subject': subject,
         'ca': _ca_name(data.get('ca_id')),
+        'ca_ids': [approval.ca_id] if approval.ca_id is not None else [],
         'requester': requester or _current_requester(),
         'reasons': [r for r in (data.get('reason'), approval.requester_comment) if r],
         'approval_id': approval.id,
@@ -185,13 +198,13 @@ def _dispatch(policy_id, kind, resource_id, details):
 
 def _recently_logged(kind, resource_id, exclude_id=None):
     from models.email_notification import NotificationLog
-    from utils.datetime_utils import utc_now
-    # Sent, or being sent by another worker: a failed attempt does not count
+    from services.scheduler_leader import cluster_utc_now
+    # Sent, or being sent by another worker or node: a failed attempt does not count
     query = NotificationLog.query.filter(
         NotificationLog.type == kind, NotificationLog.resource_type == 'policy',
         NotificationLog.resource_id == resource_id,
         NotificationLog.status.in_(('sent', 'pending')),
-        NotificationLog.sent_at >= utc_now() - DEDUP_WINDOW)
+        NotificationLog.sent_at >= cluster_utc_now() - DEDUP_WINDOW)
     if exclude_id is not None:
         query = query.filter(NotificationLog.id != exclude_id)
     return query.first() is not None
@@ -205,12 +218,13 @@ def _claim_in_db(kind, resource_id, recipients_label):
     from sqlalchemy import text
     from models import db
     from models.email_notification import NotificationLog
-    from utils.datetime_utils import utc_now
+    from services.scheduler_leader import cluster_utc_now
     if db.engine.dialect.name == 'postgresql':
         lock = int(hashlib.sha256(f'{kind}:{resource_id}'.encode()).hexdigest()[:15], 16)
         db.session.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': lock})
     claim = NotificationLog(type=kind, recipient=recipients_label[:255], status='pending',
-                            resource_type='policy', resource_id=resource_id, sent_at=utc_now())
+                            resource_type='policy', resource_id=resource_id,
+                            sent_at=cluster_utc_now())  # the window is read on the cluster clock
     db.session.add(claim)
     db.session.flush()
     if _recently_logged(kind, resource_id, exclude_id=claim.id):
@@ -226,6 +240,7 @@ def _send(policy_id, kind, resource_id, details, *, own_session) -> bool:
     from models.email_notification import NotificationLog
     from models.policy import CertificatePolicy
     from services.email_service import EmailService
+    from services.scheduler_leader import cluster_utc_now
     try:
         config = EmailService.get_smtp_config()
         if config is None or not config.enabled:
@@ -235,7 +250,7 @@ def _send(policy_id, kind, resource_id, details, *, own_session) -> bool:
         policy = db.session.get(CertificatePolicy, policy_id)
         if policy is None:
             return False
-        to = recipients(policy)
+        to = recipients(policy, details.get('ca_ids'))
         if not to:
             logger.info("Policy %s: nobody to notify (%s)", policy.name, kind)
             return False
@@ -245,7 +260,8 @@ def _send(policy_id, kind, resource_id, details, *, own_session) -> bool:
             return True  # another worker told them already
         ok, _msg = EmailService.send_email(recipients=to, subject=subject, body_html=body,
                                            notification_type=kind, resource_type='policy',
-                                           resource_id=resource_id, release_session=own_session)
+                                           resource_id=resource_id, release_session=own_session,
+                                           log_clock=cluster_utc_now)  # the window's clock
         if claim_id is not None:
             # The service logged the outcome per recipient; the claim has served
             NotificationLog.query.filter_by(id=claim_id).delete()
@@ -288,15 +304,11 @@ def _render(policy, kind, details):
 
 
 def _approvals_link(approval_id):
+    """Link for the approvers, None without a Base URL or FQDN: the request's
+    Host is the requester's choice, never a link target."""
     try:
         from utils.public_endpoints import get_admin_canonical_origin
         origin = get_admin_canonical_origin()
     except Exception:
         origin = None
-    if not origin:
-        try:
-            from flask import has_request_context, request
-            origin = request.host_url.rstrip('/') if has_request_context() else None
-        except Exception:
-            origin = None
-    return f"{origin or ''}/approvals?id={int(approval_id)}"
+    return f"{origin}/approvals?id={int(approval_id)}" if origin else None

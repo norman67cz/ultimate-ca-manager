@@ -1,32 +1,60 @@
 /**
- * Multi-Method Login Page
- * 
- * Architecture:
- * - AuthContext.checkSession() runs on mount (including /login)
- * - If mTLS middleware auto-logged in → AuthContext sets isAuthenticated → App redirects to /
- * - If not auto-logged → LoginPage renders with state machine:
- *   idle → detecting → username → auth (webauthn_prompt | password_form) → 2fa → done
- * 
- * Auto-login priority: mTLS (0 interaction) → WebAuthn (1 touch) → Password (manual)
+ * Sign-in page and lock screen, in the sign-in frame.
+ *
+ * AuthContext.checkSession() runs on mount (mTLS auto-login lands in the console
+ * at once). Otherwise the page goes: init → form (username and password, or one of
+ * the other doors: SSO, LDAP, client certificate, security key) → 2fa when asked.
+ * A session locked by hand or after inactivity (lib/sessionLock) shows the same form for
+ * the same account, read-only username, says which lock it was, and returns to ?next= once
+ * signed in again. While the server holds it locked, the screen offers that account's own
+ * unlock methods together (password, client certificate, passkey) and nothing else opens it.
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate, Link, useSearchParams } from 'react-router-dom'
-import { ShieldCheck, Fingerprint, Key, User, ArrowRight, ArrowLeft, GithubLogo, Palette, Globe, SignIn, Lock } from '@phosphor-icons/react'
-import { Card, Button, Input, Logo, LoadingSpinner } from '../components'
-import { languages } from '../i18n'
+import { useNavigate, Link, useSearchParams } from 'react-router'
 import { useAuth, useNotification } from '../contexts'
-import { useTheme } from '../contexts/ThemeContext'
+import { AuthFrame, AuthField } from '../components/auth/AuthFrame'
+import { describedBy } from '../components/auth/describedBy'
+import { Icon } from '../components/atelier/Icon'
 import { authMethodsService } from '../services/auth-methods.service'
 import { authService } from '../services/auth.service'
-import { cn } from '../lib/utils'
+import { safeNext } from '../navigation/safeNext'
+import { readLock, clearLock, takeJustLocked, takeSignedOut, SESSION_LOCKED_PROBLEM } from '../lib/sessionLock'
+import { roleLabel, roleInSentence } from '../lib/roleLabel'
+import { focusPageTitle } from '../lib/focusPageTitle'
+import {
+  NO_ANSWER_RETRY_S, NO_ANSWER_TRIES, isMaintenanceRefusal, isNoAnswer, isRestoreMaintenance, maintenanceRetrySeconds,
+} from './loginMaintenance'
 
 const STORAGE_KEY = 'ucm_last_username'
 const STORAGE_AUTH_METHOD_KEY = 'ucm_last_auth_method'
 const SSO_RETRY_BASE_MS = 2000
 const SSO_RETRY_MAX_MS = 30000
+const NO_EVENT = { preventDefault() {} }
+const PROTOCOLS = { oauth2: 'OAuth 2.0', saml: 'SAML 2.0', ldap: 'LDAP' }
 
 const toProviderList = (ssoData) => (Array.isArray(ssoData?.data) ? ssoData.data : [])
+const providerName = (p) => p.display_name || p.name
+
+// The server's lock of this session, once the lock this tab sent was answered: { methods, ... } or null.
+// A verify that still finds the session open is asked again a few times (another tab's lock in flight).
+const SERVER_LOCK_TRIES = 4
+const SERVER_LOCK_RETRY_MS = 400
+async function fetchServerLock(username) {
+  await authService.whenLocked?.()
+  for (let attempt = 0; attempt < SERVER_LOCK_TRIES; attempt += 1) {
+    const response = await authService.verifySession()
+    const data = response?.data || response
+    if (data?.locked?.username) return data.locked.username === username ? data.locked : null
+    if (data?.authenticated !== true) return null
+    await new Promise(resolve => setTimeout(resolve, SERVER_LOCK_RETRY_MS))
+  }
+  return null
+}
+
+const isLockedRefusal = (error) => error?.status === 401 && error?.data?.type === SESSION_LOCKED_PROBLEM
+
+const initialsOf = (name) => (name || '?').trim().split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase()
 
 // The LDAP provider the saved username last signed in with, if still offered
 const savedLdapProvider = (providers) => {
@@ -39,56 +67,68 @@ const savedLdapProvider = (providers) => {
   }
 }
 
-const getSSOIcon = (provider) => {
-  const name = provider.name?.toLowerCase() || ''
-  const type = provider.provider_type
-  if (name.includes('google')) return '🔵'
-  if (name.includes('microsoft') || name.includes('azure') || name.includes('entra')) return '🟦'
-  if (name.includes('github')) return '⚫'
-  if (name.includes('gitlab')) return '🟠'
-  if (name.includes('okta')) return '🔷'
-  if (name.includes('keycloak')) return '🔐'
-  if (name.includes('auth0')) return '🔴'
-  if (type === 'ldap') return '📁'
-  if (type === 'saml') return '🔒'
-  if (type === 'oauth2') return '🔑'
-  return '🔐'
-}
-
 export default function LoginPage() {
   const { t, i18n } = useTranslation()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
+  // Where to go after signing in: a known internal page from ?next=, else the dashboard.
+  const requested = safeNext(searchParams.get('next'))
+  const landing = requested || '/dashboard'
+  const [rateLimit, setRateLimit] = useState(null)
+  // { restoring, seconds }: seconds counts down to the next attempt, null when none is planned
+  const [maintenance, setMaintenance] = useState(null)
+  const maintenanceRetry = useRef(null)
+  // The maintenance waited out, kept across its planned attempts: { restoring, lost }
+  const outage = useRef(null)
+  const latestAttempt = useRef({})
   const { login, sessionChecked } = useAuth()
-  const { showError, showSuccess, showInfo } = useNotification()
-  const { themeFamily, setThemeFamily, mode, setMode, themes } = useTheme()
+  const { showSuccess, showInfo } = useNotification()
   const passwordRef = useRef(null)
+  const usernameRef = useRef(null)
+  const codeRef = useRef(null)
+  const titleRef = useRef(null)
 
-  // State machine: 'init' | 'username' | 'auth' | '2fa' | 'ldap'
+  // The account of a locked session (by hand or after inactivity): unlocked by the same account only
+  const [locked, setLocked] = useState(readLock)
+  const lockedRef = useRef(locked)
+  lockedRef.current = locked
+  // The lock as the server holds it: the account's unlock methods; null when the session is gone
+  const [serverLock, setServerLock] = useState(null)
+
+  // State machine: 'init' | 'form' | '2fa' | 'ldap'
   const [step, setStep] = useState('init')
-  const [username, setUsername] = useState('')
+  const [username, setUsername] = useState(() => locked?.username || '')
   // Read by the SSO retry, which outlives the render that started it
   const stepRef = useRef(step)
   stepRef.current = step
   const [password, setPassword] = useState('')
+  const [reveal, setReveal] = useState(false)
   const [totpCode, setTotpCode] = useState('')
   const [twoFactorMethods, setTwoFactorMethods] = useState(['totp'])
+  // Which door asked for the second factor: 'password' or 'ldap'
+  const twoFactorFrom = useRef('password')
   const [loading, setLoading] = useState(false)
-  const [authMethod, setAuthMethod] = useState(null)
-  const [userMethods, setUserMethods] = useState(null)
   const [statusMessage, setStatusMessage] = useState('')
-  const [hasSavedUsername, setHasSavedUsername] = useState(false)
+  // One message for the attempt refused, shown in the card; field errors beside their field
+  const [formError, setFormError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState({})
   const [emailConfigured, setEmailConfigured] = useState(false)
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false)
-  const [langMenuOpen, setLangMenuOpen] = useState(false)
+  // The field to focus once the form is enabled again (after a refusal or a switch of account)
+  const [focusNext, setFocusNext] = useState(null)
+  // A polite announcement of the page itself (the lock that just happened)
+  const [announce, setAnnounce] = useState('')
+  const arrivedLocked = useRef(Boolean(locked) && takeJustLocked())
+  // A sign-out that just happened: said once, the title focused
+  const arrivedSignedOut = useRef(!locked && takeSignedOut())
   const [globalMethods, setGlobalMethods] = useState(null)
-  
+  const [preferKey, setPreferKey] = useState(false)
+  // The user has started on the form: a late provider load no longer switches it
+  const touched = useRef(false)
+
   // SSO state
   const [ssoProviders, setSsoProviders] = useState([])
   const [ssoLoadFailed, setSsoLoadFailed] = useState(false)
   const [selectedLdapProvider, setSelectedLdapProvider] = useState(null)
-
-  const currentLang = languages.find(l => l.code === (i18n.language?.split('-')[0] || 'en')) || languages[0]
 
   // Save helpers
   const saveUsername = (name) => {
@@ -99,8 +139,29 @@ export default function LoginPage() {
   const saveAuthMethod = (method, providerId = null) => {
     try { localStorage.setItem(STORAGE_AUTH_METHOD_KEY, JSON.stringify({ method, providerId })) } catch {}
   }
+  const saveTwoFactorMethod = () => {
+    if (twoFactorFrom.current === 'ldap') saveAuthMethod('ldap', selectedLdapProvider?.id)
+    else saveAuthMethod('password')
+  }
+
   const getSavedAuthMethod = () => {
     try { return JSON.parse(localStorage.getItem(STORAGE_AUTH_METHOD_KEY) || '{}').method || null } catch { return null }
+  }
+
+  // The design's greeting: the account's name and role, as far as the answer gives them
+  const welcome = (userData, who) => {
+    const u = userData?.user || {}
+    const name = u.full_name || u.username || who || ''
+    const role = roleInSentence(t, u.custom_role_name || u.role, i18n?.language)
+    showSuccess(role ? t('auth.page.signedIn', { name, role }) : t('auth.page.signedInNoRole', { name }))
+  }
+
+  // Signed in: the lock is lifted; another account than the locked one starts on the dashboard
+  const finish = (who) => {
+    const lockedAs = lockedRef.current?.username
+    clearLock()
+    navigate(lockedAs && who && who !== lockedAs ? '/dashboard' : landing)
+    focusPageTitle()
   }
 
   // ═══════════════════════════════════════════════════
@@ -109,18 +170,27 @@ export default function LoginPage() {
   // ═══════════════════════════════════════════════════
   useEffect(() => {
     if (!sessionChecked) return
-    
-    // Load saved username
+
+    // A lock the session check found on the server (a new tab of a locked session)
+    if (!lockedRef.current) {
+      const adopted = readLock()
+      if (adopted) {
+        lockedRef.current = adopted
+        setLocked(adopted)
+        setUsername(adopted.username)
+      }
+    }
+    const lockedAs = lockedRef.current?.username
+
+    // Load saved username (the locked account wins)
     let lastUsername = ''
     try { lastUsername = localStorage.getItem(STORAGE_KEY) || '' } catch {}
-    if (lastUsername) {
-      setUsername(lastUsername)
-      setHasSavedUsername(true)
-    }
+    if (lastUsername && !lockedRef.current) setUsername(lastUsername)
+    setPreferKey(Boolean(lastUsername) && getSavedAuthMethod() === 'webauthn')
 
     // Check email config
     authService.isEmailConfigured()
-      .then(data => setEmailConfigured(data?.configured || false))
+      .then(data => setEmailConfigured(data?.data?.configured === true))
       .catch(() => {})
 
     // Load SSO providers + detect global auth methods in parallel.
@@ -128,8 +198,10 @@ export default function LoginPage() {
     // providers, and a failed /sso/available is retried by the effect below.
     Promise.allSettled([
       authService.getSsoProviders(),
-      authMethodsService.detectMethods(null)
-    ]).then(([ssoResult, methodsResult]) => {
+      authMethodsService.detectMethods(null),
+      lockedAs ? fetchServerLock(lockedAs) : Promise.resolve(null),
+    ]).then(([ssoResult, methodsResult, lockResult]) => {
+      if (lockResult.status === 'fulfilled' && lockResult.value) setServerLock(lockResult.value)
       // SSO providers
       let providers = []
       if (ssoResult.status === 'fulfilled') {
@@ -147,8 +219,10 @@ export default function LoginPage() {
       const ldapProvider = lastUsername ? savedLdapProvider(providers) : null
       if (ldapProvider) {
         setSelectedLdapProvider(ldapProvider)
-        setStep('ldap')
-        return
+        if (!lockedRef.current) {
+          setStep('ldap')
+          return
+        }
       }
 
       // If mTLS cert present but not enrolled, show info
@@ -156,9 +230,9 @@ export default function LoginPage() {
         showInfo(t('auth.certNotEnrolled'))
       }
 
-      setStep('username')
+      setStep('form')
     }).catch(() => {
-      setStep('username')
+      setStep('form')
     })
   }, [sessionChecked]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -189,7 +263,7 @@ export default function LoginPage() {
           let lastUsername = ''
           try { lastUsername = localStorage.getItem(STORAGE_KEY) || '' } catch {}
           const ldapProvider = lastUsername ? savedLdapProvider(providers) : null
-          if (ldapProvider && stepRef.current === 'username') {
+          if (ldapProvider && stepRef.current === 'form' && !lockedRef.current && !touched.current) {
             setSelectedLdapProvider(ldapProvider)
             setStep('ldap')
           }
@@ -217,23 +291,25 @@ export default function LoginPage() {
   }, [ssoLoadFailed])
 
   // SSO callback handling
+  const [ssoCompleting, setSsoCompleting] = useState(false)
   useEffect(() => {
     const ssoComplete = window.location.pathname.includes('sso-complete')
     if (ssoComplete) {
       setLoading(true)
-      setStatusMessage(t('auth.signingIn'))
+      setSsoCompleting(true)
       authService.verifySession()
         .then(async (data) => {
           const verifyData = data.data || data
-          await login(verifyData?.user?.username || 'sso_user', null, verifyData)
-          showSuccess(t('auth.welcomeBackUser', { username: verifyData?.user?.username || 'User' }))
-          navigate('/dashboard')
+          const who = verifyData?.user?.username
+          await login(who || 'sso_user', null, verifyData)
+          welcome(verifyData, who)
+          finish(who)
         })
         .catch(() => {
-          showError(t('auth.ssoError'))
+          setFormError(t('auth.ssoError'))
           setLoading(false)
-          setStatusMessage('')
-          setStep('username')
+          setSsoCompleting(false)
+          setStep('form')
         })
       return
     }
@@ -252,24 +328,69 @@ export default function LoginPage() {
         'account_disabled': t('auth.accountDisabled'),
         'saml_validation_failed': t('auth.samlValidationFailed'),
         'saml_login_expired': t('auth.samlLoginExpired'),
+        'sso_username_conflict': t('auth.ssoUsernameConflict'),
+        'sso_unmapped': t('auth.ssoUnmapped'),
+        'sso_no_default_role': t('auth.ssoNoDefaultRole'),
+        'sso_email_conflict': t('auth.ssoEmailConflict'),
+        'saml_logout_rejected': t('auth.samlLogoutRejected'),
+        'session_locked': t('auth.page.ssoSessionLocked'),
       }
-      showError(errorMessages[error] || t('auth.ssoError'))
+      setFormError(errorMessages[error] || t('auth.ssoError'))
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Focus password field
+  // Nothing is focused when the page opens; the lock that just happened focuses the title and
+  // is announced. Later steps start on their first field to fill.
+  const shownStep = useRef('init')
   useEffect(() => {
-    if (authMethod === 'password' && step === 'auth' && passwordRef.current) {
-      passwordRef.current.focus()
+    const opening = shownStep.current === 'init'
+    shownStep.current = step
+    if (step === 'init') return
+    if (opening) {
+      if (arrivedLocked.current) {
+        titleRef.current?.focus()
+        setAnnounce(t(lockedRef.current?.reason === 'manual' ? 'auth.page.lockedAnnounceManual' : 'auth.page.lockedAnnounce'))
+      } else if (arrivedSignedOut.current) {
+        titleRef.current?.focus()
+        showSuccess(t('auth.page.signedOut'))
+      }
+      return
     }
-  }, [authMethod, step])
+    if (step === '2fa') codeRef.current?.focus()
+    else if (step === 'form' || step === 'ldap') {
+      if (username && step === 'form') passwordRef.current?.focus()
+      else usernameRef.current?.focus()
+    }
+  }, [step]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A field is focused once enabled again: focusing it while disabled would leave the focus on body
+  useEffect(() => {
+    if (!focusNext || loading) return
+    ;({ username: usernameRef, password: passwordRef, code: codeRef })[focusNext]?.current?.focus()
+    setFocusNext(null)
+  }, [focusNext, loading])
 
   // ═══════════════════════════════════════════════════
   // AUTH METHOD HANDLERS (standalone, no cascading)
   // ═══════════════════════════════════════════════════
 
+  // Empty fields are named beside their field, the first one gets the focus
+  const missing = (fields) => {
+    const errors = {}
+    for (const [name, value, message] of fields) if (!value) errors[name] = message
+    setFieldErrors(errors)
+    const first = fields.find(([name]) => errors[name])
+    if (first) {
+      setFormError('')
+      ;({ username: usernameRef, password: passwordRef, code: codeRef })[first[0]]?.current?.focus()
+    }
+    return Boolean(first)
+  }
+
   const attemptWebAuthn = useCallback(async () => {
-    setAuthMethod('webauthn')
+    if (missing([['username', username.trim(), t('auth.page.usernameMissing')]])) return
+    clearMaintenance()
+    setFormError('')
     setStatusMessage(t('auth.touchSecurityKey'))
     setLoading(true)
     try {
@@ -277,68 +398,121 @@ export default function LoginPage() {
       saveUsername(username)
       saveAuthMethod('webauthn')
       await login(username, null, userData)
-      showSuccess(t('auth.welcomeBackUser', { username }))
-      navigate('/dashboard')
+      welcome(userData, username)
+      finish(username)
     } catch (error) {
-      // Cancelled or failed → fall to password
-      setAuthMethod('password')
       setStatusMessage('')
       setLoading(false)
-      if (error.message?.includes('cancelled') || error.message?.includes('abort')) {
+      // A security key is touched again by the user: no attempt is made for them
+      if (noteRefusal(error, 'webauthn', false)) return
+      if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
         showInfo(t('auth.securityKeyCancelled'))
+      } else {
+        setFormError(error.message || t('auth.invalidCredentials'))
       }
     }
   }, [username, login, navigate, showSuccess, showInfo, t]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleContinue = async (e) => {
-    e?.preventDefault()
-    if (!username.trim()) {
-      showError(t('auth.usernameRequired'))
-      return
+  // The server's 429: its Retry-After counted down on screen, the sign-in held until it ends
+  const noteRateLimit = (error) => {
+    if (error?.status !== 429) { setRateLimit(null); return false }
+    const wait = Number.isFinite(error.retryAfter) && error.retryAfter > 0 ? Math.ceil(error.retryAfter) : null
+    setRateLimit({ wait, left: wait })
+    return true
+  }
+
+  useEffect(() => {
+    if (!rateLimit?.left) return undefined
+    const timer = setTimeout(() => setRateLimit(r => (r?.left ? { ...r, left: r.left - 1 } : r)), 1000)
+    return () => clearTimeout(timer)
+  }, [rateLimit])
+  const waiting = Boolean(rateLimit?.left)
+
+  const clearMaintenance = () => {
+    maintenanceRetry.current = null
+    outage.current = null
+    setMaintenance(null)
+  }
+
+  // A 429 or a maintenance's 503 shown in the card (true); `again` names the attempt repeated, by
+  // itself after the Retry-After when `auto`, or from the notice's button
+  const noteRefusal = (error, again, auto = true) => {
+    if (isMaintenanceRefusal(error)) {
+      setRateLimit(null)
+      setFormError('')
+      maintenanceRetry.current = again
+      outage.current = { restoring: isRestoreMaintenance(error), lost: 0 }
+      setMaintenance({ restoring: isRestoreMaintenance(error), seconds: auto ? maintenanceRetrySeconds(error) : null })
+      return true
     }
-
-    setLoading(true)
-    setStatusMessage(t('auth.checkingMethods'))
-
-    try {
-      saveUsername(username)
-      const methods = await authMethodsService.detectMethods(username)
-      setUserMethods(methods)
-      setStep('auth')
-
-      // Auto-attempt WebAuthn if this device last signed in with a key —
-      // the API no longer discloses per-user credential counts (anti-enumeration)
-      if (methods.webauthn && authMethodsService.isWebAuthnSupported() && getSavedAuthMethod() === 'webauthn') {
-        await attemptWebAuthn()
-        return
-      }
-
-      // Fallback to password
-      setAuthMethod('password')
-      setStatusMessage('')
-    } catch {
-      setStep('auth')
-      setAuthMethod('password')
-      setUserMethods({ password: true })
-      setStatusMessage('')
-    } finally {
-      setLoading(false)
+    // A node that restarts at the end of the maintenance gives no answer: still waited out, a while
+    const kept = outage.current
+    if (kept && auto && isNoAnswer(error) && kept.lost < NO_ANSWER_TRIES) {
+      maintenanceRetry.current = again
+      outage.current = { ...kept, lost: kept.lost + 1 }
+      setMaintenance({ restoring: kept.restoring, seconds: NO_ANSWER_RETRY_S })
+      return true
     }
+    clearMaintenance()
+    const limited = noteRateLimit(error)
+    if (limited) setFormError('')
+    return limited
+  }
+
+  // Never a second request while one is in flight; each attempt drops the one planned
+  const retryNow = () => {
+    if (loading) return
+    const again = maintenanceRetry.current
+    const kept = outage.current
+    setMaintenance(m => (m ? { ...m, seconds: null } : m))
+    if (!again) return
+    latestAttempt.current[again]()
+    // The attempt dropped the wait as any attempt does: this one belongs to it
+    outage.current = kept
+  }
+
+  // The countdown of a planned attempt; one attempt at zero, which plans the next if refused again
+  useEffect(() => {
+    if (maintenance?.seconds == null) return undefined
+    if (maintenance.seconds <= 0) {
+      retryNow()
+      return undefined
+    }
+    const timer = setTimeout(() => setMaintenance(m => (m?.seconds != null ? { ...m, seconds: m.seconds - 1 } : m)), 1000)
+    return () => clearTimeout(timer)
+  }, [maintenance, loading]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A refused attempt other than a 429 or a maintenance: the credentials refused (401) in the
+  // page's own words, any other answer as the server words it
+  const refuse = (error, again, refused, statuses = [401]) => {
+    if (noteRefusal(error, again)) return
+    setFormError(statuses.includes(error?.status) || !error?.message ? refused : error.message)
   }
 
   const handlePasswordLogin = async (e) => {
     e.preventDefault()
-    if (!password) {
-      showError(t('auth.passwordRequired'))
+    if (waiting) return  // the server's wait first, as the disabled button says
+    if (missing([
+      ['username', username.trim(), t('auth.page.usernameMissing')],
+      ['password', password, t('auth.page.passwordMissing')],
+    ])) return
+
+    // A locked LDAP account unlocks through its directory
+    if (lockedRef.current?.method === 'ldap' && selectedLdapProvider) {
+      handleLDAPLogin(NO_EVENT)
       return
     }
 
+    clearMaintenance()
+    setFormError('')
     setLoading(true)
     setStatusMessage(t('auth.signingIn'))
 
     try {
       const userData = await authMethodsService.loginPassword(username, password)
       if (userData.requires_2fa) {
+        twoFactorFrom.current = 'password'
+        setRateLimit(null)
         setStep('2fa')
         setTwoFactorMethods(userData.methods || ['totp'])
         setTotpCode('')
@@ -351,15 +525,109 @@ export default function LoginPage() {
       await login(username, password, userData)
       // #141: if 2FA enrolment is enforced, the session is established but
       // restricted; the ForceEnroll2FA overlay takes over after navigation.
-      if (userData.requires_2fa_enrollment) {
-        navigate('/dashboard')
+      if (!userData.requires_2fa_enrollment) welcome(userData, username)
+      finish(username)
+    } catch (error) {
+      // The server locked the session meanwhile: the password goes to its unlock
+      const held = isLockedRefusal(error) && lockedRef.current
+        ? await fetchServerLock(lockedRef.current.username).catch(() => null) : null
+      if (held) {
+        setServerLock(held)
+        if (held.methods?.includes('password')) {
+          await unlockWithPassword(password)
+          return
+        }
+      }
+      refuse(error, 'password', t('auth.page.refused'))
+      if (!maintenanceRetry.current) setPassword('')  // kept while a maintenance is waited out
+      setFocusNext('password')
+    } finally {
+      setLoading(false)
+      setStatusMessage('')
+    }
+  }
+
+  // ═══════════════════════════════════════════════════
+  // UNLOCK: the server holds the session; its own account's factors lift the lock
+  // ═══════════════════════════════════════════════════
+
+  const unlocked = async (userData) => {
+    const who = lockedRef.current?.username || username
+    await login(who, null, userData)
+    if (!userData.requires_2fa_enrollment) welcome(userData, who)
+    finish(who)
+  }
+
+  // The session ended meanwhile (signed out elsewhere, gone from the store): the plain lock screen
+  const lockLost = (error) => {
+    if (error?.status !== 401 || isLockedRefusal(error) || error?.data?.type === 'about:blank') return false
+    setServerLock(null)
+    return true
+  }
+
+  const unlockWithPassword = async (secret) => {
+    clearMaintenance()
+    setFormError('')
+    setLoading(true)
+    setStatusMessage(t('auth.signingIn'))
+    try {
+      const userData = await authMethodsService.unlockPassword(secret)
+      if (userData.requires_2fa) {
+        twoFactorFrom.current = 'unlock'
+        setRateLimit(null)
+        setStep('2fa')
+        setTwoFactorMethods(userData.methods || ['totp'])
+        setTotpCode('')
         return
       }
-      showSuccess(t('auth.welcomeBackUser', { username }))
-      navigate('/dashboard')
+      await unlocked(userData)
     } catch (error) {
-      showError(error.message || t('auth.invalidCredentials'))
-      setPassword('')
+      if (lockLost(error)) return
+      refuse(error, 'unlockPassword', t('auth.page.unlockRefused'))
+      if (!maintenanceRetry.current) setPassword('')
+      setFocusNext('password')
+    } finally {
+      setLoading(false)
+      setStatusMessage('')
+    }
+  }
+
+  const handleUnlockPassword = (e) => {
+    e.preventDefault()
+    if (waiting) return  // the server's wait first, as the disabled button says
+    if (missing([['password', password, t('auth.page.passwordMissing')]])) return
+    return unlockWithPassword(password)
+  }
+
+  const handleUnlockCertificate = async () => {
+    clearMaintenance()
+    setFormError('')
+    setLoading(true)
+    try {
+      await unlocked(await authMethodsService.unlockCertificate())
+    } catch (error) {
+      if (lockLost(error)) return
+      refuse(error, 'unlockCertificate', t('auth.page.unlockCertificateRefused'))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleUnlockPasskey = async () => {
+    clearMaintenance()
+    setFormError('')
+    setStatusMessage(t('auth.touchSecurityKey'))
+    setLoading(true)
+    try {
+      await unlocked(await authMethodsService.unlockPasskey())
+    } catch (error) {
+      if (lockLost(error)) return
+      if (noteRefusal(error, 'unlockPasskey', false)) return
+      if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
+        showInfo(t('auth.securityKeyCancelled'))
+      } else {
+        setFormError(t('auth.page.unlockPasskeyRefused'))
+      }
     } finally {
       setLoading(false)
       setStatusMessage('')
@@ -368,78 +636,135 @@ export default function LoginPage() {
 
   const handle2FAVerify = async (e) => {
     e.preventDefault()
-    if (!totpCode || totpCode.length < 6) {
-      showError(t('auth.totpCodeRequired'))
-      return
-    }
+    if (waiting) return  // the server's wait first, as the disabled button says
+    if (missing([['code', totpCode.length >= 6, t('auth.totpCodeRequired')]])) return
 
+    clearMaintenance()
+    setFormError('')
     setLoading(true)
     try {
-      const userData = await authMethodsService.login2FA(totpCode)
+      const unlocking = twoFactorFrom.current === 'unlock'
+      const userData = unlocking ? await authMethodsService.unlock2FA(totpCode) : await authMethodsService.login2FA(totpCode)
       saveUsername(username)
-      saveAuthMethod('password')
+      if (!unlocking) saveTwoFactorMethod()
       await login(username, password, userData)
-      showSuccess(t('auth.welcomeBackUser', { username }))
-      navigate('/dashboard')
+      welcome(userData, username)
+      finish(username)
     } catch (error) {
-      showError(error.message || t('auth.invalidTotpCode'))
-      setTotpCode('')
+      // A malformed code (400) is refused like a wrong one
+      refuse(error, 'totp', t('auth.invalidTotpCode'), [400, 401])
+      if (!maintenanceRetry.current) setTotpCode('')
+      setFocusNext('code')
     } finally {
       setLoading(false)
     }
   }
 
   const handle2FAWebAuthn = async () => {
+    clearMaintenance()
+    setFormError('')
     setLoading(true)
     try {
-      const userData = await authMethodsService.login2FAWebAuthn()
+      const unlocking = twoFactorFrom.current === 'unlock'
+      const userData = unlocking ? await authMethodsService.unlock2FAWebAuthn() : await authMethodsService.login2FAWebAuthn()
       saveUsername(username)
-      saveAuthMethod('password')
+      if (!unlocking) saveTwoFactorMethod()
       await login(username, password, userData)
-      showSuccess(t('auth.welcomeBackUser', { username }))
-      navigate('/dashboard')
+      welcome(userData, username)
+      finish(username)
     } catch (error) {
-      if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
+      if (noteRefusal(error, 'key2fa', false)) {
+        // notice shown
+      } else if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
         showInfo(t('auth.twoFactorKeyCancelled'))
       } else {
-        showError(t('auth.twoFactorKeyFailed'))
+        setFormError(t('auth.twoFactorKeyFailed'))
       }
     } finally {
       setLoading(false)
     }
   }
 
+  const handleMTLSLogin = async () => {
+    clearMaintenance()
+    setFormError('')
+    setLoading(true)
+    try {
+      const userData = await authMethodsService.loginMTLS()
+      const who = userData?.user?.username || globalMethods?.mtls_user
+      await login(who, null, userData)
+      welcome(userData, who)
+      finish(who)
+    } catch (error) {
+      refuse(error, 'mtls', t('auth.autoLoginFailed'))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // A retry runs the handler of the latest render, so it sends what the fields hold now
+  latestAttempt.current = {
+    password: () => handlePasswordLogin(NO_EVENT),
+    totp: () => handle2FAVerify(NO_EVENT),
+    ldap: () => handleLDAPLogin(NO_EVENT),
+    webauthn: () => attemptWebAuthn(),
+    key2fa: () => handle2FAWebAuthn(),
+    mtls: () => handleMTLSLogin(),
+    unlockPassword: () => handleUnlockPassword(NO_EVENT),
+    unlockCertificate: () => handleUnlockCertificate(),
+    unlockPasskey: () => handleUnlockPasskey(),
+  }
+
   const handleSSOLogin = (provider) => {
     if (provider.provider_type === 'ldap') {
+      clearMaintenance()
+      setRateLimit(null)
       setSelectedLdapProvider(provider)
+      setFieldErrors({})
+      setFormError('')
       setStep('ldap')
     } else {
-      window.location.href = `/api/v2/sso/login/${provider.provider_type}`
+      // The server keeps the page with this login and hands it back on /login/sso-complete.
+      const next = requested ? `?next=${encodeURIComponent(requested)}` : ''
+      window.location.href = `/api/v2/sso/login/${provider.provider_type}${next}`
     }
   }
 
   const handleLDAPLogin = async (e) => {
     e.preventDefault()
-    if (!username || !password) {
-      showError(t('auth.enterCredentials'))
-      return
-    }
+    if (waiting) return  // the server's wait first, as the disabled button says
+    if (missing([
+      ['username', username.trim(), t('auth.page.usernameMissing')],
+      ['password', password, t('auth.page.passwordMissing')],
+    ])) return
 
+    clearMaintenance()
+    setFormError('')
     setLoading(true)
     setStatusMessage(t('auth.authenticating'))
 
     try {
       const data = await authService.ldapLogin(username, password, selectedLdapProvider?.id)
       const responseData = data.data || data
+      // The provider enforces 2FA: the enrolled code is asked next.
+      if (responseData.requires_2fa) {
+        twoFactorFrom.current = 'ldap'
+        setRateLimit(null)
+        setStep('2fa')
+        setTwoFactorMethods(responseData.methods || ['totp'])
+        setTotpCode('')
+        return
+      }
 
       saveUsername(username)
       saveAuthMethod('ldap', selectedLdapProvider?.id)
       await login(username, null, responseData)
-      showSuccess(t('auth.welcomeBackUser', { username }))
-      navigate('/dashboard')
+      welcome(responseData, username)
+      finish(username)
     } catch (error) {
-      showError(error.message || t('auth.ldapFailed'))
-      setPassword('')
+      refuse(error, 'ldap', t('auth.invalidCredentials'))
+      if (!maintenanceRetry.current) setPassword('')
+      setFocusNext('password')
     } finally {
       setLoading(false)
       setStatusMessage('')
@@ -447,22 +772,43 @@ export default function LoginPage() {
   }
 
   const handleBack = () => {
-    setStep('username')
-    setAuthMethod(null)
+    clearMaintenance()
+    setRateLimit(null)
+    setFormError('')
+    setFieldErrors({})
+    setStep('form')
     setPassword('')
+    setTotpCode('')
     setStatusMessage('')
-    setSelectedLdapProvider(null)
-    try { localStorage.removeItem(STORAGE_AUTH_METHOD_KEY) } catch {}
+    if (!lockedRef.current) {
+      setSelectedLdapProvider(null)
+      try { localStorage.removeItem(STORAGE_AUTH_METHOD_KEY) } catch {}
+    }
   }
 
-  const handleChangeUser = () => {
+  // Back from the second factor to the door that asked for it
+  const handleBackFrom2fa = () => {
+    clearMaintenance()
+    setRateLimit(null)
+    setFormError('')
+    setFieldErrors({})
+    setTotpCode('')
+    setStep(twoFactorFrom.current === 'ldap' && selectedLdapProvider && !lockedRef.current ? 'ldap' : 'form')
+  }
+
+  // The lock screen gives way to the sign-in form; the page asked for stays in ?next=. A session
+  // the server holds locked is signed out first: no other account signs in over it.
+  const handleSwitchAccount = () => {
+    if (serverLock) {
+      authService.logout?.().catch(() => {})
+      setServerLock(null)
+    }
+    clearLock()
+    setLocked(null)
     setUsername('')
-    setHasSavedUsername(false)
-    try {
-      localStorage.removeItem(STORAGE_KEY)
-      localStorage.removeItem(STORAGE_AUTH_METHOD_KEY)
-    } catch {}
     handleBack()
+    setSelectedLdapProvider(null)
+    setFocusNext('username')
   }
 
   // ═══════════════════════════════════════════════════
@@ -474,583 +820,255 @@ export default function LoginPage() {
     return null
   }
 
-  return (
-    <div className="min-h-dvh flex items-start sm:items-center justify-center bg-gradient-to-br from-bg-primary via-bg-secondary to-bg-tertiary p-2 sm:p-4 pt-2 sm:pt-4 overflow-hidden">
-      <Card className="w-full max-w-md p-4 sm:p-8 space-y-3 sm:space-y-5">
-        {/* Logo */}
-        <div className="flex justify-center mb-1 sm:mb-2">
-          <Logo variant="horizontal" size="lg" className="scale-90 sm:scale-100" />
-        </div>
+  const keySupported = authMethodsService.isWebAuthnSupported()
+  const redirectProviders = ssoProviders.filter(p => p.provider_type !== 'ldap')
+  const ldapProviders = ssoProviders.filter(p => p.provider_type === 'ldap')
+  const mtlsReady = globalMethods?.mtls && globalMethods.mtls_status === 'enrolled'
+  const keyOffered = keySupported && globalMethods?.webauthn !== false
+  const lockedVia = locked?.method || ''
+  // An SSO account has no password here: its lock screen offers the provider only
+  const ssoOnly = Boolean(locked) && lockedVia === 'sso' && redirectProviders.length > 0
 
-        {/* Title */}
-        <div className="text-center">
-          <h1 className="text-xl sm:text-2xl font-bold text-text-primary mb-1 sm:mb-2">
-            {step === 'username' 
-              ? (username ? t('auth.welcomeBack') : t('auth.login'))
-              : t('auth.welcomeBack')
-            }
-          </h1>
-          <p className="text-sm text-text-secondary">
-            {step === 'username' 
-              ? (globalMethods?.mtls && globalMethods.mtls_status === 'present_not_enrolled'
-                ? t('auth.certNotEnrolled')
-                : username ? t('auth.clickToContinue') : t('auth.signInToContinue'))
-              : statusMessage || (authMethod === 'password' ? t('auth.enterPasswordToContinue') : t('auth.chooseAuthMethod'))
-            }
-          </p>
-        </div>
+  // The mockup's `.btn.auth-alt`: icon, then the door and its detail on two lines
+  const alt = (key, icon, label, detail, onClick) => (
+    <button key={key} type="button" className="btn auth-alt" id={`login-${key}`} onClick={onClick} disabled={loading}>
+      <Icon name={icon} />
+      <span>{label}<small>{detail}</small></span>
+    </button>
+  )
+  const keyButton = alt('key', 'chip', t('auth.page.keyButton'),
+    loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : t('auth.page.keyDetail'), () => attemptWebAuthn())
+  const mtlsButton = alt('mtls', 'key', t('auth.page.mtlsButton'), t('auth.page.mtlsDetail', { username: globalMethods?.mtls_user || '' }), handleMTLSLogin)
+  const ssoButtons = redirectProviders.map(p => alt(`sso-${p.id}`, 'users',
+    locked ? t('auth.page.resumeSso') : t('auth.page.ssoButton'),
+    `${providerName(p)} · ${PROTOCOLS[p.provider_type] || p.provider_type}`,
+    () => handleSSOLogin(p)))
+  const ldapButtons = ldapProviders.map(p => alt(`ldap-${p.id}`, 'server', t('auth.page.ldapButton'),
+    `${providerName(p)} · LDAP`, () => handleSSOLogin(p)))
 
-        {/* Step 1: Username */}
-        {step === 'username' && (
-          <div className="space-y-3 sm:space-y-4">
-            {/* SSO Providers — shown first */}
-            {ssoProviders.length > 0 && (
-              <div className="space-y-3">
-                <div className="grid gap-2">
-                  {ssoProviders.map((provider) => (
-                    <button
-                      key={provider.id}
-                      onClick={() => handleSSOLogin(provider)}
-                      disabled={loading}
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-border bg-bg-secondary hover:bg-bg-tertiary hover:border-accent-op50 transition-all text-text-primary font-medium"
-                    >
-                      <span className="text-lg">{provider.icon || getSSOIcon(provider)}</span>
-                      <span>{provider.display_name || provider.name}</span>
-                    </button>
-                  ))}
-                </div>
-                
-                <div className="flex items-center gap-3">
-                  <div className="flex-1 h-px bg-border" />
-                  <span className="text-xs text-text-tertiary uppercase tracking-wider">{t('auth.orSignInLocally')}</span>
-                  <div className="flex-1 h-px bg-border" />
-                </div>
-              </div>
-            )}
+  const held = locked && serverLock
+  const heldMethods = held ? serverLock.methods || [] : []
+  const unlockCertButton = alt('unlock-cert', 'key', t('auth.page.unlockCertificate'), t('auth.page.unlockCertificateDetail'), handleUnlockCertificate)
+  const unlockKeyButton = alt('unlock-key', 'chip', t('auth.page.unlockPasskey'),
+    loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : t('auth.page.unlockPasskeyDetail'), handleUnlockPasskey)
 
-            {/* If username saved from localStorage: show identity card */}
-            {hasSavedUsername && username ? (
-              <>
-                {/* Clickable user identity card */}
-                <button
-                  onClick={handleContinue}
-                  disabled={loading}
-                  className="w-full text-left relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-bg-secondary to-bg-tertiary p-3 sm:p-4 hover:border-accent-op50 hover:shadow-lg transition-all group"
-                >
-                  <div className="absolute top-0 right-0 w-20 h-20 sm:w-24 sm:h-24 bg-accent-op5 rounded-full -translate-y-1/2 translate-x-1/2 group-hover:bg-accent-op10 transition-colors" />
-                  <div className="flex items-center gap-2 sm:gap-3">
-                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-gradient-to-br from-accent to-accent-op70 flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform">
-                      <User size={20} className="text-white sm:hidden" weight="bold" />
-                      <User size={24} className="text-white hidden sm:block" weight="bold" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs text-text-secondary uppercase tracking-wider font-medium">{t('auth.continueAs')}</p>
-                      <p className="text-base sm:text-lg font-semibold text-text-primary truncate">{username}</p>
-                    </div>
-                    <div className="text-accent group-hover:translate-x-1 transition-transform">
-                      <ArrowRight size={24} weight="bold" />
-                    </div>
-                  </div>
-                  {loading && (
-                    <div className="absolute inset-0 bg-primary-op50 flex items-center justify-center rounded-xl">
-                      <LoadingSpinner size="md" />
-                    </div>
-                  )}
-                </button>
+  let alternatives
+  if (held) {
+    alternatives = [
+      ...(heldMethods.includes('certificate') ? [unlockCertButton] : []),
+      ...(heldMethods.includes('passkey') && keySupported ? [unlockKeyButton] : []),
+    ]
+  } else if (locked) {
+    alternatives = [
+      ...(lockedVia === 'sso' ? ssoButtons : []),
+      ...((lockedVia === 'mtls' || lockedVia === 'certificate') && mtlsReady ? [mtlsButton] : []),
+      ...(lockedVia === 'webauthn' && keyOffered ? [keyButton] : []),
+    ]
+  } else {
+    alternatives = preferKey && keyOffered
+      ? [keyButton, ...ssoButtons, ...ldapButtons, ...(mtlsReady ? [mtlsButton] : [])]
+      : [...ssoButtons, ...ldapButtons, ...(mtlsReady ? [mtlsButton] : []), ...(keyOffered ? [keyButton] : [])]
+  }
 
-                {/* Option to use different account */}
-                <button
-                  onClick={() => {
-                    setUsername('')
-                    setHasSavedUsername(false)
-                    try {
-                      localStorage.removeItem(STORAGE_KEY)
-                      localStorage.removeItem(STORAGE_AUTH_METHOD_KEY)
-                    } catch { /* Safari private mode */ }
-                  }}
-                  className="w-full text-sm text-text-secondary hover:text-accent transition-colors py-2"
-                  disabled={loading}
-                >
-                  {t('auth.useDifferentAccount')}
-                </button>
-              </>
-            ) : (
-              /* No saved username: show input field */
-              <form onSubmit={handleContinue} className="space-y-4">
-                <Input
-                  label={t('common.username')}
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder={t('auth.enterUsername')}
-                  disabled={loading}
-                  autoComplete="username"
-                  autoFocus
-                  icon={<User size={18} />}
-                />
-
-                <Button
-                  type="submit"
-                  className="w-full"
-                  disabled={loading || !username.trim()}
-                >
-                  {loading ? (
-                    <>
-                      <LoadingSpinner size="sm" />
-                      <span>{t('auth.checking')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>{t('auth.continue')}</span>
-                      <ArrowRight size={18} weight="bold" />
-                    </>
-                  )}
-                </Button>
-              </form>
-            )}
-          </div>
-        )}
-
-        {/* Step 2: Authentication */}
-        {step === 'auth' && (
-          <div className="space-y-3 sm:space-y-5">
-            {/* User identity card - modern design */}
-            <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-bg-secondary to-bg-tertiary p-3 sm:p-4">
-              <div className="absolute top-0 right-0 w-20 h-20 sm:w-24 sm:h-24 bg-accent-op5 rounded-full -translate-y-1/2 translate-x-1/2" />
-              <div className="flex items-center gap-2 sm:gap-3">
-                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-gradient-to-br from-accent to-accent-op70 flex items-center justify-center shadow-lg">
-                  <User size={20} className="text-white sm:hidden" weight="bold" />
-                  <User size={24} className="text-white hidden sm:block" weight="bold" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs text-text-secondary uppercase tracking-wider font-medium">{t('auth.signingInAs')}</p>
-                  <p className="text-base sm:text-lg font-semibold text-text-primary truncate">{username}</p>
-                </div>
-                <button
-                  onClick={handleChangeUser}
-                  className="px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-accent hover:bg-accent-op10 rounded-lg transition-all"
-                  disabled={loading}
-                >
-                  {t('common.change')}
-                </button>
-              </div>
-            </div>
-
-            {/* Loading state for auto-auth */}
-            {loading && (authMethod === 'mtls' || authMethod === 'webauthn') && (
-              <div className="flex flex-col items-center gap-2 py-2 sm:gap-4 sm:py-6">
-                <div className="relative">
-                  <LoadingSpinner size="lg" />
-                  {authMethod === 'mtls' && <ShieldCheck size={24} className="absolute inset-0 m-auto text-accent" />}
-                  {authMethod === 'webauthn' && <Fingerprint size={24} className="absolute inset-0 m-auto text-accent" />}
-                </div>
-                <p className="text-sm text-text-secondary animate-pulse">
-                  {statusMessage}
-                </p>
-              </div>
-            )}
-
-            {/* WebAuthn option (when not loading) */}
-            {authMethod === 'webauthn' && !loading && (
-              <div className="space-y-2 sm:space-y-3">
-                <Button
-                  onClick={() => attemptWebAuthn()}
-                  className="w-full"
-                  variant="secondary"
-                  disabled={loading}
-                >
-                  <Fingerprint size={20} weight="fill" />
-                  <span>{t('auth.trySecurityKeyAgain')}</span>
-                </Button>
-                
-                <button
-                  onClick={() => setAuthMethod('password')}
-                  className="w-full text-sm text-text-secondary hover:text-accent transition-colors py-1.5 sm:py-2"
-                >
-                  {t('auth.usePasswordInstead')}
-                </button>
-              </div>
-            )}
-
-            {/* Password form */}
-            {authMethod === 'password' && (
-              <form onSubmit={handlePasswordLogin} className="space-y-3 sm:space-y-4">
-                {/* Hidden username field for accessibility */}
-                <input
-                  type="text"
-                  name="username"
-                  autoComplete="username"
-                  value={username}
-                  readOnly
-                  className="sr-only"
-                  tabIndex={-1}
-                />
-                
-                <Input
-                  ref={passwordRef}
-                  label={t('common.password')}
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={t('auth.enterPassword')}
-                  disabled={loading}
-                  autoComplete="current-password"
-                  autoFocus
-                  icon={<Key size={18} />}
-                />
-
-                <Button
-                  type="submit"
-                  className="w-full"
-                  disabled={loading || !password}
-                >
-                  {loading ? (
-                    <>
-                      <LoadingSpinner size="sm" />
-                      <span>{t('auth.signingIn')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Key size={18} weight="fill" />
-                      <span>{t('auth.login')}</span>
-                    </>
-                  )}
-                </Button>
-
-                {/* Forgot Password Link - only if email configured */}
-                {emailConfigured && (
-                  <div className="text-center">
-                    <Link
-                      to="/forgot-password"
-                      className="text-sm text-accent hover:text-accent-op80 hover:underline transition-colors"
-                    >
-                      {t('auth.forgotPassword')}
-                    </Link>
-                  </div>
-                )}
-
-                {/* Show WebAuthn option if available */}
-                {userMethods?.webauthn && authMethodsService.isWebAuthnSupported() && (
-                  <button
-                    onClick={() => attemptWebAuthn()}
-                    className="w-full text-sm text-text-secondary hover:text-accent transition-colors py-2 flex items-center justify-center gap-2"
-                    type="button"
-                    disabled={loading}
-                  >
-                    <Fingerprint size={16} />
-                    <span>{t('auth.useSecurityKey')}</span>
-                  </button>
-                )}
-              </form>
-            )}
-
-            {/* Back button */}
-            <button
-              onClick={handleBack}
-              className="w-full text-sm text-text-secondary hover:text-text-primary transition-colors py-1.5 sm:py-2 flex items-center justify-center gap-1"
-              disabled={loading}
-            >
-              <ArrowLeft size={14} />
-              <span>{t('common.back')}</span>
-            </button>
-          </div>
-        )}
-
-        {/* Auth methods available indicator */}
-        {step === 'auth' && userMethods && (
-          <div className="flex justify-center gap-1.5 sm:gap-2 pt-1 sm:pt-2">
-            {userMethods.mtls && (
-              <div className={`flex items-center gap-1 px-2 py-1 rounded text-xs ${authMethod === 'mtls' ? 'bg-accent text-white' : 'bg-bg-secondary text-text-secondary'}`}>
-                <ShieldCheck size={12} weight="fill" />
-                <span>mTLS</span>
-              </div>
-            )}
-            {userMethods.webauthn && authMethodsService.isWebAuthnSupported() && (
-              <div className={`flex items-center gap-1 px-2 py-1 rounded text-xs ${authMethod === 'webauthn' ? 'bg-accent text-white' : 'bg-bg-secondary text-text-secondary'}`}>
-                <Fingerprint size={12} weight="fill" />
-                <span>{t('common.key')}</span>
-              </div>
-            )}
-            <div className={`flex items-center gap-1 px-2 py-1 rounded text-xs ${authMethod === 'password' ? 'bg-accent text-white' : 'bg-bg-secondary text-text-secondary'}`}>
-              <Key size={12} weight="fill" />
-              <span>{t('common.password')}</span>
-            </div>
-          </div>
-        )}
-
-        {/* Step 2b: 2FA verification (TOTP code or security key) */}
-        {step === '2fa' && (
-          <div className="space-y-3 sm:space-y-5">
-            <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-bg-secondary to-bg-tertiary p-3 sm:p-4">
-              <div className="flex items-center gap-2 sm:gap-3">
-                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-gradient-to-br from-amber-500 to-amber-600 flex items-center justify-center shadow-lg">
-                  <Lock size={20} weight="fill" className="text-white" />
-                </div>
-                <div>
-                  <h3 className="font-semibold text-text-primary text-sm sm:text-base">{t('auth.twoFactorTitle')}</h3>
-                  <p className="text-xs text-text-secondary">
-                    {twoFactorMethods.includes('totp') ? t('auth.twoFactorDescription') : t('auth.twoFactorKeyDescription')}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {twoFactorMethods.includes('totp') && (
-              <form onSubmit={handle2FAVerify} className="space-y-3 sm:space-y-4">
-                <Input
-                  label={t('auth.totpCode')}
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={8}
-                  value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
-                  placeholder="000000"
-                  disabled={loading}
-                  autoComplete="one-time-code"
-                  autoFocus
-                  icon={<ShieldCheck size={18} />}
-                />
-
-                <Button
-                  type="submit"
-                  className="w-full"
-                  disabled={loading || totpCode.length < 6}
-                >
-                  {loading ? (
-                    <>
-                      <LoadingSpinner size="sm" />
-                      <span>{t('auth.verifying')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck size={18} weight="fill" />
-                      <span>{t('auth.verify')}</span>
-                    </>
-                  )}
-                </Button>
-              </form>
-            )}
-
-            {twoFactorMethods.includes('webauthn') && authMethodsService.isWebAuthnSupported() && (
-              <Button
-                variant={twoFactorMethods.includes('totp') ? 'secondary' : 'primary'}
-                className="w-full"
-                disabled={loading}
-                onClick={handle2FAWebAuthn}
-              >
-                <Fingerprint size={18} weight="fill" />
-                <span>{t('auth.twoFactorUseSecurityKey')}</span>
-              </Button>
-            )}
-
-            <button
-              onClick={() => { setStep('auth'); setTotpCode(''); setAuthMethod('password') }}
-              className="flex items-center justify-center gap-2 text-sm text-text-secondary hover:text-text-primary cursor-pointer transition-colors py-2 w-full"
-            >
-              <ArrowLeft size={16} />
-              <span>{t('common.back')}</span>
-            </button>
-          </div>
-        )}
-
-        {/* Step 3: LDAP Login */}
-        {step === 'ldap' && selectedLdapProvider && (
-          <div className="space-y-3 sm:space-y-5">
-            {/* Provider header */}
-            <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-bg-secondary to-bg-tertiary p-3 sm:p-4">
-              <div className="absolute top-0 right-0 w-20 h-20 sm:w-24 sm:h-24 bg-accent-op5 rounded-full -translate-y-1/2 translate-x-1/2" />
-              <div className="flex items-center gap-2 sm:gap-3">
-                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-gradient-to-br from-accent to-accent-op70 flex items-center justify-center shadow-lg text-xl">
-                  {selectedLdapProvider.icon || getSSOIcon(selectedLdapProvider)}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs text-text-secondary uppercase tracking-wider font-medium">{t('auth.signingInWith')}</p>
-                  <p className="text-base sm:text-lg font-semibold text-text-primary truncate">
-                    {selectedLdapProvider.display_name || selectedLdapProvider.name}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* LDAP Login form */}
-            <form onSubmit={handleLDAPLogin} className="space-y-3 sm:space-y-4">
-              <Input
-                label={t('common.username')}
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder={t('auth.ldapUsername')}
-                disabled={loading}
-                autoComplete="username"
-                autoFocus
-                icon={<User size={18} />}
-              />
-              
-              <Input
-                label={t('common.password')}
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={t('auth.enterPassword')}
-                disabled={loading}
-                autoComplete="current-password"
-                icon={<Key size={18} />}
-              />
-
-              <Button
-                type="submit"
-                className="w-full"
-                disabled={loading || !username || !password}
-              >
-                {loading ? (
-                  <>
-                    <LoadingSpinner size="sm" />
-                    <span>{statusMessage || t('auth.signingIn')}</span>
-                  </>
-                ) : (
-                  <>
-                    <SignIn size={18} weight="bold" />
-                    <span>{t('auth.login')}</span>
-                  </>
-                )}
-              </Button>
-            </form>
-
-            {/* Back button */}
-            <button
-              onClick={handleBack}
-              className="w-full text-sm text-text-secondary hover:text-text-primary transition-colors py-1.5 sm:py-2 flex items-center justify-center gap-1"
-              disabled={loading}
-            >
-              <ArrowLeft size={14} />
-              <span>{t('common.back')}</span>
-            </button>
-          </div>
-        )}
-
-        {/* Footer with actions */}
-        <div className="pt-3 sm:pt-4 border-t border-border space-y-2 sm:space-y-3">
-          {/* Action buttons row */}
-          <div className="flex items-center justify-center gap-2 relative">
-            {/* Language Selector - Flag only */}
-            <div className="relative">
-              <button
-                onClick={() => { setLangMenuOpen(!langMenuOpen); setThemeMenuOpen(false) }}
-                className="flex items-center justify-center w-9 h-9 rounded-md bg-bg-tertiary hover:bg-bg-secondary border border-border text-text-secondary hover:text-text-primary transition-colors"
-                title={t('settings.language')}
-              >
-                <span className="text-lg">{currentLang.flag}</span>
-              </button>
-              
-              {/* Language dropdown */}
-              {langMenuOpen && (
-                <>
-                  <div className="fixed inset-0 z-40" role="presentation" onClick={() => setLangMenuOpen(false)} />
-                  <div className="absolute bottom-full mb-2 left-0 z-50 bg-bg-secondary border border-border rounded-lg shadow-xl p-1.5 min-w-[140px]">
-                    {languages.map((lang) => (
-                      <button
-                        key={lang.code}
-                        onClick={() => { 
-                          i18n.changeLanguage(lang.code)
-                          try { localStorage.setItem('i18nextLng', lang.code) } catch {}
-                          setLangMenuOpen(false)
-                        }}
-                        className={cn(
-                          "w-full px-2 py-1.5 text-left text-sm rounded flex items-center gap-2",
-                          "hover:bg-bg-tertiary transition-colors",
-                          currentLang.code === lang.code && "text-accent-primary bg-accent-primary-op10"
-                        )}
-                      >
-                        <span>{lang.flag}</span>
-                        {lang.name}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-            
-            {/* Theme Selector */}
-            <div className="relative">
-              <button
-                onClick={() => { setThemeMenuOpen(!themeMenuOpen); setLangMenuOpen(false) }}
-                className="flex items-center justify-center w-9 h-9 rounded-md bg-bg-tertiary hover:bg-bg-secondary border border-border text-text-secondary hover:text-text-primary transition-colors"
-                title={t('common.theme')}
-              >
-                <Palette size={18} />
-              </button>
-              
-              {/* Theme dropdown */}
-              {themeMenuOpen && (
-                <>
-                  <div className="fixed inset-0 z-40" role="presentation" onClick={() => setThemeMenuOpen(false)} />
-                  <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 z-50 bg-bg-secondary border border-border rounded-lg shadow-xl p-1.5 min-w-[160px]">
-                    {/* Color Themes */}
-                    <div className="px-2 py-0.5 text-xs text-text-tertiary uppercase tracking-wider">{t('settings.color')}</div>
-                    {themes.map((theme) => (
-                      <button
-                        key={theme.id}
-                        onClick={() => { setThemeFamily(theme.id); setThemeMenuOpen(false) }}
-                        className={cn(
-                          "w-full px-2 py-1.5 text-left text-sm rounded flex items-center gap-2",
-                          "hover:bg-bg-tertiary transition-colors",
-                          themeFamily === theme.id && "text-accent-primary bg-accent-primary-op10"
-                        )}
-                      >
-                        <div 
-                          className="w-3 h-3 rounded-full border border-border"
-                          style={{ background: theme.accent }}
-                        />
-                        {theme.name}
-                      </button>
-                    ))}
-                    
-                    {/* Separator */}
-                    <div className="h-px bg-border my-1.5" />
-                    
-                    {/* Mode */}
-                    <div className="px-2 py-0.5 text-xs text-text-tertiary uppercase tracking-wider">{t('settings.tabs.appearance')}</div>
-                    {[
-                      { id: 'system', labelKey: 'settings.followSystem' },
-                      { id: 'dark', labelKey: 'settings.dark' },
-                      { id: 'light', labelKey: 'settings.light' }
-                    ].map(opt => (
-                      <button
-                        key={opt.id}
-                        onClick={() => { setMode(opt.id); setThemeMenuOpen(false) }}
-                        className={cn(
-                          "w-full px-2 py-1.5 text-left text-sm rounded",
-                          "hover:bg-bg-tertiary transition-colors",
-                          mode === opt.id && "text-accent-primary bg-accent-primary-op10"
-                        )}
-                      >
-                        {t(opt.labelKey)}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-            
-            {/* GitHub Link */}
-            <a
-              href="https://github.com/NeySlim/ultimate-ca-manager"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center justify-center w-9 h-9 rounded-md bg-bg-tertiary hover:bg-bg-secondary border border-border text-text-secondary hover:text-text-primary transition-colors"
-              title="GitHub"
-            >
-              <GithubLogo size={18} />
-            </a>
-          </div>
-          
-          {/* Version */}
-          <p className="text-center text-xs text-text-tertiary">
-            Ultimate Certificate Manager v{__APP_VERSION__ || '2'}
-          </p>
-        </div>
-      </Card>
+  // The mockup's #login-error: always there (a live region), empty and hidden until an attempt is refused
+  const errorText = !rateLimit ? formError
+    : rateLimit.wait == null ? t('auth.page.tooManyNoDelay')
+      : rateLimit.left ? t('auth.page.tooManyWait', { count: rateLimit.wait }) : t('auth.page.canRetry')
+  const errorBlock = (
+    <div className="form-error" id="login-error" role="alert">
+      {/* The end of a countdown is the sentence alone, as in the design */}
+      {errorText ? <>{!(rateLimit?.wait != null && !rateLimit.left) && <Icon name="warning" />}<span>{errorText}</span></> : null}
     </div>
+  )
+  const waitLine = waiting && <p className="auth-wait" id="login-wait">{t('auth.page.retryIn', { seconds: rateLimit.left })}</p>
+
+  // A maintenance in the mockup's warning notice; its retry a text link inside, as the draft note's
+  const maintenanceBlock = maintenance && (
+    <div className="notice warn" role="status">
+      <Icon name="clock" />
+      <span>
+        {maintenance.restoring ? t('auth.maintenanceRestoring') : t('auth.maintenanceActive')}
+        {maintenance.seconds != null && <> {t('auth.maintenanceRetryIn', { seconds: maintenance.seconds })}</>}
+        {' '}<button type="button" className="text-link" onClick={retryNow} disabled={loading}>{t('auth.retryNow')}</button>
+      </span>
+    </div>
+  )
+
+  const passwordField = (
+    <AuthField id="login-pass" label={t('auth.page.password')} error={fieldErrors.password}>
+      <div className="password-wrap">
+        <input
+          ref={passwordRef}
+          id="login-pass"
+          name="password"
+          type={reveal ? 'text' : 'password'}
+          autoComplete="current-password"
+          value={password}
+          onChange={(e) => { touched.current = true; setPassword(e.target.value); if (fieldErrors.password) setFieldErrors(f => ({ ...f, password: undefined })) }}
+          disabled={loading}
+          aria-invalid={fieldErrors.password ? 'true' : undefined}
+          aria-describedby={describedBy('login-pass', fieldErrors.password)}
+        />
+        {/* One label, the state in aria-pressed, as in the design */}
+        <button
+          type="button"
+          className="icon-btn quiet"
+          id="login-reveal"
+          aria-pressed={reveal}
+          aria-label={t('auth.page.showPassword')}
+          onClick={() => setReveal(r => !r)}
+        >
+          <Icon name={reveal ? 'hide' : 'eye'} />
+        </button>
+      </div>
+    </AuthField>
+  )
+
+  const usernameField = (
+    <AuthField id="login-user" label={t('auth.page.username')} error={fieldErrors.username}>
+      <input
+        ref={usernameRef}
+        id="login-user"
+        name="username"
+        autoComplete="username"
+        autoCapitalize="none"
+        spellCheck={false}
+        value={username}
+        readOnly={Boolean(locked)}
+        onChange={(e) => { if (locked) return; touched.current = true; setUsername(e.target.value); if (fieldErrors.username) setFieldErrors(f => ({ ...f, username: undefined })) }}
+        disabled={loading && !locked}
+        aria-invalid={fieldErrors.username ? 'true' : undefined}
+        aria-describedby={describedBy('login-user', fieldErrors.username)}
+      />
+    </AuthField>
+  )
+
+  const signInForm = (onSubmit, submitLabel, submitIcon) => (
+    <form className="auth-form" id="login-form" onSubmit={onSubmit} noValidate aria-busy={loading || undefined}>
+      {usernameField}
+      {passwordField}
+      {errorBlock}
+      {waitLine}
+      <button type="submit" className="btn primary auth-submit" id="login-submit" disabled={loading || waiting}>
+        <Icon name={submitIcon} />{submitLabel}
+      </button>
+    </form>
+  )
+
+  const lockedCard = locked && (
+    <p className="auth-user">
+      <span className="avatar" aria-hidden="true">{initialsOf(locked.name || locked.username)}</span>
+      <span>
+        <strong>{locked.name || locked.username}</strong>
+        <span>{locked.role ? `${roleLabel(t, locked.role)} · ` : ''}<span className="mono">{locked.username}</span></span>
+      </span>
+    </p>
+  )
+
+  const title = locked ? t('auth.page.lockedTitle') : step === '2fa' ? t('auth.twoFactorTitle') : t('auth.page.signInTitle')
+  let lead = held ? t(locked.reason === 'manual' ? 'auth.page.lockedLeadManualHeld' : 'auth.page.lockedLeadHeld')
+    : locked ? t(locked.reason === 'manual' ? 'auth.page.lockedLeadManual' : 'auth.page.lockedLead') : t('auth.page.lead')
+  let body
+
+  if (ssoCompleting) {
+    body = <p className="auth-wait" role="status">{t('auth.signingIn')}</p>
+  } else if (step === '2fa') {
+    lead = twoFactorMethods.includes('totp') ? t('auth.twoFactorDescription') : t('auth.twoFactorKeyDescription')
+    const keyAsAlt = twoFactorMethods.includes('totp')
+    body = (
+      <>
+        {lockedCard}
+        {maintenanceBlock}
+        {twoFactorMethods.includes('totp') && (
+          <form className="auth-form" id="login-form" onSubmit={handle2FAVerify} noValidate aria-busy={loading || undefined}>
+            <AuthField id="login-code" label={t('auth.totpCode')} error={fieldErrors.code}>
+              <input
+                ref={codeRef}
+                id="login-code"
+                name="code"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={8}
+                autoComplete="one-time-code"
+                placeholder="000000"
+                value={totpCode}
+                onChange={(e) => { setTotpCode(e.target.value.replace(/\D/g, '')); if (fieldErrors.code) setFieldErrors({}) }}
+                disabled={loading}
+                aria-invalid={fieldErrors.code ? 'true' : undefined}
+                aria-describedby={describedBy('login-code', fieldErrors.code)}
+              />
+            </AuthField>
+            {errorBlock}
+            {waitLine}
+            <button type="submit" className="btn primary auth-submit" id="login-submit" disabled={loading || waiting}>
+              <Icon name="right" />{t('auth.verify')}
+            </button>
+          </form>
+        )}
+        {!twoFactorMethods.includes('totp') && errorBlock}
+        {twoFactorMethods.includes('webauthn') && keySupported && (
+          <>
+            {keyAsAlt && <p className="auth-sep"><span>{t('auth.page.or')}</span></p>}
+            <button type="button" className={keyAsAlt ? 'btn auth-alt' : 'btn primary auth-submit'} id="login-key2fa"
+              onClick={handle2FAWebAuthn} disabled={loading}>
+              <Icon name="chip" />
+              <span>{t('auth.twoFactorUseSecurityKey')}</span>
+            </button>
+          </>
+        )}
+        <button type="button" className="text-link auth-switch" onClick={handleBackFrom2fa} disabled={loading}>{t('common.back')}</button>
+      </>
+    )
+  } else if (step === 'ldap' && selectedLdapProvider) {
+    body = (
+      <>
+        <p className="auth-user">
+          <span className="avatar" aria-hidden="true"><Icon name="server" /></span>
+          <span>
+            <strong>{providerName(selectedLdapProvider)}</strong>
+            <span>{t('auth.signingInWith')} LDAP</span>
+          </span>
+        </p>
+        {maintenanceBlock}
+        {signInForm(handleLDAPLogin, t('auth.page.submit'), 'right')}
+        <button type="button" className="text-link auth-switch" onClick={handleBack} disabled={loading}>{t('common.back')}</button>
+      </>
+    )
+  } else if (held) {
+    const withPassword = heldMethods.includes('password')
+    body = (
+      <>
+        {lockedCard}
+        {maintenanceBlock}
+        {withPassword ? signInForm(handleUnlockPassword, t('auth.page.unlock'), 'lock') : errorBlock}
+        {!withPassword && waitLine}
+        {withPassword && alternatives.length > 0 && <p className="auth-sep"><span>{t('auth.page.or')}</span></p>}
+        {alternatives}
+        {!withPassword && alternatives.length === 0 && <p className="auth-wait" id="login-no-unlock">{t('auth.page.noUnlockMethod')}</p>}
+        <button type="button" className="text-link auth-switch" onClick={handleSwitchAccount}>{t('auth.page.switchAccount')}</button>
+      </>
+    )
+  } else {
+    body = (
+      <>
+        {lockedCard}
+        {maintenanceBlock}
+        {ssoOnly ? errorBlock : signInForm(handlePasswordLogin, locked ? t('auth.page.unlock') : t('auth.page.submit'), locked ? 'lock' : 'right')}
+        {alternatives.length > 0 && !ssoOnly && <p className="auth-sep"><span>{t('auth.page.or')}</span></p>}
+        {alternatives}
+        {locked
+          ? <button type="button" className="text-link auth-switch" onClick={handleSwitchAccount}>{t('auth.page.switchAccount')}</button>
+          : emailConfigured && <Link to="/forgot-password" className="text-link auth-switch">{t('auth.forgotPassword')}</Link>}
+      </>
+    )
+  }
+
+  return (
+    <AuthFrame ref={titleRef} title={title} lead={lead}>
+      {body}
+      <p className="sr-only" aria-live="polite">{announce}</p>
+      {/* The attempt under way is said, not shown: the card keeps its size while the request runs */}
+      <p className="sr-only" id="login-progress" aria-live="polite">{loading && statusMessage !== t('auth.touchSecurityKey') ? statusMessage : ''}</p>
+    </AuthFrame>
   )
 }

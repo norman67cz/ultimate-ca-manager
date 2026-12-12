@@ -2,131 +2,134 @@ export default {
   helpContent: {
     title: 'Solicitudes de aprobación',
     subtitle: 'Gestión del flujo de aprobación de certificados',
-    overview: 'Revisa y gestiona las solicitudes de aprobación de certificados. Cuando una política requiere aprobación, la emisión del certificado se pausa hasta que el número requerido de aprobadores hayan revisado y aprobado la solicitud.',
+    overview: 'Revisar y gestionar las solicitudes de aprobación de certificados. Cuando una política exige aprobación, la emisión del certificado queda en pausa hasta que el número requerido de aprobadores haya revisado y aprobado la solicitud.',
     sections: [
       {
-        title: 'Ciclo de vida de la solicitud',
+        title: 'Ciclo de vida de una solicitud',
         items: [
-          { label: 'Pendiente', text: 'En espera de revisión, el certificado aún no puede ser emitido' },
-          { label: 'Aprobada', text: 'Todas las aprobaciones requeridas recibidas, el certificado puede ser emitido' },
-          { label: 'Rechazada', text: 'Cualquier rechazo detiene inmediatamente la solicitud' },
-          { label: 'Expirada', text: 'No decidida en siete días; cerrada como expirada y nunca contada como pendiente' },
-          { label: 'Cancelada', text: 'Su solicitante realizó la acción directamente o aprobó un duplicado de ella: nadie aprueba su propia solicitud' },
+          { label: 'Pendiente', text: 'A la espera de revisión, el certificado aún no puede emitirse' },
+          { label: 'Aprobada', text: 'Se recibieron todas las aprobaciones requeridas, el certificado puede emitirse' },
+          { label: 'Rechazada', text: 'Cualquier rechazo detiene la solicitud de inmediato' },
+          { label: 'Expirada', text: 'Sin decisión en siete días; se cierra como expirada y nunca se cuenta como pendiente' },
+          { label: 'Cancelada', text: 'Su solicitante realizó la acción directamente o aprobó un duplicado: nadie aprueba su propia solicitud' },
         ]
       },
       {
         title: 'De dónde vienen las solicitudes',
         items: [
-          { label: 'Formulario de emisión', text: 'Una solicitud de certificado que coincide con una política que requiere aprobación' },
-          { label: 'Firmar CSR y firma masiva', text: 'Firmar una solicitud almacenada, sola o desde Operaciones, se encola del mismo modo; la aprobación realiza la firma' },
-          { label: 'Renovación', text: 'Renovar un certificado, solo o de forma masiva, también se encola; una renovación que no podría atenderse (revocado, clave no en poder del servidor) se rechaza de inmediato' },
-          { label: 'Revocación', text: 'Revocar un certificado (solo, de forma masiva, desde los certificados de usuario) o una CA intermedia bajo una política de revocación se encola; la aprobación revoca con el motivo indicado' },
-          { label: 'Planificador', text: 'Bajo una política de renovación el planificador encola la renovación; la aprobación vuelve a firmar la clave que conserva el servidor, como habría hecho el planificador' },
-          { label: 'Administradores', text: 'Omiten la cola en todas las rutas, como en el formulario de emisión' },
+          { label: 'Formulario de emisión', text: 'Una solicitud de certificado que coincide con una política que exige aprobación' },
+          { label: 'Firma de CSR y firma masiva', text: 'Firmar una solicitud almacenada, sola o desde Operaciones, se pone en cola de la misma manera; la aprobación realiza la firma' },
+          { label: 'Renovación', text: 'Renovar un certificado, solo o en masa, también se pone en cola; una renovación que no puede atenderse (revocada, clave no custodiada por el servidor) se rechaza de inmediato' },
+          { label: 'Revocación', text: 'Revocar un certificado (solo, en masa, desde los certificados de usuario) o una CA intermedia bajo una política de revocación se pone en cola; la aprobación revoca con el motivo solicitado' },
+          { label: 'Planificador', text: 'Bajo una política de renovación, el planificador pone la renovación en cola; la aprobación vuelve a firmar la clave que el servidor custodia, como lo habría hecho el planificador' },
+          { label: 'Protocolos de inscripción', text: 'Una finalización ACME, una inscripción EST, una reinscripción o la generación de clave en el servidor, una solicitud SCEP (incluso en un perfil de aprobación automática) o una inscripción o renovación WSTEP bajo una política que exige aprobación queda retenida: se informa al cliente de que la solicitud está pendiente y consulta periódicamente; la aprobación emite el certificado a través de ese protocolo, y un rechazo o una expiración se comunican al cliente como una denegación' },
+          { label: 'Administradores', text: 'Saltan la cola en todas las vías, como en el formulario de emisión' },
         ]
       },
       {
-        title: 'Solicitudes cerradas en tu lugar',
+        title: 'Solicitudes cerradas automáticamente',
         items: [
           { label: 'Firmada o renovada directamente', text: 'Una solicitud en cola cuyo objetivo un administrador firmó o renovó entretanto se cierra como aprobada por esa acción y se vincula al certificado' },
-          { label: 'Eliminado o revocado', text: 'Una solicitud cuyo objetivo fue eliminado o revocado se cierra como rechazada; una suspensión de certificado mantiene la solicitud de renovación en espera hasta que se levante la suspensión' },
-          { label: 'Ya satisfecha', text: 'Aprobar una solicitud ya atendida la cierra sobre el certificado existente; aprobar una de varias solicitudes para el mismo objetivo cierra las demás como aprobadas por ti' },
+          { label: 'Eliminada o revocada', text: 'Una solicitud cuyo objetivo fue eliminado o revocado se cierra como rechazada; una suspensión de certificado mantiene la solicitud de renovación en espera hasta que se levante' },
+          { label: 'Ya satisfecha', text: 'Aprobar una solicitud ya cumplida la cierra sobre el certificado existente; aprobar una de varias solicitudes para el mismo objetivo cierra las demás como aprobadas por el aprobador' },
           { label: 'Objetivo desaparecido', text: 'Aprobar una solicitud cuya solicitud almacenada, certificado o CA ya no existe la cierra como rechazada' },
-          { label: 'Revocada o renovada entretanto', text: 'Una revocación en cola cuyo certificado se revocó directamente se cierra como aprobada; si el certificado se renovó desde entonces, se cierra como rechazada al aprobarla' },
-          { label: 'Fecha límite', text: 'Una solicitud espera siete días; pasado ese plazo se cierra como expirada, nunca se cuenta como pendiente y el planificador de renovaciones se reanuda para su certificado' },
+          { label: 'Revocado o renovado entretanto', text: 'Una revocación en cola cuyo certificado fue revocado directamente se cierra como aprobada; aquella cuyo certificado se renovó desde entonces se cierra como rechazada al aprobarla' },
+          { label: 'Plazo', text: 'Una solicitud espera siete días; pasado ese plazo se cierra como expirada, nunca se cuenta como pendiente, y el planificador de renovaciones se reanuda para su certificado' },
         ]
       },
     ],
     tips: [
-      'Cualquier rechazo individual detiene inmediatamente la aprobación: esto es intencional por seguridad.',
-      'Mientras una renovación espera aprobación, el planificador deja el certificado a esa decisión, siempre que pueda llegar antes de que expire el certificado; bajo una política de renovación nunca renueva sin una.',
-      'Los comentarios de aprobación se registran en la pista de auditoría para cumplimiento normativo.',
+      'Un solo rechazo detiene de inmediato la aprobación: es intencionado por seguridad. Un rechazo pide un motivo de al menos cinco caracteres.',
+      'Mientras una renovación espera aprobación, el planificador deja el certificado a esa decisión, siempre que pueda llegar antes de que el certificado caduque; bajo una política de renovación nunca renueva sin ella.',
+      'Cada decisión y su comentario se conservan en la cronología de aprobación de la solicitud; el registro de auditoría anota las aprobaciones, no el comentario, ni una solicitud en cola ni un rechazo.',
     ],
   },
   helpGuides: {
     title: 'Solicitudes de aprobación',
     content: `
-## Descripción general
+## Visión general
 
-La página de Aprobaciones muestra todas las solicitudes de certificados que requieren aprobación manual antes de su emisión. Los flujos de aprobación se configuran en **Políticas**: cuando una política tiene "Requerir aprobación" activado, cualquier solicitud de certificado que coincida crea una solicitud de aprobación aquí.
+La página Aprobaciones muestra todas las solicitudes de certificado que requieren aprobación manual antes de la emisión. Los flujos de aprobación se configuran en **Políticas**: cuando una política tiene activada la opción de exigir aprobación, cualquier solicitud de certificado que coincida crea aquí una solicitud de aprobación.
 
-## Ciclo de vida de la solicitud
+## Ciclo de vida de una solicitud
 
 ### Pendiente
-La solicitud está en espera de revisión. El certificado no puede ser emitido hasta que el número requerido de aprobadores lo hayan aprobado. Las solicitudes pendientes aparecen primero por defecto.
+La solicitud espera revisión. El certificado no puede emitirse hasta que el número requerido de aprobadores la haya aprobado. Las solicitudes pendientes aparecen primero por defecto.
 
 ### Aprobada
-Todas las aprobaciones requeridas han sido recibidas. El certificado se emitirá automáticamente una vez aprobado.
+Se recibieron todas las aprobaciones requeridas. El certificado se emitirá automáticamente una vez aprobada.
 
 ### Rechazada
-Cualquier rechazo individual detiene inmediatamente la solicitud. El certificado no será emitido. Se requiere un comentario de rechazo para explicar el motivo.
+Un solo rechazo detiene la solicitud de inmediato. El certificado no se emitirá. Se requiere un comentario de rechazo que explique el motivo.
 
 ### Expirada
-La solicitud no fue decidida en siete días. Las solicitudes expiradas deben ser reenviadas.
+La solicitud no se decidió en siete días. Las solicitudes expiradas deben volver a presentarse.
 
 ### Cancelada
-Su solicitante realizó la acción directamente, o aprobó otra solicitud para el mismo objetivo: nadie aprueba su propia solicitud, por lo que se cierra sin votación.
+Su solicitante realizó la acción directamente, o aprobó otra solicitud para el mismo objetivo: nadie aprueba su propia solicitud, por lo que se cierra sin voto.
 
 ## De dónde vienen las solicitudes
-Más allá del formulario de emisión, una política que requiere aprobación también encola:
-- **Firmar CSR** y **firma masiva** desde Operaciones: la aprobación realiza la firma
-- **Renovar** y **renovación masiva**: la aprobación realiza la renovación; una renovación que no podría atenderse (certificado revocado, clave no en poder del servidor) se rechaza de inmediato en lugar de encolarse
-- **Revocar** (un certificado, de forma masiva, un certificado de usuario, una CA intermedia) bajo una política de revocación: la aprobación revoca con el motivo y la fecha de invalidez indicados, tras una nueva comprobación (un certificado renovado desde la solicitud no se revoca)
-- El **planificador de renovaciones**, bajo una política de renovación: encola la renovación una sola vez y la aprobación la realiza como lo habría hecho el planificador
+Además del formulario de emisión, una política que exige aprobación también pone en cola:
+- La **firma de CSR** y la **firma masiva** desde Operaciones: la aprobación realiza la firma
+- **Renovar** y **renovar en masa**: la aprobación realiza la renovación; una renovación que no puede atenderse (certificado revocado, clave no custodiada por el servidor) se rechaza de inmediato en lugar de ponerse en cola
+- **Revocar** (un certificado, en masa, un certificado de usuario, una CA intermedia) bajo una política de revocación: la aprobación revoca con el motivo y la fecha de invalidez solicitados, tras una nueva comprobación (un certificado renovado desde la solicitud no se revoca)
+- El **planificador de renovaciones**, bajo una política de renovación: pone la renovación en cola una vez, y la aprobación la realiza como lo habría hecho el planificador
 
-Los administradores omiten la cola en todas las rutas.
+Los administradores saltan la cola en todas las vías.
 
-## Solicitudes cerradas en tu lugar
+## Solicitudes cerradas automáticamente
 - Una solicitud en cola cuyo objetivo un administrador **firmó o renovó directamente** entretanto se cierra como aprobada por esa acción y se vincula al certificado
-- Una solicitud cuyo objetivo fue **eliminado o revocado** se cierra como rechazada; una suspensión de certificado mantiene la solicitud de renovación en espera hasta que se levante la suspensión
-- Aprobar una solicitud **ya satisfecha** la cierra sobre el certificado existente; aprobar una de varias solicitudes para el mismo objetivo cierra las demás como aprobadas por ti
+- Una solicitud cuyo objetivo fue **eliminado o revocado** se cierra como rechazada; una suspensión de certificado mantiene la solicitud de renovación en espera hasta que se levante
+- Aprobar una solicitud **ya satisfecha** la cierra sobre el certificado existente; aprobar una de varias solicitudes para el mismo objetivo cierra las demás como aprobadas por el aprobador
 - Aprobar una solicitud cuya solicitud almacenada, certificado o CA **ya no existe** la cierra como rechazada
-- Una revocación en cola cuyo certificado fue **revocado directamente** se cierra como aprobada (cancelada cuando su solicitante lo revocó); si el certificado fue **renovado** desde entonces, se cierra como rechazada al aprobarla; durante una suspensión de certificado espera a que se levante
+- Una revocación en cola cuyo certificado fue **revocado directamente** se cierra como aprobada (cancelada cuando su solicitante la revocó); aquella cuyo certificado se **renovó** desde entonces se cierra como rechazada al aprobarla; aprobada durante una suspensión de certificado, hace definitiva la suspensión con su motivo
 
-Los webhooks reciben aviso de estos cierres igual que de un rechazo.
+Un cierre como rechazada notifica a los webhooks igual que un rechazo; un cierre como aprobada no envía ningún webhook.
 
-## Fecha límite
-Una solicitud espera **siete días** una decisión. Pasado ese plazo se cierra como expirada, nunca se cuenta como pendiente y el planificador de renovaciones se reanuda para su certificado. Mientras una renovación espera aprobación, el planificador deja el certificado a esa decisión, siempre que pueda llegar antes de que expire el certificado; bajo una política de renovación nunca renueva sin una.
+## Plazo
+Una solicitud espera **siete días** una decisión. Pasado ese plazo se cierra como expirada, nunca se cuenta como pendiente, y el planificador de renovaciones se reanuda para su certificado. Mientras una renovación espera aprobación, el planificador deja el certificado a esa decisión, siempre que pueda llegar antes de que el certificado caduque; bajo una política de renovación nunca renueva sin ella.
+
+## La cola
+
+Las solicitudes abiertas se agrupan por su plazo: **A tramitar en 48 h** y **Más adelante**, cada una con su número. Una solicitud que pasó su plazo está expirada: pasa a **Tramitadas recientemente** y ya no puede decidirse. Una fila indica lo que pide la solicitud y su sujeto, una etiqueta con su origen (CSR, certificado, renovación, revocación, CA, ACME, EST, SCEP, WSTEP), quién la pidió y cuándo, la política, la autoridad y el plazo en forma abreviada sobre su fecha exacta. Un sujeto abre la solicitud en el inspector, con sus secciones **Solicitud** y **Registro**.
 
 ## Aprobar una solicitud
 
-1. Haz clic en una solicitud pendiente para ver sus detalles
-2. Revisa los detalles del certificado, el solicitante y la política asociada
-3. Haz clic en **Aprobar** y opcionalmente añade un comentario
-4. La aprobación se registra con tu nombre de usuario y marca de tiempo
+1. Hacer clic en **Aprobar…** en su fila, o en el inspector
+2. Opcionalmente, indicar un motivo: se anota con la decisión
+3. Confirmar: lo que la aprobación emitió se abre en su página, un certificado en el inspector de la página Certificados, una CA en la página Autoridades
 
 ## Rechazar una solicitud
 
-1. Haz clic en una solicitud pendiente para ver sus detalles
-2. Haz clic en **Rechazar**
-3. Introduce un **motivo de rechazo** (obligatorio): esto se registra para cumplimiento de auditoría
-4. La solicitud se detiene inmediatamente
+1. Hacer clic en **Rechazar…** en su fila, o en el inspector
+2. Introducir un **motivo** de al menos cinco caracteres (obligatorio): se conserva en la cronología de la solicitud; un rechazo no escribe ninguna entrada en el registro de auditoría
+3. Confirmar: la solicitud se detiene de inmediato
 
-> ⚠ Cualquier rechazo individual detiene toda la solicitud. Esto es intencional: si algún revisor identifica un problema, la emisión no debe proceder.
+> ⚠ Un solo rechazo detiene toda la solicitud. Es intencionado: si algún revisor identifica un problema, la emisión no debe continuar.
 
-## Historial de aprobaciones
+## Decidir varias solicitudes
 
-Cada solicitud mantiene una línea de tiempo completa de aprobaciones que muestra:
+Marcar varias filas, o un grupo entero desde su cabecera, y después **Aprobar…** o **Rechazar…** en la barra que sustituye a la indicación. No existe una vía masiva: cada solicitud se decide por turno. Cuando todas se han tramitado, un mensaje lo indica; en caso contrario, el resultado enumera las que se tramitaron y por qué las demás no (ya votada, expirada, emisión fallida).
+
+## Historial de aprobación
+
+Cada solicitud mantiene una cronología de aprobación completa que muestra:
 - Quién aprobó o rechazó (nombre de usuario)
 - Cuándo se realizó la acción (marca de tiempo)
-- Comentario proporcionado (si lo hay)
+- El comentario aportado (si lo hay)
 
-Este historial es inmutable y forma parte de la pista de auditoría.
+Este historial se guarda con la solicitud, no en el registro de auditoría.
 
-## Filtrado
+## Tramitadas recientemente
 
-Usa la barra de filtro por estado en la parte superior para mostrar:
-- **Pendiente**: Solicitudes que esperan tu revisión
-- **Aprobada**: Solicitudes aprobadas recientemente
-- **Rechazada**: Solicitudes rechazadas con motivos
-- **Total**: Todas las solicitudes sin importar el estado
+Las solicitudes decididas (aprobadas, rechazadas, expiradas, canceladas) se pliegan al final de la página bajo **Tramitadas recientemente**, la más reciente primero, con quién decidió, cuándo y por qué.
 
 ## Permisos
 
-- **read:approvals**: Ver solicitudes de aprobación
-- **write:approvals**: Aprobar o rechazar solicitudes
+- **read:approvals**: ver las solicitudes de aprobación
+- **write:approvals**: aprobar o rechazar solicitudes
 
-> 💡 Configura notificaciones por email en las políticas para que los aprobadores sean alertados cuando lleguen nuevas solicitudes.
+> 💡 Configurar las notificaciones por correo en las políticas para que los aprobadores reciban un aviso cuando lleguen solicitudes nuevas.
 `
-  }
+  },
 }

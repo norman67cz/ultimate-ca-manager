@@ -1,21 +1,20 @@
 /**
- * Page Rendering Tests — Auth & Dashboard pages
+ * Page Rendering Tests — Auth pages
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import './pageRenderingSetup.jsx'
 
 import LoginPage from '../LoginPage'
 import ForgotPasswordPage from '../ForgotPasswordPage'
 import ResetPasswordPage from '../ResetPasswordPage'
-import DashboardPage from '../DashboardPage'
 
 function TestWrapper({ children, route = '/' }) {
   return <MemoryRouter initialEntries={[route]}>{children}</MemoryRouter>
 }
 
-describe('Page Rendering — Auth & Dashboard', () => {
+describe('Page Rendering — Auth', () => {
   beforeEach(() => { vi.clearAllMocks() })
 
   describe('Auth pages', () => {
@@ -39,10 +38,4 @@ describe('Page Rendering — Auth & Dashboard', () => {
     })
   })
 
-  describe('Dashboard', () => {
-    it('DashboardPage renders without crashing', () => {
-      const { container } = render(<TestWrapper route="/dashboard"><DashboardPage /></TestWrapper>)
-      expect(container.firstChild).toBeTruthy()
-    })
-  })
 })

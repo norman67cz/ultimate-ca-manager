@@ -8,15 +8,19 @@ import { useTranslation } from 'react-i18next';
 import { io } from 'socket.io-client';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotification } from '../contexts/NotificationContext';
+import { API_ANSWERED_EVENT } from '../services/apiClient';
+import { invalidateReads, setLiveEvents } from '../lib/sharedRequest';
 
 // Event type constants (matches backend EventType enum)
 export const EventType = {
   // Certificate events
   CERTIFICATE_ISSUED: 'certificate.issued',
   CERTIFICATE_REVOKED: 'certificate.revoked',
+  CERTIFICATE_UNHELD: 'certificate.unheld',
   CERTIFICATE_EXPIRING: 'certificate.expiring',
   CERTIFICATE_RENEWED: 'certificate.renewed',
   CERTIFICATE_DELETED: 'certificate.deleted',
+  CERTIFICATE_BINDING_LEFT_BEHIND: 'certificate.binding_left_behind',
   
   // CA events
   CA_CREATED: 'ca.created',
@@ -66,6 +70,16 @@ export const ConnectionState = {
 
 const WebSocketContext = createContext(null);
 
+// A socket the server closed (a session renewal) or a handshake it refused (session check
+// unavailable, cookie not there yet) is tried again after each delay, then left to a rearm
+export const SERVER_CUT_RETRY_MS = [1500, 5000, 15000];
+export const SERVER_CUT_RECONNECT_MS = SERVER_CUT_RETRY_MS[0];
+// A handshake the server never answers (neither connect nor connect_error) once the transport
+// is open is given up after this delay, then tried again on the schedule above
+export const HANDSHAKE_WATCHDOG_MS = 20000;
+// A rearm (an API answer, the tab shown again) tries once, at most once per this interval
+export const REARM_MIN_INTERVAL_MS = 15000;
+
 // A server event means somebody else changed the data. The pages refresh on
 // the in-app `ucm:data-changed` bus, which only the acting tab used to fire,
 // so another operator's revocation showed a toast beside a stale table.
@@ -75,9 +89,11 @@ const WebSocketContext = createContext(null);
 const DATA_CHANGED_TYPE = {
   'certificate.issued': 'certificate',
   'certificate.revoked': 'certificate',
+  'certificate.unheld': 'certificate',
   'certificate.renewed': 'certificate',
   'certificate.deleted': 'certificate',
   'certificate.expiring': 'certificate',
+  'certificate.binding_left_behind': 'certificate',
   'ca.created': 'ca',
   'ca.updated': 'ca',
   'ca.deleted': 'ca',
@@ -116,9 +132,13 @@ function queueDataChange(resource) {
   pendingTimer = setTimeout(flushDataChanges, ANNOUNCE_DELAY_MS);
 }
 
-function announceDataChange(eventType) {
+// The tab's kept answers of the resource are forgotten at once, muted or not; only the pages'
+// reload waits for the burst to end, and a muted tab (the author) reloads on its own
+function announceDataChange(eventType, { muted = false } = {}) {
   const resource = DATA_CHANGED_TYPE[String(eventType)];
-  if (resource) queueDataChange(resource);
+  if (!resource) return;
+  invalidateReads(resource);
+  if (!muted) queueDataChange(resource);
 }
 
 // Events that arrived while the socket was down are gone. After a reconnect
@@ -132,8 +152,8 @@ function announceEverythingChanged() {
  *
  * `t` is the i18next translator, passed in by the provider so this stays a
  * plain function. Events that already have a `notifications.*` key (present in
- * all nine locales) go through it; the rest keep their English sentence rather
- * than inventing keys that would have to be translated nine times.
+ * all ten locales) go through it; the rest keep their English sentence rather
+ * than inventing keys that would have to be translated ten times.
  */
 export function getEventNotification(payload, t) {
   const { type, data } = payload;
@@ -160,6 +180,9 @@ export function getEventNotification(payload, t) {
       return { method: 'showSuccess', msg: `Certificate renewed: ${data.cn}` };
     case EventType.CERTIFICATE_DELETED:
       return { method: 'showInfo', msg: `Certificate deleted: ${data.cn}` };
+    case EventType.CERTIFICATE_BINDING_LEFT_BEHIND:
+      return { method: 'showWarning', msg: t('notifications.bindingLeftBehind', {
+        name: data.binding?.type === 'https' ? 'HTTPS' : (data.binding?.target_name || '') }) };
     case EventType.CA_CREATED:
       return { method: 'showSuccess', msg: t('notifications.caCreated', { name: data.name }) };
     case EventType.CA_REVOKED:
@@ -213,15 +236,21 @@ export function WebSocketProvider({ children }) {
   tRef.current = t;
   const muteUntilRef = useRef(0);
   const hasConnectedRef = useRef(false);
+  const reconnectTimerRef = useRef(null);
+  const retryStepRef = useRef(0);
+  const lastRearmRef = useRef(-Infinity);
+  const handshakeTimerRef = useRef(null);
   
   const connect = useCallback(() => {
     if (socketRef.current?.connected) return;
-    
+    // A socket still trying is replaced, not left beside the new one with its own timers
+    socketRef.current?.disconnect();
+
     setConnectionState(ConnectionState.CONNECTING);
     
     const socket = io(window.location.origin, {
       path: '/socket.io',
-      transports: ['websocket', 'polling'],
+      transports: ['websocket'],  // engine.io-client only falls back with tryAllTransports
       withCredentials: true,
       reconnection: true,
       reconnectionAttempts: 5,
@@ -229,22 +258,69 @@ export function WebSocketProvider({ children }) {
       reconnectionDelayMax: 5000,
       timeout: 20000,
     });
+
+    // The next delay of the schedule, none once it is spent: a rearm alone tries again then
+    const retryLater = () => {
+      if (socketRef.current !== socket) return;  // the timers belong to the current socket
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+      if (retryStepRef.current >= SERVER_CUT_RETRY_MS.length) return;
+      const delay = SERVER_CUT_RETRY_MS[retryStepRef.current];
+      retryStepRef.current += 1;
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (socketRef.current === socket && !socket.connected) socket.connect();
+      }, delay);
+    };
+
+    const stopWatchdog = () => {
+      if (socketRef.current !== socket) return;
+      clearTimeout(handshakeTimerRef.current);
+      handshakeTimerRef.current = null;
+    };
+    socket.io.on('open', () => {
+      if (socketRef.current !== socket) return;
+      stopWatchdog();
+      handshakeTimerRef.current = setTimeout(() => {
+        handshakeTimerRef.current = null;
+        if (socketRef.current !== socket || socket.connected) return;
+        socket.disconnect();
+        setConnectionState(ConnectionState.ERROR);
+        retryLater();
+      }, HANDSHAKE_WATCHDOG_MS);
+    });
+    // A transport lost before the answer: the library reconnects, and its next open re-arms
+    socket.io.on('close', stopWatchdog);
     
     socket.on('connect', () => {
       if (import.meta.env.DEV) console.log('[WebSocket] Connected');
+      stopWatchdog();
       setConnectionState(ConnectionState.CONNECTED);
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+      retryStepRef.current = 0;
+      // Kept answers are shown only from here on, and what was read before it is forgotten first
+      setLiveEvents(true);
       if (hasConnectedRef.current) announceEverythingChanged();
       hasConnectedRef.current = true;
     });
     
     socket.on('disconnect', (reason) => {
       if (import.meta.env.DEV) console.log('[WebSocket] Disconnected:', reason);
+      setLiveEvents(false);
       setConnectionState(ConnectionState.DISCONNECTED);
+      if (reason !== 'io server disconnect') return;
+      retryStepRef.current = 0;
+      retryLater();
     });
     
     socket.on('connect_error', (error) => {
       if (import.meta.env.DEV) console.error('[WebSocket] Connection error:', error);
+      setLiveEvents(false);
+      stopWatchdog();
       setConnectionState(ConnectionState.ERROR);
+      // Still active: a transport failure the library retries itself; else the server refused
+      if (!socket.active) retryLater();
     });
     
     socket.on('connected', (data) => {
@@ -262,9 +338,10 @@ export function WebSocketProvider({ children }) {
       }
       
       // The tab that acted reloads on its own, and `muteUntilRef` is exactly
-      // the window where it knows already.
-      if (Date.now() < muteUntilRef.current) return;
-      announceDataChange(payload.type);
+      // the window where it knows already: no reload nor toast then, but its memory is still forgotten.
+      const muted = Date.now() < muteUntilRef.current;
+      announceDataChange(payload.type, { muted });
+      if (muted) return;
 
       const notif = getEventNotification(payload, tRef.current);
       if (notif) {
@@ -278,6 +355,12 @@ export function WebSocketProvider({ children }) {
   }, []);
   
   const disconnect = useCallback(() => {
+    clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
+    clearTimeout(handshakeTimerRef.current);
+    handshakeTimerRef.current = null;
+    retryStepRef.current = 0;
+    setLiveEvents(false);
     if (socketRef.current) {
       socketRef.current.disconnect();
       socketRef.current = null;
@@ -329,6 +412,28 @@ export function WebSocketProvider({ children }) {
     }
     return () => disconnect();
   }, [ready, connect, disconnect]);
+
+  // A socket left closed by the server tries once more at an API answer or when the tab shows
+  useEffect(() => {
+    if (!ready) return undefined;
+    const rearm = () => {
+      const socket = socketRef.current;
+      if (!socket || socket.connected || socket.active || reconnectTimerRef.current) return;
+      const now = Date.now();
+      if (now - lastRearmRef.current < REARM_MIN_INTERVAL_MS) return;
+      lastRearmRef.current = now;
+      socket.connect();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') rearm();
+    };
+    window.addEventListener(API_ANSWERED_EVENT, rearm);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener(API_ANSWERED_EVENT, rearm);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [ready]);
   
   const value = {
     connectionState,

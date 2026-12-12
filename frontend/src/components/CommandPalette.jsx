@@ -1,61 +1,42 @@
 /**
- * Command Palette Component - Global search with Cmd+K
+ * Search and navigation (Ctrl K), the mockup's command(): its narrow dialog, a search field, then one
+ * flat list of results (records found on the server, favourites, recent items, pages and actions),
+ * each with its icon, its name and a hint. Arrows move between the field and the results.
  */
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
-import * as Dialog from '@radix-ui/react-dialog'
-import {
-  MagnifyingGlass, House, Certificate, ShieldCheck, FileText, List,
-  User, Key, Gear, Robot, UploadSimple, ClockCounterClockwise,
-  UsersThree, Shield, Lock, UserCircle, ArrowRight, Command, Clock, Star,
-  Spinner, Database, Wrench, Lightning, Gavel, Stamp, ChartBar, Globe, Terminal
-} from '@phosphor-icons/react'
-import { cn } from '../lib/utils'
+import { useNavigate } from 'react-router'
+import { useOpenEntity } from '../hooks/useOpenEntity'
 import { useTranslation } from 'react-i18next'
+import { AtelierDialog } from './atelier/AtelierDialog'
+import { Icon } from './atelier/Icon'
+import { Pill } from './atelier/Pill'
+import { STATES } from '../pages/certificates/certState'
 import { useAllRecentHistory, useAllFavorites } from '../hooks'
 import { searchService } from '../services'
+import { familyOf, glyphOf, moduleById, moduleForPath, paletteCommands, paletteViews } from '../navigation/registry'
 
-const COMMANDS = [
-  // Navigation
-  { id: 'dashboard', labelKey: 'commands.nav.dashboard', icon: House, path: '/', categoryKey: 'commands.categories.navigation' },
-  { id: 'certificates', labelKey: 'commands.nav.certificates', icon: Certificate, path: '/certificates', categoryKey: 'commands.categories.navigation' },
-  { id: 'cas', labelKey: 'commands.nav.cas', icon: ShieldCheck, path: '/cas', categoryKey: 'commands.categories.navigation' },
-  { id: 'csrs', labelKey: 'commands.nav.csrs', icon: FileText, path: '/csrs', categoryKey: 'commands.categories.navigation' },
-  { id: 'templates', labelKey: 'commands.nav.templates', icon: List, path: '/templates', categoryKey: 'commands.categories.navigation' },
-  { id: 'users', labelKey: 'commands.nav.users', icon: User, path: '/users', categoryKey: 'commands.categories.navigation' },
-  { id: 'acme', labelKey: 'commands.nav.acme', icon: Key, path: '/acme', categoryKey: 'commands.categories.navigation' },
-  { id: 'scep', labelKey: 'commands.nav.scep', icon: Robot, path: '/scep-config', categoryKey: 'commands.categories.navigation' },
-  { id: 'est', labelKey: 'commands.nav.est', icon: Globe, path: '/est-config', categoryKey: 'commands.categories.navigation' },
-  { id: 'import', labelKey: 'commands.nav.operations', icon: Lightning, path: '/operations', categoryKey: 'commands.categories.navigation' },
-  { id: 'tools', labelKey: 'commands.nav.tools', icon: Wrench, path: '/tools', categoryKey: 'commands.categories.navigation' },
-  { id: 'audit', labelKey: 'commands.nav.audit', icon: ClockCounterClockwise, path: '/audit', categoryKey: 'commands.categories.navigation' },
-  { id: 'settings', labelKey: 'commands.nav.settings', icon: Gear, path: '/settings', categoryKey: 'commands.categories.navigation' },
-  { id: 'account', labelKey: 'commands.nav.account', icon: UserCircle, path: '/account', categoryKey: 'commands.categories.navigation' },
-  { id: 'groups', labelKey: 'commands.nav.groups', icon: UsersThree, path: '/users?tab=groups', categoryKey: 'commands.categories.navigation' },
-  
-  // Pro Navigation
-  { id: 'rbac', labelKey: 'commands.nav.rbac', icon: Shield, path: '/rbac', categoryKey: 'commands.categories.proFeatures', pro: true },
-  { id: 'sso', labelKey: 'commands.nav.sso', icon: Key, path: '/sso', categoryKey: 'commands.categories.proFeatures', pro: true },
-  { id: 'hsm', labelKey: 'commands.nav.hsm', icon: Lock, path: '/hsm', categoryKey: 'commands.categories.proFeatures', pro: true },
-  { id: 'policies', labelKey: 'commands.nav.policies', icon: Gavel, path: '/policies', categoryKey: 'commands.categories.governance' },
-  { id: 'approvals', labelKey: 'commands.nav.approvals', icon: Stamp, path: '/approvals', categoryKey: 'commands.categories.governance' },
-  { id: 'reports', labelKey: 'commands.nav.reports', icon: ChartBar, path: '/reports', categoryKey: 'commands.categories.governance' },
-  
-  // SSH
-  { id: 'ssh-cas', labelKey: 'commands.nav.sshCas', icon: Terminal, path: '/ssh/cas', categoryKey: 'commands.categories.navigation' },
-  { id: 'ssh-certificates', labelKey: 'commands.nav.sshCertificates', icon: Terminal, path: '/ssh/certificates', categoryKey: 'commands.categories.navigation' },
-  
-  // Actions
-  { id: 'new-cert', labelKey: 'commands.actions.newCertificate', icon: Certificate, path: '/certificates', action: 'new', categoryKey: 'commands.categories.actions' },
-  { id: 'new-ca', labelKey: 'commands.actions.newCA', icon: ShieldCheck, path: '/cas', action: 'new', categoryKey: 'commands.categories.actions' },
-  { id: 'upload-csr', labelKey: 'commands.actions.uploadCSR', icon: FileText, path: '/csrs', action: 'upload', categoryKey: 'commands.categories.actions' },
+// ACME accounts and SCEP profiles found by the search: [result group, hint, page, glyph, family]
+const PROTOCOL_OBJECTS = [
+  ['acme_accounts', 'commandPalette.acmeAccount', moduleById('acme').path, glyphOf(moduleById('acme')), familyOf(moduleById('acme'))],
+  ['scep_profiles', 'commandPalette.scepProfile', moduleById('scep').path, glyphOf(moduleById('scep')), familyOf(moduleById('scep'))],
 ]
+// The module of a record type, whose family tints the record's icon in Aurore
+const TYPE_MODULE = { certificates: 'certificates', certificate: 'certificates', cas: 'cas', ca: 'cas', users: 'users', user: 'users', csrs: 'csrs', csr: 'csrs', templates: 'templates', template: 'templates' }
+const typeFamily = (type) => familyOf(moduleById(TYPE_MODULE[type]))
 
-export function CommandPalette({ open, onOpenChange }) {
+/**
+ * `can` ({ isAdmin, hasPermission }) keeps the pages and actions the account may open; omitted, all of them.
+ * onOpenHelp: the help of the current page, listed with the actions (on a phone the bar hides its button).
+ * guideHref: the guide's chapter of the current page, opened in a new tab by the Guide entry.
+ */
+export function CommandPalette({ open, onOpenChange, can, onOpenHelp, guideHref = '/guide' }) {
   const navigate = useNavigate()
+  const openInInspector = useOpenEntity()
+  // The control focused before the palette opened, and whether the palette handed over to the inspector
+  const returnTo = useRef(null)
+  const openedInspector = useRef(false)
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
-  const [selectedIndex, setSelectedIndex] = useState(0)
   const [searchResults, setSearchResults] = useState(null)
   const [isSearching, setIsSearching] = useState(false)
   const inputRef = useRef(null)
@@ -64,26 +45,39 @@ export function CommandPalette({ open, onOpenChange }) {
   const { allRecent, refreshHistory } = useAllRecentHistory()
   const { allFavorites, refreshFavorites } = useAllFavorites()
 
-  // Get icon for recent item type
+  // The mockup's icon of a record type
   const getTypeIcon = (type) => {
     switch (type) {
-      case 'certificates': case 'certificate': return Certificate
-      case 'cas': case 'ca': return ShieldCheck
-      case 'users': case 'user': return User
-      case 'csrs': case 'csr': return FileText
-      case 'templates': case 'template': return List
-      default: return Clock
+      case 'certificates': case 'certificate': return 'cert'
+      case 'cas': case 'ca': return 'shield'
+      case 'users': case 'user': return 'users'
+      case 'csrs': case 'csr': return 'file'
+      case 'templates': case 'template': return 'template'
+      default: return 'clock'
     }
   }
   
-  // Get path for item type
+  // Certificates and CAs open in the dock their zone draws (InspectorContext); the other types go to their page
+  const INSPECTOR_TYPE = { certificates: 'certificate', certificate: 'certificate', cas: 'ca', ca: 'ca' }
+  const openItem = (type, id) => {
+    const inspectorType = INSPECTOR_TYPE[type]
+    if (inspectorType) {
+      openedInspector.current = true
+      openInInspector(inspectorType, id, { origin: returnTo.current })
+    }
+    else navigate(getTypePath(type, id))
+    onOpenChange(false)
+  }
+
+  // The page that docks the record, opened on it (`?item=`, the dock's object in the URL)
   const getTypePath = (type, id) => {
+    const at = encodeURIComponent(id)
     switch (type) {
-      case 'certificates': case 'certificate': return `/certificates?selected=${id}`
-      case 'cas': case 'ca': return `/cas?selected=${id}`
-      case 'users': case 'user': return `/users?selected=${id}`
-      case 'csrs': case 'csr': return `/csrs?selected=${id}`
-      case 'templates': case 'template': return `/templates?selected=${id}`
+      case 'certificates': case 'certificate': return `/certificates?item=${at}`
+      case 'cas': case 'ca': return `/cas?authority=${at}`
+      case 'users': case 'user': return `/users?item=${at}`
+      case 'csrs': case 'csr': return `/csrs?item=${at}`
+      case 'templates': case 'template': return `/templates?item=${at}`
       default: return '/'
     }
   }
@@ -100,7 +94,7 @@ export function CommandPalette({ open, onOpenChange }) {
     try {
       const results = await searchService.globalSearch(query, 5)
       setSearchResults(results)
-    } catch (error) {
+    } catch {
       setSearchResults(null)
     } finally {
       setIsSearching(false)
@@ -138,16 +132,16 @@ export function CommandPalette({ open, onOpenChange }) {
     }
   }, [open, refreshHistory, refreshFavorites])
 
-  // Filter commands based on search - all commands now available
-  const filteredCommands = useMemo(() => {
-    if (!search) return COMMANDS
-    
-    const lower = search.toLowerCase()
-    return COMMANDS.filter(cmd => 
-      t(cmd.labelKey).toLowerCase().includes(lower) ||
-      t(cmd.categoryKey).toLowerCase().includes(lower)
-    )
-  }, [search, t])
+  // The pages and actions the account may open (a few dozen entries, listed again on each render)
+  const commands = paletteCommands(can)
+  const lower = search.toLowerCase()
+  const filteredCommands = !search ? commands : commands.filter(cmd =>
+    t(cmd.labelKey).toLowerCase().includes(lower) ||
+    t(cmd.categoryKey).toLowerCase().includes(lower)
+  )
+  // The views of the protocol pages (absent from the mockup): on a search only, matched on « page: view »
+  const viewName = (v) => t('commands.viewOf', { page: t(v.pageKey), view: t(v.labelKey) })
+  const filteredViews = !search ? [] : paletteViews(can).filter(v => viewName(v).toLowerCase().includes(lower))
   
   // Filter recent items based on search
   const filteredRecent = useMemo(() => {
@@ -175,387 +169,124 @@ export function CommandPalette({ open, onOpenChange }) {
     ).slice(0, 5)
   }, [search, allFavorites])
 
-  // Group by category (using translated category key as group key)
-  const groupedCommands = useMemo(() => {
-    const groups = {}
-    filteredCommands.forEach(cmd => {
-      const catLabel = t(cmd.categoryKey)
-      if (!groups[catLabel]) groups[catLabel] = []
-      groups[catLabel].push(cmd)
-    })
-    return groups
-  }, [filteredCommands, t])
-
-  // Reset selection when search changes
-  useEffect(() => {
-    setSelectedIndex(0)
-  }, [search])
-
   // Focus input when opened
   useEffect(() => {
     if (open) {
       setSearch('')
-      setSelectedIndex(0)
       setTimeout(() => inputRef.current?.focus(), 0)
     }
   }, [open])
 
-  // Scroll selected item into view
-  useEffect(() => {
-    if (listRef.current && filteredCommands.length > 0) {
-      const items = listRef.current.querySelectorAll('[data-command-item]')
-      items[selectedIndex]?.scrollIntoView({ block: 'nearest' })
-    }
-  }, [selectedIndex, filteredCommands.length])
-
   const executeCommand = (command) => {
     onOpenChange(false)
     navigate(command.path)
-    // TODO: Handle action parameter for specific actions
   }
 
-  const handleKeyDown = (e) => {
-    switch (e.key) {
-      case 'ArrowDown':
-        e.preventDefault()
-        setSelectedIndex(i => Math.min(i + 1, filteredCommands.length - 1))
-        break
-      case 'ArrowUp':
-        e.preventDefault()
-        setSelectedIndex(i => Math.max(i - 1, 0))
-        break
-      case 'Enter':
-        e.preventDefault()
-        if (filteredCommands[selectedIndex]) {
-          executeCommand(filteredCommands[selectedIndex])
-        }
-        break
-      case 'Escape':
-        onOpenChange(false)
-        break
+  // One flat list. On a search, as the mockup's commandResults(): pages and actions first, then the records found,
+  // favourites and recent items; with no search, favourites and recent items before the pages and actions.
+  // A certificate, an authority or a request is hinted by its kind: its whole subject would crowd out its name.
+  const SEARCHED = [
+    ['certificates', 'certificate', () => null],
+    ['cas', 'ca', () => null],
+    ['users', 'user', (i) => i.email || i.role],
+    ['templates', 'template', (i) => i.description],
+    ['csrs', 'csr', () => null],
+  ]
+  // A revoked or expired certificate shows the badge of the certificate lists; a valid one none
+  const stateOf = (type, item) => (type === 'certificate' && ['revoked', 'expired'].includes(item.status) ? STATES[item.status] : null)
+  const found = [
+    ...SEARCHED.flatMap(([key, type, hint]) => (searchResults?.[key] || []).map(item => ({
+      key: `${type}-${item.id}`, icon: getTypeIcon(type), family: typeFamily(type), name: item.name, hint: hint(item) || t(`commandPalette.searchSections.${key === 'cas' ? 'certificateAuthorities' : key}`),
+      state: stateOf(type, item), run: () => openItem(type, item.id),
+    }))),
+    // The mockup's module objects (M:741): named by their type, opened in their page's dock (`?item=`)
+    ...PROTOCOL_OBJECTS.flatMap(([key, hint, path, glyph, family]) => (searchResults?.[key] || []).map(item => ({
+      key: `${key}-${item.id}`, icon: glyph, family, name: item.name, hint: t(hint),
+      run: () => { onOpenChange(false); navigate(`${path}?item=${encodeURIComponent(item.id)}`) },
+    }))),
+  ]
+  const saved = [
+    ...filteredFavorites.map(item => ({
+      key: `fav-${item.type}-${item.id}`, icon: getTypeIcon(item.type), family: typeFamily(item.type), name: item.name, hint: item.subtitle || t('commandPalette.favorites'),
+      run: () => openItem(item.type, item.id),
+    })),
+    ...filteredRecent.map(item => ({
+      key: `recent-${item.type}-${item.id}`, icon: getTypeIcon(item.type), family: typeFamily(item.type), name: item.name, hint: item.subtitle || t('commandPalette.recent'),
+      run: () => openItem(item.type, item.id),
+    })),
+  ]
+  const nav = [
+    ...filteredCommands.map(cmd => ({
+      key: `cmd-${cmd.id}`, icon: cmd.action === 'new' || cmd.action === 'upload' ? 'plus' : glyphOf(moduleForPath(cmd.path.split('?')[0])),
+      family: familyOf(moduleForPath(cmd.path.split('?')[0])),
+      name: t(cmd.labelKey), hint: t(cmd.categoryKey), run: () => executeCommand(cmd),
+    })),
+    ...filteredViews.map(v => ({
+      key: `view-${v.id}`, icon: glyphOf(moduleForPath(v.path.split('?')[0])), family: familyOf(moduleForPath(v.path.split('?')[0])), name: viewName(v), hint: t(v.categoryKey), run: () => executeCommand(v),
+    })),
+  ]
+  const results = [
+    ...(search ? [...nav, ...found, ...saved] : [...found, ...saved, ...nav]),
+    // The whole guide in a tab of its own (absent from the mockup), on the chapter of the current page
+    ...(search && [t('guide.paletteEntry'), t('guide.paletteHint')].some(s => s.toLowerCase().includes(lower)) ? [{
+      key: 'guide', icon: 'expand', name: t('guide.paletteEntry'), hint: t('guide.paletteHint'),
+      run: () => { onOpenChange(false); window.open(guideHref, '_blank', 'noopener') },
+    }] : []),
+    // The page's help (absent from the mockup's palette): on a matching search only, after the pages and modules
+    ...(onOpenHelp && search && [t('commandPalette.pageHelp'), t('common.help')].some(s => s.toLowerCase().includes(lower)) ? [{
+      key: 'page-help', icon: 'help', name: t('commandPalette.pageHelp'), hint: t('common.help'),
+      run: () => { onOpenChange(false); onOpenHelp() },
+    }] : []),
+  ]
+
+  const resultButtons = () => [...(listRef.current?.querySelectorAll('.command-result') || [])]
+  // The mockup's keys: the down arrow from the field goes to the first result; arrows move between results,
+  // up from the first one back to the field; Enter in the field runs the first result
+  const onKeyDown = (e) => {
+    const buttons = resultButtons()
+    const i = buttons.indexOf(document.activeElement)
+    if (e.key === 'ArrowDown') {
+      if (!buttons.length) return
+      e.preventDefault()
+      buttons[Math.min(i + 1, buttons.length - 1)].focus()
+    } else if (e.key === 'ArrowUp' && i >= 0) {
+      e.preventDefault()
+      if (i === 0) inputRef.current?.focus()
+      else buttons[i - 1].focus()
+    } else if (e.key === 'Enter' && e.target === inputRef.current && results[0]) {
+      e.preventDefault()
+      results[0].run()
     }
   }
 
-  let itemIndex = -1
+  // The control focused before the palette opened (read before the dialog takes the focus)
+  const wasOpen = useRef(false)
+  if (open && !wasOpen.current) { returnTo.current = document.activeElement; openedInspector.current = false }
+  wasOpen.current = open
 
+  if (!open) return null
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[300]" />
-        <Dialog.Content
-          className="fixed top-[20%] left-1/2 -translate-x-1/2 w-full max-w-lg bg-bg-secondary border border-border rounded-lg shadow-2xl z-[301] overflow-hidden"
-          onKeyDown={handleKeyDown}
-          aria-describedby={undefined}
-        >
-          {/* Search Input */}
-          <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
-            {isSearching ? (
-              <Spinner size={18} className="text-accent-primary animate-spin" />
-            ) : (
-              <MagnifyingGlass size={18} className="text-text-tertiary" />
-            )}
-            <input
-              ref={inputRef}
-              type="text"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              placeholder={t('commandPalette.searchPlaceholder')}
-              className="flex-1 bg-transparent text-sm text-text-primary placeholder:text-text-tertiary outline-none"
-            />
-            <kbd className="px-1.5 py-0.5 text-2xs bg-bg-tertiary border border-border rounded text-text-tertiary">
-              ESC
-            </kbd>
-          </div>
-
-          {/* Commands List */}
-          <div ref={listRef} className="max-h-80 overflow-auto p-2">
-            {/* Database Search Results */}
-            {searchResults && (
-              <>
-                {/* Certificates */}
-                {searchResults.certificates?.length > 0 && (
-                  <div className="mb-2">
-                    <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                      <Certificate size={10} />
-                      {t('commandPalette.searchSections.certificates')} ({searchResults.certificates.length})
-                    </div>
-                    {searchResults.certificates.map(item => (
-                      <button
-                        key={`cert-${item.id}`}
-                        onClick={() => {
-                          navigate(`/certificates?selected=${item.id}`)
-                          onOpenChange(false)
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                      >
-                        <Certificate size={16} weight="duotone" className="text-accent-primary" />
-                        <div className="flex-1 min-w-0">
-                          <span className="text-sm block truncate">{item.name}</span>
-                          <span className="text-2xs text-text-tertiary truncate block">{item.subject}</span>
-                        </div>
-                        <span className={cn(
-                          'text-2xs px-1.5 py-0.5 rounded',
-                          item.status === 'valid' ? 'badge-bg-green' :
-                          item.status === 'expired' ? 'alert-bg-red' :
-                          'badge-bg-amber'
-                        )}>{item.status}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* CAs */}
-                {searchResults.cas?.length > 0 && (
-                  <div className="mb-2">
-                    <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                      <ShieldCheck size={10} />
-                      {t('commandPalette.searchSections.certificateAuthorities')} ({searchResults.cas.length})
-                    </div>
-                    {searchResults.cas.map(item => (
-                      <button
-                        key={`ca-${item.id}`}
-                        onClick={() => {
-                          navigate(`/cas?selected=${item.id}`)
-                          onOpenChange(false)
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                      >
-                        <ShieldCheck size={16} weight="duotone" className="text-violet-500" />
-                        <div className="flex-1 min-w-0">
-                          <span className="text-sm block truncate">{item.name}</span>
-                          <span className="text-2xs text-text-tertiary truncate block">{item.subject}</span>
-                        </div>
-                        {item.is_root && (
-                          <span className="text-2xs px-1.5 py-0.5 rounded badge-bg-violet">Root</span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Users */}
-                {searchResults.users?.length > 0 && (
-                  <div className="mb-2">
-                    <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                      <User size={10} />
-                      {t('commandPalette.searchSections.users')} ({searchResults.users.length})
-                    </div>
-                    {searchResults.users.map(item => (
-                      <button
-                        key={`user-${item.id}`}
-                        onClick={() => {
-                          navigate(`/users?selected=${item.id}`)
-                          onOpenChange(false)
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                      >
-                        <User size={16} weight="duotone" className="text-status-success" />
-                        <div className="flex-1 min-w-0">
-                          <span className="text-sm block truncate">{item.name}</span>
-                          <span className="text-2xs text-text-tertiary truncate block">{item.email}</span>
-                        </div>
-                        <span className="text-2xs px-1.5 py-0.5 rounded bg-bg-tertiary">{item.role}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Templates */}
-                {searchResults.templates?.length > 0 && (
-                  <div className="mb-2">
-                    <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                      <List size={10} />
-                      {t('commandPalette.searchSections.templates')} ({searchResults.templates.length})
-                    </div>
-                    {searchResults.templates.map(item => (
-                      <button
-                        key={`tpl-${item.id}`}
-                        onClick={() => {
-                          navigate(`/templates?selected=${item.id}`)
-                          onOpenChange(false)
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                      >
-                        <List size={16} weight="duotone" className="text-status-warning" />
-                        <div className="flex-1 min-w-0">
-                          <span className="text-sm block truncate">{item.name}</span>
-                          <span className="text-2xs text-text-tertiary truncate block">{item.description}</span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* CSRs */}
-                {searchResults.csrs?.length > 0 && (
-                  <div className="mb-2">
-                    <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                      <FileText size={10} />
-                      {t('commandPalette.searchSections.csrs')} ({searchResults.csrs.length})
-                    </div>
-                    {searchResults.csrs.map(item => (
-                      <button
-                        key={`csr-${item.id}`}
-                        onClick={() => {
-                          navigate(`/csrs?selected=${item.id}`)
-                          onOpenChange(false)
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                      >
-                        <FileText size={16} weight="duotone" className="text-teal-500" />
-                        <div className="flex-1 min-w-0">
-                          <span className="text-sm block truncate">{item.name}</span>
-                          <span className="text-2xs text-text-tertiary truncate block">{item.subject}</span>
-                        </div>
-                        <span className="text-2xs px-1.5 py-0.5 rounded bg-bg-tertiary">{item.status}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* No results message */}
-                {searchResults.certificates?.length === 0 && 
-                 searchResults.cas?.length === 0 && 
-                 searchResults.users?.length === 0 && 
-                 searchResults.templates?.length === 0 && 
-                 searchResults.csrs?.length === 0 && (
-                  <div className="px-3 py-4 text-center text-text-tertiary text-sm">
-                    <Database size={24} className="mx-auto mb-2 opacity-50" />
-                    {t('commandPalette.noResultsInDatabase')}
-                  </div>
-                )}
-
-                {/* Separator */}
-                {(searchResults.certificates?.length > 0 || searchResults.cas?.length > 0 || 
-                  searchResults.users?.length > 0 || searchResults.templates?.length > 0 || 
-                  searchResults.csrs?.length > 0) && filteredCommands.length > 0 && (
-                  <div className="border-t border-border my-2" />
-                )}
-              </>
-            )}
-
-            {/* Favorites Section */}
-            {filteredFavorites.length > 0 && !searchResults && (
-              <div className="mb-2">
-                <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                  <Star size={10} weight="fill" className="text-status-warning" />
-                  {t('commandPalette.favorites')}
-                </div>
-                {filteredFavorites.map(item => {
-                  const Icon = getTypeIcon(item.type)
-                  return (
-                    <button
-                      key={`fav-${item.type}-${item.id}`}
-                      onClick={() => {
-                        navigate(getTypePath(item.type, item.id))
-                        onOpenChange(false)
-                      }}
-                      className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                    >
-                      <Icon size={16} weight="duotone" />
-                      <div className="flex-1 min-w-0">
-                        <span className="text-sm block truncate">{item.name}</span>
-                        {item.subtitle && (
-                          <span className="text-2xs text-text-tertiary truncate block">{item.subtitle}</span>
-                        )}
-                      </div>
-                      <Star size={12} weight="fill" className="text-status-warning" />
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-            
-            {/* Recent Items Section */}
-            {filteredRecent.length > 0 && (
-              <div className="mb-2">
-                <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider flex items-center gap-1.5">
-                  <Clock size={10} />
-                  {t('commandPalette.recent')}
-                </div>
-                {filteredRecent.map(item => {
-                  const Icon = getTypeIcon(item.type)
-                  return (
-                    <button
-                      key={`recent-${item.type}-${item.id}`}
-                      onClick={() => {
-                        navigate(getTypePath(item.type, item.id))
-                        onOpenChange(false)
-                      }}
-                      className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors text-text-secondary hover:bg-bg-tertiary"
-                    >
-                      <Icon size={16} weight="duotone" />
-                      <div className="flex-1 min-w-0">
-                        <span className="text-sm block truncate">{item.name}</span>
-                        {item.subtitle && (
-                          <span className="text-2xs text-text-tertiary truncate block">{item.subtitle}</span>
-                        )}
-                      </div>
-                      <span className="text-2xs text-text-tertiary capitalize">{item.type}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-            
-            {filteredCommands.length === 0 && filteredRecent.length === 0 && filteredFavorites.length === 0 ? (
-              <div className="px-3 py-8 text-center text-text-tertiary text-sm">
-                {t('commandPalette.noCommandsFound')}
-              </div>
-            ) : (
-              Object.entries(groupedCommands).map(([category, commands]) => (
-                <div key={category} className="mb-2">
-                  <div className="px-3 py-1.5 text-2xs font-semibold text-text-tertiary uppercase tracking-wider">
-                    {category}
-                  </div>
-                  {commands.map(cmd => {
-                    itemIndex++
-                    const currentIndex = itemIndex
-                    const Icon = cmd.icon
-                    return (
-                      <button
-                        key={cmd.id}
-                        data-command-item
-                        onClick={() => executeCommand(cmd)}
-                        onMouseEnter={() => setSelectedIndex(currentIndex)}
-                        className={cn(
-                          "w-full flex items-center gap-3 px-3 py-2 rounded-md text-left transition-colors",
-                          currentIndex === selectedIndex
-                            ? "bg-accent-primary-op15 text-accent-primary"
-                            : "text-text-secondary hover:bg-bg-tertiary"
-                        )}
-                      >
-                        <Icon size={16} weight="duotone" />
-                        <span className="flex-1 text-sm">{t(cmd.labelKey)}</span>
-                        {currentIndex === selectedIndex && (
-                          <ArrowRight size={14} className="text-accent-primary" />
-                        )}
-                      </button>
-                    )
-                  })}
-                </div>
-              ))
-            )}
-          </div>
-
-          {/* Footer */}
-          <div className="px-4 py-2 border-t border-border bg-tertiary-op50 flex items-center gap-4 text-2xs text-text-tertiary">
-            <span className="flex items-center gap-1">
-              <kbd className="px-1 py-0.5 bg-bg-tertiary border border-border rounded">↑↓</kbd>
-              {t('commandPalette.navigate')}
-            </span>
-            <span className="flex items-center gap-1">
-              <kbd className="px-1 py-0.5 bg-bg-tertiary border border-border rounded">↵</kbd>
-              {t('commandPalette.select')}
-            </span>
-            <span className="flex items-center gap-1">
-              <kbd className="px-1 py-0.5 bg-bg-tertiary border border-border rounded">esc</kbd>
-              {t('common.close')}
-            </span>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <AtelierDialog title={t('shell.search')} subtitle={t('commandPalette.subtitle')} size="narrow" testId="command-palette"
+      onClose={() => onOpenChange(false)} skipReturn={() => openedInspector.current}>
+        <label className="command-search">
+          <Icon name="search" />
+          <span className="sr-only">{t('commandPalette.searchLabel')}</span>
+          <input ref={inputRef} id="command-search" type="search" name="command" autoComplete="off" data-autofocus=""
+            placeholder={t('commandPalette.searchPlaceholder')} value={search} onChange={e => setSearch(e.target.value)} onKeyDown={onKeyDown} />
+        </label>
+        <div className="command-results" id="command-results" ref={listRef} aria-busy={isSearching || undefined} onKeyDown={onKeyDown}>
+          {results.map(r => (
+            <button key={r.key} type="button" className="command-result" data-family={r.family} onClick={r.run}>
+              <Icon name={r.icon} /><span className="name" title={r.name}>{r.name}</span>
+              {r.state && <Pill label={t(r.state.key)} tone={r.state.tone} icon={r.state.icon} />}
+              {r.hint && <span className="hint" title={r.hint}>{r.hint}</span>}
+            </button>
+          ))}
+          {results.length === 0 && !isSearching && (
+            <p className="muted" style={{ padding: 16 }}>{t('commandPalette.noCommandsFound')}</p>
+          )}
+        </div>
+    </AtelierDialog>
   )
 }
 

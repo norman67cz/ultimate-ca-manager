@@ -1,37 +1,41 @@
 /**
- * SessionWarning Component - Warn user before session expires
- * Shows countdown popup when session is about to expire.
- * Uses the actual backend session_timeout (from /auth/verify) instead of a hardcoded value.
- * Before logging out, verifies with the backend that the session is truly expired.
+ * Session expiry warning: a banner over the console in the last minutes of the
+ * inactivity timeout (backend session_timeout, from /auth/verify), with Extend.
+ * The idle time is the time since the user's last gesture in any tab, never a poll
+ * (which keeps the server session fresh): at its end the screen locks, the console
+ * unmounts and the sign-in page keeps the current page in ?next=.
  */
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Timer, ArrowsClockwise } from '@phosphor-icons/react'
-import { Modal, Button } from '../components'
-import { useAuth } from '../contexts'
+import { Icon } from './atelier/Icon'
+import { useAuth, useNotification } from '../contexts'
 import { authService } from '../services'
+import { focusPageTitle } from '../lib/focusPageTitle'
+import { BANNER_SLOT } from '../lib/sessionBannerSlot'
+import { noteGesture, lastSharedGesture } from '../lib/userActivity'
 
 const WARNING_BEFORE = 5 * 60 * 1000 // Show warning 5 minutes before expiry
-const UNKNOWN_RECHECK = 30 * 1000 // Server unreachable: ask again after this
-const UNKNOWN_MAX = 5 * 60 * 1000 // ...and lock the tab locally after this long
 const FALLBACK_TIMEOUT = 8 * 60 * 60 * 1000 // 8h fallback (matches backend default)
+
+const formatTime = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 
 export function SessionWarning() {
   const { t } = useTranslation()
-  const { user, logout, checkSession } = useAuth()
+  const { user, lock, checkSession } = useAuth()
+  const { showSuccess } = useNotification()
   const [showWarning, setShowWarning] = useState(false)
+  // Announced once: the time left when the banner appears, then what Extend did
+  const [announce, setAnnounce] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [lastActivity, setLastActivity] = useState(Date.now())
   const sessionTimeoutRef = useRef(FALLBACK_TIMEOUT)
-  const checkingRef = useRef(false)
-  const recheckAtRef = useRef(0)
-  const unknownSinceRef = useRef(null)
+  // One lock per idle period, not one per tick
+  const lockedRef = useRef(false)
 
   // Fetch actual session timeout from backend on mount
   useEffect(() => {
     if (!user) return
-    recheckAtRef.current = 0 // a new sign-in starts a fresh countdown
-    unknownSinceRef.current = null
     const fetchTimeout = async () => {
       try {
         const response = await authService.getCurrentUser()
@@ -46,11 +50,26 @@ export function SessionWarning() {
     fetchTimeout()
   }, [user])
 
-  // Track user activity
+  // A sign-in (an unlock too) starts a fresh countdown
+  const account = user?.username
   useEffect(() => {
-    const updateActivity = () => setLastActivity(Date.now())
-    
-    const events = ['mousedown', 'keydown', 'scroll', 'touchstart']
+    if (!account) return
+    lockedRef.current = false
+    setLastActivity(Date.now())
+    noteGesture()
+  }, [account])
+
+  // Track user activity; once the warning shows, only Extend keeps the session
+  const warningRef = useRef(false)
+  warningRef.current = showWarning
+  useEffect(() => {
+    const updateActivity = () => {
+      if (warningRef.current) return
+      setLastActivity(Date.now())
+      noteGesture()
+    }
+
+    const events = ['mousedown', 'keydown', 'scroll', 'wheel', 'touchstart']
     events.forEach(event => window.addEventListener(event, updateActivity, { passive: true }))
     
     return () => {
@@ -64,18 +83,28 @@ export function SessionWarning() {
 
     const checkExpiry = () => {
       const sessionTimeout = sessionTimeoutRef.current
-      const timeSinceActivity = Date.now() - lastActivity
+      // Gestures in this tab or in another tab of the session (the shared one is read each tick)
+      const timeSinceActivity = Date.now() - Math.max(lastActivity, lastSharedGesture())
       const timeUntilExpiry = sessionTimeout - timeSinceActivity
 
       if (timeUntilExpiry <= 0) {
-        // Verify with backend before logging out — session may still be valid
-        if (!checkingRef.current && Date.now() >= recheckAtRef.current) handleExpired()
+        if (!lockedRef.current) {
+          lockedRef.current = true
+          lock()
+        }
+        return
+      }
+
+      // Another tab was used or extended meanwhile: the end moved back
+      if (showWarning && timeUntilExpiry > WARNING_BEFORE) {
+        setShowWarning(false)
         return
       }
 
       if (timeUntilExpiry <= WARNING_BEFORE && !showWarning) {
         setShowWarning(true)
         setSecondsLeft(Math.floor(timeUntilExpiry / 1000))
+        setAnnounce(t('session.announceLeft', { time: formatTime(Math.floor(timeUntilExpiry / 1000)) }))
       }
 
       if (showWarning) {
@@ -85,97 +114,49 @@ export function SessionWarning() {
 
     const interval = setInterval(checkExpiry, 1000)
     return () => clearInterval(interval)
-  }, [user, lastActivity, showWarning])
-
-  // Verify with backend before actually logging out
-  const handleExpired = useCallback(async () => {
-    checkingRef.current = true
-    try {
-      const stillValid = await checkSession()
-      if (stillValid) {
-        // Backend says session is still valid — reset timer
-        unknownSinceRef.current = null
-        setLastActivity(Date.now())
-        setShowWarning(false)
-        return
-      }
-      if (stillValid === null) {
-        // Server unreachable (e.g. a laptop waking before the network is
-        // back): wait for it, but not forever, the expired tab still shows data
-        unknownSinceRef.current ??= Date.now()
-        if (Date.now() - unknownSinceRef.current < UNKNOWN_MAX) {
-          recheckAtRef.current = Date.now() + UNKNOWN_RECHECK
-          return
-        }
-      }
-    } catch {
-      // Truly expired
-    } finally {
-      checkingRef.current = false
-    }
-    recheckAtRef.current = Infinity // one logout, not one per tick while it runs
-    logout()
-  }, [checkSession, logout])
+  }, [user, lastActivity, showWarning, lock])
 
   const extendSession = useCallback(async () => {
     // /auth/verify refreshes the server session; only a server that says it
     // is gone signs out, an unreachable one leaves the warning up
     const stillValid = await checkSession()
     if (stillValid) {
-      unknownSinceRef.current = null
       setLastActivity(Date.now())
+      noteGesture()
       setShowWarning(false)
+      const extended = t('session.extended', { count: Math.max(1, Math.round(sessionTimeoutRef.current / 60000)) })
+      setAnnounce(extended)
+      showSuccess(extended)
+      // The button goes with the banner: the focus goes to the page's title, not to the body
+      focusPageTitle()
     } else if (stillValid === false) {
-      logout()
+      lock()
     }
-  }, [checkSession, logout])
+  }, [checkSession, lock, showSuccess, t])
 
-  const formatTime = (seconds) => {
-    const mins = Math.floor(seconds / 60)
-    const secs = seconds % 60
-    return `${mins}:${secs.toString().padStart(2, '0')}`
-  }
+  if (!user) return null
+  // The region stays mounted so its announcement is read once, the banner shown or not
+  const live = <span className="sr-only" aria-live="polite">{announce}</span>
+  if (!showWarning) return live
 
-  if (!user || !showWarning) return null
-
-  return (
-    <Modal
-      open={showWarning}
-      onClose={() => {}} // Don't allow closing by clicking outside
-      title={t('session.expiring')}
-    >
-      <div className="p-4 text-center space-y-4">
-        <div className="flex justify-center">
-          <div className="p-4 rounded-full bg-accent-warning-op15">
-            <Timer size={48} weight="duotone" className="text-accent-warning" />
-          </div>
-        </div>
-        
-        <div>
-          <p className="text-text-primary font-medium">
-            {t('session.willExpireIn')}
-          </p>
-          <p className="text-3xl font-bold text-accent-warning mt-2">
-            {formatTime(secondsLeft)}
-          </p>
-        </div>
-        
-        <p className="text-sm text-text-secondary">
-          {t('session.clickToContinue')}
-        </p>
-        
-        <div className="flex gap-3 justify-center pt-2">
-          <Button type="button" variant="secondary" onClick={logout}>
-            {t('session.logOutNow')}
-          </Button>
-          <Button type="button" onClick={extendSession}>
-            <ArrowsClockwise size={16} />
-            {t('session.stayLoggedIn')}
-          </Button>
-        </div>
-      </div>
-    </Modal>
+  // The mockup's sessionBanner(): the time left in its own span, inside the sentence
+  const [before, after] = t('session.expiresIn', { time: '\u0000' }).split('\u0000')
+  const banner = (
+    <div className="session-banner" id="session-banner" role="region" aria-labelledby="session-banner-title">
+      <Icon name="clock" />
+      <p>
+        <strong id="session-banner-title">{before}<span id="session-left">{formatTime(secondsLeft)}</span>{after}</strong>
+        <span>{t('session.lockNotice')}</span>
+      </p>
+      <button type="button" className="btn primary" id="session-extend" data-action="session-extend" data-write="false" onClick={extendSession}>
+        <Icon name="refresh" />{t('session.extend')}
+      </button>
+    </div>
   )
+  // Between the console's top bar and its page in the tab order, as the design inserts it (the shell's
+  // slot is under its .atl); in place, with a scope of its own, where no console is shown (a gate over it)
+  const slot = document.getElementById(BANNER_SLOT)
+  return <>{live}{slot ? createPortal(banner, slot) : <div className="atl atl-island">{banner}</div>}</>
 }
 
 export default SessionWarning

@@ -18,6 +18,8 @@ from cryptography.x509.oid import NameOID
 
 from tests.conftest import get_json
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 CONTENT_JSON = 'application/json'
 BASE = '/api/v2/certificates'
 
@@ -163,7 +165,7 @@ class TestMscaRenew:
 
         def fake_submit_csr(**kwargs):
             return {'status': 'pending', 'request_id': None, 'ms_request_id': 42,
-                    'message': 'Request pending manager approval'}
+                    'message': 'Pending approval on the CA'}
 
         from services.msca_service import MicrosoftCAService
         monkeypatch.setattr(MicrosoftCAService, 'submit_csr', staticmethod(fake_submit_csr))
@@ -219,7 +221,7 @@ class TestMscaRenew:
 
         def fake_submit_csr(**kwargs):
             return {'status': 'pending', 'request_id': None, 'ms_request_id': 77,
-                    'message': 'Request pending manager approval'}
+                    'message': 'Pending approval on the CA'}
 
         from services.msca_service import MicrosoftCAService
         monkeypatch.setattr(MicrosoftCAService, 'submit_csr', staticmethod(fake_submit_csr))

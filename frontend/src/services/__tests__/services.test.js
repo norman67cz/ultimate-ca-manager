@@ -261,6 +261,15 @@ describe('csrsService', () => {
     })
   })
 
+  it('sign and bulkSign send a duration in seconds when the field gives one (#477)', async () => {
+    await csrsService.sign(10, '2', { validity_seconds: 3600 })
+    expect(mockApiClient.post).toHaveBeenCalledWith('/csrs/10/sign', { ca_id: '2', validity_seconds: 3600, cert_type: 'server' })
+    await csrsService.bulkSign([1, 2], 3, { validity_seconds: 7200 })
+    expect(mockApiClient.post).toHaveBeenLastCalledWith('/csrs/bulk/sign', { ids: [1, 2], ca_id: 3, validity_seconds: 7200 })
+    await csrsService.bulkSign([1], 3, 30)
+    expect(mockApiClient.post).toHaveBeenLastCalledWith('/csrs/bulk/sign', { ids: [1], ca_id: 3, validity_days: 30 })
+  })
+
   it('delete → DELETE /csrs/:id', async () => {
     await csrsService.delete(10)
     expect(mockApiClient.delete).toHaveBeenCalledWith('/csrs/10')
@@ -425,6 +434,13 @@ describe('acmeService', () => {
     expect(call[0]).toContain('/acme/client/orders')
   })
 
+  it('getClientOrders passes the page asked for', async () => {
+    await acmeService.getClientOrders(undefined, undefined, { page: 2, per_page: 100 })
+    const url = mockApiClient.get.mock.calls[0][0]
+    expect(url).toContain('page=2')
+    expect(url).toContain('per_page=100')
+  })
+
   it('getClientSettings → GET /acme/client/settings', async () => {
     await acmeService.getClientSettings()
     expect(mockApiClient.get).toHaveBeenCalledWith('/acme/client/settings')
@@ -578,6 +594,26 @@ describe('systemService', () => {
 // ============================================================
 // 8. Account Service
 // ============================================================
+describe('databaseService', () => {
+  let databaseService
+
+  beforeEach(async () => {
+    databaseService = (await import('../database.service')).databaseService
+  })
+
+  it('testConnection → POST /database/test with the URL alone', async () => {
+    await databaseService.testConnection('postgresql://db/ucm')
+    expect(mockApiClient.post).toHaveBeenCalledWith('/database/test', { database_url: 'postgresql://db/ucm' })
+  })
+
+  it('switchBackend and migrateData send the proof of the account holder', async () => {
+    await databaseService.switchBackend('postgresql://db/ucm', { password: 'pw' })
+    expect(mockApiClient.post).toHaveBeenCalledWith('/database/switch', { database_url: 'postgresql://db/ucm', password: 'pw' })
+    await databaseService.migrateData('postgresql://db/ucm', { code: '123456' })
+    expect(mockApiClient.post).toHaveBeenCalledWith('/database/migrate', { database_url: 'postgresql://db/ucm', code: '123456' })
+  })
+})
+
 describe('accountService', () => {
   let accountService
 
@@ -639,9 +675,9 @@ describe('accountService', () => {
     expect(mockApiClient.get).toHaveBeenCalledWith('/webauthn/credentials')
   })
 
-  it('startWebAuthnRegistration → POST /webauthn/register/options', async () => {
-    await accountService.startWebAuthnRegistration()
-    expect(mockApiClient.post).toHaveBeenCalledWith('/webauthn/register/options')
+  it('startWebAuthnRegistration → POST /webauthn/register/options with the proof', async () => {
+    await accountService.startWebAuthnRegistration({ password: 'pw' })
+    expect(mockApiClient.post).toHaveBeenCalledWith('/webauthn/register/options', { password: 'pw' })
   })
 
   it('completeWebAuthnRegistration → POST /webauthn/register/verify', async () => {
@@ -929,6 +965,11 @@ describe('scepService', () => {
     expect(call[0]).toContain('/scep/5/reject')
   })
 
+  it('getChallengeStates → GET /scep/challenges', async () => {
+    await scepService.getChallengeStates()
+    expect(mockApiClient.get).toHaveBeenCalledWith('/scep/challenges')
+  })
+
   it('getChallenge → GET /scep/challenge/:caId', async () => {
     await scepService.getChallenge(2)
     expect(mockApiClient.get).toHaveBeenCalledWith('/scep/challenge/2')
@@ -939,6 +980,11 @@ describe('scepService', () => {
     expect(mockApiClient.post).toHaveBeenCalled()
     const call = mockApiClient.post.mock.calls[0]
     expect(call[0]).toContain('/scep/challenge/2/regenerate')
+  })
+
+  it('rotateProfileRa → POST /scep/profiles/:id/ra/rotate', async () => {
+    await scepService.rotateProfileRa(4)
+    expect(mockApiClient.post).toHaveBeenCalledWith('/scep/profiles/4/ra/rotate')
   })
 })
 

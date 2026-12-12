@@ -13,7 +13,8 @@ from datetime import timedelta
 import cryptography.x509 as x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtensionOID, NameOID
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 
 from models import db, CA, Certificate, RevokedSerial, SystemConfig
 from security.encryption import encrypt_private_key
@@ -21,28 +22,38 @@ from services.file_regen_service import mirror_private_key
 from utils.key_codec import eddsa_key_name, load_pem_bytes, private_key_to_pem
 from utils import key_algorithms
 from utils.key_algorithms import (
-    algorithms as registered_algorithms,
     family_for_public_key,
     generate_ec,
     generate_rsa,
     key_algo_for_public_key,
+    label_for_public_key,
 )
 from utils.key_type import validate_enrollment_public_key
 import fips_mode
 from fips_mode import FipsRestricted
 from utils.eku_validation import add_ocsp_nocheck_if_responder
-from utils.validity import DEFAULT_CERTIFICATE_VALIDITY_DAYS, MAX_VALIDITY_DAYS as MAX_RENEWAL_DAYS
+from utils.signing_ca import chain_refusal
+from utils.validity import (DEFAULT_CERTIFICATE_VALIDITY_DAYS, MAX_VALIDITY_SECONDS, MIN_VALIDITY_SECONDS,
+                            SECONDS_PER_DAY)
 from utils.x509_aki import authority_key_identifier_from_issuer
-from utils.ca_pointer_extensions import add_ca_pointer_extensions
-from utils.qc_statements import carried_policy_oids, template_policy_oids
+from utils.ca_pointer_extensions import (NO_REV_AVAIL_OID, ShortLivedMustStaple, add_ca_pointer_extensions,
+                                         apply_short_lived)
+from utils.qc_statements import carried_policy_oids, reserved_oids_of, template_policy_oids
 from utils.leaf_key_usage import constrain_builder_key_usage
-from utils.datetime_utils import cert_not_before, utc_isoformat, utc_now
+from utils.spki_digest import certificate_key_sha256
+from utils.datetime_utils import CERT_NOT_BEFORE_SKEW, cert_not_before, utc_isoformat, utc_now
+from utils.serial_format import canonical_serial
 from utils.ca_signing_window import IssuerWindowError, check_issuer_window, clamp_not_after
 from utils.db_transaction import commit_or_rollback
+from services.cert.unique_subject import SubjectTaken, lock_issuers, refuse_taken_subject
+from utils.ca_serial_counter import next_ca_serial
 from utils.file_naming import cert_cert_path, cert_key_path
 from utils.upn_san import extract_upns_from_san_list
 from utils import notices as notices_mod
 from utils.signing_hash import rsa_padding_for
+from utils.related_cert import RELATED_CERT_EXTENSION_OID
+
+from utils.issuance_defaults import log_renewal_digest, renewal_digest
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +66,16 @@ _ISSUER_OWNED_EXTENSION_OIDS = frozenset({
     ExtensionOID.AUTHORITY_INFORMATION_ACCESS,
     ExtensionOID.CERTIFICATE_POLICIES,
     _SCT_LIST_OID,
+    RELATED_CERT_EXTENSION_OID,  # recomputed: A's hash changes when A is renewed
+    NO_REV_AVAIL_OID,  # RFC 9608: follows the renewed window, not the original's
 })
 
 # How long the CRL keeps a superseded serial whose expiry is unknown
 _SUPERSEDED_FALLBACK = timedelta(days=365)
 
+
+# ``related_to`` of a member naming the A its row links to, as re-read under its lock
+CURRENT_RELATED = object()
 
 # ``known_serial`` default: the caller passes nothing, the instance's own
 # serial is the reference (None is a real value: a row that gained a serial
@@ -67,22 +83,31 @@ _SUPERSEDED_FALLBACK = timedelta(days=365)
 SERIAL_UNSET = object()
 
 
-def _renewed_meanwhile_message(trigger: str) -> str:
+def _overtaken(what: str, trigger: str) -> 'RenewalError':
+    """The 409 of a renewal another request overtook: the next attempt reads the new state."""
+    return RenewalError(_retry_message(what, trigger), 409, overtaken=True)
+
+
+def _renewed_meanwhile(trigger: str) -> 'RenewalError':
+    return _overtaken('Certificate was renewed by another request', trigger)
+
+
+def _retry_message(what: str, trigger: str) -> str:
     """The 409 message: the retry advice is for an operator, not a batch."""
-    if trigger == 'auto':
-        return 'Certificate was renewed by another request'
-    return 'Certificate was renewed by another request; reload it and retry'
+    return what if trigger == 'auto' else f'{what}; reload it and retry'
 
 
 class RenewalError(Exception):
     """A renewal refused or failed: ``status`` is the HTTP code to answer,
-    ``problem_type`` the FIPS problem type when FIPS mode refused it."""
+    ``problem_type`` the FIPS problem type when FIPS mode refused it, ``overtaken``
+    True when another request changed the row or its pair meanwhile (a retry may pass)."""
 
-    def __init__(self, message: str, status: int = 400, problem_type=None):
+    def __init__(self, message: str, status: int = 400, problem_type=None, overtaken=False):
         super().__init__(message)
         self.message = str(message)
         self.status = int(status)
         self.problem_type = problem_type
+        self.overtaken = bool(overtaken)
 
     def __str__(self) -> str:
         return self.message
@@ -111,9 +136,9 @@ def resolve_issuing_ca(cert: Certificate) -> 'CA | None':
         leaf = x509.load_pem_x509_certificate(b64decode(cert.crt))
     except Exception:
         return
-    from utils.cert_issuer import authority_key_identifier_hex, certificate_signed_by
-    named = CA.query.filter(CA.subject == cert.issuer).all() if cert.issuer else []
-    others = [c for c in CA.query.all() if c not in named]
+    from utils.cert_issuer import authority_key_identifier_hex, certificate_signed_by, self_signed_first
+    named = self_signed_first(CA.query.filter(CA.subject == cert.issuer).order_by(CA.id).all()) if cert.issuer else []
+    others = self_signed_first([c for c in CA.query.order_by(CA.id).all() if c not in named])
     leaf_aki = authority_key_identifier_hex(leaf)
     verified = []
     for candidate in named + others:
@@ -141,19 +166,34 @@ def resolve_issuing_ca(cert: Certificate) -> 'CA | None':
     return verified[0][0]
 
 
-def check_renewable(cert: Certificate) -> None:
+INTERNAL_SIGNERS = {
+    'scep_ra': 'An RA certificate is renewed from its SCEP profile (Renew RA certificate), '
+               'with a new key, not in place',
+    'est_key_generator': 'The EST key generator certificate is replaced by UCM with a new key '
+                         'when needed, not renewed in place',
+}
+
+
+def check_renewable(cert: Certificate, trigger: str = 'manual') -> None:
     """Raise :class:`RenewalError` when ``cert`` cannot be renewed at all
     (no certificate, revoked, issued by a Microsoft CA, key not held by the
-    server). Shared by the renewal itself and by the routes, which check it
-    before queueing a renewal for approval: a request no renewal could honour
-    must not wait for an approver."""
+    server, key type closed by FIPS, stored certificate unreadable, SAN types
+    its template refuses), in that order. Shared by the renewal itself, the
+    routes and the scheduler, which check it before queueing a renewal for
+    approval: a request no renewal could honour must not wait for an approver.
+    ``trigger`` words the refusal of a row renewed since it was read."""
     if not cert.crt:
         raise RenewalError('Certificate data not available', 400)
     # Any revocation, a suspension included: renewing would hand back a good serial
     if cert.revoked:
         raise RenewalError('Cannot renew a revoked certificate. Issue a new certificate instead.', 409)
+    # The record outlives the row: a row left unrevoked beside it renews nothing
+    _refuse_recorded_revocation(cert, None, trigger)
     if cert.source == 'msca':
         raise RenewalError('Microsoft CA certificates must be renewed through the AD CS connector', 400)
+    # Replaced by UCM with a new key and its pointer moved: an in-place renewal would bypass both
+    if cert.source in INTERNAL_SIGNERS:
+        raise RenewalError(INTERNAL_SIGNERS[cert.source], 409)
 
     if not cert.prv:
         # The key lives on the device (SCEP, EST, WSTEP, ACME enrolment,
@@ -173,9 +213,13 @@ def check_renewable(cert: Certificate) -> None:
         name = alg.display if alg else _stored_eddsa_name(cert)
         if name in ('Ed25519', 'Ed448'):
             try:
-                fips_mode.refuse(f'{name} key of certificate {cert.id}')
+                fips_mode.refuse_unless_approved(name.upper(), f'{name} key of certificate {cert.id}')
             except FipsRestricted as e:
                 raise RenewalError.from_fips(e) from e
+
+    # After the refusals above, before the first decoding of the certificate below
+    if _stored(cert) is None:
+        raise _unreadable(cert.id, False, link=cert.related_certificate_id is not None)
 
     # The template's SAN types bind the renewed names as they bound the issuance
     template_id = getattr(cert, 'template_id', None)
@@ -195,6 +239,21 @@ def check_renewable(cert: Certificate) -> None:
                 raise RenewalError(f'Policy violation: {refusal}', 400)
 
 
+def _refuse_recorded_revocation(cert: Certificate, ca, trigger: str) -> None:
+    """Refuse ``cert`` when a record revokes the serial it was read with. A renewal that
+    committed since records that serial as superseded: only the serial the row carries
+    now is revoked by its record, an older one was renewed meanwhile."""
+    from services.cert.issued_lookup import row_persisted_revocation
+    if row_persisted_revocation(cert, ca) is None:
+        return
+    stored = db.session.query(Certificate.serial_number).filter(Certificate.id == cert.id).first()
+    if stored is None:
+        raise RenewalError('Certificate no longer exists', 404)
+    if stored[0] != cert.serial_number:
+        raise _renewed_meanwhile(trigger)
+    raise RenewalError('Cannot renew a revoked certificate. Issue a new certificate instead.', 409)
+
+
 def _stored_eddsa_name(cert: Certificate):
     try:
         return eddsa_key_name(load_pem_bytes(cert.prv, context=f'certificate {cert.id}'))
@@ -205,55 +264,297 @@ def _stored_eddsa_name(cert: Certificate):
 def renew_certificate_in_place(cert: Certificate, ca=None, *, username: str = 'system',
                                actor_user_id=None, rekey: bool = True, regenerate_crl: bool = True,
                                trigger: str = 'manual', known_serial=SERIAL_UNSET,
-                               validity_days=None) -> dict:
+                               validity_days=None, validity_seconds=None) -> dict:
     """Renew ``cert`` in place and commit; raise :class:`RenewalError` with
     the session rolled back when it cannot be. ``known_serial`` is the serial
-    the caller decided on (default: the one ``cert`` carries)."""
+    the caller decided on (default: the one ``cert`` carries). The other member
+    of a related pair is renewed with it, A first, in the same commit. *validity_seconds*
+    (#477) wins over *validity_days*; neither keeps the original's duration."""
     try:
-        staged = _stage_renewal(cert, ca, rekey=rekey, trigger=trigger,
-                                known_serial=known_serial, validity_days=validity_days)
+        # The caller's view, taken before judging a partner's link re-reads this very row
+        try:
+            known_serial = cert.serial_number if known_serial is SERIAL_UNSET else known_serial
+            was_archived = bool(cert.archived)
+        except InvalidRequestError as e:  # deleted since the caller read it
+            raise RenewalError('Certificate no longer exists', 404) from e
+        members, linked = _linked_members(cert)
+        # Read before a row takes its new certificate: the replaced ones prove the entity
+        previous = [(m, _stored(m)) for m in members]
+        pair = len(members) == 2
+        staged_all, renewed_a = [], None
+        for index, member in enumerate(members):
+            is_cert = member is cert
+            # B names A as renewed a moment ago; any other member the A its locked row hashes
+            related_to = renewed_a if pair and index == 1 else CURRENT_RELATED
+            try:
+                staged_member = _stage_renewal(
+                    member, ca if is_cert else None, rekey=rekey, trigger=trigger,
+                    known_serial=known_serial if is_cert else SERIAL_UNSET,
+                    was_archived=was_archived if is_cert else None,
+                    link=members[1 - index].id if pair else linked,
+                    validity_days=validity_days, validity_seconds=validity_seconds,
+                    related_to=related_to,
+                    precheck=lambda signer, issued: _refuse_taken(
+                        signer, issued, members, trigger, username, locked=False,
+                        previous=previous))
+            except RenewalError as e:
+                if is_cert:
+                    raise
+                raise RenewalError(f'Related certificate {member.id}: {e.message}', e.status,
+                                   e.problem_type, e.overtaken) from e
+            if pair and index == 0:
+                renewed_a = x509.load_pem_x509_certificate(staged_member['cert_pem'])
+            staged_all.append(staged_member)
+        if not pair and staged_all[0]['related_to'] is None:
+            # Renewed alone and naming none: the row leaves its pair, as its certificate has
+            from services.cert.related_pair import leave_pair
+            leave_pair(staged_all[0]['cert'])
+        # A renewal is an issuance, counted in its commit; the CA rows (twins' lowest records
+        # included) are locked last, after every certificate row written, all in id order
+        try:
+            db.session.flush()
+        except SQLAlchemyError as e:
+            logger.error(f'Failed to renew certificate {cert.id}: {e}', exc_info=True)
+            raise RenewalError('Failed to renew certificate', 500) from e
+        lock_issuers([s['ca'] for s in staged_all])
+        for s in sorted(staged_all, key=lambda s: s['ca'].id):
+            next_ca_serial(s['ca'])
+        # The renewed row is the same entity (RFC 5280 §4.1.2.6), and so is its pair partner
+        rows = [s['cert'] for s in staged_all]
+        for s in staged_all:
+            _refuse_taken(s['ca'], x509.load_pem_x509_certificate(s['cert_pem']), rows, trigger, username,
+                          previous=previous)
     except Exception:
         db.session.rollback()
         raise
-    cert, ca = staged['cert'], staged['ca']
+    staged = staged_all[members.index(cert)]
     cert_id = staged['cert_id']
     if not commit_or_rollback(logger, f'Failed to renew certificate {cert_id}'):
         raise RenewalError('Failed to renew certificate', 500)
 
+    others = [s for s in staged_all if s is not staged]
     outcome = {
         'cert_id': cert_id,
         'old_serial': staged['old_serial'],
         'new_serial': staged['new_serial'],
         'valid_from': utc_isoformat(staged['valid_from']),
         'valid_to': utc_isoformat(staged['valid_to']),
-        'ca_id': ca.id,
-        'ca_refid': ca.refid,
+        'ca_id': staged['ca_id'],
+        'ca_refid': staged['ca_refid'],
         'rekeyed': bool(rekey),
-        'notices': staged['notices'],
+        # A partner's dropped extension is said too: the caller renewed that member as well
+        'notices': staged['notices'] + [s['dropped'] for s in others if s['dropped']],
+        'related': [{'cert_id': s['cert_id'], 'ca_id': s['ca_id'], 'new_serial': s['new_serial']}
+                    for s in others],
     }
-    _after_commit(cert, ca, staged, username=username, actor_user_id=actor_user_id,
-                  rekey=rekey, regenerate_crl=regenerate_crl, trigger=trigger)
+    crl_done = set()
+    for s in [staged] + others:
+        issuer = current_issuer(s['cert_id'])
+        listed = not s['old_unlisted']
+        _after_commit(s['cert'], issuer, s, username=username, actor_user_id=actor_user_id,
+                      rekey=rekey, regenerate_crl=regenerate_crl and listed and issuer is not None
+                      and issuer[0] not in crl_done, trigger=trigger)
+        if issuer is not None and listed:
+            crl_done.add(issuer[0])
     return outcome
 
 
-def _stage_renewal(cert, ca, *, rekey, trigger, known_serial, validity_days) -> dict:
-    """Every check, the signature and the writes, left uncommitted."""
-    cert = _reread(cert, known_serial, trigger)
-    check_renewable(cert)
-    ca, ca_cert, ca_key = _signing_ca(cert, ca)
+def current_issuer(cert_id):
+    """``(id, refid, cdp_enabled)`` of the CA the certificate row names now, read as plain
+    values: once committed, the record it was signed under may have been merged away."""
+    try:
+        row = db.session.execute(
+            select(CA.id, CA.refid, CA.cdp_enabled)
+            .join(Certificate, Certificate.caref == CA.refid)
+            .where(Certificate.id == cert_id)).first()
+    except SQLAlchemyError as e:
+        db.session.rollback()
+        logger.warning(f"Issuer of renewed certificate {cert_id} not read: {e}")
+        return None
+    return tuple(row) if row is not None else None
+
+
+def _refuse_taken(ca, issued, rows, trigger, username, locked=True, previous=()):
+    """RFC 5280 §4.1.2.6: the renewed rows are the same entity; another one's subject is a 409."""
+    try:
+        refuse_taken_subject(ca, issued, own=rows, source=f'renewal ({trigger})', requester=username,
+                             locked=locked, previous=previous)
+    except SubjectTaken as e:
+        raise RenewalError(f'{e.audited[:1].upper()}{e.audited[1:]}, issued by this CA to '
+                           'another entity: the CA requires a unique subject', 409) from e
+
+
+def _stored(row):
+    try:
+        return x509.load_pem_x509_certificate(b64decode(row.crt)) if row.crt else None
+    except (ValueError, InvalidRequestError):  # unreadable or deleted: check_renewable answers
+        return None
+
+
+def _renewal_members(cert):
+    """``[cert]``, or both members of its related pair with A first. A partner whose key
+    the server does not hold (enrolled by a device) renews through its own protocol, never
+    here; an archived one (superseded) is not renewed at all. Refused (RenewalError, 409) when a
+    member cannot be read."""
+    return _linked_members(cert)[0]
+
+
+def _linked_members(cert):
+    """The members, and the stored link of ``cert`` they were chosen on: _reread refuses
+    the renewal when a newer B has taken the certificate since."""
+    from services.cert.related_pair import anchor_first
+    try:
+        # The stored link, not the caller's copy: a newer B may have taken this certificate
+        linked = db.session.scalar(
+            select(Certificate.related_certificate_id).where(Certificate.id == cert.id))
+        partner = _as_stored(linked) if linked else None
+    except InvalidRequestError:  # deleted since the caller read it: _reread answers 404
+        return [cert], None
+    if (partner is None or partner.related_certificate_id != cert.id or partner.archived
+            or not cert.crt or not partner.crt or not partner.prv):
+        return [cert], linked
+    from services.cert.issued_lookup import row_revoked
+    if row_revoked(partner):  # by its row or by the record of its serial
+        return [cert], linked
+    _refuse_unreadable(partner, related=True)
+    _refuse_unreadable(cert)
+    return list(anchor_first(cert, partner)), linked
+
+
+def _refuse_unreadable(row, related=False):
+    """Refuse, naming *row*, when its certificate or its RelatedCertificate extension cannot be
+    read: a corrupt row never unlinks a pair in silence."""
+    from services.cert.related_pair import row_certificate
+    from utils.related_cert import read_related_certificate
+    try:
+        certificate = row_certificate(row)
+        if certificate is not None:
+            read_related_certificate(certificate)
+    except ValueError as e:  # RelatedCertError included
+        raise _unreadable(row.id, related) from e
+
+
+def _unreadable(row_id, related, link=True) -> 'RenewalError':
+    what = f'Related certificate {row_id}' if related else f'Certificate {row_id}'
+    if not link:
+        return RenewalError(f'{what} cannot be read: the renewal is refused', 409)
+    return RenewalError(f'{what} cannot be read: renewing would drop its RFC 9763 link, so the '
+                        f'renewal is refused', 409)
+
+
+def _as_stored(row_id):
+    """The row as the database holds it now, None once deleted: one the session kept may have
+    been renewed or revoked since, and its revocation is judged on the serial it carries now."""
+    return db.session.get(Certificate, row_id, populate_existing=True)
+
+
+def renewal_partner(cert):
+    """The other member of the pair renewed with ``cert``, None when it renews alone."""
+    return next((m for m in _renewal_members(cert) if m is not cert), None)
+
+
+def _current_related(row):
+    """The certificate A that *row*'s RelatedCertificate extension hashes, None when none is
+    named (RFC 9763 §4.1): see :func:`_named_related`."""
+    return _named_related(row)[0]
+
+
+def _named_related(row):
+    """``(A, why)``: the A *row*'s extension hashes (RFC 9763 §4.1) while held, valid, unrevoked and
+    unarchived, else None and why it is no longer named (None: the original named nothing).
+    Refused when that extension, or a linked row that could hold A, cannot be read."""
+    from services.cert.related_pair import row_certificate
+    from utils import related_cert
+    try:
+        if not row.crt:
+            return None, None
+        row_id, linked_id = row.id, row.related_certificate_id
+    except InvalidRequestError:  # deleted since the caller read it: _reread answers 404
+        return None, None
+    try:
+        original = x509.load_pem_x509_certificate(b64decode(row.crt))
+    except ValueError as e:  # binascii.Error included: the row itself is unreadable
+        raise _unreadable(row_id, False, link=linked_id is not None) from e
+    try:
+        if related_cert.read_related_certificate(original) is None:
+            return None, None
+    except related_cert.RelatedCertError as e:  # an unreadable hash: refused, not dropped
+        raise _unreadable(row_id, False) from e
+    a_row = _row_named_by(original, row_id, linked_id)
+    if a_row is None:
+        return None, 'has been replaced or removed'
+    if a_row.archived:
+        return None, 'is archived'
+    from services.cert.issued_lookup import row_revoked
+    if row_revoked(a_row):  # by its row or by the record of its serial
+        return None, 'has been revoked'
+    cert_a = row_certificate(a_row)
+    if cert_a.not_valid_after_utc.replace(tzinfo=None) < utc_now():
+        return None, 'has expired'
+    return cert_a, None
+
+
+def _row_named_by(original, row_id, linked_id):
+    """The row, as stored now, holding the certificate *original*'s extension hashes (RFC 9763
+    §4.1): the linked row, else a row linked to *row_id*. One unreadable refuses the renewal."""
+    from services.cert.related_pair import row_certificate
+    from utils.related_cert import references
+
+    def hashed(candidate):
+        try:
+            return bool(candidate.crt) and references(original, row_certificate(candidate))
+        except ValueError as e:  # it may be the one hashed: never read as "not named"
+            raise _unreadable(candidate.id, True) from e
+
+    if linked_id:
+        linked = _as_stored(linked_id)
+        if linked is not None and hashed(linked):
+            return linked
+    linking = (Certificate.query.populate_existing()
+               .filter(Certificate.related_certificate_id == row_id).order_by(Certificate.id).all())
+    return next((c for c in linking if hashed(c)), None)
+
+
+def _stage_renewal(cert, ca, *, rekey, trigger, known_serial, validity_days, related_to=None,
+                   precheck=None, was_archived=None, link=SERIAL_UNSET, validity_seconds=None) -> dict:
+    """Every check, the signature and the writes, left uncommitted; *related_to*
+    is the certificate A the renewed one names (RFC 9763), CURRENT_RELATED to read it
+    from the locked row, *link* the row the members were chosen on."""
+    cert = _reread(cert, known_serial, trigger, was_archived, link)
+    dropped = None
+    if related_to is CURRENT_RELATED:
+        related_to, why = _named_related(cert)
+        dropped = why and notices_mod.related_certificate_dropped(cert.id, why)
+    check_renewable(cert, trigger)
+    ca, ca_cert, ca_key = _signing_ca(cert, ca, trigger)
 
     original = x509.load_pem_x509_certificate(b64decode(cert.crt))
     public_key = original.public_key()
     _check_key(public_key, rekey)
 
-    days = _requested_days(original, validity_days)
-    sign_hash, granted, notices = _apply_policies(cert, ca, ca_key, original, days)
+    seconds = _requested_seconds(original, validity_days, validity_seconds)
+    sign_hash, granted, notices = _apply_policies(cert, ca, ca_key, original, seconds,
+                                                  pq_hybrid=related_to is not None)
+    from services.cabf import profile as cabf_profile, ucm_generated_keys
+    if not _is_ca_certificate(original):  # BR 6.3.2: a configured duration capped in the mode
+        granted = cabf_profile.configured_duration(ca_key, granted, int(CERT_NOT_BEFORE_SKEW.total_seconds()),
+                                                   notices)
     now = utc_now()
-    wanted = now + timedelta(days=granted)
+    wanted = now + timedelta(seconds=granted)
     not_after = clamp_not_after(wanted, ca_cert)
     if not_after < wanted:
-        notices.append(notices_mod.validity_shortened(
-            granted, max((not_after - now).days, 0), notices_mod.issuer_expiry_reason(not_after)))
+        left = (not_after - now).total_seconds()
+        if left < MIN_VALIDITY_SECONDS:
+            raise RenewalError(f'Cannot renew: the issuing CA certificate expires in {max(0, int(left))} '
+                               f'second(s), and a certificate must stay valid at least '
+                               f'{MIN_VALIDITY_SECONDS} seconds', 400)
+        # A duration in whole days is said in whole days left, as it always was
+        shown = (int(left) // SECONDS_PER_DAY * SECONDS_PER_DAY
+                 if granted % SECONDS_PER_DAY == 0 and left >= SECONDS_PER_DAY else int(left))
+        notices.append(notices_mod.duration_shortened(
+            granted, shown, notices_mod.issuer_expiry_reason(not_after)))
+    if dropped:
+        notices.append(dropped)
     _check_name_constraints(ca_cert, original)
 
     new_key = None
@@ -265,42 +566,66 @@ def _stage_renewal(cert, ca, *, rekey, trigger, known_serial, validity_days) -> 
         public_key = new_key.public_key()
 
     builder = _builder(original, ca, ca_cert, public_key, not_after,
-                       _template_policy_oids(getattr(cert, 'template_id', None)))
-    renewed = builder.sign(private_key=ca_key, algorithm=sign_hash,
-                           rsa_padding=rsa_padding_for(ca_key, sign_hash))
+                       _template_policy_oids(getattr(cert, 'template_id', None)), related_to,
+                       _template_custom_extensions(getattr(cert, 'template_id', None)))
+    # A key UCM generated, now or at creation: a CA in CA/Browser Forum mode refuses it for TLS (BR 6.1.1.3)
+    generated = ((new_key.public_key(),) if new_key is not None
+                 else (public_key,) if cert.imported_from in ('generated', 'csr_generated') else ())
+    with ucm_generated_keys(*generated):
+        renewed = builder.sign(private_key=ca_key, algorithm=sign_hash,
+                               rsa_padding=rsa_padding_for(ca_key, sign_hash))
+    # A reserved OID is carried only while the template or the CA lists it: say when it is not
+    lost = [o for o in reserved_oids_of(original) if o not in reserved_oids_of(renewed)]
+    if lost:
+        notices.append(notices_mod.validation_type_dropped(cert.id, lost))
+    if precheck is not None:  # without the lock, before the CT logs see a pre-certificate
+        precheck(ca, renewed)
     renewed, scts = _apply_ct(renewed, ca_cert, ca_key)
 
     old_serial, old_valid_to = cert.serial_number, cert.valid_to
-    new_serial = format(renewed.serial_number, 'x')
+    old_unlisted = bool(cert.no_rev_avail)  # RFC 9608: no CRL lists the serial it replaces
+    old_digest = certificate_key_sha256(cert.crt)  # read before the row takes the new key
+    new_serial = canonical_serial(renewed.serial_number)  # query.update skips the validator
     _take_serial(cert.id, old_serial, new_serial, trigger)
 
     cert_pem = renewed.public_bytes(serialization.Encoding.PEM)
     key_pem = private_key_to_pem(new_key) if new_key is not None else None
     _write_row(cert, ca, ca_cert, renewed, cert_pem, key_pem, new_serial, now)
-    _record_superseded(cert.id, ca, old_serial, old_valid_to, now)
+    if not old_unlisted:
+        _record_superseded(cert.id, ca, old_serial, old_valid_to, now, old_digest)
     _record_scts(cert.id, scts)
     return {
-        'cert': cert, 'cert_id': cert.id, 'ca': ca, 'old_serial': old_serial,
+        # Plain values: the outcome is built after the commit, when these rows may be gone
+        'cert': cert, 'cert_id': cert.id, 'ca': ca, 'ca_id': ca.id, 'ca_refid': ca.refid,
+        'old_serial': old_serial, 'old_unlisted': old_unlisted,
         'new_serial': new_serial, 'valid_from': cert.valid_from, 'valid_to': cert.valid_to,
-        'notices': notices, 'cert_pem': cert_pem, 'key_pem': key_pem,
+        'notices': notices, 'cert_pem': cert_pem, 'key_pem': key_pem, 'related_to': related_to,
+        'dropped': dropped,
     }
 
 
-def _reread(cert, known_serial, trigger):
-    """The row as stored now, locked until the commit on PostgreSQL."""
+def _reread(cert, known_serial, trigger, was_archived=None, link=SERIAL_UNSET):
+    """The row as stored now, locked until the commit on PostgreSQL. A row renewed or
+    archived since the caller read it is refused: an archived row is renewed only by a
+    caller that read it archived, never revived behind another renewal's back. So is one
+    whose related certificate is no longer ``link``: a newer B took it after the members
+    were chosen, and writes that link under this same lock."""
     try:
         expected = cert.serial_number if known_serial is SERIAL_UNSET else known_serial
+        was_archived = bool(cert.archived) if was_archived is None else was_archived
         fresh = db.session.get(Certificate, cert.id, populate_existing=True, with_for_update=True)
     except InvalidRequestError:  # deleted since the caller read it
         fresh = None
     if fresh is None:
         raise RenewalError('Certificate no longer exists', 404)
-    if fresh.serial_number != expected:
-        raise RenewalError(_renewed_meanwhile_message(trigger), 409)
+    if fresh.serial_number != expected or bool(fresh.archived) != was_archived:
+        raise _renewed_meanwhile(trigger)
+    if link is not SERIAL_UNSET and fresh.related_certificate_id != link:
+        raise _overtaken('The related pair was changed by another request', trigger)
     return fresh
 
 
-def _signing_ca(cert, ca):
+def _signing_ca(cert, ca, trigger='manual'):
     """``(ca, ca certificate, signing key)`` of the CA that really signed ``cert``."""
     if ca is None:
         ca = resolve_issuing_ca(cert)
@@ -313,8 +638,17 @@ def _signing_ca(cert, ca):
         raise RenewalError('Issuing CA is awaiting its certificate', 400)
     if ca.offline:
         raise RenewalError('CA is offline; restore it before renewing', 400)
-    if ca.revoked_in_chain:
-        raise RenewalError('CA is revoked and can no longer renew certificates', 400)
+    refusal = chain_refusal(ca, 'CA is revoked and can no longer renew certificates')
+    if refusal:
+        raise RenewalError(refusal, 400)
+    # The row's caref is not proof of issuance: only a certificate this CA signed renews under it
+    from utils.cert_issuer import ca_signed
+    if not ca_signed(ca, x509.load_pem_x509_certificate(b64decode(cert.crt))):
+        raise RenewalError(
+            f'This certificate\'s signature does not verify with the current key of CA "{ca.descr}" '
+            '(re-keyed or replaced): it cannot be renewed under it, issue a new certificate instead', 400)
+    # Under the CA that really signed it, which a row without caref only now names
+    _refuse_recorded_revocation(cert, ca, trigger)
 
     from services.hsm.ca_key_loader import get_ca_signing_key
     try:
@@ -344,14 +678,33 @@ def _check_key(public_key, rekey: bool) -> None:
         raise RenewalError(f'Cannot renew: {weakness}', 400)
 
 
-def _requested_days(original, validity_days) -> int:
-    """The duration asked for, else the original's in whole days, within the ceiling."""
-    if validity_days is None:
-        span = (original.not_valid_after_utc - original.not_valid_before_utc).days
-        days = span if span >= 1 else DEFAULT_CERTIFICATE_VALIDITY_DAYS
+def _whole_days(seconds: int) -> int:
+    """The day count *seconds* is to the second (rounding of the stored dates), else 0."""
+    days, rest = divmod(seconds, SECONDS_PER_DAY)
+    if rest <= 1:
+        return days
+    return days + 1 if rest >= SECONDS_PER_DAY - 1 else 0
+
+
+def _requested_seconds(original, validity_days, validity_seconds=None) -> int:
+    """The duration asked for in seconds, else the original's (#477): whole days when its span,
+    with or without the backdating, is whole days, else its own seconds less the backdating, never
+    under the floor or over the ceiling."""
+    if validity_seconds is not None:
+        seconds = int(validity_seconds)
+    elif validity_days is not None:
+        seconds = int(validity_days) * SECONDS_PER_DAY
     else:
-        days = int(validity_days)
-    return min(days, MAX_RENEWAL_DAYS)
+        span = int((original.not_valid_after_utc - original.not_valid_before_utc).total_seconds())
+        net = span - int(CERT_NOT_BEFORE_SKEW.total_seconds())
+        days = _whole_days(span) or (_whole_days(net) if net > 0 else 0)
+        if days:
+            seconds = days * SECONDS_PER_DAY
+        elif span > 0:
+            seconds = max(MIN_VALIDITY_SECONDS, net)
+        else:
+            seconds = DEFAULT_CERTIFICATE_VALIDITY_DAYS * SECONDS_PER_DAY
+    return min(seconds, MAX_VALIDITY_SECONDS)
 
 
 def _common_name(certificate):
@@ -376,13 +729,6 @@ def _dns_names(certificate) -> list:
     return names
 
 
-def _signature_hash_name(certificate):
-    try:
-        return getattr(certificate.signature_hash_algorithm, 'name', None)
-    except Exception:  # an algorithm cryptography cannot name: the policies choose
-        return None
-
-
 def _has_time_stamping(certificate):
     try:
         eku = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
@@ -391,8 +737,8 @@ def _has_time_stamping(certificate):
     return x509.ExtendedKeyUsageOID.TIME_STAMPING in eku
 
 
-def _apply_policies(cert, ca, ca_key, original, days):
-    """``(signing hash, granted days, notices)``; every violation in one 400."""
+def _apply_policies(cert, ca, ca_key, original, seconds, pq_hybrid=False):
+    """``(signing hash, granted seconds, notices)``; every violation in one 400."""
     from services.policy_service import (
         PolicyEvaluationService, RENEWAL_OPERATIONS, key_label_for_public_key)
     cn = _common_name(original)
@@ -403,19 +749,23 @@ def _apply_policies(cert, ca, ca_key, original, days):
     key_label = key_label_for_public_key(original.public_key())
     advisories = []
     tsa_signer = _has_time_stamping(original)
+    # The original's hash while it is at least the CA key's and the policies allow it
     sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
-        policies, ca_key, _signature_hash_name(original), explicit=False,
-        key_type=key_label, context=context, tsa_signer=tsa_signer, notices=advisories)
+        policies, ca_key, renewal_digest(original, ca_key), explicit=False,
+        key_type=key_label, context=context, tsa_signer=tsa_signer, notices=advisories,
+        pq_hybrid=pq_hybrid)
+    if not violations:
+        log_renewal_digest(logger, original, sign_hash, cn or cert.descr)
     rule_violations, granted, capped_by = PolicyEvaluationService.enforce_rules(
-        policies, key_type=key_label, dns_name_count=len(dns), validity_days=days,
-        context=context, tsa_signer=tsa_signer, notices=advisories)
+        policies, key_type=key_label, dns_name_count=len(dns), validity_seconds=seconds,
+        context=context, tsa_signer=tsa_signer, notices=advisories, pq_hybrid=pq_hybrid)
     violations = list(dict.fromkeys(list(violations) + list(rule_violations)))
     if violations:
         raise RenewalError('Policy violation: ' + '; '.join(violations), 400)
     notices = []
-    if capped_by and granted < days:
-        notices.append(notices_mod.validity_shortened(
-            days, granted, notices_mod.policy_validity_reason(capped_by, granted)))
+    if capped_by and granted < seconds:
+        notices.append(notices_mod.duration_shortened(
+            seconds, granted, notices_mod.policy_duration_reason(capped_by, granted)))
     notices += advisories
     return sign_hash, granted, notices
 
@@ -436,7 +786,10 @@ def _generate_like(public_key):
         return generate_rsa(public_key.key_size)
     if family == 'EC':
         return generate_ec(public_key.curve)
-    return registered_algorithms(family)[0].generate()
+    label = label_for_public_key(public_key)
+    if label is None:
+        raise ValueError(f'No generator reproduces a {type(public_key).__name__} key')
+    return key_algorithms.generate(label)
 
 
 def _template_policy_oids(template_id):
@@ -449,8 +802,46 @@ def _template_policy_oids(template_id):
     return template_policy_oids(template_extensions(template)) if template is not None else []
 
 
-def _builder(original, ca, ca_cert, public_key, not_after, template_oids=()) -> x509.CertificateBuilder:
-    """The original's subject and extensions; the issuer's own rebuilt from the CA."""
+def _template_custom_extensions(template_id):
+    """The custom extensions the certificate's template lists today ([] without one)."""
+    if not template_id:
+        return []
+    from models.certificate_template import CertificateTemplate
+    from utils.custom_extensions import TemplateConfigError, template_custom_extensions
+    try:
+        return template_custom_extensions(db.session.get(CertificateTemplate, template_id))
+    except TemplateConfigError as e:
+        raise RenewalError(str(e), 400) from e
+
+
+from services.trust_store.csr_operations_mixin import _SID_SECURITY_EXT_OID as _SID_EXT  # noqa: E402
+_SID_SECURITY_EXT_OID = _SID_EXT.dotted_string
+
+
+def _signed_by(cert, ca_cert) -> bool:
+    from utils.cert_issuer import UnsupportedIssuerKey, certificate_signed_by
+    try:
+        return certificate_signed_by(cert, ca_cert)
+    except UnsupportedIssuerKey:
+        return False
+
+
+def _is_ca_certificate(certificate) -> bool:
+    try:
+        return bool(certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+    except x509.ExtensionNotFound:
+        return False
+
+
+def _builder(original, ca, ca_cert, public_key, not_after, template_oids=(),
+             related_to=None, template_extensions=()) -> x509.CertificateBuilder:
+    """The original's subject and extensions; the issuer's own rebuilt from the CA,
+    and the link to *related_to* (A) from A as it is now. The template's custom
+    extensions replace the original's of the same OID and join the others."""
+    from utils.custom_extensions import add_custom_extensions
+    replaced = {e['oid'] for e in template_extensions}
+    # An import sets the issuer without checking: a SID the CA never signed is not carried over
+    dropped = set() if _signed_by(original, ca_cert) else {_SID_SECURITY_EXT_OID}
     builder = (
         x509.CertificateBuilder()
         .subject_name(original.subject)
@@ -462,7 +853,11 @@ def _builder(original, ca, ca_cert, public_key, not_after, template_oids=()) -> 
     )
     ekus = []
     for ext in original.extensions:
-        if ext.oid in _ISSUER_OWNED_EXTENSION_OIDS:
+        if ext.oid in _ISSUER_OWNED_EXTENSION_OIDS or ext.oid.dotted_string in replaced:
+            continue
+        if ext.oid.dotted_string in dropped:
+            logger.warning('In-place renewal: serial %x was not signed by CA %s, its SID is not carried over',
+                           original.serial_number, ca.refid)
             continue
         if ext.oid == ExtensionOID.EXTENDED_KEY_USAGE:
             ekus = list(ext.value)
@@ -472,13 +867,30 @@ def _builder(original, ca, ca_cert, public_key, not_after, template_oids=()) -> 
             raise RenewalError(
                 f'Cannot carry extension {ext.oid.dotted_string} over to the renewed '
                 f'certificate: {e}', 400) from e
-    builder = add_ca_pointer_extensions(
-        builder, ca, carried_policy_oids(original, ca.cps_oid if ca.cps_enabled else None, template_oids))
-    builder = builder.add_extension(
-        x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+    builder = add_custom_extensions(builder, template_extensions)
+    policy_oids = carried_policy_oids(original, ca.cps_oid if ca.cps_enabled else None, template_oids)
+    # A CA in CA/Browser Forum mode: the reserved policy of its type, no subscriber SKI
+    cabf_leaf = getattr(ca, 'cabf_mode', False) is True and not _is_ca_certificate(original)
+    if cabf_leaf:
+        from services.cabf.profile import subscriber_policy_oids
+        policy_oids = subscriber_policy_oids(ca.cabf_validation_type, policy_oids)
+    builder = add_ca_pointer_extensions(builder, ca, policy_oids)
+    if not cabf_leaf:
+        builder = builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
     builder = builder.add_extension(authority_key_identifier_from_issuer(ca_cert), critical=False)
     builder = constrain_builder_key_usage(builder)
-    return add_ocsp_nocheck_if_responder(builder, ekus)
+    builder = add_ocsp_nocheck_if_responder(builder, ekus)
+    if related_to is not None:
+        from services.cert.related_pair import RelatedCertificateRefused, linked_builder
+        try:
+            builder = linked_builder(builder, related_to)
+        except RelatedCertificateRefused as e:
+            raise RenewalError(f'Cannot renew: {e}', 400) from e
+    try:
+        return apply_short_lived(builder, ca)
+    except ShortLivedMustStaple as e:
+        raise RenewalError(f'Cannot renew: {e}', 400) from e
 
 
 def _apply_ct(renewed, ca_cert, ca_key):
@@ -499,11 +911,7 @@ def _take_serial(cert_id, old_serial, new_serial, trigger) -> None:
     taken = db.session.query(Certificate).filter(Certificate.id == cert_id, holds_old).update(
         {Certificate.serial_number: new_serial}, synchronize_session=False)
     if taken != 1:
-        raise RenewalError(_renewed_meanwhile_message(trigger), 409)
-
-
-def _hex_id(value: bytes) -> str:
-    return value.hex(':')
+        raise _renewed_meanwhile(trigger)
 
 
 def _write_row(cert, ca, ca_cert, renewed, cert_pem, key_pem, new_serial, now) -> None:
@@ -514,10 +922,6 @@ def _write_row(cert, ca, ca_cert, renewed, cert_pem, key_pem, new_serial, now) -
     cert.key_algo = key_algo_for_public_key(renewed.public_key())
     cert.caref = ca.refid
     cert.issuer = ca_cert.subject.rfc4514_string()
-    cert.ski = _hex_id(renewed.extensions.get_extension_for_class(
-        x509.SubjectKeyIdentifier).value.digest)
-    cert.aki = _hex_id(renewed.extensions.get_extension_for_class(
-        x509.AuthorityKeyIdentifier).value.key_identifier or b'') or None
     cert.valid_from = renewed.not_valid_before_utc.replace(tzinfo=None)
     cert.valid_to = renewed.not_valid_after_utc.replace(tzinfo=None)
 
@@ -542,18 +946,25 @@ def _write_row(cert, ca, ca_cert, renewed, cert_pem, key_pem, new_serial, now) -
     cert.renewed_times = (cert.renewed_times or 0) + 1
 
 
-def _record_superseded(cert_id, ca, old_serial, old_valid_to, now) -> None:
+def _record_superseded(cert_id, ca, old_serial, old_valid_to, now, old_digest=None) -> None:
     """Keep the replaced serial on the CA's CRL until it would have expired."""
+    from services.cert.issued_lookup import record_reason_replaceable
     if not old_serial or ca is None:
         return
-    row = RevokedSerial.query.filter_by(caref=ca.refid, serial_number=old_serial).first()
-    if row is None:
+    row = RevokedSerial.query.filter_by(caref=ca.refid, serial_number=canonical_serial(old_serial)).first()
+    fresh = row is None
+    if fresh:
         row = RevokedSerial(caref=ca.refid, serial_number=old_serial)
         db.session.add(row)
-    row.revoked_at = now
-    row.revoke_reason = 'superseded'
+    # A final revocation already recorded keeps its reason and date (keyCompromise is never superseded)
+    if fresh or record_reason_replaceable(row, 'superseded'):
+        row.revoked_at = now
+        row.revoke_reason = 'superseded'
     row.valid_to = old_valid_to or now + _SUPERSEDED_FALLBACK
     row.certificate_id = cert_id
+    row.public_key_sha256 = old_digest
+    from services.cert.local_revocation import note_publication
+    note_publication(row, ca, fresh)
 
 
 def _record_scts(cert_id, scts) -> None:
@@ -568,8 +979,10 @@ def _record_scts(cert_id, scts) -> None:
         db.session.delete(row)
 
 
-def _after_commit(cert, ca, staged, *, username, actor_user_id, rekey, regenerate_crl, trigger) -> None:
-    """Each effect is tried on its own: a failure is logged, never raised."""
+def _after_commit(cert, issuer, staged, *, username, actor_user_id, rekey, regenerate_crl,
+                  trigger) -> None:
+    """Each effect is tried on its own: a failure is logged, never raised. *issuer* is the
+    ``current_issuer`` of the row, None when it names no CA any more."""
     cert_id = staged['cert_id']
     old_serial = staged['old_serial']
 
@@ -597,16 +1010,16 @@ def _after_commit(cert, ca, staged, *, username, actor_user_id, rekey, regenerat
     try:
         if old_serial:
             from services.ocsp_service import OCSPService
-            OCSPService.invalidate_cached_responses(old_serial, ca_id=ca.id)
+            OCSPService.invalidate_cached_responses(old_serial, ca_id=staged['ca_id'])
     except Exception as e:
         logger.warning(f"OCSP cache of superseded serial {old_serial} not cleared: {e}")
 
     try:
-        if regenerate_crl and ca.cdp_enabled:
+        if regenerate_crl and issuer[2]:
             from services.crl import CRLService
-            CRLService.generate_crl(ca.id, username=username)
+            CRLService.generate_crl(issuer[0], username=username)
     except Exception as e:
-        logger.warning(f"CRL of CA {ca.id} not regenerated after renewing certificate {cert_id}: {e}")
+        logger.warning(f"CRL of CA {issuer[0]} not regenerated after renewing certificate {cert_id}: {e}")
 
     try:
         from services.audit_service import AuditService
@@ -618,7 +1031,7 @@ def _after_commit(cert, ca, staged, *, username, actor_user_id, rekey, regenerat
             resource_name=cert.subject,
             details=(f"Renewed until {utc_isoformat(valid_to)} (trigger: {trigger}, "
                      f"{'rekeyed' if rekey else 'same key'}); serial {old_serial} -> "
-                     f"{staged['new_serial']}"),
+                     f"{staged['new_serial']}" + (f"; {staged['dropped']}" if staged['dropped'] else '')),
             success=True,
             username=username,
             user_id=actor_user_id,
@@ -628,7 +1041,8 @@ def _after_commit(cert, ca, staged, *, username, actor_user_id, rekey, regenerat
 
     try:
         from services.webhook_service import emit_cert_renewed
-        emit_cert_renewed(cert.to_dict(), ca_refid=ca.refid, actor=username)
+        emit_cert_renewed(cert.to_dict(), ca_refid=issuer[1] if issuer else staged['ca_refid'],
+                          actor=username)
     except Exception as e:
         logger.warning(f"Renewal webhook of certificate {cert_id} not emitted: {e}")
 

@@ -1,861 +1,691 @@
 /**
- * CertificatesPage - FROM SCRATCH with ResponsiveLayout + ResponsiveDataTable
- * 
- * DESKTOP: Dense table with hover rows, inline slide-over details
- * MOBILE: Card-style list with full-screen details, swipe gestures
+ * CertificatesPage: the mockup's certificates view (pageHead(), statusFilters(), tableView(), the
+ * inspector) drawn from the real list. The server filters, sorts and pages; the state tabs count
+ * the whole inventory. A certificate's name or chevron opens it in the zone's inspector, where its
+ * actions live.
  */
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useParams, useNavigate, useLocation } from 'react-router-dom'
-import { 
-  Certificate, Download, Trash, X, Plus, Info,
-  CheckCircle, Warning, UploadSimple, Clock, ArrowClockwise, LinkBreak, Star, ArrowsLeftRight,
-  PencilSimple
-} from '@phosphor-icons/react'
+import { useParams, useLocation } from 'react-router'
+import { caOptionLabeler } from '../lib/caSelection'
 import {
-  ResponsiveLayout, ResponsiveDataTable, Badge, Button, Modal, HelpCard,
-  CertificateDetails, CertificateCompareModal
-} from '../components'
-import { ExportModal } from '../components/ExportModal'
-import { RevokeCertificateModal } from '../components/RevokeCertificateModal'
+  Zone, PageHead, Btn, IconBtn, TextLink, StateFilters, TableView, SearchField, FilterSelect, AppliedFilters, BatchBar,
+  TableFooter, LoadError, LoadCause, EmptyBlock, NoMatch, useSortParam,
+} from '../components/atelier'
 import { SmartImportModal } from '../components/SmartImport'
-import { showNotices } from '../lib/notices'
-import { certificatesService, casService, truststoreService } from '../services'
-import { useNotification, useMobile, useWindowManager } from '../contexts'
-import { usePermission, useRecentHistory, useFavorites, useWebSocket, usePersistedState } from '../hooks'
-import { extractCN, cn, certificateNames } from '../lib/utils'
+import { certificatesService, casService } from '../services'
+import { useNotification, useInspector } from '../contexts'
+import { usePermission, useRecentHistory, useWebSocket, usePersistedState } from '../hooks'
+import { extractCN, certificateNames, downloadBlob, warnSkippedExport, exportToCSV, exportToJSON } from '../lib/utils'
+import { CERT_STATUSES, INTERVALS, OVERVIEW_FILTER_KEYS, intervalDays, parseOverviewFilters, toListParams, toSearch, withoutFilter } from '../lib/overviewFilters'
+import { fetchPages } from '../lib/fetchAllPages'
+import { remembered } from '../lib/sharedRequest'
+import { useSetup, setupPending, openSetupAction } from '../components/shell/useSetup'
+import { SetupWizardView } from '../components/overview/SetupWizard'
 import { canExportPrivateKey } from '../lib/exportPermissions'
+import { caIdOf } from '../lib/caScope'
 import { downloadExport } from '../lib/exportDownload'
-import { IssueCertificateForm } from './certificates/IssueCertificateForm'
-import { useCertificateColumns } from './certificates/useCertificateColumns'
-import { UploadKeyModal } from './certificates/UploadKeyModal'
 import { soleImported } from '../lib/importResult'
 import { useOpenEntity } from '../hooks/useOpenEntity'
-import { askRenewal } from '../lib/renewalPrompt'
+import { useBulkAction } from '../hooks/useBulkAction'
+import { useLatestLocation, useLatestNavigate } from '../components/atelier/useLatestLocation'
+import { IssueCertificateDialog } from './certificates/IssueCertificateDialog'
+import { certificateColumns, certificateCard, issuerOf, SORT_FIELDS } from './certificates/certificateRows'
+import { keyKept, sourceLabel, sourceOf } from './certificates/certificateSources'
+import { CertificateInspector } from './certificates/inspector/CertificateInspector'
+import { ExportDialog } from './certificates/dialogs/ExportDialog'
+import { BulkExportDialog } from './certificates/dialogs/BulkExportDialog'
+import { CompareDialog } from './certificates/dialogs/CompareDialog'
+import { useDetached } from '../components/detached/useDetached'
+import { FiltersDialog } from './certificates/dialogs/FiltersDialog'
+import { certificateKeyLabel } from '../lib/certificateDetail'
+import { PhoneMoreActions } from './pki/PhoneMoreActions'
 
-// i18n keys for known certificate issuance sources (labelKey pattern: store the
-// KEY at module level, resolve with t() in the component). Options are built
-// from the sources actually present in the DB (stats endpoint), so unknown /
-// legacy values still appear — humanized — and "select all" == "no filter".
-const SOURCE_LABEL_KEYS = {
-  manual: 'sourceManual',
-  import: 'sourceImport',
-  imported: 'sourceImport',
-  upload: 'sourceUpload',
-  acme: 'sourceAcme',
-  acme_client: 'sourceAcmeClient',
-  letsencrypt: 'sourceLetsencrypt',
-  scep: 'sourceScep',
-  est: 'sourceEst',
-  msca: 'sourceMsca',
-  approval: 'sourceApproval',
-  web: 'sourceWeb',
+const NONE = []
+// The CAs whose certificates the account reads, for an account reading some CAs only (#464)
+const READ_SCOPE = { for: 'read:certificates' }
+// The state tabs after « Tous », in the mockup's order; orphan when there are some, archived (no counter) last
+const STATE_VIEWS = ['expiring', 'valid', 'expired', 'revoked']
+// The tab of the certificates under a revoked CA (#479): a view of the URL, sent as chain_revoked=true
+const CHAIN_REVOKED = 'chain_revoked'
+const VIEWS = [...CERT_STATUSES, CHAIN_REVOKED]
+// The page sizes of the server-paged footer, the choice kept
+const PAGE_SIZES = [12, 25, 50, 100]
+const EXPORT_MAX = 10000
+const PRESETS_KEY = 'ucm-certs-presets'
+// One chip for the two filters of the weak-key link
+const WEAK_KEY = 'weak_key'
+const INTERVAL_KEYS = Object.values(INTERVALS).flat()
+// The values of the validation type filter (`validation` in the URL, `validation_type` for the API)
+const VALIDATION_FILTERS = ['dv', 'ov', 'iv', 'ev', 'none']
+
+/** A UTC day of an interval chip, in the interface's language. */
+function chipDay(date, lang) {
+  try { return new Intl.DateTimeFormat(lang, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${date}T00:00:00Z`)) } catch { return date }
+}
+const SEARCH_WAIT = 300
+
+// The row as the table shows it; the exports use the same one
+function normalizeCertificate(cert) {
+  const { name, subtitle } = certificateNames(cert)
+  return {
+    ...cert,
+    status: cert.revoked ? 'revoked' : cert.status,
+    cn: name || extractCN(cert.subject) || (cert.san_dns ? JSON.parse(cert.san_dns)[0] : null) || 'Certificate',
+    subtitle,
+  }
 }
 
-const humanizeSource = (s) =>
-  String(s).replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+function readPresets() {
+  try { const saved = localStorage.getItem(PRESETS_KEY); return saved ? JSON.parse(saved) : [] } catch { return [] }
+}
+
+const DEFAULT_SORT = { key: 'days', asc: true }
+const COMPARE_MAX = 4
+const SORT_KEYS = Object.keys(SORT_FIELDS)
+
+// The counters before any read, and after a failed one
+const NO_STATS = { valid: 0, expiring: 0, expired: 0, revoked: 0, orphan: 0, chain_revoked: 0, total: 0 }
 
 export default function CertificatesPage() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { id: urlCertId } = useParams()
-  const navigate = useNavigate()
+  // Its writes are noted, so a second write in the same moment builds on the first
+  const navigate = useLatestNavigate()
   const location = useLocation()
-  const { isMobile } = useMobile()
-  const { openWindow } = useWindowManager()
   const openEntity = useOpenEntity()
+  const { opened = [], activeKey, closeOnNav } = useInspector()
+  const detached = useDetached()
+  const docked = opened.find((o) => o.key === activeKey)
+  const dockedId = docked?.type === 'certificate' ? Number(docked.entityId) : undefined
   const { addToHistory } = useRecentHistory('certificates')
-  const { isFavorite, toggleFavorite } = useFavorites('certificates')
-  
-  // Data
+  const { showSuccess, showError, showWarning } = useNotification()
+  const { canWrite, hasPermission, canAny, canOnCa } = usePermission()
+  // Rights held on some CAs only (#464): the page's actions show on any of them, a row's on its own CA
+  const issueAnywhere = canAny ? canAny('write:certificates') : canWrite('certificates')
+  // Smart Import's routes are global: read:certificates and write:certificates on every CA
+  const importAnywhere = canAny ? hasPermission('write:certificates') && hasPermission('read:certificates') : canWrite('certificates')
+  // The bulk routes are ca_scoped (#464): offered on a right held on any CA, each refusal reported per row
+  const deleteAnywhere = canAny ? canAny('delete:certificates') : hasPermission('delete:certificates')
+  const readLimited = !!canAny && !hasPermission('read:certificates')
+  // Without read:cas, or a read limited to some CAs, the CA list is the server's ?for= answer
+  const casByScope = readLimited || (!!canAny && !canAny('read:cas'))
+  const { muteToasts } = useWebSocket()
+  const number = useMemo(() => new Intl.NumberFormat(i18n.language || undefined), [i18n.language])
+  // The first-run assistant, read once: drawn above the list and followed by the empty state's action
+  const setup = useSetup({ admin: hasPermission('*') })
+
   const [certificates, setCertificates] = useState([])
   const [cas, setCas] = useState([])
+  // The CA list answered: orphans are told from it only then
+  const [casListed, setCasListed] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [certStats, setCertStats] = useState({ valid: 0, expiring: 0, expired: 0, revoked: 0, orphan: 0, total: 0 })
-  
-  // Selection
-  const [selectedCert, setSelectedCert] = useState(null)
-  const [showIssueModal, setShowIssueModal] = useState(false)
+  const [loadError, setLoadError] = useState(null)
+  const [counted, setCounted] = useState(false)
+  const [certStats, setCertStats] = useState(NO_STATS)
+
+  const [dialog, setDialog] = useState(null)
   const [issueInitialData, setIssueInitialData] = useState(null)
-  const [showImportModal, setShowImportModal] = useState(false)
-  const [showKeyModal, setShowKeyModal] = useState(false)
-  const [showCompareModal, setShowCompareModal] = useState(false)
   const [exportRowCert, setExportRowCert] = useState(null)
-  
-  // Pagination
-  const [page, setPage] = useState(1)
-  const [perPage, setPerPage] = useState(25)
-  const [total, setTotal] = useState(0)
-  
-  // Sorting (server-side)
-  const [sortBy, setSortBy] = useState('subject')
-  const [sortOrder, setSortOrder] = useState('asc')
-  
-  // Filters
-  const [filterStatus, setFilterStatus] = usePersistedState('ucm-filter-certs-status', [])
-  const [filterCA, setFilterCA] = usePersistedState('ucm-filter-certs-ca', [])
-  const [filterSource, setFilterSource] = usePersistedState('ucm-filter-certs-source', [])
-  const [filterTemplate, setFilterTemplate] = usePersistedState('ucm-filter-certs-template', [])
-  const [searchValue, setSearchValue] = useState('')
+  const [selectedIds, setSelectedIds] = useState(() => new Set())
+  // « Sélectionner les N résultats »: the selection is every result of the query
+  const [selectAll, setSelectAll] = useState(false)
+  const [presets, setPresets] = useState(readPresets)
+  useEffect(() => { try { localStorage.setItem(PRESETS_KEY, JSON.stringify(presets)) } catch { /* private mode */ } }, [presets])
 
-  // Apply filter preset callback
-  const handleApplyFilterPreset = useCallback((filters) => {
-    setPage(1) // Reset to first page when applying preset
-    if (filters.status) {
-      setFilterStatus(Array.isArray(filters.status) ? filters.status : [filters.status])
-    } else {
-      setFilterStatus([])
+  // The list's search, sort, page and filters live in the URL, as the mockup's (M:157-158): `q`, `sort`,
+  // `order`, `page`, `ca`, `source`, `template`, `validation`. Every write builds on the URL as it is now, even one the dock
+  // made since the last render (a search landing after a row was opened), so it keeps the dock's item and section.
+  const query = useMemo(() => new URLSearchParams(location.search), [location.search])
+  const latest = useLatestLocation()
+  const goSearch = useCallback((search) => {
+    const qs = new URLSearchParams(search).toString()
+    navigate({ pathname: location.pathname, search: qs ? `?${qs}` : '' }, { replace: true, state: latest().state })
+  }, [location.pathname, navigate, latest])
+  const patchList = useCallback((patch) => {
+    const p = new URLSearchParams(latest().search)
+    for (const [k, v] of Object.entries(patch)) {
+      p.delete(k)
+      for (const x of [].concat(v ?? [])) if (x !== '') p.append(k, String(x))
     }
-    if (filters.ca) setFilterCA(Array.isArray(filters.ca) ? filters.ca : [filters.ca])
-    else setFilterCA([])
-    if (filters.source) setFilterSource(Array.isArray(filters.source) ? filters.source : [filters.source])
-    else setFilterSource([])
-  }, [])
-  
-  const { showSuccess, showError, showConfirm, showPrompt, showWarning } = useNotification()
-  const { canWrite, canDelete, hasPermission } = usePermission()
-  // One rule for every export surface on this page — the server's own (see
-  // lib/exportPermissions): read:private_keys, not write:certificates.
-  const canExportKey = canExportPrivateKey('certificate', { hasPermission, canWrite })
-  const { muteToasts } = useWebSocket()
+    goSearch(p.toString())
+  }, [goSearch, latest])
 
+  const page = Math.max(1, parseInt(query.get('page'), 10) || 1)
+  const setPage = useCallback((n) => patchList({ page: n > 1 ? n : '' }), [patchList])
+  const [savedPerPage, setPerPage] = usePersistedState('ucm-certs-per-page', PAGE_SIZES[0])
+  const perPage = PAGE_SIZES.includes(savedPerPage) ? savedPerPage : PAGE_SIZES[0]
+  const [total, setTotal] = useState(0)
+  // The nearest expiry first, as the mockup opens; only another order is written, and it goes back to page one
+  const { sort, onSort } = useSortParam(DEFAULT_SORT, SORT_KEYS)
+
+  // The URL is the filters' only state, as the mockup's: a bare address shows the whole list
+  const urlCA = query.getAll('ca').join(',')
+  const urlSource = query.getAll('source').join(',')
+  const urlTemplate = query.getAll('template').join(',')
+  const urlValidation = query.getAll('validation').filter((v) => VALIDATION_FILTERS.includes(v)).join(',')
+  const filterCA = useMemo(() => (urlCA ? urlCA.split(',') : NONE), [urlCA])
+  const filterSource = useMemo(() => (urlSource ? urlSource.split(',') : NONE), [urlSource])
+  const filterTemplate = useMemo(() => (urlTemplate ? urlTemplate.split(',') : NONE), [urlTemplate])
+  const filterValidation = useMemo(() => (urlValidation ? urlValidation.split(',') : NONE), [urlValidation])
+  const setFilterCA = useCallback((v) => patchList({ ca: v, page: '' }), [patchList])
+  const setFilterSource = useCallback((v) => patchList({ source: v, page: '' }), [patchList])
+  const setFilterTemplate = useCallback((v) => patchList({ template: v, page: '' }), [patchList])
+  const setFilterValidation = useCallback((v) => patchList({ validation: v, page: '' }), [patchList])
+  const searchValue = query.get('q') || ''
+  const setSearchValue = useCallback((v) => patchList({ q: v, page: '' }), [patchList])
+  const [typed, setTyped] = useState(null)
+  const searchTimer = useRef(0)
+  useEffect(() => () => clearTimeout(searchTimer.current), [])
+
+  // Filters carried by overview links: the URL is their only state, so removing one rewrites it
+  const urlFilters = useMemo(() => parseOverviewFilters(location.search), [location.search])
+  const urlFiltersKey = JSON.stringify(urlFilters)
+  const linkView = urlFilters.length > 0
+  const urlStatus = useMemo(() => urlFilters.filter(([k]) => k === 'status').map(([, v]) => v), [urlFilters])
+  // The state tab lives in the URL (`view`), so a reload or a shared link keeps it
+  const viewKey = new URLSearchParams(location.search).getAll('view').filter((v) => VIEWS.includes(v)).join(',')
+  const viewStatus = useMemo(() => (viewKey ? viewKey.split(',') : NONE), [viewKey])
+  const savedStatus = linkView ? NONE : viewStatus
+  const activeStatus = linkView ? urlStatus : viewStatus
+  // An overview link shows exactly what its counter counts: the saved filters step aside while it is open
+  const savedCA = linkView ? NONE : filterCA
+  const savedSource = linkView ? NONE : filterSource
+  const savedTemplate = linkView ? NONE : filterTemplate
+  const savedValidation = linkView ? NONE : filterValidation
+  const linkScopeKey = JSON.stringify(urlFilters.filter(([k]) => k !== 'status'))
+  // Another overview link starts over: no search, page one (a reload of the same link keeps them)
+  const lastLink = useRef(linkScopeKey)
+  useEffect(() => {
+    if (lastLink.current === linkScopeKey) return
+    lastLink.current = linkScopeKey
+    if (!linkView) return
+    patchList({ q: '', page: '' })
+    setTyped(null)
+  }, [linkView, linkScopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  const leaveLink = useCallback(() => {
+    if (linkView) patchList(Object.fromEntries(OVERVIEW_FILTER_KEYS.map((k) => [k, ''])))
+  }, [linkView, patchList])
+
+  const failed = Boolean(loadError) && certificates.length === 0
   const requestSeq = useRef(0)
+  const listParams = useRef({})
+  const exportLoader = useCallback(async (paging) => {
+    const res = await certificatesService.getAll({ ...listParams.current, ...paging })
+    return { ...res, data: (res.data || []).map(normalizeCertificate) }
+  }, [])
   const loadData = useCallback(async () => {
-    // A reload started earlier must not overwrite a later one (filter changed
-    // while an action's reload was in flight)
+    // A read started earlier must not overwrite a later one
     const seq = ++requestSeq.current
-    try {
-      setLoading(true)
-      
-      // Build query params with filters and sort
-      const params = { 
-        page, 
-        per_page: perPage,
-        sort_by: sortBy,
-        sort_order: sortOrder
-      }
-      if (filterStatus.length > 0) {
-        // orphan included: the server selects it over the whole set, so it
-        // pages like any other status (#345 review)
-        params.status = filterStatus
-      }
-      if (filterCA.length > 0) {
-        params.ca_id = filterCA
-      }
-      if (filterSource.length > 0) {
-        params.source = filterSource
-      }
-      if (filterTemplate.includes('modified')) {
-        params.template_modified = 'true'
-      }
-      if (searchValue) params.search = searchValue
-      
-      const [certsRes, casRes, statsRes] = await Promise.all([
-        certificatesService.getAll(params),
-        casService.getAll(),
-        certificatesService.getStats()
-      ])
+    const params = { page, per_page: perPage, sort_by: SORT_FIELDS[sort.key] || 'valid_to', sort_order: sort.asc ? 'asc' : 'desc' }
+    const statuses = savedStatus.filter((v) => v !== CHAIN_REVOKED)
+    if (statuses.length > 0) params.status = statuses
+    if (savedStatus.includes(CHAIN_REVOKED)) params.chain_revoked = 'true'
+    if (savedCA.length > 0) params.ca_id = savedCA
+    if (savedSource.length > 0) params.source = savedSource
+    if (savedTemplate.includes('modified')) params.template_modified = 'true'
+    if (savedValidation.length > 0) params.validation_type = savedValidation
+    if (searchValue) params.search = searchValue
+    Object.assign(params, toListParams(urlFilters))
+    listParams.current = Object.fromEntries(Object.entries(params).filter(([k]) => k !== 'page' && k !== 'per_page'))
+    const show = ([certsRes, casRes, statsRes]) => {
       const certs = certsRes.data || []
-      const caList = casRes.data || []
-
-      if (seq !== requestSeq.current) return
+      setLoadError(null)
       setCertificates(certs)
+      // A selection never outlives the rows it was made on
+      setSelectedIds((prev) => {
+        const kept = new Set(certs.filter((c) => prev.has(c.id)).map((c) => c.id))
+        return kept.size === prev.size ? prev : kept
+      })
       const totalCount = certsRes.meta?.total || certs.length
       setTotal(totalCount)
-      // The last row of the last page went away: stay on a page that exists
       const lastPage = Math.max(1, Math.ceil(totalCount / perPage))
       if (page > lastPage) setPage(lastPage)
-      setCas(caList)
-      setCertStats(statsRes.data || { valid: 0, expiring: 0, expired: 0, revoked: 0, orphan: 0, total: 0 })
+      setCas(casRes?.data || [])
+      setCasListed(!!casRes)
+      setCertStats(statsRes.data || NO_STATS)
+      setCounted(true)
+    }
+    // What the tab last read for this query, shown while it is read again
+    const memory = remembered(() => {
+      const parts = [certificatesService.peekAll(params), casByScope ? casService.peekAll(READ_SCOPE) : casService.peekAll(), certificatesService.peekStats()]
+      return parts.every(Boolean) ? parts : undefined
+    })
+    try {
+      if (memory) { show(memory); setLoading(false) } else setLoading(true)
+      const answers = await Promise.all([
+        // The CA filter of an account reading some CAs only lists those CAs
+        // A CA list the server refuses leaves the certificates shown, with no CA named
+        certificatesService.getAll(params), (casByScope ? casService.getAll(READ_SCOPE) : casService.getAll()).catch(() => null), certificatesService.getStats(),
+      ])
+      if (seq !== requestSeq.current) return
+      show(answers)
     } catch (error) {
+      if (seq !== requestSeq.current) return
+      // Rows shown from memory are not the server's: they go with the failed read
+      if (memory) { setCertificates([]); setTotal(0); setCounted(false); setCas([]); setCasListed(false); setCertStats(NO_STATS) }
+      const next = { status: error?.status, request: error?.request, message: error?.message || t('messages.errors.loadFailed.certificates') }
+      setLoadError((prev) => (prev && prev.status === next.status && prev.request === next.request && prev.message === next.message ? prev : next))
       showError(error.message || t('messages.errors.loadFailed.certificates'))
     } finally {
       if (seq === requestSeq.current) setLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, perPage, JSON.stringify(filterStatus), JSON.stringify(filterCA), JSON.stringify(filterSource), JSON.stringify(filterTemplate), sortBy, sortOrder, searchValue, showError, t])
+  }, [page, perPage, JSON.stringify(savedStatus), JSON.stringify(savedCA), JSON.stringify(savedSource), JSON.stringify(savedTemplate), JSON.stringify(savedValidation), urlFiltersKey, sort.key, sort.asc, searchValue, showError, t, casByScope])
 
-  // Load data - reload when filters or sort change
-  useEffect(() => {
-    loadData()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadData])
+  useEffect(() => { loadData() }, [loadData])
+  // A new query drops the « every result » selection
+  useEffect(() => { setSelectAll(false) }, [searchValue, viewKey, urlFiltersKey, JSON.stringify(savedCA), JSON.stringify(savedSource), JSON.stringify(savedTemplate), JSON.stringify(savedValidation)]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reload when an action elsewhere changes the data (floating detail window).
-  // loadData must be in the dependencies: a listener registered once keeps the
-  // loader captured at mount, which reloads with the filters of that moment
-  // and empties the active filter of everything set since (#345).
+  // Reload when an action elsewhere changes the data (loadData in the deps: a stale loader would drop the filters, #345)
   useEffect(() => {
-    const handler = (e) => {
-      if (e.detail?.type === 'certificate') loadData()
-    }
+    const handler = (e) => { if (e.detail?.type === 'certificate') loadData() }
     window.addEventListener('ucm:data-changed', handler)
     return () => window.removeEventListener('ucm:data-changed', handler)
   }, [loadData])
 
-  // Handle re-key prefill from CSRs page navigation
+  // `?action=create` (the overview's Émettre) opens the form, then leaves the URL
+  useEffect(() => {
+    if (new URLSearchParams(location.search).get('action') !== 'create') return
+    if (issueAnywhere) setDialog('issue')
+    navigate({ pathname: location.pathname, search: withoutFilter(location.search, 'action') }, { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.search])
+
+  // A re-key from the CSR page arrives with its prefill
   useEffect(() => {
     if (location.state?.prefill && location.state?.source === 'rekey') {
-      if (canWrite('certificates')) {
+      if (issueAnywhere) {
         setIssueInitialData(location.state.prefill)
-        setShowIssueModal(true)
+        setDialog('issue')
       }
-      // Clear navigation state to prevent re-triggering on refresh
-      navigate(location.pathname, { replace: true, state: {} })
+      navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: {} })
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.state])
 
-
-  // Load cert details — floating window on desktop, slide-over on mobile
-  const handleSelectCert = useCallback(async (cert) => {
-    if (!cert) {
-      setSelectedCert(null)
-      return
+  const handleSelectCert = useCallback((cert) => {
+    if (!cert) return
+    openEntity('certificate', cert.id)
+    if (cert.common_name || cert.subject) {
+      addToHistory({ id: cert.id, name: cert.common_name || extractCN(cert.subject) || `Certificate ${cert.id}`, subtitle: cert.issuer ? extractCN(cert.issuer) : '' })
     }
+  }, [addToHistory, openEntity])
 
-    // Desktop: open floating detail window
-    if (!isMobile) {
-      openWindow('certificate', cert.id)
-      // Add to recent history
-      addToHistory({
-        id: cert.id,
-        name: cert.common_name || extractCN(cert.subject) || `Certificate ${cert.id}`,
-        subtitle: cert.issuer ? extractCN(cert.issuer) : ''
-      })
-      return
-    }
-
-    // Mobile: slide-over
-    try {
-      const res = await certificatesService.getById(cert.id)
-      const fullCert = res.data || cert
-      setSelectedCert(fullCert)
-      addToHistory({
-        id: fullCert.id,
-        name: fullCert.common_name || extractCN(fullCert.subject) || `Certificate ${fullCert.id}`,
-        subtitle: fullCert.issuer ? extractCN(fullCert.issuer) : ''
-      })
-    } catch {
-      setSelectedCert(cert)
-    }
-  }, [addToHistory, isMobile, openWindow])
-
-  // Deep-link: auto-select certificate from URL param
+  // The deep link /certificates/:id becomes the dock's ?item=, which a reload keeps; the inspector reads it by id
   useEffect(() => {
-    // The row may be filtered out of the list: the detail is fetched by id
-    if (urlCertId && !loading) {
-      const id = parseInt(urlCertId, 10)
-      if (!isNaN(id)) {
-        if (!isMobile) {
-          openWindow('certificate', id)
-        } else {
-          handleSelectCert({ id })
-        }
-        navigate('/certificates', { replace: true })
-      }
-    }
-  }, [urlCertId, loading])
+    if (!urlCertId) return
+    navigate(/^\d+$/.test(urlCertId) ? `/certificates?item=${urlCertId}` : '/certificates', { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlCertId])
 
-  // Export certificate
-  const handleExport = async (format, options = {}) => {
-    if (!selectedCert) return
+  // Orphans: a certificate whose CA is gone. Told from the CA list only when it holds every CA:
+  // read:cas held on some CAs only (#464) leaves out CAs that still exist
+  const allCas = hasPermission('read:cas')
+  const rows = useMemo(() => {
+    const refs = new Set(cas.map((ca) => ca.refid))
+    return certificates.map((cert) => ({ ...normalizeCertificate(cert), isOrphan: allCas && casListed && !!cert.caref && !refs.has(cert.caref) }))
+  }, [certificates, cas, allCas, casListed])
 
-    try {
-      await downloadExport(
-        certificatesService.export(selectedCert.id, format, options),
-        { format, name: selectedCert.common_name || 'certificate' },
-      )
-      showSuccess(t('messages.success.export.certificate'))
-    } catch {
-      showError(t('messages.errors.exportFailed.certificate'))
-    }
+  const setStatus = useCallback((next) => {
+    // An overview link filters by status only: the revoked-chain tab leaves it for its own view
+    if (linkView && next === CHAIN_REVOKED) patchList({ ...Object.fromEntries(OVERVIEW_FILTER_KEYS.map((k) => [k, ''])), view: next, page: '' })
+    else patchList(linkView ? { status: next, view: '', page: '' } : { view: next, page: '' })
+  }, [linkView, patchList])
+
+  const orphanCount = certStats.orphan || 0
+  const chainRevokedCount = certStats.chain_revoked || 0
+  const views = [
+    { id: '', label: t('certificates.views.all'), count: certStats.total },
+    ...STATE_VIEWS.map((id) => ({ id, label: t(`certificates.views.${id}`), count: certStats[id] || 0, warn: id === 'expiring' })),
+    ...(orphanCount > 0 || activeStatus.includes('orphan') ? [{ id: 'orphan', label: t('certificates.views.orphan'), count: orphanCount }] : []),
+    // Neither revoked nor expired, under a revoked CA: out of « Valides », still in « Tous »
+    ...(chainRevokedCount > 0 || activeStatus.includes(CHAIN_REVOKED) ? [{ id: CHAIN_REVOKED, label: t('certificates.views.chainRevoked'), count: chainRevokedCount, warn: true }] : []),
+    // No counter: the stats do not count archived certificates
+    { id: 'archived', label: t('certificates.views.archived') },
+  ]
+  // Several statuses at once (a link, an older preset) are no single tab: none is pressed
+  const activeView = activeStatus.length === 0 ? '' : activeStatus.length === 1 ? activeStatus[0] : null
+
+
+  const onSearch = (v) => {
+    setTyped(v)
+    clearTimeout(searchTimer.current)
+    searchTimer.current = setTimeout(() => { setTyped(null); setSearchValue(v); setPage(1) }, SEARCH_WAIT)
   }
+  const searching = typed !== null
 
-  // Revoke certificate
-  // Revocation asks for the RFC 5280 reason (#334); the dialog is rendered below
-  const [revokingCert, setRevokingCert] = useState(null)
-  // Set when the operator asked to delete a still-valid certificate and
-  // accepted to revoke it first: the deletion resumes once the revocation
-  // is through.
-  const [deleteAfterRevoke, setDeleteAfterRevoke] = useState(false)
-  const [revoking, setRevoking] = useState(false)
-  const handleRevoke = (id) => {
-    const cert = certificates.find(c => c.id === id) || (selectedCert?.id === id ? selectedCert : null)
-    setRevokingCert(cert || { id })
-  }
-  const handleRevokeConfirm = async (reason) => {
-    if (!revokingCert) return
-    setRevoking(true)
-    try {
-      muteToasts()
-      const res = await certificatesService.revoke(revokingCert.id, reason)
-      if (res?.data?.approval_required) {
-        // Queued by a revocation policy: nothing is revoked, so nothing is deleted
-        showWarning(t('certificates.revocationApprovalRequired', { policy: res.data.policy_name }))
-        setRevokingCert(null)
-        setDeleteAfterRevoke(false)
-        loadData()
-        return
-      }
-      const alsoDelete = deleteAfterRevoke ? revokingCert.id : null
-      showSuccess(t('messages.success.other.revoked'))
-      setRevokingCert(null)
-      setDeleteAfterRevoke(false)
-      if (alsoDelete) {
-        try {
-          await certificatesService.delete(alsoDelete)
-          showSuccess(t('messages.success.delete.certificate'))
-        } catch (error) {
-          showError(error.message || t('messages.errors.deleteFailed.certificate'))
-        }
-      }
-      loadData()
-      setSelectedCert(null)
-    } catch {
-      showError(t('messages.errors.revokeFailed.certificate'))
-    } finally {
-      setRevoking(false)
-    }
-  }
+  // Everything that narrows the list goes; the order and the open certificate stay
+  const clearList = useCallback(() => {
+    patchList(Object.fromEntries([...OVERVIEW_FILTER_KEYS, 'view', 'q', 'page', 'ca', 'source', 'template', 'validation'].map((k) => [k, ''])))
+  }, [patchList])
+  const resetFilters = useCallback(() => {
+    clearTimeout(searchTimer.current)
+    setTyped(null)
+    clearList()
+    requestAnimationFrame(() => document.getElementById('search')?.focus())
+  }, [clearList])
+  const narrowed = Boolean(searchValue) || savedCA.length > 0 || savedSource.length > 0 || savedTemplate.length > 0 || savedValidation.length > 0
 
-  // Renew certificate
-  const handleRenew = async (cert) => {
-    const body = await askRenewal(cert, { showPrompt, showConfirm, showError, t })
-    if (!body) return
-    try {
-      muteToasts()
-      const res = await certificatesService.renew(cert.id, body)
-      if (res?.data?.approval_required) {
-        // An issuance policy queued the renewal for approval
-        showWarning(t('certificates.approvalRequired', { policy: res.data.policy_name }))
-        loadData()
-        setSelectedCert(null)
-        return
-      }
-      if (res?.meta?.msca_status === 'pending') {
-        showSuccess(t('certificates.renewPendingMsca', 'Renewal submitted to the Microsoft CA: pending approval'))
-      } else {
-        showSuccess(t('notifications.certificateIssued', { name: '' }).replace(': ', ''))
-      }
-      showNotices(res, showWarning)
-      loadData()
-      setSelectedCert(null)
-    } catch (error) {
-      showError(error.message || t('common.operationFailed'))
-    }
+  // Presets: the search, the statuses and the filters, and the overview link when one is open
+  const savePreset = (name) => {
+    const filters = {}
+    if (activeStatus.length) filters.status = activeStatus
+    if (savedCA.length) filters.ca = savedCA
+    if (savedSource.length) filters.source = savedSource
+    if (savedTemplate.length) filters.template = savedTemplate
+    if (savedValidation.length) filters.validation = savedValidation
+    if (searchValue) filters._search = searchValue
+    if (linkView) filters.link = toSearch(urlFilters)
+    setPresets((prev) => [...prev, { id: Date.now(), name, filters }])
   }
-
-  // Rename certificate (mutable display name, independent from CN — issue #286)
-  const handleRename = async (row) => {
-    const newName = await showPrompt(t('certificates.renamePrompt'), {
-      title: t('certificates.renameCertificate'),
-      defaultValue: row.descr || row.cn || row.common_name || '',
-      confirmText: t('common.save')
-    })
-    if (!newName || !newName.trim() || newName.trim() === row.descr) return
-    try {
-      await certificatesService.rename(row.id, newName.trim())
-      showSuccess(t('certificates.renameSuccess'))
-      loadData()
-    } catch (error) {
-      showError(error.message || t('certificates.renameFailed'))
-    }
-  }
-
-  // Delete certificate
-  const handleDelete = async (id) => {
-    // A certificate still trusted by relying parties has to be revoked first,
-    // or it vanishes from UCM while staying valid everywhere else. Rather than
-    // let the server refuse after the fact, say so and offer to do both.
-    const cert = certificates.find(c => c.id === id) || (selectedCert?.id === id ? selectedCert : null)
-    const status = cert?.revoked ? 'revoked' : cert?.status
-    if (cert && status !== 'revoked' && status !== 'expired') {
-      const revokeFirst = await showConfirm(t('certificates.deleteNeedsRevoke'), {
-        title: t('common.deleteCertificate'),
-        confirmText: t('certificates.revokeThenDelete'),
-        variant: 'danger'
-      })
-      if (!revokeFirst) return
-      setDeleteAfterRevoke(true)
-      setRevokingCert(cert)
+  const applyPreset = (filters = {}) => {
+    const linked = parseOverviewFilters(typeof filters.link === 'string' ? filters.link : '')
+    clearList()
+    if (linked.length > 0) {
+      const p = new URLSearchParams(latest().search)
+      for (const [k, v] of linked) p.append(k, v)
+      goSearch(p.toString())
       return
     }
-    const confirmed = await showConfirm(t('messages.confirm.delete.certificate'), {
-      title: t('common.deleteCertificate'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
-    })
-    if (!confirmed) return
+    const status = [].concat(filters.status || []).filter((v) => VIEWS.includes(v))
+    patchList({ view: status })
+    setFilterCA([].concat(filters.ca || []))
+    setFilterSource([].concat(filters.source || []))
+    setFilterTemplate([].concat(filters.template || []))
+    setFilterValidation([].concat(filters.validation || []).filter((v) => VALIDATION_FILTERS.includes(v)))
+    setTyped(null)
+    setSearchValue(typeof filters._search === 'string' ? filters._search : '')
+  }
+
+  // The overview link's filters, one chip per value; the weak-key link reads as one
+  // An authority reads by its name; the other values by their word
+  const caName = (v) => { const ca = cas.find((c) => String(c.id) === v); return ca?.name || ca?.common_name || `#${v}` }
+  const chips = useMemo(() => {
+    const byKey = {}
+    for (const [key, value] of urlFilters) (byKey[key] = byKey[key] || []).push(value)
+    const out = []
+    // An interval of the overview's calendars reads as one chip: its first and last day included
+    for (const [name, [fromKey, toKey]] of Object.entries(INTERVALS)) {
+      if (!byKey[fromKey] && !byKey[toKey]) continue
+      const { from, last } = intervalDays(byKey[fromKey]?.[0], byKey[toKey]?.[0])
+      const day = (d) => chipDay(d, i18n.language || 'en')
+      let value
+      if (from && last) value = from === last ? day(from) : t('overview.filterValue.range', { from: day(from), to: day(last) })
+      else value = from ? t('overview.filterValue.since', { date: day(from) }) : t('overview.filterValue.until', { date: day(last) })
+      out.push({ key: `interval-${name}`, label: t('table.filterChip', { label: t(`overview.filter.${name}`), value }), remove: [`interval-${name}`] })
+    }
+    for (const [key, values] of Object.entries(byKey)) {
+      if (key === 'live' || key === 'key_bits_below' || INTERVAL_KEYS.includes(key)) continue
+      if (key === 'key_algo_prefix' && byKey.key_bits_below) {
+        out.push({ key: WEAK_KEY, label: `${t('overview.filter.weak_key')} : ${t('overview.filterValue.weakKey', { algo: values[0], bits: byKey.key_bits_below[0] })}`, remove: [WEAK_KEY] })
+        continue
+      }
+      for (const v of values) {
+        out.push({ key: `${key}-${v}`, label: t('table.filterChip', { label: t(`overview.filter.${key}`), value: key === 'ca_id' ? caName(v) : t(`overview.filterValue.${v}`, { defaultValue: v }) }), remove: [key, v] })
+      }
+    }
+    // The template filter lives in the Filters dialog: its chip says it is on
+    if (savedTemplate.includes('modified')) {
+      out.unshift({ key: 'template', label: t('table.filterChip', { label: t('certificates.template'), value: t('certificates.modifiedFromTemplate') }), remove: ['template'] })
+    }
+    // Several statuses outside a link (an older preset) are no single tab: one chip says them
+    if (!linkView && viewStatus.length > 1) {
+      out.unshift({ key: 'view', label: t('table.filterChip', { label: t('certificates.state'), value: viewStatus.map((v) => t(`overview.filterValue.${v}`, { defaultValue: v })).join(', ') }), remove: ['view'] })
+    }
+    return out
+  }, [urlFilters, linkView, viewStatus, savedTemplate, cas, t, i18n.language])
+  const removeUrlFilter = useCallback(([key, value]) => {
+    if (key === 'template') { setFilterTemplate([]); return }
+    const cur = withoutFilter(latest().search, 'page')
+    const interval = INTERVALS[String(key).replace(/^interval-/, '')]
+    if (String(key).startsWith('interval-') && interval) { goSearch(withoutFilter(withoutFilter(cur, interval[0]), interval[1])); return }
+    goSearch(key === WEAK_KEY
+      ? withoutFilter(withoutFilter(cur, 'key_algo_prefix'), 'key_bits_below')
+      : withoutFilter(cur, key, value))
+  }, [goSearch, setFilterTemplate, latest])
+  const liveScope = urlFilters.some(([k]) => k === 'live')
+
+  // Selection: the ticked rows of the page, or every result
+  const selectedRows = rows.filter((c) => selectedIds.has(c.id))
+  const selCount = selectAll ? total : selectedRows.length
+  const pageAll = rows.length > 0 && rows.every((r) => selectedIds.has(r.id))
+  const clearSelection = () => { setSelectedIds(new Set()); setSelectAll(false) }
+  const bulk = useBulkAction({
+    type: 'certificates', nameOf: (r) => r.cn || `#${r.id}`, lookup: (id) => rows.find((r) => r.id === id),
+    open: (id) => openEntity('certificate', id),
+    // The list reads again on the bulk's ucm:data-changed
+    onDone: () => clearSelection(),
+  })
+  // Every result of a query is for the export only: a change goes to the ticked rows alone
+  const rowsOnly = selectAll ? { disabled: true, title: t('certificates.bulkTickedOnly') } : {}
+  // Two to four ticked certificates side by side: in a detached window, else (a phone) in the mockup's dialog
+  const compare = () => {
+    const ids = selectedRows.slice(0, COMPARE_MAX).map((r) => r.id)
+    if (detached?.available) detached.open('compare', ids)
+    else setDialog('compare')
+  }
+
+  const allRows = async () => {
+    const { rows: list, complete } = await fetchPages(exportLoader, { perPage: 100, max: EXPORT_MAX })
+    if (!complete) throw new Error(t('table.exportFailed'))
+    return list
+  }
+  const metadata = (r) => ({
+    id: r.id, common_name: r.cn, description: r.subtitle || '', issuer: issuerOf(r), source: sourceLabel(sourceOf(r), t),
+    status: r.status, expires: r.valid_to, algorithm: certificateKeyLabel(r, t) || '', serial: r.serial_number || '', template: r.template_name || '',
+    comment: r.comment || '',
+  })
+  const csvColumns = [
+    ['id', 'ID'], ['common_name', t('common.commonName')], ['description', t('common.description')], ['issuer', t('common.issuer')],
+    ['source', t('certificates.source')], ['status', t('certificates.state')], ['expires', t('certificates.expiry')],
+    ['algorithm', t('common.keyAlgorithm')], ['serial', t('inspector.cert.serial')], ['template', t('certificates.template')],
+    ['comment', t('certificates.comment')],
+  ].map(([key, header]) => ({ key, header }))
+  // all: the toolbar's export (every result); otherwise the selection, or every result once « all » is chosen
+  const runBulkExport = async (format, all) => {
     try {
-      muteToasts()
-      await certificatesService.delete(id)
-      showSuccess(t('messages.success.delete.certificate'))
-      loadData()
-      setSelectedCert(null)
-    } catch (error) {
-      showError(error.message || t('messages.errors.deleteFailed.certificate'))
+      const every = all || selectAll
+      const list = every ? await allRows() : selectedRows
+      if (format === 'pem') {
+        const blob = await certificatesService.bulkExport(list.map((c) => c.id), 'pem')
+        if (blob) downloadBlob(blob, 'certificates_export.pem')
+        showSuccess(t('certificates.bulkExported', { count: blob?.exportedCount ?? list.length }))
+        // A cut export with unreadable certificates is one warning, the cap first
+        const skipped = blob?.skippedCount || 0
+        if (every && total > EXPORT_MAX && skipped) {
+          showWarning(t('table.exportTruncatedSkipped', { count: blob?.exportedCount ?? EXPORT_MAX - skipped, total, skipped }))
+        } else if (every && total > EXPORT_MAX) showWarning(t('table.exportTruncated', { count: EXPORT_MAX, total }))
+        else warnSkippedExport(blob, t, showWarning)
+      } else {
+        const data = list.map(metadata)
+        if (format === 'csv') exportToCSV(data, csvColumns, 'certificates')
+        else exportToJSON(data, 'certificates')
+      }
+      // Every result is read up to EXPORT_MAX, whatever the format: say what was left out
+      if (format !== 'pem' && every && total > EXPORT_MAX) showWarning(t('table.exportTruncated', { count: EXPORT_MAX, total }))
+      setDialog(null)
+    } catch (err) {
+      showError(err?.status ? err.message : t('messages.errors.exportFailed.certificate'))
     }
   }
 
-  const handleAddToTrustStore = async (caRefid) => {
-    try {
-      await truststoreService.addFromCA(caRefid)
-      showSuccess(t('details.addedToTrustStore'))
-      // Refresh cert detail to update chain_status
-      const res = await certificatesService.getById(selectedCert.id)
-      setSelectedCert(res.data)
-    } catch (error) {
-      showError(error.message || t('details.addToTrustStoreFailed'))
-    }
-  }
-
-  // Normalize and filter data - detect orphans (cert without existing CA)
-  const filteredCerts = useMemo(() => {
-    const caRefIds = new Set(cas.map(ca => ca.refid))
-    
-    let result = certificates.map(cert => {
-      const { name, subtitle } = certificateNames(cert)
-      return {
-        ...cert,
-        status: cert.revoked ? 'revoked' : cert.status,
-        cn: name || extractCN(cert.subject) || (cert.san_dns ? JSON.parse(cert.san_dns)[0] : null) || 'Certificate',
-        subtitle,
-        isOrphan: cert.caref && !caRefIds.has(cert.caref)
-      }
-    })
-    
-    // No second pass on the status here: the server already applied the
-    // filter, over the whole set rather than the current page. Re-filtering
-    // dropped rows the server had counted (a page of expiring certificates
-    // under the Valid filter came back empty) and emptied the list entirely
-    // for Orphan, which is not a status any row carries (#345 review).
-    return result
-  }, [certificates, cas])
-
-  // Orphan count from the stats endpoint, over the whole set: counting the
-  // rows on screen made the card follow the current page (#345 review)
-  const orphanCount = certStats.orphan || 0
-
-  // Stats - from backend API for accurate counts
-  // Each stat is clickable to filter the table
-  const stats = useMemo(() => {
-    const baseStats = [
-      { icon: CheckCircle, label: t('common.valid'), value: certStats.valid, variant: 'success', filterValue: 'valid' },
-      { icon: Warning, label: t('common.expiring'), shortLabel: t('common.expiring').substring(0, 3) + '.', value: certStats.expiring, variant: 'warning', filterValue: 'expiring' },
-      { icon: Clock, label: t('common.expired'), value: certStats.expired, variant: 'neutral', filterValue: 'expired' },
-      { icon: X, label: t('common.revoked'), shortLabel: t('common.revoked').substring(0, 3) + '.', value: certStats.revoked, variant: 'danger', filterValue: 'revoked' }
-    ]
-    // Add orphan stat if there are any
-    if (orphanCount > 0) {
-      baseStats.push({ icon: LinkBreak, label: t('certificates.orphan'), value: orphanCount, variant: 'warning', filterValue: 'orphan' })
-    }
-    baseStats.push({ icon: Certificate, label: t('common.total'), value: certStats.total, variant: 'primary', filterValue: '' })
-    return baseStats
-  }, [certStats, orphanCount, t])
-  
-  // Handle stat click to filter
-  const handleStatClick = useCallback((filterValue) => {
-    setPage(1) // Reset to first page when filtering
-    if (filterValue === '') {
-      setFilterStatus([]) // "Total" clears all
-    } else {
-      setFilterStatus(prev => {
-        if (prev.includes(filterValue)) {
-          return prev.filter(v => v !== filterValue)
-        }
-        return [...prev, filterValue]
-      })
-    }
-  }, [])
-  
-  // Handle sort change (server-side)
-  const handleSortChange = useCallback((newSort) => {
-    setPage(1) // Reset to first page when sorting
-    if (newSort) {
-      // Map frontend column keys to backend field names
-      const keyMap = {
-        'cn': 'subject',
-        'common_name': 'subject',
-        'status': 'status', // Backend handles with CASE (groups by type)
-        'issuer': 'issuer',
-        'expires': 'valid_to',
-        'valid_to': 'valid_to',
-        'key_type': 'key_algo',
-        'created_at': 'created_at',
-        'compliance_grade': 'compliance_grade'
-      }
-      const backendKey = keyMap[newSort.key]
-      if (backendKey) {
-        setSortBy(backendKey)
-        setSortOrder(newSort.direction)
-      }
-    } else {
-      setSortBy('subject')
-      setSortOrder('asc')
-    }
-  }, [])
-
-  // Column definitions (extracted to sub-module)
-  const columns = useCertificateColumns(t)
-
-  // Row actions
-  const rowActions = useCallback((row) => [
-    { label: t('common.details'), icon: Info, onClick: () => handleSelectCert(row) },
-    { label: t('export.title'), icon: Download, onClick: () => setExportRowCert(row) },
-    ...(canWrite('certificates') ? [
-      { label: t('certificates.rename'), icon: PencilSimple, onClick: () => handleRename(row) }
-    ] : []),
-    ...(canWrite('certificates') && !row.revoked && (row.has_private_key || row.source === 'msca') ? [
-      { label: t('certificates.renewCertificate').split(' ')[0], icon: ArrowClockwise, onClick: () => handleRenew(row) }
-    ] : []),
-    ...(canWrite('certificates') && !row.revoked ? [
-      { label: t('certificates.revokeCertificate').split(' ')[0], icon: X, variant: 'danger', onClick: () => handleRevoke(row.id) }
-    ] : []),
-    ...(canDelete('certificates') ? [
-      { label: t('common.delete'), icon: Trash, variant: 'danger', onClick: () => handleDelete(row.id) }
-    ] : [])
-  ], [canWrite, canDelete, t])
-
-  // Export from row via ExportModal
   const handleExportRow = async (format, options = {}) => {
-    if (!exportRowCert) return
     const cert = exportRowCert
+    if (!cert) return
     try {
-      await downloadExport(
-        certificatesService.export(cert.id, format, options),
-        { format, name: cert.common_name || cert.cn || 'certificate' },
-      )
+      await downloadExport(certificatesService.export(cert.id, format, options), { format, name: cert.common_name || cert.cn || 'certificate' })
       showSuccess(t('messages.success.export.certificate'))
-    } catch {
-      showError(t('messages.errors.exportFailed.certificate'))
+    } catch (err) {
+      showError(err?.status ? err.message : t('messages.errors.exportFailed.certificate'))
     }
   }
 
-  // Filters
-  const filters = useMemo(() => [
-    {
-      key: 'status',
-      label: t('common.status'),
-      type: 'multiSelect',
-      value: filterStatus,
-      onChange: (val) => { setPage(1); setFilterStatus(val) },
-      placeholder: t('common.allStatus'),
-      options: [
-        { value: 'valid', label: t('common.valid') },
-        { value: 'expiring', label: t('common.expiring') },
-        { value: 'expired', label: t('common.expired') },
-        { value: 'revoked', label: t('common.revoked') },
-        { value: 'archived', label: t('certificates.archived') }
-      ]
-    },
-    {
-      key: 'ca',
-      label: t('common.issuer'),
-      type: 'multiSelect',
-      value: filterCA,
-      onChange: (val) => { setPage(1); setFilterCA(val) },
-      placeholder: t('common.allCAs'),
-      options: cas.map(ca => ({
-        value: String(ca.id),
-        label: ca.descr || ca.common_name
-      }))
-    },
-    {
-      key: 'source',
-      label: t('certificates.source'),
-      type: 'multiSelect',
-      value: filterSource,
-      onChange: (val) => { setPage(1); setFilterSource(val) },
-      placeholder: t('certificates.allSources'),
-      options: (certStats.sources || []).map(src => ({
-        value: src,
-        label: SOURCE_LABEL_KEYS[src] ? t(`certificates.${SOURCE_LABEL_KEYS[src]}`) : humanizeSource(src)
-      }))
-    },
-    {
-      key: 'template',
-      label: t('certificates.template'),
-      type: 'multiSelect',
-      value: filterTemplate,
-      onChange: (val) => { setPage(1); setFilterTemplate(val) },
-      placeholder: t('certificates.allTemplates'),
-      options: [
-        { value: 'modified', label: t('certificates.modifiedFromTemplate') }
-      ]
+  // The CA filter: one authority, grouped under its root as the mockup's select
+  const caGroups = useMemo(() => {
+    const byId = Object.fromEntries(cas.map((c) => [c.id, c]))
+    const rootOf = (c) => { let x = c; const seen = new Set(); while (x?.parent_id && byId[x.parent_id] && !seen.has(x.id)) { seen.add(x.id); x = byId[x.parent_id] } return x }
+    const name = (c) => c.descr || c.common_name || `#${c.id}`
+    const levelOf = caOptionLabeler(t, cas, cas, name)
+    const groups = new Map()
+    for (const c of cas) {
+      const root = rootOf(c)
+      if (!groups.has(root.id)) groups.set(root.id, { label: name(root), options: [] })
+      groups.get(root.id).options.push({ value: String(c.id), label: levelOf(c), root: c.id === root.id })
     }
-  ], [filterStatus, filterCA, filterSource, filterTemplate, certStats.sources, cas, t])
+    return [...groups.values()].map((g) => ({ ...g, options: [...g.options.filter((o) => o.root), ...g.options.filter((o) => !o.root)] }))
+  }, [cas, t])
+  const sources = (certStats.sources || []).map((s) => ({ value: s, label: sourceLabel(s, t) }))
 
-  const activeFilters = (filterStatus.length > 0 ? 1 : 0) + (filterCA.length > 0 ? 1 : 0) + (filterSource.length > 0 ? 1 : 0) + (filterTemplate.length > 0 ? 1 : 0)
-
-  // Help content
-  const helpContent = (
-    <div className="space-y-4">
-      {/* Quick Stats */}
-      <div className="visual-section">
-        <div className="visual-section-header">
-          <Certificate size={16} className="status-primary-text" />
-          {t('common.certificates')}
-        </div>
-        <div className="visual-section-body">
-          <div className="quick-info-grid">
-            <div className="help-stat-card">
-              <div className="help-stat-value help-stat-value-success">{stats.find(s => s.filterValue === 'valid')?.value || 0}</div>
-              <div className="help-stat-label">{t('common.valid')}</div>
-            </div>
-            <div className="help-stat-card">
-              <div className="help-stat-value help-stat-value-warning">{stats.find(s => s.filterValue === 'expiring')?.value || 0}</div>
-              <div className="help-stat-label">{t('common.expiring')}</div>
-            </div>
-            <div className="help-stat-card">
-              <div className="help-stat-value help-stat-value-danger">{stats.find(s => s.filterValue === 'expired')?.value || 0}</div>
-              <div className="help-stat-label">{t('common.expired')}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <HelpCard title={t('help.aboutCertificates')} variant="info">
-        {t('common.certificates')}
-      </HelpCard>
-      <HelpCard title={t('help.statusLegend')} variant="info">
-        <div className="space-y-1.5 mt-2">
-          <div className="flex items-center gap-2">
-            <Badge variant="success" size="sm" dot>{t('common.valid')}</Badge>
-            <span className="text-xs">{t('common.active')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Badge variant="warning" size="sm" dot>{t('common.expiring')}</Badge>
-            <span className="text-xs">{t('common.expiring')}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Badge variant="danger" size="sm" dot>{t('common.revoked')}</Badge>
-            <span className="text-xs">{t('common.invalid')}</span>
-          </div>
-        </div>
-      </HelpCard>
-      <HelpCard title={t('help.exportFormats')} variant="tip">
-        {t('certificates.exportPEM')}, {t('certificates.exportDER')}, {t('certificates.exportPKCS12')}
-      </HelpCard>
-    </div>
+  const columns = useMemo(() => certificateColumns(t), [t])
+  const card = useMemo(() => certificateCard(t), [t])
+  const pages = Math.max(1, Math.ceil(total / perPage))
+  const start = total ? (page - 1) * perPage + 1 : 0
+  const range = total ? t('certificates.range', { start: number.format(start), end: number.format(Math.min(page * perPage, total)), count: total }) : t('certificates.noneInRange')
+  const head = (
+    <PageHead title={t('common.certificates')}
+      // No count before the first read: a zero there would be a claim
+      total={failed || !counted ? '' : t('certificates.total', { count: certStats.total })}
+      intent={t('certificates.intent')}
+      actions={issueAnywhere && (
+        <>
+          {importAnywhere && <Btn tone="quiet" icon="upload" write data-action="import" onClick={() => setDialog('import')}>{t('common.import')}</Btn>}
+          {importAnywhere && <PhoneMoreActions title={t('common.certificates')} items={[{ id: 'import', icon: 'upload', label: t('common.import'), write: true, onClick: () => setDialog('import') }]} />}
+          <Btn tone="primary" icon="plus" data-action="issue" onClick={() => setDialog('issue')}>{t('certificates.issue')}</Btn>
+        </>
+      )} />
   )
 
-  // Slide-over content
-  const slideOverContent = selectedCert ? (
-    <CertificateDetails
-      certificate={selectedCert}
-      onExport={handleExport}
-      onRevoke={() => handleRevoke(selectedCert.id)}
-      onRenew={(selectedCert.has_private_key || selectedCert.source === 'msca') && !selectedCert.revoked ? () => handleRenew(selectedCert) : null}
-      onDelete={() => handleDelete(selectedCert.id)}
-      onUploadKey={() => setShowKeyModal(true)}
-      onAddToTrustStore={handleAddToTrustStore}
-      canWrite={canWrite('certificates')}
-      canDelete={canDelete('certificates')}
-      canExportKey={canExportKey}
-    />
-  ) : null
-
-  return (
+  const issueDialog = (
+    <IssueCertificateDialog open={dialog === 'issue'} onOpenChange={(open) => { if (!open) { setDialog(null); setIssueInitialData(null) } }}
+      cas={cas} casListed={casListed} initialData={issueInitialData} onMutate={muteToasts}
+      onIssued={() => { setIssueInitialData(null); loadData() }}
+      onOpen={(issued) => { if (issued?.id) handleSelectCert(issued) }} />
+  )
+  const after = (
     <>
-      <ResponsiveLayout
-        title={t('common.certificates')}
-        subtitle={t('certificates.subtitle', { count: total })}
-        icon={Certificate}
-        stats={stats}
-        onStatClick={handleStatClick}
-        activeStatFilter={filterStatus}
-        helpPageKey="certificates"
-        splitView={isMobile}
-        splitEmptyContent={isMobile ? (
-          <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-14 h-14 rounded-xl bg-bg-tertiary flex items-center justify-center mb-3">
-              <Certificate size={24} className="text-text-tertiary" />
-            </div>
-            <p className="text-sm text-text-secondary">{t('certificates.noCertificates')}</p>
-          </div>
-        ) : undefined}
-        slideOverOpen={isMobile && !!selectedCert}
-        slideOverTitle={selectedCert?.cn || selectedCert?.common_name || t('common.certificate')}
-        slideOverContent={isMobile ? slideOverContent : null}
-        slideOverWidth="wide"
-        slideOverActions={selectedCert && (
-          <button
-            onClick={() => toggleFavorite({
-              id: selectedCert.id,
-              name: selectedCert.common_name || extractCN(selectedCert.subject),
-              subtitle: selectedCert.issuer ? extractCN(selectedCert.issuer) : ''
-            })}
-            className={cn(
-              'p-1.5 rounded-md transition-colors',
-              isFavorite(selectedCert.id)
-                ? 'text-status-warning hover:text-status-warning bg-status-warning-op10'
-                : 'text-text-tertiary hover:text-status-warning hover:bg-status-warning-op10'
-            )}
-          >
-            <Star size={16} weight={isFavorite(selectedCert.id) ? 'fill' : 'regular'} />
-          </button>
-        )}
-        onSlideOverClose={() => setSelectedCert(null)}
-      >
-        <ResponsiveDataTable
-          data={filteredCerts}
-          columns={columns}
-          loading={loading}
-          onRowClick={handleSelectCert}
-          selectedId={selectedCert?.id}
-          searchable
-          searchPlaceholder={t('common.search') + ' ' + t('common.certificates').toLowerCase() + '...'}
-          externalSearch={searchValue}
-          onSearchChange={(v) => { setSearchValue(v); setPage(1) }}
-          columnStorageKey="ucm-certs-columns"
-          filterPresetsKey="ucm-certs-presets"
-          densityStorageKey="ucm-certs-density"
-          onApplyFilterPreset={handleApplyFilterPreset}
-          exportEnabled
-          exportFilename="certificates"
-          toolbarFilters={filters}
-          toolbarActions={
-            <div className="flex items-center gap-2">
-              {!isMobile && (
-                <Button type="button" size="sm" variant="secondary" onClick={() => setShowCompareModal(true)}>
-                  <ArrowsLeftRight size={14} />
-                  {t('common.compare') || 'Compare'}
-                </Button>
-              )}
-              {canWrite('certificates') && (
-                isMobile ? (
-                  <>
-                    <Button type="button" size="lg" variant="secondary" onClick={() => setShowImportModal(true)} className="w-11 h-11 p-0">
-                      <UploadSimple size={22} weight="bold" />
-                    </Button>
-                    <Button type="button" size="lg" onClick={() => setShowIssueModal(true)} className="w-11 h-11 p-0">
-                      <Plus size={22} weight="bold" />
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button type="button" size="sm" variant="secondary" onClick={() => setShowImportModal(true)}>
-                      <UploadSimple size={14} />
-                      {t('common.import')}
-                    </Button>
-                    <Button type="button" size="sm" onClick={() => setShowIssueModal(true)}>
-                      <Plus size={14} weight="bold" />
-                      {t('certificates.issueCertificate').split(' ')[0]}
-                    </Button>
-                  </>
-                )
-              )}
-            </div>
-          }
-          sortable
-          defaultSort={{ key: 'cn', direction: 'asc' }}
-          onSortChange={handleSortChange}
-          pagination={{
-            page,
-            total,
-            perPage,
-            onChange: setPage,
-            onPerPageChange: (v) => { setPerPage(v); setPage(1) }
-          }}
-          emptyIcon={Certificate}
-          emptyTitle={t('certificates.noCertificates')}
-          emptyDescription={t('certificates.issueCertificate')}
-          emptyAction={canWrite('certificates') && (
-            <Button type="button" onClick={() => setShowIssueModal(true)}>
-              <Plus size={16} /> {t('certificates.issueCertificate')}
-            </Button>
-          )}
-        />
-      </ResponsiveLayout>
-
-      {/* Issue Certificate Modal */}
-      <Modal
-        open={showIssueModal}
-        onOpenChange={(open) => {
-          setShowIssueModal(open)
-          if (!open) setIssueInitialData(null)
-        }}
-        title={t('certificates.issueCertificate')}
-        size="xl"
-      >
-        <IssueCertificateForm
-          cas={cas}
-          initialData={issueInitialData}
-          onSubmit={async (data) => {
-            try {
-              muteToasts()
-              const response = await certificatesService.create(data)
-              if (response?.data?.approval_required) {
-                showWarning(t('certificates.approvalRequired', { policy: response.data.policy_name }))
-              } else {
-                showSuccess(t('messages.success.create.certificate'))
-                showNotices(response, showWarning)
-              }
-              setShowIssueModal(false)
-              setIssueInitialData(null)
-              loadData()
-              // Straight to what was just issued; a request awaiting approval has no id
-              if (response?.data?.id) {
-                handleSelectCert(response.data)
-              }
-            } catch (error) {
-              showError(error.message || t('common.operationFailed'))
-            }
-          }}
-          onCancel={() => { setShowIssueModal(false); setIssueInitialData(null) }}
-          t={t}
-        />
-      </Modal>
-
-      {/* Upload Private Key Modal */}
-      <UploadKeyModal
-        open={showKeyModal}
-        onOpenChange={(open) => setShowKeyModal(open)}
-        selectedCert={selectedCert}
-        onUploadComplete={(updatedCert) => {
-          loadData()
-          setSelectedCert(updatedCert)
-        }}
-        t={t}
-      />
-
-      {/* Certificate Compare Modal */}
-      <CertificateCompareModal
-        open={showCompareModal}
-        onClose={() => setShowCompareModal(false)}
-        certificates={certificates}
-        initialCert={selectedCert}
-      />
-
-      {/* Smart Import Modal */}
-      <SmartImportModal
-        isOpen={showImportModal}
-        onClose={() => setShowImportModal(false)}
+      {issueDialog}
+      <SmartImportModal isOpen={dialog === 'import'} onClose={() => setDialog(null)}
         onImportComplete={(result) => {
-          setShowImportModal(false)
+          setDialog(null)
           loadData()
           const sole = soleImported(result)
           if (sole?.type === 'certificate') handleSelectCert({ id: sole.id })
           else if (sole) openEntity(sole.type, sole.id)
-        }}
-      />
-
-      {/* Row Export Modal */}
-      <RevokeCertificateModal
-        open={!!revokingCert}
-        onClose={() => { setRevokingCert(null); setDeleteAfterRevoke(false) }}
-        onConfirm={handleRevokeConfirm}
-        certificate={revokingCert}
-        loading={revoking}
-      />
-      <ExportModal
-        open={!!exportRowCert}
-        onClose={() => setExportRowCert(null)}
-        entityType="certificate"
-        entityName={exportRowCert?.common_name || exportRowCert?.subject || ''}
-        hasPrivateKey={!!exportRowCert?.has_private_key}
-        canExportKey={canExportKey}
-        onExport={handleExportRow}
-      />
+        }} />
+      <ExportDialog open={!!exportRowCert} onClose={() => setExportRowCert(null)} entityType="certificate"
+        entityName={exportRowCert?.common_name || exportRowCert?.cn || exportRowCert?.subject || ''} hasPrivateKey={!!exportRowCert?.has_private_key}
+        keyAlgorithm={exportRowCert?.key_algorithm || exportRowCert?.key_type} relatedCertificateId={exportRowCert?.related_certificate_id ?? null}
+        canExportKey={canExportPrivateKey('certificate', { hasPermission: (p) => (canOnCa ? canOnCa(p, caIdOf(exportRowCert, cas)) : hasPermission(p)), canWrite })}
+        keyKept={keyKept(exportRowCert)}
+        onExport={handleExportRow} chainVariantsFor={exportRowCert ? { type: 'certificate', id: exportRowCert.id } : undefined} />
+      {(dialog === 'bulk' || dialog === 'bulk-all') && (
+        <BulkExportDialog all={dialog === 'bulk-all' || selectAll} count={dialog === 'bulk-all' ? total : selCount} pageCount={rows.length} query={searchValue.trim()}
+          onExport={(format) => runBulkExport(format, dialog === 'bulk-all')} onClose={() => setDialog(null)} />
+      )}
+      {bulk.dialogs}
+      {dialog === 'compare' && selectedRows.length >= 2 && <CompareDialog ids={selectedRows.slice(0, COMPARE_MAX).map((r) => r.id)} onClose={() => setDialog(null)} />}
+      {dialog === 'filters' && (
+        <FiltersDialog template={savedTemplate.includes('modified') ? 'modified' : ''}
+          onTemplate={(v) => { setPage(1); leaveLink(); setFilterTemplate(v ? [v] : []) }} presets={presets} canSave={narrowed || linkView || activeStatus.length > 0}
+          onApply={(p) => { applyPreset(p.filters); setDialog(null) }} onDelete={(id) => setPresets((prev) => prev.filter((p) => p.id !== id))}
+          onSave={savePreset} onClose={() => setDialog(null)} />
+      )}
     </>
   )
+
+  if (failed) {
+    return (
+      <Zone testId="certificates-zone" after={after}>
+        {head}
+        <SetupWizardView setup={setup} />
+        <LoadError id="certificates" title={t('certificates.loadFailed')} onRetry={() => loadData()}
+          journal={hasPermission('read:audit') ? '/audit' : undefined}
+          cause={<LoadCause error={loadError} fallback={t('messages.errors.loadFailed.certificates')} />} />
+      </Zone>
+    )
+  }
+
+  const busy = loading && !rows.length
+  const n = selCount
+  return (
+    <Zone testId="certificates-zone" dock={<CertificateInspector />} after={after}>
+      {head}
+      <SetupWizardView setup={setup} />
+      <StateFilters views={views} active={activeView} onChange={(id) => setStatus(id ? [id] : [])} label={t('certificates.viewsLabel')} busy={!counted}
+        aside={narrowed
+          ? <TextLink icon="close" iconFirst data-action="clear-filters" onClick={resetFilters}> {t('certificates.clearSearchAndFilters')}</TextLink>
+          : null} />
+      <TableView label={t('certificates.listLabel')} tableLabel={t('certificates.tableLabel')} kind="certificates" scrollId="cert-scroll"
+        caption={t('certificates.caption')} columns={columns} rows={rows} loading={busy} busy={busy || undefined}
+        rowLabel={(r) => r.cn} onOpen={handleSelectCert} openedId={dockedId}
+        rowActions={() => [{ icon: 'download', label: t('export.title'), spare: true, onClick: (r) => setExportRowCert(r) }]}
+        sort={sort} onSort={onSort} storageKey="ucm-certs-table"
+        selection={{
+          selected: selectAll ? new Set(rows.map((r) => r.id)) : selectedIds,
+          onToggle: (id) => { setSelectAll(false); setSelectedIds((s) => { const x = new Set(s); if (x.has(id)) x.delete(id); else x.add(id); return x }) },
+          onTogglePage: (on) => { setSelectAll(false); setSelectedIds(on ? new Set(rows.map((r) => r.id)) : new Set()) },
+        }}
+        search={(
+          <>
+            <SearchField id="search" name="q" label={t('certificates.searchLabel')} placeholder={t('certificates.searchPlaceholder')}
+              value={searching ? typed : searchValue} onChange={onSearch}
+              status={searching ? t('table.searching') : searchValue.trim() ? t('table.results', { count: total }) : ''} />
+            <FilterSelect id="ca-filter" label={t('certificates.filterByCa')} value={savedCA[0] ? String(savedCA[0]) : ''}
+              onChange={(v) => { setPage(1); leaveLink(); setFilterCA(v ? [v] : []) }}
+              options={[{ value: '', label: t('common.allCAs') }]} groups={caGroups} />
+            <FilterSelect id="source-filter" label={t('certificates.filterBySource')} value={savedSource[0] || ''}
+              onChange={(v) => { setPage(1); leaveLink(); setFilterSource(v ? [v] : []) }}
+              options={[{ value: '', label: t('certificates.allSources') }, ...sources]} />
+            <FilterSelect id="validation-filter" label={t('certificates.filterByValidation')} value={savedValidation[0] || ''}
+              onChange={(v) => { setPage(1); leaveLink(); setFilterValidation(v ? [v] : []) }}
+              options={[{ value: '', label: t('certificates.allValidationTypes') },
+                ...VALIDATION_FILTERS.map((v) => ({ value: v, label: v === 'none' ? t('certificates.noValidationType') : t(`templates.validation.types.${v}`) }))]} />
+          </>
+        )}
+        tools={(
+          <>
+            <IconBtn icon="filter" label={t('certificates.filters.title')} data-action="filters" onClick={() => setDialog('filters')} />
+          </>
+        )}
+        columnsDialog={{ note: t('certificates.columnsNote') }} density
+        exporter={{ label: t('certificates.exportList'), onClick: () => setDialog('bulk-all') }}
+        applied={(chips.length > 0 || liveScope) && (
+          <AppliedFilters chips={chips.map((c) => ({ key: c.key, label: c.label, onRemove: () => removeUrlFilter(c.remove) }))}
+            note={liveScope ? t('certificates.liveScope') : undefined}
+            onClearAll={() => { patchList(Object.fromEntries([...OVERVIEW_FILTER_KEYS, 'view', 'template', 'page'].map((k) => [k, '']))) }} />
+        )}
+        batch={n > 0 && (
+          <BatchBar onClear={clearSelection}
+            count={selectAll ? t('certificates.allResultsSelected', { count: total }) : t('certificates.selectedOnPage', { count: n })}
+            extra={selectAll
+              ? <button type="button" className="text-link" id="select-page-only" data-action="select-page" onClick={() => setSelectAll(false)}>{t('certificates.keepPageOnly')}</button>
+              : pageAll && total > rows.length
+                ? <button type="button" className="text-link" id="select-all-results" data-action="select-results" onClick={() => setSelectAll(true)}>{t('certificates.selectAllResults', { count: total })}</button>
+                : null}>
+            <Btn icon="compare" data-action="compare" disabled={selectAll || n < 2 || n > COMPARE_MAX || undefined} onClick={compare}>{t('common.compare')}</Btn>
+            <Btn icon="download" id="bulk-export" data-action="bulk-export" onClick={() => setDialog('bulk')}>{t('certificates.exportSelection')}</Btn>
+            {issueAnywhere && <Btn write icon="refresh" data-action="bulk-renew" {...rowsOnly} onClick={() => bulk.ask('renew', selectedRows)}>{t('common.renew')}</Btn>}
+            {issueAnywhere && <Btn tone="danger" icon="block" data-action="bulk-revoke" {...rowsOnly} onClick={() => bulk.ask('revoke', selectedRows)}>{t('common.revoke')}</Btn>}
+            {deleteAnywhere && <Btn tone="danger" icon="close" data-action="bulk-delete" {...rowsOnly} onClick={() => bulk.ask('delete', selectedRows)}>{t('common.delete')}</Btn>}
+          </BatchBar>
+        )}
+        empty={!narrowed && !linkView && !activeStatus.length && !certStats.total ? (
+          <EmptyBlock id="certificates" icon="cert" title={t('certificates.emptyTitle')}
+            text={t(cas.length || !hasPermission('read:cas') ? 'certificates.emptyHintReady' : 'certificates.emptyHintNoCa')}
+            action={setupPending(setup) ? openSetupAction(t)
+              : issueAnywhere ? { label: t('certificates.issueCertificate'), icon: 'plus', primary: true, onClick: () => setDialog('issue') } : undefined} />
+        ) : (
+          <NoMatch title={t('certificates.noMatchTitle')} text={t('certificates.noMatchHint')} resetLabel={t('certificates.resetFilters')} onReset={resetFilters} />
+        )}
+        card={card}
+        footer={(
+          <TableFooter range={range}
+            pagination={{ page, pages, perPage, sizes: PAGE_SIZES, jump: true, perPageLabel: t('certificates.perPageLabel'),
+              onPage: setPage, onPerPage: (v) => { setPerPage(v); setPage(1) } }} />
+        )}
+        captionNote={t(closeOnNav ? 'certificates.listNoteCloseOnNav' : 'certificates.listNote')} />
+    </Zone>
+  )
 }
+

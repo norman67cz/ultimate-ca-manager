@@ -8,8 +8,10 @@ from flask import Blueprint, request, g
 import logging
 import os
 from datetime import datetime, timedelta
+from auth import ca_scope
+from auth.ca_scope import scope_of
 from auth.unified import require_auth
-from utils.response import success_response
+from utils.response import error_response, success_response
 from utils.pagination import parse_request_limit
 
 # The dashboard widgets show a handful of rows each. The number is the
@@ -17,14 +19,15 @@ from utils.pagination import parse_request_limit
 # /dashboard/activity loaded and serialised the whole audit table for any
 # authenticated account.
 DASHBOARD_MAX_ROWS = 100
-from models import db, CA, Certificate
+from models import db, CA, Certificate, SystemConfig
 from utils.cert_status import (
-    expired_condition, expiring_condition, issued_certificates,
-    pending_requests, revoked_condition, valid_condition,
+    count_rows, expired_condition, issued_certificates, issued_condition,
+    pending_condition, revoked_condition,
 )
+from services.cert.chain_revocation import chain_revoked_bucket, sound_expiring_condition, sound_valid_condition
 from models.ssh import SSHCertificateAuthority, SSHCertificate
-from sqlalchemy import text
-from utils.datetime_utils import utc_now, utc_isoformat, to_naive_utc
+from sqlalchemy import and_, func, select, text, true
+from utils.datetime_utils import utc_now, utc_isoformat, utc_iso_text, to_naive_utc
 from utils.days_remaining import days_remaining
 
 logger = logging.getLogger(__name__)
@@ -32,15 +35,16 @@ logger = logging.getLogger(__name__)
 bp = Blueprint('dashboard_v2', __name__)
 
 # A dedicated TSA signer within this many days of expiry shows as `warning` on
-# the System Health widget. Matches the auto-renewal window used further down.
-TSA_SIGNER_WARN_DAYS = 30
+# the System Health widget; the overview alerts at the same threshold.
+from services.dashboard_aggregates import TSA_SIGNER_WARN_DAYS, utc_day  # noqa: E402
 
 
 def _scep_ca_usable(ca):
     """Whether api/scep_protocol.get_scep_service would accept *ca*: it
     refuses a CA without private key or certificate, an offline CA, and an
-    HSM-backed CA (SCEP needs RSA envelope decryption)."""
-    return bool(ca.has_private_key and ca.crt and not ca.offline and not ca.revoked_in_chain and not ca.uses_hsm)
+    HSM-backed or non-RSA CA (SCEP needs RSA envelope decryption)."""
+    return bool(ca.has_private_key and ca.crt and not ca.offline and not ca.revoked_in_chain and not ca.uses_hsm
+                and str(ca.key_type).startswith('RSA'))
 
 
 def _scep_global_ca(value):
@@ -57,6 +61,12 @@ def _scep_global_ca(value):
     return ca
 
 
+def _holds(perm):
+    """Whether the caller holds ``perm`` (on every CA for a limitable one)."""
+    from auth.unified import has_permission
+    return has_permission(perm, g.permissions or [])
+
+
 def _status_rollback():
     """Reset the session after a failed status probe.
 
@@ -68,6 +78,52 @@ def _status_rollback():
         db.session.rollback()
     except Exception:
         pass
+
+_LEGACY_WITNESS = {
+    ('smtp', 'not_configured'): ('offline', 'Not configured'),
+    ('smtp', 'disabled'): ('warning', 'Configured but disabled'),
+    ('smtp', 'incomplete'): ('warning', 'Enabled, port or From address missing'),
+    ('webhooks', 'not_configured'): ('offline', 'No endpoints'),
+    ('auto_renewal', 'enabled'): ('online', 'Scheduled'),
+    ('auto_renewal', 'disabled'): ('offline', 'Disabled'),
+}
+
+
+def _legacy_detail(read):
+    """The figure a legacy message adds to its state, or None when it cannot be read."""
+    try:
+        return read()
+    except Exception:
+        logger.debug('legacy status detail unreadable', exc_info=True)
+        _status_rollback()
+        return None
+
+
+def _legacy_witness(name, witness):
+    """A witness of /health as the {status, message} pair of the historical route."""
+    state, count = witness['state'], witness['count']
+    if state == 'unavailable':
+        return {'status': 'warning', 'message': 'Status unavailable'}
+    if name == 'smtp' and state == 'ready':
+        from models.email_notification import SMTPConfig
+        host = _legacy_detail(lambda: (SMTPConfig.query.first().smtp_host or '').strip())
+        return {'status': 'online', 'message': f'Host: {host}' if host else 'Configured'}
+    if name == 'webhooks' and state == 'active':
+        return {'status': 'online', 'message': f'{count} active endpoint(s)'}
+    if name == 'webhooks' and state == 'none_active':
+        return {'status': 'warning', 'message': f'{count} endpoint(s), none active'}
+    if name == 'auto_renewal' and state == 'enabled':
+        now_dt = utc_now()
+        # Counted over the CAs whose certificates the caller reads (#464)
+        scope = ca_scope.scope_of('read:certificates')
+        pending = _legacy_detail(lambda: Certificate.query.filter(
+            Certificate.revoked.isnot(True), Certificate.valid_to >= now_dt,
+            Certificate.valid_to <= now_dt + timedelta(days=30),
+            ca_scope.scope_condition(scope)).count()) if scope else None
+        return {'status': 'online', 'message': f'Scheduled ({pending} pending)' if pending else 'Scheduled'}
+    status, message = _LEGACY_WITNESS[(name, state)]
+    return {'status': status, 'message': message}
+
 
 # Client-safe messages for a dedicated TSA signer that /tsa cannot load, keyed
 # by the coarse `reason` from describe_configured_signer(). The underlying
@@ -82,29 +138,31 @@ _TSA_SIGNER_UNUSABLE_MSG = {
 
 
 @bp.route('/api/v2/stats/overview', methods=['GET'])
-@require_auth()
+@require_auth(ca_scoped=True, key_scopes=['read:dashboard'])
 def get_public_stats():
-    """Get public overview statistics (no auth required - for login page)"""
+    """Overview counters; the CAs and certificates are those the caller reads (#464)"""
     try:
         
-        total_cas = db.session.execute(text("SELECT COUNT(*) FROM certificate_authorities")).scalar() or 0
+        total_cas = CA.query.filter(ca_scope.ca_filter('read:cas')).count()
         # Certificates, not signing requests: counting every row announced
         # the pending requests as certificates here too
-        total_certs = issued_certificates().count()
+        total_certs = issued_certificates(scope=scope_of('read:certificates')).count()
         
-        # Try ACME accounts table
-        try:
-            acme_accounts = db.session.execute(text("SELECT COUNT(*) FROM acme_accounts")).scalar() or 0
-        except Exception:
-            logger.debug("ACME accounts table not available")
-            acme_accounts = 0
-        
-        # Active users
-        try:
-            active_users = db.session.execute(text("SELECT COUNT(*) FROM users WHERE is_active = true")).scalar() or 0
-        except Exception:
-            logger.debug("Users table query failed")
-            active_users = 1
+        # Account counts are told to the readers of the accounts only: 0 to anyone else
+        acme_accounts = active_users = 0
+        if _holds('read:acme'):
+            try:
+                acme_accounts = db.session.execute(text("SELECT COUNT(*) FROM acme_accounts")).scalar() or 0
+            except Exception:
+                _status_rollback()
+                logger.debug("ACME accounts table not available")
+        if _holds('read:users'):
+            try:
+                from models import User
+                active_users = User.query.filter(User.active.is_(True)).count()
+            except Exception:
+                _status_rollback()
+                logger.debug("Users table query failed")
         
         return success_response(data={
             'total_cas': total_cas,
@@ -118,41 +176,37 @@ def get_public_stats():
             'total_cas': 0,
             'total_certs': 0,
             'acme_accounts': 0,
-            'active_users': 1
+            'active_users': 0
         })
 
 
 @bp.route('/api/v2/dashboard/stats', methods=['GET'])
-@require_auth()
+@require_auth(ca_scoped=True, key_scopes=['read:dashboard'])
 def get_dashboard_stats():
-    """Get dashboard statistics"""
+    """Dashboard statistics; certificate and CA figures within the caller's scope (#464)"""
     
-    # Count CAs
-    total_cas = CA.query.count()
-    
-    # Rows holding a certificate. A row holding only a signing request is a
-    # pending request, reported on its own below; counting it here made the
-    # dashboard show it twice, once as a certificate and once as pending.
-    now = utc_now()
-    certs = issued_certificates()
+    total_cas = CA.query.filter(ca_scope.ca_filter('read:cas')).count()
 
-    expired = certs.filter(expired_condition(now)).count()
-    # One slice of the partition next to valid, expired and revoked: the four
-    # add up to the total, valid excluding the expiring ones (see
-    # utils/cert_status; the Prometheus metrics answer the other way round)
-    expiring_soon = certs.filter(expiring_condition(now)).count()
-    revoked = certs.filter(revoked_condition()).count()
-    total_certs = certs.count()
-    
-    # Requests still waiting for their certificate, read through the same
-    # definition as the list that shows them (utils/cert_status): a hand
-    # written copy of the rule drifted from it
-    pending_csrs = 0
-    try:
-        pending_csrs = pending_requests().count()
-    except Exception:
-        logger.debug("Pending CSRs query failed")
-    
+    # Rows holding a certificate. A row holding only a signing request is a
+    # pending request, read through the same definition as the list that
+    # shows it (utils/cert_status). The certificate figures are a partition,
+    # like the certificates page: valid excludes the expiring ones, so the
+    # status pie slices add up to the total, the certificates under a revoked
+    # CA counted apart (#479); the Prometheus metrics answer the other way
+    # round. One statement for all of them.
+    now = utc_now()
+    cert = issued_condition(scope=scope_of('read:certificates'))
+    counts = count_rows({
+        'total': cert,
+        'expired': and_(cert, expired_condition(now)),
+        'expiring': and_(cert, sound_expiring_condition(now)),
+        'revoked': and_(cert, revoked_condition()),
+        'valid': and_(cert, sound_valid_condition(now)),
+        'chain_revoked': and_(cert, chain_revoked_bucket(now)),
+        'pending': pending_condition(scope=scope_of('read:csrs'),
+                                     owner=getattr(getattr(g, 'current_user', None), 'username', None)),
+    })
+
     # Count ACME renewals (last 30 days)
     acme_renewals = 0
     try:
@@ -162,52 +216,43 @@ def get_dashboard_stats():
             {'date': thirty_days_ago}
         ).scalar() or 0
     except Exception:
-        logger.debug("Pending CSRs query failed")
-    
-    # A partition, like the certificates page: this figure feeds the status
-    # pie chart next to expiring, expired and revoked, and each slice links
-    # to the matching filter, so the four have to add up to the total and
-    # never overlap. The Prometheus metrics answer the other way round, see
-    # utils/cert_status.
-    valid = certs.filter(valid_condition(now)).count()
+        logger.debug("ACME renewals query failed")
 
     # SSH statistics
     ssh_cas = 0
-    ssh_certs = 0
-    ssh_user_certs = 0
-    ssh_host_certs = 0
+    ssh = {'certs': 0, 'user': 0, 'host': 0}
     try:
         ssh_cas = SSHCertificateAuthority.query.count()
-        ssh_certs = SSHCertificate.query.count()
-        ssh_user_certs = SSHCertificate.query.filter_by(cert_type='user').count()
-        ssh_host_certs = SSHCertificate.query.filter_by(cert_type='host').count()
+        ssh = count_rows({'certs': true(), 'user': SSHCertificate.cert_type == 'user',
+                          'host': SSHCertificate.cert_type == 'host'}, SSHCertificate)
     except Exception:
         logger.debug("SSH stats query failed - tables may not exist")
 
     return success_response(data={
         'total_cas': total_cas,
-        'total_certificates': total_certs,
-        'valid': valid,
-        'expiring_soon': expiring_soon,
-        'expired': expired,
-        'revoked': revoked,
-        'pending_csrs': pending_csrs,
+        'total_certificates': counts['total'],
+        'valid': counts['valid'],
+        'expiring_soon': counts['expiring'],
+        'expired': counts['expired'],
+        'revoked': counts['revoked'],
+        'chain_revoked': counts['chain_revoked'],
+        'pending_csrs': counts['pending'],
         'acme_renewals': acme_renewals,
         'ssh_cas': ssh_cas,
-        'ssh_certificates': ssh_certs,
-        'ssh_user_certs': ssh_user_certs,
-        'ssh_host_certs': ssh_host_certs
+        'ssh_certificates': ssh['certs'],
+        'ssh_user_certs': ssh['user'],
+        'ssh_host_certs': ssh['host'],
     })
 
 
 @bp.route('/api/v2/dashboard/recent-cas', methods=['GET'])
-@require_auth(['read:cas'])
+@require_auth(['read:cas'], ca_scoped=True)
 def get_recent_cas():
     """Get recently created CAs"""
     
     limit = parse_request_limit(5, DASHBOARD_MAX_ROWS)
     
-    recent = CA.query.order_by(CA.created_at.desc()).limit(limit).all()
+    recent = CA.query.filter(ca_scope.ca_filter('read:cas')).order_by(CA.created_at.desc()).limit(limit).all()
     
     return success_response(data=[{
         'id': ca.id,
@@ -221,7 +266,7 @@ def get_recent_cas():
 
 
 @bp.route('/api/v2/dashboard/expiring-certs', methods=['GET'])
-@require_auth(['read:certificates'])
+@require_auth(['read:certificates'], ca_scoped=True)
 def get_expiring_certificates():
     """Get next certificates to expire (soonest first, not yet expired)"""
     
@@ -231,14 +276,23 @@ def get_expiring_certificates():
     certs = Certificate.query.filter(
         Certificate.valid_to != None,
         Certificate.valid_to > utc_now(),
-        Certificate.revoked == False
+        Certificate.revoked == False,
+        ca_scope.certificate_filter('read:certificates'),
     ).order_by(Certificate.valid_to.asc()).limit(limit).all()
 
     # Flag the configured dedicated TSA signer so the widget can mark it as
     # infrastructure — its expiry means /tsa starts returning 503.
-    tsa_signer_refid = db.session.execute(
-        text("SELECT value FROM system_config WHERE key = 'tsa_signer_cert_refid'")
-    ).scalar() or None
+    from services.tsa_service import configured_signer_refid
+    tsa_signer_refid = configured_signer_refid() or None
+
+    # Delegated OCSP responders are infrastructure too: their expiry ends OCSP answers for the CA
+    ocsp_ids = set()
+    for row in SystemConfig.query.filter(
+            SystemConfig.key.startswith('ocsp_responder_cert_', autoescape=True)).all():
+        try:
+            ocsp_ids.add(int(row.value))
+        except (TypeError, ValueError):
+            continue
 
     return success_response(data=[{
         'id': cert.id,
@@ -249,11 +303,12 @@ def get_expiring_certificates():
         'valid_from': utc_isoformat(cert.valid_from),
         'valid_to': utc_isoformat(cert.valid_to),
         'is_tsa_signer': bool(tsa_signer_refid) and cert.refid == tsa_signer_refid,
+        'is_ocsp_responder': cert.id in ocsp_ids,
     } for cert in certs])
 
 
 @bp.route('/api/v2/dashboard/activity', methods=['GET'])
-@require_auth()
+@require_auth(key_scopes=['read:audit'])
 def get_activity_log():
     """Get recent activity"""
     
@@ -274,15 +329,20 @@ def get_activity_log():
         'renew': 'Renewed',
     }
     
+    # The whole trail needs read:audit, as /audit/logs does; anyone else sees
+    # their own events only (never the names typed at someone's failed login).
+    from auth.unified import has_permission
+    own_only = not has_permission('read:audit', g.permissions or [])
     try:
         results = db.session.execute(
-            text("""
+            text(f"""
                 SELECT action, resource_type, resource_id, username, timestamp, details
-                FROM audit_logs 
-                ORDER BY timestamp DESC 
+                FROM audit_logs
+                {'WHERE username = :username' if own_only else ''}
+                ORDER BY timestamp DESC
                 LIMIT :limit
             """),
-            {'limit': limit}
+            {'limit': limit, 'username': g.current_user.username}
         ).fetchall()
         
         activity = []
@@ -300,10 +360,9 @@ def get_activity_log():
                 else:
                     message = action_label
             
-            # Handle timestamp
+            # A raw query gives SQLite's text, PostgreSQL's datetime: both UTC, sent with their 'Z'
             ts = row.timestamp
-            if ts and hasattr(ts, 'isoformat'):
-                ts = utc_isoformat(ts)
+            ts = utc_isoformat(ts) if hasattr(ts, 'isoformat') else utc_iso_text(ts)
             
             activity.append({
                 'type': resource or 'system',
@@ -315,12 +374,14 @@ def get_activity_log():
         
         return success_response(data={'activity': activity})
     except Exception as e:
+        # A failure is an error, never an empty feed: the card tells the two apart
         logger.error(f"Activity log error: {e}")
-        return success_response(data={'activity': []})
+        _status_rollback()
+        return error_response('Activity log unavailable', 500)
 
 
 @bp.route('/api/v2/dashboard/certificate-trend', methods=['GET'])
-@require_auth()
+@require_auth(ca_scoped=True, key_scopes=['read:dashboard'])
 def get_certificate_trend():
     """Get certificate activity trend (issued/revoked/expired per day)"""
     
@@ -333,38 +394,21 @@ def get_certificate_trend():
         start_dt = datetime.combine(start_date, datetime.min.time())
         end_dt = datetime.combine(today, datetime.max.time())
         
-        # 3 grouped queries instead of 3×N
-        issued_rows = db.session.execute(
-            text("""
-                SELECT DATE(created_at) as day, COUNT(*) as cnt
-                FROM certificates
-                WHERE created_at >= :start AND created_at <= :end
-                GROUP BY DATE(created_at)
-            """),
-            {'start': start_dt, 'end': end_dt}
-        ).fetchall()
-        
-        revoked_rows = db.session.execute(
-            text("""
-                SELECT DATE(revoked_at) as day, COUNT(*) as cnt
-                FROM certificates
-                WHERE revoked_at >= :start AND revoked_at <= :end
-                GROUP BY DATE(revoked_at)
-            """),
-            {'start': start_dt, 'end': end_dt}
-        ).fetchall()
-        
-        expired_rows = db.session.execute(
-            text("""
-                SELECT DATE(valid_to) as day, COUNT(*) as cnt
-                FROM certificates
-                WHERE valid_to >= :start AND valid_to <= :end
-                  AND revoked IS NOT TRUE
-                GROUP BY DATE(valid_to)
-            """),
-            {'start': start_dt, 'end': end_dt}
-        ).fetchall()
-        
+        # 3 grouped queries instead of 3×N, by whole UTC days on both engines, over the
+        # certificates the caller reads (#464)
+        seen = ca_scope.certificate_filter('read:certificates')
+
+        def per_day(column, *where):
+            day = utc_day(column)
+            return db.session.execute(
+                select(day, func.count()).select_from(Certificate)
+                .where(column >= start_dt, column <= end_dt, seen, *where).group_by(day)
+            ).fetchall()
+
+        issued_rows = per_day(Certificate.created_at)
+        revoked_rows = per_day(Certificate.revoked_at)
+        expired_rows = per_day(Certificate.valid_to, Certificate.revoked.is_not(True))
+
         # Index by date string for O(1) lookup
         issued_map = {str(r[0]): r[1] for r in issued_rows}
         revoked_map = {str(r[0]): r[1] for r in revoked_rows}
@@ -386,15 +430,16 @@ def get_certificate_trend():
         
         return success_response(data={'trend': trend_data})
     except Exception as e:
+        # A failure is an error, never an empty trend: the Revocations card would read it as none
         logger.error(f"Certificate trend error: {e}")
-        # Return empty but valid data
-        return success_response(data={'trend': []})
+        _status_rollback()
+        return error_response('Certificate trend unavailable', 500)
 
 
 @bp.route('/api/v2/dashboard/system-status', methods=['GET'])
-@require_auth()
+@require_auth(ca_scoped=True, key_scopes=['read:dashboard'])
 def get_system_status():
-    """Get system services status (no auth required - for login page)"""
+    """Get system services status (any authenticated caller)"""
     
     status = {
         'database': {'status': 'online', 'message': 'Connected'},
@@ -421,7 +466,7 @@ def get_system_status():
         is_enabled = acme_enabled != 'false' and acme_enabled != '0'
         
         if is_enabled:
-            if acme_count > 0:
+            if acme_count > 0 and _holds('read:acme'):
                 status['acme'] = {'status': 'online', 'message': f'{acme_count} accounts'}
             else:
                 status['acme'] = {'status': 'online', 'message': 'Enabled'}
@@ -457,7 +502,10 @@ def get_system_status():
                 profile_ca = CA.query.filter_by(refid=profile.ca_refid).first()
                 if profile_ca is not None and _scep_ca_usable(profile_ca):
                     usable_profiles += 1
-            if global_ok and usable_profiles:
+            # The profiles are counted to their readers only
+            if (global_ok or usable_profiles) and not _holds('read:scep'):
+                status['scep'] = {'status': 'online', 'message': 'Configured'}
+            elif global_ok and usable_profiles:
                 status['scep'] = {'status': 'online',
                                   'message': f'Configured, {usable_profiles} profile(s)'}
             elif global_ok:
@@ -494,11 +542,13 @@ def get_system_status():
     
     # OCSP responder status - check if any CA has OCSP enabled
     try:
-        ocsp_enabled_count = db.session.execute(
-            text("SELECT COUNT(*) FROM certificate_authorities WHERE ocsp_enabled = true")
-        ).scalar() or 0
-        if ocsp_enabled_count > 0:
-            status['ocsp'] = {'status': 'online', 'message': f'{ocsp_enabled_count} CA(s) with OCSP'}
+        # The service state is global; the CAs counted are those of the read:cas scope
+        ocsp_enabled_count = CA.query.filter(CA.ocsp_enabled.is_(True)).count()
+        ocsp_seen = CA.query.filter(CA.ocsp_enabled.is_(True), ca_scope.ca_filter('read:cas')).count()
+        if ocsp_seen > 0:
+            status['ocsp'] = {'status': 'online', 'message': f'{ocsp_seen} CA(s) with OCSP'}
+        elif ocsp_enabled_count > 0:
+            status['ocsp'] = {'status': 'online', 'message': 'Enabled'}
         else:
             status['ocsp'] = {'status': 'offline', 'message': 'No CA has OCSP enabled'}
     except Exception:
@@ -508,9 +558,7 @@ def get_system_status():
     
     # CRL distribution status - check if any CA has CDP enabled
     try:
-        cdp_count = db.session.execute(
-            text("SELECT COUNT(*) FROM certificate_authorities WHERE cdp_enabled = true")
-        ).scalar() or 0
+        cdp_count = CA.query.filter(CA.cdp_enabled.is_(True), ca_scope.ca_filter('read:cas')).count()
         if cdp_count > 0:
             status['crl'] = {'status': 'online', 'message': f'{cdp_count} CA(s) with CDP'}
         else:
@@ -519,68 +567,11 @@ def get_system_status():
         _status_rollback()
         status['crl'] = {'status': 'online', 'message': 'Distribution active'}
     
-    # Auto-renewal status
-    try:
-        renewal_enabled = db.session.execute(
-            text("SELECT value FROM system_config WHERE key = 'auto_renewal_enabled'")
-        ).scalar()
-        if renewal_enabled == 'true':
-            now_dt = utc_now()
-            window_end = now_dt + timedelta(days=30)
-            pending = db.session.execute(
-                text("""SELECT COUNT(*) FROM certificates
-                    WHERE revoked IS NOT TRUE AND valid_to IS NOT NULL
-                    AND valid_to >= :now AND valid_to <= :end"""),
-                {'now': now_dt, 'end': window_end}
-            ).scalar() or 0
-            msg = f'Scheduled ({pending} pending)' if pending > 0 else 'Scheduled'
-            status['auto_renewal'] = {'status': 'online', 'message': msg}
-        else:
-            status['auto_renewal'] = {'status': 'offline', 'message': 'Disabled'}
-    except Exception:
-        _status_rollback()
-        status['auto_renewal'] = {'status': 'offline', 'message': 'Disabled'}
-    
-    # SMTP / Email notifications status. The configuration lives in the
-    # smtp_config row Settings > Email writes, not in system_config keys
-    # (#329: the tile read keys nothing ever wrote, so a working SMTP setup
-    # showed as "Not configured"). Same readiness rules as the sender:
-    # enabled, with host, port and From address.
-    try:
-        from models.email_notification import SMTPConfig
-        smtp = SMTPConfig.query.first()
-        smtp_host = (smtp.smtp_host or '').strip() if smtp else ''
-        if not smtp_host:
-            status['smtp'] = {'status': 'offline', 'message': 'Not configured'}
-        elif not smtp.enabled:
-            status['smtp'] = {'status': 'warning', 'message': 'Configured but disabled'}
-        elif not (smtp.smtp_port and (smtp.smtp_from or '').strip()):
-            status['smtp'] = {'status': 'warning', 'message': 'Enabled, port or From address missing'}
-        else:
-            status['smtp'] = {'status': 'online', 'message': f'Host: {smtp_host}'}
-    except Exception:
-        _status_rollback()
-        logger.debug('SMTP status check failed')
-        status['smtp'] = {'status': 'offline', 'message': 'Status unknown'}
-    
-    # Webhooks status
-    try:
-        webhook_count = db.session.execute(
-            text("SELECT COUNT(*) FROM webhook_endpoints WHERE enabled = true")
-        ).scalar() or 0
-        total_webhooks = db.session.execute(
-            text("SELECT COUNT(*) FROM webhook_endpoints")
-        ).scalar() or 0
-        if webhook_count > 0:
-            status['webhooks'] = {'status': 'online', 'message': f'{webhook_count} active endpoint(s)'}
-        elif total_webhooks > 0:
-            status['webhooks'] = {'status': 'warning', 'message': f'{total_webhooks} endpoint(s), none active'}
-        else:
-            status['webhooks'] = {'status': 'offline', 'message': 'No endpoints'}
-    except Exception:
-        _status_rollback()
-        status['webhooks'] = {'status': 'offline', 'message': 'Not configured'}
-    
+    # Mail, webhook and renewal witnesses: the rules and the read:settings gate of /health
+    from services.dashboard_aggregates import WITNESS_PERMISSION, allowed, witness_health
+    for name in allowed(WITNESS_PERMISSION, g.permissions or []):
+        status[name] = _legacy_witness(name, witness_health(name, db.session))
+
     # TSA (RFC 3161). A configured dedicated signer is a single point of failure:
     # /tsa returns 503 the moment it expires, is revoked, or its key stops
     # decrypting, with no CA fallback. Surface its health before that happens.
@@ -598,8 +589,9 @@ def get_system_status():
             signer = describe_configured_signer()
             if not signer.get('configured'):
                 if tsa_ca_certificate_path_ready():
-                    status['tsa'] = {'status': 'online',
-                                     'message': 'Signing with CA certificate'}
+                    # Only with tsa_require_dedicated_cert turned off: RFC 3161 §2.3 refuses these tokens
+                    status['tsa'] = {'status': 'warning',
+                                     'message': 'Signing with CA certificate, not RFC 3161 compliant'}
                 else:
                     status['tsa'] = {'status': 'offline',
                                      'message': 'No signing certificate configured'}
@@ -628,6 +620,16 @@ def get_system_status():
         # A resolver bug is exactly when the dashboard must not claim health.
         logger.debug('TSA status check failed', exc_info=True)
         status['tsa'] = {'status': 'warning', 'message': 'Status unavailable'}
+
+    # Off (no key, or a disable done and in its grace): private keys are written to the
+    # database unencrypted; only those who can enable encryption are told, as the status says
+    from security.dek_rotation import shown_as_enabled
+    from auth.unified import has_permission
+    if has_permission('admin:system', g.permissions):
+        if shown_as_enabled():
+            status['key_encryption'] = {'status': 'online', 'message': 'Private keys encrypted'}
+        else:
+            status['key_encryption'] = {'status': 'warning', 'message': 'Private keys not encrypted'}
 
     # Core is online if we can respond
     status['core'] = {'status': 'online', 'message': 'Operational'}

@@ -4,7 +4,7 @@ Discovery Models — ScanProfile, ScanRun, DiscoveredCertificate
 import json
 from datetime import datetime, timezone
 from models import db
-from utils.datetime_utils import utc_isoformat
+from utils.datetime_utils import utc_isoformat, utc_now
 
 
 class ScanProfile(db.Model):
@@ -25,10 +25,12 @@ class ScanProfile(db.Model):
     timeout = db.Column(db.Integer, nullable=False, default=5)
     max_workers = db.Column(db.Integer, nullable=False, default=20)
     resolve_dns = db.Column(db.Boolean, nullable=False, default=False)
+    # STARTTLS before the handshake (smtp, imap, pop3, ldap, ftp), tls for direct; NULL: auto, by port
+    protocol = db.Column(db.String(16))
     last_scan_at = db.Column(db.DateTime)
     next_scan_at = db.Column(db.DateTime)
-    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
-    updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = db.Column(db.DateTime, default=utc_now)
+    updated_at = db.Column(db.DateTime, default=utc_now)
 
     runs = db.relationship('ScanRun', backref='profile', lazy='dynamic')
     discovered = db.relationship('DiscoveredCertificate', backref='profile', lazy='dynamic')
@@ -71,6 +73,7 @@ class ScanProfile(db.Model):
             'timeout': self.timeout,
             'max_workers': self.max_workers,
             'resolve_dns': self.resolve_dns,
+            'protocol': self.protocol or 'auto',
             'last_scan_at': utc_isoformat(self.last_scan_at),
             'next_scan_at': utc_isoformat(self.next_scan_at),
             'created_at': utc_isoformat(self.created_at),
@@ -84,7 +87,7 @@ class ScanRun(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     scan_profile_id = db.Column(db.Integer, db.ForeignKey('discovery_scan_profiles.id', ondelete='SET NULL'))
-    started_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    started_at = db.Column(db.DateTime, default=utc_now)
     completed_at = db.Column(db.DateTime)
     status = db.Column(db.String(32), nullable=False, default='running')
     total_targets = db.Column(db.Integer, nullable=False, default=0)
@@ -98,6 +101,8 @@ class ScanRun(db.Model):
     timeout = db.Column(db.Integer, nullable=False, default=5)
     max_workers = db.Column(db.Integer, nullable=False, default=20)
     resolve_dns = db.Column(db.Boolean, nullable=False, default=False)
+    # The node whose process runs the scan: HA recovery only fails runs of nodes gone
+    node_id = db.Column(db.String(255))
 
     @property
     def duration_seconds(self):
@@ -146,8 +151,8 @@ class DiscoveredCertificate(db.Model):
     pem_certificate = db.Column(db.Text)
     status = db.Column(db.String(32), nullable=False, default='unmanaged')
     ucm_certificate_id = db.Column(db.Integer, db.ForeignKey('certificates.id', ondelete='SET NULL'))
-    first_seen = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
-    last_seen = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    first_seen = db.Column(db.DateTime, default=utc_now)
+    last_seen = db.Column(db.DateTime, default=utc_now)
     last_changed_at = db.Column(db.DateTime)
     previous_fingerprint = db.Column(db.String(64))
     # Fingerprint whose expiry the profile's notification already reported
@@ -158,6 +163,8 @@ class DiscoveredCertificate(db.Model):
     san_emails = db.Column(db.Text, nullable=False, default='[]')
     san_uris = db.Column(db.Text, nullable=False, default='[]')
     scan_error = db.Column(db.Text)
+    # The protocol the certificate was read with; NULL: direct TLS, as every row found before #496
+    protocol = db.Column(db.String(16))
 
     ucm_certificate = db.relationship('Certificate', backref='discovered_instances')
 
@@ -206,4 +213,5 @@ class DiscoveredCertificate(db.Model):
             'is_expired': self.is_expired,
             'days_until_expiry': self.days_until_expiry,
             'scan_error': self.scan_error,
+            'protocol': self.protocol or 'tls',
         }

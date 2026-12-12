@@ -1,9 +1,9 @@
 /**
- * LoginPage: a SAML login that expired or was started elsewhere says so.
+ * LoginPage: an SSO refusal handed back in ?error= is said in the card, in clear.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 
 const services = vi.hoisted(() => ({
   getSsoProviders: vi.fn(),
@@ -42,21 +42,33 @@ vi.mock('../../services/auth.service', () => ({
 }))
 
 vi.mock('../../services/auth-methods.service', () => ({
-  authMethodsService: { detectMethods: services.detectMethods },
+  authMethodsService: { detectMethods: services.detectMethods, isWebAuthnSupported: () => false },
 }))
 
 import LoginPage from '../LoginPage'
+import { apiContract } from '../../test/apiContract.js'
 
 describe('LoginPage SSO errors', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    services.isEmailConfigured.mockResolvedValue({ configured: false })
+    services.isEmailConfigured.mockResolvedValue({ data: apiContract('auth_email_configured') })
     services.detectMethods.mockResolvedValue({ password: true, mtls: false })
     services.getSsoProviders.mockResolvedValue({ data: [] })
   })
 
+  it.each([
+    ['sso_username_conflict', 'auth.ssoUsernameConflict'],
+    ['sso_unmapped', 'auth.ssoUnmapped'],
+    ['sso_no_default_role', 'auth.ssoNoDefaultRole'],
+    ['sso_email_conflict', 'auth.ssoEmailConflict'],
+    ['saml_logout_rejected', 'auth.samlLogoutRejected'],
+  ])('explains the %s refusal', async (code, key) => {
+    render(<MemoryRouter initialEntries={[`/login?error=${code}`]}><LoginPage /></MemoryRouter>)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(key))
+  })
+
   it('asks to start an expired or foreign SAML login again', async () => {
     render(<MemoryRouter initialEntries={['/login?error=saml_login_expired']}><LoginPage /></MemoryRouter>)
-    await waitFor(() => expect(services.showError).toHaveBeenCalledWith('auth.samlLoginExpired'))
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('auth.samlLoginExpired'))
   })
 })

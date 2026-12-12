@@ -8,7 +8,7 @@ import logging
 from typing import List
 
 from models import CA, db
-from .helpers import get_ca_cert_pem
+from utils.ca_serial_counter import next_ca_serial
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,9 @@ class CAOperationsMixin:
         a record applied."""
         record = ca.persisted_revocation()
         if record is None:
-            return False
+            # The issuer's uploaded CRL revoked it before it was imported (#494)
+            from services.crl.external import revoke_from_served_crl
+            return revoke_from_served_crl(ca)
         ca.revoked = True
         ca.revoked_at = record.revoked_at
         ca.revoke_reason = record.revoke_reason
@@ -63,7 +65,55 @@ class CAOperationsMixin:
                 "The issuing CA is not held in UCM: revoke this CA at that root "
                 "(its CRL can then be served from UCM)"
             )
+        from services.cabf.revocation import refuse_reason
+        refuse_reason(parent, reason, ca_certificate=True)  # CabfRefused, a ValueError, for a reason its mode refuses
         return parent
+
+    @staticmethod
+    def revocation_reason_record(ca, reason: str):
+        """(issuer, record) of revoked *ca* whose entry has no reason the mode publishes, *reason*
+        being one (BR 7.2.2, 7.3); ValueError for any other CA, CabfRefused for the reason."""
+        from models import RevokedSerial
+        from services.cabf.revocation import reason_to_publish
+        if not ca or not ca.revoked:
+            raise ValueError('CA is not revoked')
+        from utils.cert_issuer import same_key_refids
+        # A serial is unique per issuer only: the record is the parent's (any record of its key)
+        parent = CA.query.filter_by(refid=ca.caref).first() if ca.caref else None
+        record = RevokedSerial.query.filter(RevokedSerial.caref.in_(same_key_refids(parent)),
+                                            RevokedSerial.serial_number == ca.serial_number,
+                                            RevokedSerial.certificate_id.is_(None)).first() if parent else None
+        issuer = CA.query.filter_by(refid=record.caref).first() if record else None
+        if issuer is None:
+            raise ValueError('CA is already revoked')
+        reason_to_publish(issuer, record, reason)
+        return issuer, record
+
+    @staticmethod
+    def give_revocation_reason(ca_id: int, reason: str, username: str = 'system'):
+        """Gives revoked CA *ca_id* the *reason* its entry will carry; its revocation date stays
+        (revocation_reason_record refuses any other)."""
+        ca = db.session.get(CA, ca_id)
+        issuer, record = CAOperationsMixin.revocation_reason_record(ca, reason)
+        ca.revoke_reason = record.revoke_reason = reason
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        from services.audit_service import AuditService
+        AuditService.log_ca('ca_revocation_reason_set', ca,
+                            f'Revocation reason of CA {ca.descr} set to {reason} (issuer: {issuer.descr})',
+                            username=username)
+        if issuer.cdp_enabled:
+            from services.crl_service import CRLService
+            try:
+                CRLService.generate_crl(issuer.id, username=username)
+            except Exception as e:  # noqa: BLE001 - the next scheduled CRL carries it
+                logger.warning(f"CRL of CA {issuer.descr} not regenerated after the reason of {ca.descr}: {e}")
+        from services.ocsp_service import OCSPService
+        OCSPService.invalidate_cached_responses(record.serial_number, ca_id=issuer.id)
+        return ca
 
     @staticmethod
     def revoke_ca(
@@ -97,8 +147,8 @@ class CAOperationsMixin:
         ca = db.session.get(CA, ca_id)
         if not ca:
             raise ValueError("CA not found")
-        if ca.is_revoked:
-            # The parent's record is authoritative: a row whose flag was lost
+        if ca.is_revoked or ca.listed_revoked:
+            # The parent's record, or its served CRL (#494), is authoritative: a row whose flag was lost
             # (restore, import before its parent) gets it back rather than a
             # second revocation with a later date (RFC 5280 §5.3)
             if not ca.revoked and CAOperationsMixin.apply_persisted_revocation(ca):
@@ -134,13 +184,15 @@ class CAOperationsMixin:
         existing = RevokedSerial.query.filter_by(
             caref=parent.refid, serial_number=serial_decimal
         ).first()
+        from services.cert.local_revocation import note_publication
         if existing:
             existing.revoked_at = now
             existing.revoke_reason = reason
             existing.invalidity_at = invalidity_at
             existing.valid_to = valid_to
+            note_publication(existing, parent, False, hold=True)
         else:
-            db.session.add(RevokedSerial(
+            record = RevokedSerial(
                 caref=parent.refid,
                 serial_number=serial_decimal,
                 revoked_at=now,
@@ -148,7 +200,9 @@ class CAOperationsMixin:
                 invalidity_at=invalidity_at,
                 valid_to=valid_to,
                 certificate_id=None,
-            ))
+            )
+            note_publication(record, parent, True, hold=True)
+            db.session.add(record)
         # A revocation of this CA waiting for approval is closed by this one
         from services.approval_gate import resolve_moot_requests
         resolve_moot_requests('ca_revocation', 'target_ca_id', ca.id, outcome='approved',
@@ -228,7 +282,8 @@ class CAOperationsMixin:
         if not ca:
             raise ValueError("CA not found")
 
-        ca.serial = (ca.serial or 0) + 1
+        # This call's count: ca.serial reloaded after the commit may hold another worker's
+        count = next_ca_serial(ca)
         try:
             db.session.commit()
         except Exception as _commit_err:
@@ -236,31 +291,17 @@ class CAOperationsMixin:
             logger.error(f"Commit failed in services/ca/ca_operations.py:41: {_commit_err}", exc_info=True)
             raise
 
-        return ca.serial
+        return count
 
     @staticmethod
-    def get_ca_chain(ca_id: int) -> List[bytes]:
-        """
-        Get CA certificate chain from leaf to root.
+    def get_ca_chain(ca_id: int, variant: str = 'auto', include_root: bool = True) -> List[bytes]:
+        """Certificate PEMs of the chain from CA *ca_id* up, as ``issuer_chain`` builds it."""
+        from utils.ca_chain import issuer_chain
 
-        Args:
-            ca_id: CA ID
-
-        Returns:
-            List of certificate PEMs (leaf to root)
-        """
-        from utils.ca_chain import walk_ca_chain
-
-        chain = []
-        for ca in walk_ca_chain(db.session.get(CA, ca_id)):
-            cert_pem = get_ca_cert_pem(ca)
-            if cert_pem:
-                chain.append(cert_pem)
-
-        return chain
+        return [link.pem for link in issuer_chain(db.session.get(CA, ca_id), variant, include_root)]
 
     @staticmethod
-    def get_certificate_chain(refid: str) -> List[str]:
+    def get_certificate_chain(refid: str, variant: str = 'auto', include_root: bool = True) -> List[str]:
         """
         Get CA certificate chain by refid (wrapper returning strings).
 
@@ -277,6 +318,6 @@ class CAOperationsMixin:
         if not ca:
             raise ValueError(f"CA not found: {refid}")
 
-        chain_bytes = CAOperationsMixin.get_ca_chain(ca.id)
+        chain_bytes = CAOperationsMixin.get_ca_chain(ca.id, variant, include_root)
         return [pem.decode('utf-8') if isinstance(pem, bytes) else pem
                 for pem in chain_bytes]

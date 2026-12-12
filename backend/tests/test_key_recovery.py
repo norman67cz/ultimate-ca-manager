@@ -4,6 +4,8 @@ import pytest
 
 from models import db, SystemConfig, KeyRecoveryRequest
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 def _set_dual_control(app, enabled):
     with app.app_context():
@@ -12,6 +14,15 @@ def _set_dual_control(app, enabled):
             row = SystemConfig(key='key_recovery_dual_control', value='')
             db.session.add(row)
         row.value = 'true' if enabled else 'false'
+        db.session.commit()
+
+
+@pytest.fixture(autouse=True)
+def _dual_control_back_to_its_default(app):
+    """No test leaves the setting behind: the next file reads the default (on)."""
+    yield
+    with app.app_context():
+        SystemConfig.query.filter_by(key='key_recovery_dual_control').delete()
         db.session.commit()
 
 
@@ -116,6 +127,38 @@ class TestRecover:
         assert again.status_code == 409  # already recovered
 
 
+class TestANumberNowHeldByAnotherCertificate:
+    """A request names its certificate by number and by refid: both must agree."""
+
+    @staticmethod
+    def _repoint(app, rid, cert_id):
+        with app.app_context():
+            db.session.get(KeyRecoveryRequest, rid).cert_id = cert_id
+            db.session.commit()
+
+    def test_approval_is_refused(self, app, auth_client, archived_cert, create_cert):
+        _set_dual_control(app, False)
+        rid = _open_request(auth_client, archived_cert)
+        self._repoint(app, rid, create_cert(cn='escrow-other.example.com')['id'])
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/approve',
+                             data=json.dumps({}), content_type='application/json')
+        assert r.status_code == 410, r.data
+        with app.app_context():
+            assert db.session.get(KeyRecoveryRequest, rid).status == 'pending'
+
+    def test_recovery_is_refused(self, app, auth_client, archived_cert, create_cert):
+        _set_dual_control(app, False)
+        rid = _open_request(auth_client, archived_cert)
+        auth_client.post(f'/api/v2/key-recovery/{rid}/approve',
+                         data=json.dumps({}), content_type='application/json')
+        self._repoint(app, rid, create_cert(cn='escrow-other.example.com')['id'])
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/recover',
+                             data=json.dumps({'password': 'recover-pw-123'}),
+                             content_type='application/json')
+        assert r.status_code == 410, r.data
+        assert r.headers['Content-Type'] != 'application/x-pkcs12'
+
+
 class TestReject:
     def test_reject(self, app, auth_client, archived_cert):
         rid = _open_request(auth_client, archived_cert)
@@ -170,3 +213,77 @@ class TestDualControlEnvOverride:
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
+
+
+def _audited(app, rid):
+    from models import AuditLog
+    with app.app_context():
+        rows = AuditLog.query.filter_by(resource_type='key_recovery', resource_id=str(rid)).all()
+        return sorted(row.action for row in rows)
+
+
+class TestWhatTheAuditTrailKeeps:
+    """The in-app help names which refusals are audited: these are the two sides of that sentence."""
+
+    def test_a_self_approval_refused_by_dual_control_is_audited(self, app, auth_client, archived_cert):
+        _set_dual_control(app, True)
+        rid = _open_request(auth_client, archived_cert)
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/approve',
+                             data=json.dumps({}), content_type='application/json')
+        assert r.status_code == 403
+        assert _audited(app, rid) == ['key_recovery.approve_denied', 'key_recovery.requested']
+
+    def test_a_call_refused_for_the_state_of_the_request_is_not(self, app, auth_client, archived_cert):
+        _set_dual_control(app, False)
+        rid = _open_request(auth_client, archived_cert)
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/recover',
+                             data=json.dumps({'password': 'recover-pw-123'}),
+                             content_type='application/json')
+        assert r.status_code == 409
+        assert _audited(app, rid) == ['key_recovery.requested']
+
+    def test_an_approval_and_a_download_are_audited(self, app, auth_client, archived_cert):
+        _set_dual_control(app, False)
+        rid = _open_request(auth_client, archived_cert)
+        auth_client.post(f'/api/v2/key-recovery/{rid}/approve',
+                         data=json.dumps({}), content_type='application/json')
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/recover',
+                             data=json.dumps({'password': 'recover-pw-123'}),
+                             content_type='application/json')
+        assert r.status_code == 200
+        assert _audited(app, rid) == ['key_recovery.approved', 'key_recovery.recovered',
+                                      'key_recovery.requested']
+
+    def test_a_rejection_is_audited(self, app, auth_client, archived_cert):
+        _set_dual_control(app, False)
+        rid = _open_request(auth_client, archived_cert)
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/reject',
+                             data=json.dumps({'reason': 'not justified'}), content_type='application/json')
+        assert r.status_code == 200
+        assert _audited(app, rid) == ['key_recovery.rejected', 'key_recovery.requested']
+
+
+class TestTimesNameTheirZone:
+    """A browser reads a time without zone as local: each one the routes send ends in 'Z'."""
+
+    def test_every_route_sends_utc_times(self, app, auth_client, archived_cert):
+        from tests.api_contract import assert_contract
+        from tests.iso_dates import naive_times
+        _set_dual_control(app, False)
+        r = auth_client.post(f'/api/v2/certificates/{archived_cert}/key-recovery',
+                             data=json.dumps({'reason': 'zone'}), content_type='application/json')
+        created = json.loads(r.data)['data']
+        assert created['requested_at'].endswith('Z') and naive_times(created) == []
+        rid = created['id']
+        auth_client.post(f'/api/v2/key-recovery/{rid}/approve',
+                         data=json.dumps({}), content_type='application/json')
+        r = auth_client.post(f'/api/v2/key-recovery/{rid}/recover',
+                             data=json.dumps({'password': 'recover-pw-123'}), content_type='application/json')
+        assert r.status_code == 200
+        detail = json.loads(auth_client.get(f'/api/v2/key-recovery/{rid}').data)['data']
+        assert all(detail[k].endswith('Z') for k in ('requested_at', 'decided_at', 'recovered_at'))
+        assert_contract('key_recovery_detail', detail)
+        listed = json.loads(auth_client.get('/api/v2/key-recovery').data)['data']
+        mine = [x for x in listed['requests'] if x['id'] == rid]
+        assert naive_times(mine) == []
+        assert_contract('key_recovery_list', {**listed, 'requests': mine})

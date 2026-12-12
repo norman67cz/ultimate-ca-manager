@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -14,11 +14,11 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
+// One object, as the provider's memoized value: new functions on each render reload the list without
+// end, and under React 19 that endless work keeps the router's navigation transition from committing
+const notify = vi.hoisted(() => ({}))
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false),
-  }),
+  useNotification: () => notify,
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
 }))
 
@@ -53,6 +53,10 @@ const renderPage = () => render(<MemoryRouter><SSHCAsPage /></MemoryRouter>)
 
 describe('SSHCAsPage — opening the CA just created or imported', () => {
   beforeEach(() => {
+    Object.assign(notify, {
+      showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
+      showConfirm: vi.fn().mockResolvedValue(false),
+    })
     window.localStorage.clear()
     getAll.mockReset()
     create.mockReset()
@@ -82,7 +86,8 @@ describe('SSHCAsPage — opening the CA just created or imported', () => {
     await waitFor(() => expect(getAll).toHaveBeenCalled())
 
     fireEvent.click(screen.getByText('common.import'))
-    const form = await screen.findByText('sshCas.importCADescription').then(el => el.closest('form'))
+    await screen.findByText('sshCas.importCADescription')
+    const form = document.querySelector('dialog form')
     fireEvent.change(form.querySelector('input[name="descr"]'), { target: { value: 'Imported CA Beta' } })
     fireEvent.change(form.querySelector('textarea'), { target: { value: 'PRIVATE KEY DATA' } })
     fireEvent.click(form.querySelector('button[type="submit"]'))

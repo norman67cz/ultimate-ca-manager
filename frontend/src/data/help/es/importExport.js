@@ -2,13 +2,13 @@ export default {
   helpContent: {
     title: 'Importar y Exportar',
     subtitle: 'Migración de datos y copias de seguridad',
-    overview: 'Importe certificados de fuentes externas y exporte sus datos PKI. La importación inteligente detecta automáticamente los tipos de archivo. La integración con OPNsense permite la sincronización directa con su firewall.',
+    overview: 'Importe certificados de fuentes externas y exporte sus datos PKI. La importación inteligente detecta automáticamente los tipos de archivo. La integración con OPNsense importa bajo demanda los certificados y CAs de un firewall.',
     sections: [
       {
         title: 'Importar',
         items: [
           { label: 'Importación inteligente', text: 'Suba cualquier archivo de certificado, UCM detecta automáticamente el formato (PEM, DER, P12, P7B)' },
-          { label: 'Sincronización OPNsense', text: 'Conéctese al firewall OPNsense e importe sus certificados y CAs' },
+          { label: 'Importación OPNsense', text: 'Conéctese a un firewall OPNsense e importe sus certificados y CAs, una vez por ejecución (sin sincronización continua)' },
         ]
       },
       {
@@ -21,7 +21,7 @@ export default {
       {
         title: 'Integración OPNsense',
         items: [
-          { label: 'Conexión', text: 'Proporcione la URL de OPNsense, clave API y secreto API' },
+          { label: 'Conexión', text: 'Indicar el host y el puerto de OPNsense, la clave API y el secreto API' },
           { label: 'Probar conexión', text: 'Verificar la conectividad antes de importar' },
           { label: 'Seleccionar elementos', text: 'Elegir qué certificados y CAs importar' },
         ]
@@ -31,6 +31,7 @@ export default {
       'La importación inteligente maneja paquetes PEM con múltiples certificados en un solo archivo',
       'Pruebe la conexión de OPNsense antes de ejecutar una importación completa',
       'Los archivos PKCS#12 requieren la contraseña correcta para importar claves privadas',
+      'Los certificados poscuánticos (ML-DSA, SLH-DSA) y las claves ML-DSA se importan en PEM o DER, y los certificados llevan una insignia Poscuántico; UCM aún no puede leer una clave ML-DSA de un archivo PKCS#12',
     ],
   },
   helpGuides: {
@@ -45,10 +46,12 @@ Importe certificados de fuentes externas y exporte sus datos PKI para copias de 
 El asistente de importación inteligente detecta automáticamente los tipos de archivo y los procesa:
 
 ### Formatos compatibles
-- **PEM**: Certificados individuales o en paquete, CAs y claves
-- **DER**: Certificado o clave en formato binario
+- **PEM**: Certificados individuales o en paquete, CAs y claves; el texto antes o después de los bloques (como lo escribe \`openssl x509 -text\`) y una marca de orden de bytes se ignoran
+- **DER**: Certificado, clave o CSR en formato binario
 - **PKCS#12 (P12/PFX)**: Certificado + clave + cadena (requiere contraseña)
 - **PKCS#7 (P7B)**: Cadena de certificados sin claves
+
+Un archivo se rechaza al añadirlo si no contiene un bloque PEM, un valor DER (se ignoran los espacios, saltos de línea o bytes nulos que lo siguen) ni ese valor en base64 sin línea de encabezado. Cada importación admite hasta 1000 archivos y textos pegados. Un archivo o un bloque que no da nada se muestra como un error que nombra el archivo, o la posición del bloque en el texto pegado, y su motivo cuando se conoce (un PKCS#12 enviado sin su contraseña, por ejemplo).
 
 ### Cómo funciona
 1. Haga clic en **Importar** o arrastre archivos a la zona de carga
@@ -58,32 +61,33 @@ El asistente de importación inteligente detecta automáticamente los tipos de a
 
 > 💡 La importación inteligente maneja paquetes PEM con múltiples certificados en un solo archivo. Distingue automáticamente las CAs de los certificados de entidad final.
 
+### Certificados poscuánticos
+Los certificados **ML-DSA** (FIPS 204) y **SLH-DSA** (FIPS 205) se importan en PEM o DER, al igual que las claves privadas ML-DSA. Se muestran con su nivel de seguridad, p. ej. *ML-DSA-65 (nivel 3)*, y una insignia **Poscuántico**. UCM aún no puede leer una clave ML-DSA de un archivo PKCS#12: importe el certificado y la clave en PEM.
+
 ## Integración OPNsense
 
-Sincronice certificados y CAs desde un firewall OPNsense:
+Importe certificados y CAs desde un firewall OPNsense, bajo demanda (UCM no los mantiene sincronizados):
 
 ### Configuración
 1. En OPNsense, cree una clave API (Sistema → Acceso → Usuarios → Claves API)
-2. En UCM, ingrese la URL de OPNsense, la clave API y el secreto API
-3. Haga clic en **Probar conexión** para verificar
+2. En UCM, introduzca el host y el puerto de OPNsense, la clave API y el secreto API
+3. Haga clic en **Probar conexión**: verifica la conexión y lista los certificados y CAs disponibles
 
 ### Importar
-1. Haga clic en **Conectar** para obtener los certificados y CAs disponibles
-2. Seleccione los elementos que desea importar
-3. Haga clic en **Importar seleccionados**
+1. Seleccione los elementos que desea importar
+2. Haga clic en **Importar N seleccionados** (N cuenta los elementos seleccionados)
 
 UCM importa los certificados con sus claves privadas (si están disponibles) y preserva la jerarquía de CAs.
 
 ## Exportar certificados
 
 Exportación masiva de todos los certificados:
-- **PEM**: Archivos PEM individuales
+- **PEM**: Todos los certificados en un único paquete PEM
 - **Paquete P7B**: Todos los certificados en un solo archivo PKCS#7
-- **ZIP**: Todos los certificados como archivos PEM individuales en un archivo ZIP
 
 ## Exportar CAs
 
-Exportación masiva de todas las Autoridades de Certificación:
+Exportación masiva de todas las autoridades de certificación:
 - **PEM**: Cadena de certificados en formato PEM
 - **Cadena completa**: Raíz → Intermedia → Sub-CA
 

@@ -15,6 +15,8 @@ Architecture:
 from flask import Blueprint, request, jsonify, session, current_app, g
 from auth.unified import AuthManager
 from auth.session_payload import auth_session_payload
+from auth.session_start import CERTIFICATE_METHOD, begin_session
+from auth.session_lock import refuse_sign_in_while_locked
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
 from utils import trusted_proxy
@@ -48,12 +50,10 @@ except ImportError:
 
 bp = Blueprint('auth_methods', __name__)
 
-# 2FA/WebAuthn brute-force tracking
-# Uses in-memory dict with per-user lockout. Acceptable for UCM's single-worker
-# deployment model. Resets on restart, but combined with User.locked_until for
-# password attempts provides adequate protection.
-_2fa_failed_attempts = {}  # key: pending_user_id, value: {'count': int, 'locked_until': datetime}
-_WEBAUTHN_FAILED = {}      # key: username, value: {'count': int, 'locked_until': datetime}
+# Second-factor and WebAuthn lockout: one row per target in second_factor_failures,
+# shared by every node. '2fa' keys the pending login's user id, 'webauthn' the username.
+TWO_FA = '2fa'
+WEBAUTHN = 'webauthn'
 
 
 def _get_2fa_lockout_settings():
@@ -64,31 +64,89 @@ def _get_2fa_lockout_settings():
     return _get_lockout_settings()
 
 
-def _check_2fa_lockout(key: str, tracker: dict) -> bool:
-    """Check if key is locked out from 2FA/WebAuthn attempts."""
-    entry = tracker.get(key)
-    if not entry:
-        return False
-    if entry.get('locked_until') and utc_now() < entry['locked_until']:
-        return True
-    if entry.get('locked_until') and utc_now() >= entry['locked_until']:
-        tracker.pop(key, None)
-    return False
+def _check_2fa_lockout(kind: str, key: str) -> bool:
+    """Whether the database holds a lock on this target that has not expired."""
+    from models.second_factor_failure import SecondFactorFailure
+    locked_until = db.session.execute(
+        db.select(SecondFactorFailure.locked_until).filter_by(kind=kind, target=key)
+    ).scalar_one_or_none()
+    return locked_until is not None and utc_now() < locked_until
 
 
-def _record_2fa_failure(key: str, tracker: dict):
-    """Record a failed 2FA/WebAuthn attempt."""
-    from datetime import timedelta
+def _reserve_attempt(kind: str, key: str):
+    """Count one attempt before it is verified: its rank, or None when the target is locked.
+
+    One upsert decides: parallel attempts on any node get at most the threshold, the one
+    reaching it arms the lock, and a success clears the row. Expired rows are purged first.
+    """
+    from sqlalchemy import and_, case, or_
+    from models.second_factor_failure import SecondFactorFailure as F
     max_attempts, lockout_seconds = _get_2fa_lockout_settings()
-    entry = tracker.setdefault(key, {'count': 0, 'locked_until': None})
-    entry['count'] += 1
-    if entry['count'] >= max_attempts:
-        entry['locked_until'] = utc_now() + timedelta(seconds=lockout_seconds)
+    now = utc_now()
+    until = now + timedelta(seconds=lockout_seconds)
+    # Rows bounded by the window: a lock past its end, or a count idle for a whole window
+    db.session.execute(db.delete(F).where(or_(
+        F.locked_until <= now,
+        and_(F.locked_until.is_(None), F.updated_at < now - timedelta(seconds=lockout_seconds)),
+    )))
+    if db.engine.dialect.name == 'postgresql':
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    expired = and_(F.locked_until.is_not(None), F.locked_until <= now)
+    failures = case((expired, 1), else_=F.failures + 1)
+    stmt = insert(F).values(
+        kind=kind, target=key, failures=1,
+        locked_until=None, updated_at=now,
+    ).on_conflict_do_update(
+        index_elements=[F.kind, F.target],
+        set_={'failures': failures,
+              'locked_until': case((failures >= max_attempts, until), else_=None),
+              'updated_at': now},
+        where=or_(F.locked_until.is_(None), F.locked_until <= now),
+    )
+    if db.session.get_bind().dialect.insert_returning:
+        counted = db.session.execute(stmt.returning(F.failures)).scalar_one_or_none()
+    else:
+        # SQLite before 3.35: no RETURNING; the upsert holds the write lock until the
+        # commit, so the read sees this attempt's count. No row changed = target locked.
+        counted = None
+        if db.session.execute(stmt.execution_options(preserve_rowcount=True)).rowcount:
+            counted = db.session.execute(
+                db.select(F.failures).filter_by(kind=kind, target=key)).scalar_one()
+    db.session.commit()
+    return counted if counted is not None and counted <= max_attempts else None
 
 
-def _clear_2fa_failures(key: str, tracker: dict):
+def _reserve_2fa_attempt(kind: str, key: str) -> bool:
+    """Count one attempt before it is verified; False when the target is locked."""
+    return _reserve_attempt(kind, key) is not None
+
+
+def too_many_attempts(kind: str, key: str):
+    """The 429 of a locked target; Retry-After (RFC 6585 §4) gives the seconds left."""
+    import math
+    from models.second_factor_failure import SecondFactorFailure
+    locked_until = db.session.execute(
+        db.select(SecondFactorFailure.locked_until).filter_by(kind=kind, target=key)
+    ).scalar_one_or_none()
+    if locked_until is not None:
+        seconds = max(1, math.ceil((locked_until - utc_now()).total_seconds()))
+    else:
+        seconds = _get_2fa_lockout_settings()[1]
+    response, code = error_response('Too many failed attempts. Try again later.', 429,
+                                    {'retry_after': seconds})
+    response.headers['Retry-After'] = str(seconds)
+    return response, code
+
+
+
+
+def _clear_2fa_failures(kind: str, key: str):
     """Clear failed attempts on success."""
-    tracker.pop(key, None)
+    from models.second_factor_failure import SecondFactorFailure
+    db.session.execute(db.delete(SecondFactorFailure).filter_by(kind=kind, target=key))
+    db.session.commit()
 
 
 @bp.route('/api/v2/auth/methods', methods=['GET', 'POST'])
@@ -96,8 +154,7 @@ def detect_auth_methods():
     """
     Detect available authentication methods.
 
-    GET: Global methods + mTLS cert status (no username needed)
-    POST with {"username": "xxx"}: User-specific (WebAuthn credential count, etc.)
+    GET and POST answer the same, whatever the body: no per-user detail before login.
 
     If the mTLS middleware already auto-logged the user in (session exists),
     returns mtls_status='auto_logged_in' so the frontend can skip the login form.
@@ -113,49 +170,22 @@ def detect_auth_methods():
         'sso_providers': [],
     }
 
-    # If middleware already auto-logged in via cert, signal it
-    if session.get('user_id') and session.get('auth_method') == 'certificate':
+    # If middleware already auto-logged in via cert, signal it; a locked session is not signed in
+    from auth.session_lock import is_locked
+    if (session.get('user_id') and session.get('auth_method') == CERTIFICATE_METHOD and not is_locked()
+            and MTLSAuthService.is_mtls_enabled()):
         methods['mtls'] = True
         methods['mtls_status'] = 'auto_logged_in'
         methods['mtls_user'] = session.get('username')
         return success_response(data=methods)
 
-    # Check for username in POST body
-    username = None
-    if request.method == 'POST' and request.json:
-        username = request.json.get('username')
-
     # Pre-authentication: never expose per-user credential counts (username oracle).
 
-    # Detect mTLS cert presence (use middleware's parsed cert if available)
+    # Detect mTLS cert presence (use middleware's parsed cert if available); none read while mTLS is off
     cert_info = getattr(g, 'mtls_cert_info', None)
-    if not cert_info:
-        try:
-            # Native gunicorn TLS — peercert is already validated by the stack.
-            if request.environ.get('peercert'):
-                cert_info = CertificateParser.extract_from_flask_native(
-                    request.environ['peercert']
-                )
-            else:
-                # Reverse-proxy headers — same trusted-proxy gate as login_mtls().
-                # Case-insensitive mapping — do NOT dict() it (see login_mtls).
-                headers = request.headers
-                spoof_attempt = (
-                    'X-SSL-Client-Verify' in headers
-                    or 'X-SSL-Client-S-DN' in headers
-                    or 'X-SSL-Client-Cert' in headers
-                )
-                if spoof_attempt and not trusted_proxy.is_request_from_trusted_proxy():
-                    logger.warning(
-                        "auth/methods: ignoring proxy cert headers from untrusted peer %s",
-                        trusted_proxy.immediate_peer_addr(),
-                    )
-                elif 'X-SSL-Client-Verify' in headers:
-                    cert_info = CertificateParser.extract_from_nginx_headers(headers)
-                elif 'X-SSL-Client-S-DN' in headers:
-                    cert_info = CertificateParser.extract_from_apache_headers(headers)
-        except Exception as e:
-            logger.error(f"Error detecting mTLS: {e}")
+    if not cert_info and MTLSAuthService.is_mtls_enabled():
+        cert_info, err = presented_certificate()
+        if err:
             methods['mtls_status'] = 'error'
             return success_response(data=methods)
 
@@ -195,6 +225,10 @@ def login_password():
     """
     from services.audit_service import AuditService
 
+    refused = refuse_sign_in_while_locked('Password')
+    if refused:
+        return refused
+
     data = request.json
 
     if not data or not data.get('username') or not data.get('password'):
@@ -230,31 +264,34 @@ def login_password():
         )
         return error_response('Invalid credentials', 401)
 
-    # Check account lockout (using centralized settings)
+    # Counted before the password is checked: past max_attempts in flight or failed on
+    # any node, the attempt is refused unchecked, like an unknown name.
     max_attempts, lockout_seconds = _get_2fa_lockout_settings()
-    if user.locked_until and utc_now() < user.locked_until:
-        return error_response('Account temporarily locked. Try again later.', 429)
-    if user.locked_until and utc_now() >= user.locked_until:
-        user.locked_until = None
-        user.failed_logins = 0
-        ok, _err = safe_commit(logger, "Failed to clear account lockout")
-        if not ok:
-            return _err
+    try:
+        rank, armed = user.reserve_login_attempt(max_attempts, lockout_seconds)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Failed to record login attempt for {username}: {e}", exc_info=True)
+        return error_response('Failed to record login attempt', 500)
+    if rank is None:
+        if armed:
+            from api.v2.sso.helpers import announce_account_locked
+            announce_account_locked(f'Account {username}', username, max_attempts)
+        AuditService.log_action(
+            action='login_failure',
+            resource_type='user',
+            resource_id=user.id,
+            details=f'Login refused for {username} (account locked)',
+            success=False,
+            username=username
+        )
+        return error_response('Invalid credentials', 401)
 
-    # Verify password
     if not user.check_password(password):
-        # Increment failed login counter
-        user.failed_logins = (user.failed_logins or 0) + 1
-        locked = user.failed_logins >= max_attempts
-        if locked:
-            user.locked_until = utc_now() + timedelta(seconds=lockout_seconds)
-            logger.warning(f"Account {username} locked after {max_attempts} failed attempts")
-        ok, _err = safe_commit(logger, "Failed to record failed login")
-        if not ok:
-            return _err
-        if locked:
-            from api.v2.sso.helpers import notify_account_locked
-            notify_account_locked(username)
+        if armed:
+            from api.v2.sso.helpers import announce_account_locked
+            announce_account_locked(f'Account {username}', username, max_attempts)
         AuditService.log_action(
             action='login_failure',
             resource_type='user',
@@ -265,20 +302,28 @@ def login_password():
         )
         return error_response('Invalid credentials', 401)
 
-    # Update login stats
+    # Admitted within the threshold: the success clears the stored count and any lock
+    # armed since by attempts counted after this one.
     user.last_login = utc_now()
     user.login_count = (user.login_count or 0) + 1
-    user.failed_logins = 0  # Reset failed logins on successful login
-    ok, _err = safe_commit(logger, "Failed to update login stats")
-    if not ok:
-        return _err
+    try:
+        user.clear_failed_logins()
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Failed to update login stats for {username}: {e}", exc_info=True)
+        if armed:
+            # The lock this attempt armed stays as stored, the safe side: it is announced
+            from api.v2.sso.helpers import announce_account_locked
+            announce_account_locked(f'Account {username}', username, max_attempts)
+        return error_response('Failed to update login stats', 500)
 
     # Second factor: TOTP (with recovery codes) and/or a security key, the key
     # when 2FA is enforced or the user turned it on as second factor.
     from auth.twofa_enforcement import second_factor_methods
     second_factors = second_factor_methods(user)
     if second_factors:
-        session.clear()
+        begin_session(user)
         session['pending_2fa_user_id'] = user.id
         session['pending_2fa_username'] = user.username
         session['pending_2fa_method'] = 'password'
@@ -309,7 +354,7 @@ def login_password():
     from auth.twofa_enforcement import must_enroll_2fa, ENROLL_SESSION_KEY
     if must_enroll_2fa(user, auth_method='password'):
         now = utc_now()
-        session.clear()
+        begin_session(user)
         session['user_id'] = user.id
         session['username'] = user.username
         session['auth_method'] = 'password'
@@ -341,7 +386,7 @@ def login_password():
 
     # No 2FA - create full session
     now = utc_now()
-    session.clear()
+    begin_session(user)
     session['user_id'] = user.id
     session['username'] = user.username
     session['auth_method'] = 'password'
@@ -391,7 +436,6 @@ def login_2fa():
 
     Requires a pending 2FA session (from password login)
     """
-    import pyotp
     from services.audit_service import AuditService
 
     # Pending 2FA session, with brute-force protection (SEC-03)
@@ -414,40 +458,48 @@ def login_2fa():
     code = str(data['code']).strip().upper()[:32]
     if not code or len(code) < 6:
         return error_response('Invalid verification code format', 400)
+    if not _reserve_2fa_attempt(TWO_FA, lockout_key):
+        return too_many_attempts(TWO_FA, lockout_key)
 
-    # Verify TOTP code (a key-only account has none to check)
-    totp_ok = bool(user.totp_confirmed and user.totp_secret) and \
-        pyotp.TOTP(user.totp_secret).verify(str(code), valid_window=1)
-    if not totp_ok:
-        # Check recovery codes - atomic verify-and-consume to prevent
-        # double-spend (two parallel logins replaying the same code).
-        from utils.backup_codes import consume_code, count_remaining
-        if user.backup_codes and consume_code(user, code):
-            try:
-                db.session.commit()
-            except Exception as e:
-                db.session.rollback()
-                logger.error(f"Failed to consume backup code for {user.username}: {e}")
-                return error_response('Invalid verification code', 401)
-            recovery_used = True
-            logger.info(
-                "Recovery code used for %s, %d remaining",
-                user.username, count_remaining(user.backup_codes),
-            )
-        else:
-            AuditService.log_action(
-                action='login_2fa_failure',
-                resource_type='user',
-                resource_id=user.id,
-                details=f'Invalid 2FA code for {pending_username}',
-                success=False,
-                username=pending_username
-            )
-            _record_2fa_failure(lockout_key, _2fa_failed_attempts)
-            return error_response('Invalid verification code', 401)
+    ok, err = check_second_factor_code(user, code)
+    if err:
+        return err
+    if not ok:
+        AuditService.log_action(
+            action='login_2fa_failure',
+            resource_type='user',
+            resource_id=user.id,
+            details=f'Invalid 2FA code for {pending_username}',
+            success=False,
+            username=pending_username
+        )
+        return error_response('Invalid verification code', 401)
 
-    _clear_2fa_failures(lockout_key, _2fa_failed_attempts)
+    _clear_2fa_failures(TWO_FA, lockout_key)
     return _complete_2fa_login(user, auth_method, f'Login successful with 2FA for {user.username}')
+
+
+def check_second_factor_code(user, code):
+    """(True, None) once the TOTP code or a recovery code is spent, (False, None) for a wrong
+    one, (None, response) when spending it could not be recorded."""
+    # Verify TOTP code (a key-only account has none to check), once only
+    from auth.totp import consume_totp
+    if bool(user.totp_confirmed and user.has_totp_secret) and consume_totp(user, code):
+        ok, _err = safe_commit(logger, "Failed to record the TOTP step")
+        return (True, None) if ok else (None, _err)
+    # Check recovery codes - atomic verify-and-consume to prevent
+    # double-spend (two parallel logins replaying the same code).
+    from utils.backup_codes import consume_code, count_remaining
+    if not (user.backup_codes and consume_code(user, code)):
+        return False, None
+    try:
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Failed to consume backup code for {user.username}: {e}")
+        return None, error_response('Invalid verification code', 401)
+    logger.info("Recovery code used for %s, %d remaining", user.username, count_remaining(user.backup_codes))
+    return True, None
 
 
 def _pending_2fa_user():
@@ -456,10 +508,11 @@ def _pending_2fa_user():
     if not pending_user_id:
         return None, None, error_response('No pending 2FA verification', 401)
     lockout_key = str(pending_user_id)
-    if _check_2fa_lockout(lockout_key, _2fa_failed_attempts):
-        return None, None, error_response('Too many failed attempts. Try again later.', 429)
+    if _check_2fa_lockout(TWO_FA, lockout_key):
+        return None, None, too_many_attempts(TWO_FA, lockout_key)
     user = db.session.get(User, pending_user_id)
-    if not user or not user.active:
+    from auth.session_start import session_is_current
+    if not user or not user.active or not session_is_current(user):
         session.clear()
         return None, None, error_response('Invalid credentials', 401)
     return user, lockout_key, None
@@ -470,11 +523,15 @@ def _complete_2fa_login(user, auth_method, details):
     from auth.permissions import get_effective_permissions
     from services.audit_service import AuditService
 
+    # The directory that checked the password, named in the account menu (LDAP)
+    provider = session.get('pending_2fa_provider')
     now = utc_now()
-    session.clear()
+    begin_session(user)
     session['user_id'] = user.id
     session['username'] = user.username
     session['auth_method'] = auth_method
+    if provider:
+        session['auth_provider'] = provider
     session['login_time'] = now.isoformat()
     session['last_activity'] = now.isoformat()
     session.permanent = True
@@ -536,6 +593,8 @@ def login_2fa_webauthn_verify():
     credential_response = data.get('response')
     if not isinstance(credential_response, dict) or len(str(credential_response)) > 50000:
         return error_response('Invalid WebAuthn response format', 400)
+    if not _reserve_2fa_attempt(TWO_FA, lockout_key):
+        return too_many_attempts(TWO_FA, lockout_key)
 
     # One attempt per challenge: whatever the outcome, the next try needs new options.
     expected = session.pop(_2FA_WEBAUTHN_CHALLENGE, None)
@@ -554,27 +613,24 @@ def login_2fa_webauthn_verify():
             success=False,
             username=user.username
         )
-        _record_2fa_failure(lockout_key, _2fa_failed_attempts)
         return error_response('Security key verification failed', 401)
 
-    _clear_2fa_failures(lockout_key, _2fa_failed_attempts)
+    _clear_2fa_failures(TWO_FA, lockout_key)
     return _complete_2fa_login(
         user, session.get('pending_2fa_method', 'password'),
         f'Login successful with 2FA (security key) for {user.username}',
     )
 
 
-@bp.route('/api/v2/auth/login/mtls', methods=['POST'])
-@limiter.limit("10/minute")
-def login_mtls():
-    """
-    mTLS (client certificate) login
+CERTIFICATE_AUTH_DISABLED = 'Client certificate authentication is disabled'
 
-    Certificate must be presented in request (via reverse proxy headers or native TLS)
 
-    Returns session cookie + user info
-    """
-    # Extract certificate info
+def presented_certificate():
+    """(cert_info or None, error response or None): the client certificate of this request,
+    from the TLS stack or from a trusted proxy's headers only; refused (400) while mTLS is off."""
+    # mTLS off: no certificate is read, natively or from a proxy, as the middleware does
+    if not MTLSAuthService.is_mtls_enabled():
+        return None, error_response(CERTIFICATE_AUTH_DISABLED, 400)
     cert_info = None
     try:
         # Native gunicorn TLS - already validated against the configured CA.
@@ -606,8 +662,27 @@ def login_mtls():
                 cert_info = CertificateParser.extract_from_apache_headers(headers)
     except Exception as e:
         logger.error(f"Error extracting certificate: {e}")
-        return error_response('Failed to extract client certificate', 500)
+        return None, error_response('Failed to extract client certificate', 500)
+    return cert_info, None
 
+
+@bp.route('/api/v2/auth/login/mtls', methods=['POST'])
+@limiter.limit("10/minute")
+def login_mtls():
+    """
+    mTLS (client certificate) login
+
+    Certificate must be presented in request (via reverse proxy headers or native TLS)
+
+    Returns session cookie + user info
+    """
+    refused = refuse_sign_in_while_locked('Client certificate')
+    if refused:
+        return refused
+
+    cert_info, err = presented_certificate()
+    if err:
+        return err
     if not cert_info:
         return error_response('No client certificate presented', 401)
 
@@ -617,20 +692,20 @@ def login_mtls():
     if not user or not user.active:
         return error_response('Certificate authentication failed', 401)
 
-    # Update login stats
+    # The password's count and lock are left as they are (NIST SP 800-63B §3.2.2)
     user.last_login = utc_now()
     user.login_count = (user.login_count or 0) + 1
-    user.failed_logins = 0  # Reset failed logins on successful login
     ok, _err = safe_commit(logger, "Failed to update login stats")
     if not ok:
         return _err
 
     # Create session
     now = utc_now()
-    session.clear()
+    begin_session(user)
     session['user_id'] = user.id
     session['username'] = user.username
-    session['auth_method'] = 'mtls'
+    session['auth_method'] = CERTIFICATE_METHOD
+    session['cert_id'] = auth_cert.id
     session['cert_serial'] = auth_cert.cert_serial
     session['login_time'] = now.isoformat()
     session['last_activity'] = now.isoformat()
@@ -661,7 +736,7 @@ def login_mtls():
 
     return success_response(
         data=auth_session_payload(
-            user, permissions=permissions, auth_method='mtls',
+            user, permissions=permissions, auth_method=CERTIFICATE_METHOD,
             csrf_token=csrf_token,
             certificate={
                 'serial': auth_cert.cert_serial,
@@ -744,6 +819,10 @@ def webauthn_verify():
 
     Returns session cookie + user info
     """
+    refused = refuse_sign_in_while_locked('Passkey')
+    if refused:
+        return refused
+
     data = request.json
 
     if not data or not data.get('username') or not data.get('response'):
@@ -760,15 +839,15 @@ def webauthn_verify():
     if not isinstance(credential_response, dict) or len(str(credential_response)) > 50000:
         return error_response('Invalid WebAuthn response format', 400)
 
-    # SEC-04: Brute-force protection on WebAuthn
-    if _check_2fa_lockout(username, _WEBAUTHN_FAILED):
-        return error_response('Too many failed attempts. Try again later.', 429)
+    # SEC-04: Brute-force protection on WebAuthn. Counted before the lookup, so an unknown
+    # name locks exactly like a known one; its row goes with the purge of expired rows.
+    if not _reserve_2fa_attempt(WEBAUTHN, username):
+        return too_many_attempts(WEBAUTHN, username)
 
     # Find user. Return the SAME generic error as a failed verification so this
     # path is not an existence oracle (mirrors webauthn_start's anti-enumeration).
     user = User.query.filter_by(username=username).first()
     if not user or not user.active:
-        _record_2fa_failure(username, _WEBAUTHN_FAILED)
         return error_response('WebAuthn verification failed', 401)
     try:
         from services.audit_service import AuditService
@@ -787,21 +866,19 @@ def webauthn_verify():
                 success=False,
                 username=username
             )
-            _record_2fa_failure(username, _WEBAUTHN_FAILED)
             return error_response('WebAuthn verification failed', 401)
 
-        # Update login stats
-        _clear_2fa_failures(username, _WEBAUTHN_FAILED)
+        # Only the passkey's own count is reset: the password's stays (NIST SP 800-63B §3.2.2)
+        _clear_2fa_failures(WEBAUTHN, username)
         user.last_login = utc_now()
         user.login_count = (user.login_count or 0) + 1
-        user.failed_logins = 0  # Reset failed logins on successful login
         ok, _err = safe_commit(logger, "Failed to update login stats")
         if not ok:
             return _err
 
         # Create session
         now = utc_now()
-        session.clear()
+        begin_session(user)
         session['user_id'] = user.id
         session['username'] = user.username
         session['auth_method'] = 'webauthn'

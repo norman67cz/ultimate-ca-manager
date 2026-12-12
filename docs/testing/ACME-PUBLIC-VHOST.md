@@ -1,4 +1,4 @@
-# ACME — public vhost, directory URLs and wildcard certificates
+# ACME: public vhost, directory URLs and wildcard certificates
 
 UCM can advertise public ACME URLs distinct from the administration URL.
 This document describes the recommended topology (using `example.com` names only),
@@ -11,12 +11,12 @@ See also: [ACME-PROXY-MULTI-CA.md](./ACME-PROXY-MULTI-CA.md), [ACME-DNS-PROPAGAT
 | Area | Files / behavior |
 |------|------------------|
 | **Backend** | `backend/utils/acme_public_url.py`, `get_acme_public_origin()` |
-| **ACME API** | `acme_api.py`, `acme_proxy_api.py` — directory links (`newOrder`, …) |
-| **Settings API** | `api/v2/settings/general.py` — GET/PATCH `acme_public_*` |
-| **ACME settings** | `api/v2/acme/settings.py`, `api/v2/acme_client/settings.py` — `acme_public_base_url`, `acme_proxy_public_base_url` |
+| **ACME API** | `acme_api.py`, `acme_proxy_api.py`: directory links (`newOrder`, …) |
+| **Settings API** | `api/v2/settings/general.py`: GET/PATCH `acme_public_*` |
+| **ACME settings** | `api/v2/acme/settings.py`, `api/v2/acme_client/settings.py`: `acme_public_base_url`, `acme_proxy_public_base_url` |
 | **Frontend** | `GeneralSection.jsx`, `ConfigTab.jsx`, `LetsEncryptTab.jsx` |
-| **i18n (9 languages)** | `frontend/src/i18n/locales/{en,fr,de,es,it,ja,pt,uk,zh}.json` — labels + wildcard helpers |
-| **Contextual help** | `helpContent.js` / `helpGuides.js` (en) + `help/{de,es,fr,it,ja,pt,uk,zh}/settings.js` |
+| **i18n (10 languages)** | `frontend/src/i18n/locales/{en,fr,de,es,it,ja,pt,ru,uk,zh}.json`: labels + wildcard helpers |
+| **Contextual help** | `helpContent.js` / `helpGuides.js` (en) + `help/{es,fr,ru,zh}/settings.js` |
 | **Tests** | `backend/tests/test_acme_public_url.py`, `test_acme.py` extensions |
 
 ### `SystemConfig` keys
@@ -51,12 +51,12 @@ Without `acme_public_vhost`, UCM falls back to the `scheme://Host` of the incomi
 
 > **Important**: configure DNS and TLS for the ACME vhost **before** saving this field.
 > As soon as it is set, ACME clients that re-read the directory (Certbot, renewals)
-> immediately switch to the new URLs — an unreachable vhost breaks renewals.
+> immediately switch to the new URLs: an unreachable vhost breaks renewals.
 
 > The `*.ucm.example.com` wildcard is a **TLS SAN** concept, not an advertizable hostname.
 > The API validation **rejects** `*.ucm.example.com` as a value for `acme_public_vhost`.
 
-## Wildcard certificates — key rules
+## Wildcard certificates: key rules
 
 A wildcard SAN `*.ucm.example.com` covers **a single** label to the left of `ucm.example.com`:
 
@@ -72,7 +72,7 @@ A wildcard SAN `*.ucm.example.com` covers **a single** label to the left of `ucm
 `admin.ucm.example.com` and `acme.ucm.example.com`, provided the reverse proxy presents
 the same certificate (or copies) on each SNI vhost.
 
-This wildcard **does not** cover the apex `ucm.example.com` — an explicit SAN is required if that name is used.
+This wildcard **does not** cover the apex `ucm.example.com`: an explicit SAN is required if that name is used.
 
 ### Common mistakes
 
@@ -89,42 +89,42 @@ This wildcard **does not** cover the apex `ucm.example.com` — an explicit SAN 
    The URLs in the directory follow `acme_public_vhost`; the ACME client validates TLS **of each advertised URL**.
 
 5. **Entering `*.ucm.example.com` as the vhost**
-   Rejected by the API — it would produce invalid URLs (`https://*.ucm.example.com/...`).
+   Rejected by the API: it would produce invalid URLs (`https://*.ucm.example.com/...`).
 
 ### Recommended TLS strategies
 
-**Option A — `*.ucm.example.com` wildcard (recommended if both vhosts are under `ucm.example.com`)**
+**Option A: `*.ucm.example.com` wildcard (recommended if both vhosts are under `ucm.example.com`)**
 
 ```
 admin.ucm.example.com:8443  → cert *.ucm.example.com (mTLS per admin policy)
 acme.ucm.example.com:8443   → same cert *.ucm.example.com, no client mTLS
 ```
 
-**Option B — explicit SANs**
+**Option B: explicit SANs**
 
 ```
 SAN: admin.ucm.example.com, acme.ucm.example.com
 ```
 
-**Option C — Lab / single-node (temporary)**
+**Option C: Lab / single-node (temporary)**
 
 Same FQDN for admin and ACME while validating the flow, then split the vhosts.
 
 > `*.example.com` does not replace `*.ucm.example.com` for `admin.ucm.example.com` /
 > `acme.ucm.example.com`: these names have **two** labels before `example.com`.
 
-### Reverse proxy — `Host` header
+### Reverse proxy: `Host` header
 
 RFC 8555 JWS checks compare the URL signed by the client with the configured public origin
 (`get_acme_public_origin`). The local ACME server and the proxy use the same origin
 for both directory links **and** JWS validation.
 
 If the reverse proxy does not forward the public `Host` to gunicorn, the ACME proxy also accepts
-the URL as seen by UCM (fallback) — but **nginx / Traefik / F5** should ideally
+the URL as seen by UCM (fallback), but **nginx / Traefik / F5** should ideally
 preserve the client hostname:
 
 ```nginx
-# nginx — ACME vhost
+# nginx: ACME vhost
 proxy_set_header Host $host;
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -181,7 +181,7 @@ Prerequisites: `acme.ucm.example.com` resolves to the proxy, valid TLS cert for 
 ```bash
 cd backend
 python -m pytest tests/test_acme_public_url.py -q
-# Expected: 21 passed
+# Expected: 31 passed
 
 python -m pytest \
   tests/test_acme.py::TestAcmeServerSettings::test_get_settings_exposes_configured_public_acme_base_url \
@@ -195,9 +195,9 @@ python -m pytest \
 | Class | Scenarios |
 |-------|-----------|
 | `TestGetAcmePublicOrigin` | vhost+port configured, port 443 omitted, `Host` fallback, admin Host does not override the ACME vhost |
-| `TestWildcardSanHostnameCompatibility` | SAN table: `*.ucm.example.com` covers `admin.ucm.example.com` **and** `acme.ucm.example.com`; apex `ucm.example.com` not covered; `*.example.com` insufficient for `ucm` subdomains |
+| `TestPublicVhostValidation` | concrete hostnames accepted; wildcard, single label and malformed names refused |
 | `TestAcmePublicVhostSettingsApi` | PATCH rejects `*.ucm.example.com`, accepts a concrete hostname |
-| `TestProxyJwsExpectedUrls` | proxy JWS: configured public origin takes precedence over the incoming `Host` |
+| `TestJwsExpectedUrls` | JWS URLs: configured public origin plus the inbound variant; a foreign URL refused |
 | `TestAcmeDirectoryPublicUrls` | `/acme/directory` and `/acme/proxy/directory` return `newOrder` with the configured origin |
 
 ### Settings API coverage
@@ -225,7 +225,7 @@ python -m pytest tests/test_acme_public_url.py \
 ```bash
 cd frontend
 npm run check:i18n
-# Expected: 4036 keys, 9/9 locales in sync (acmePublic* keys)
+# Expected: 10 locale files checked, all in sync (acmePublic* keys)
 ```
 
 ## Manual test plan
@@ -238,7 +238,7 @@ npm run check:i18n
    - `acme_public_tls_cert_id` = ID of a `*.ucm.example.com` cert (optional)
 2. Save → reload (`Ctrl+Shift+R`) → values persisted
 3. Check the **helpers** (concrete hostname, DNS/TLS warning) in at least **fr** and **en**
-4. **ACME → Configuration**: directory `https://acme.ucm.example.com:8443/acme/directory`
+4. **ACME → Local ACME**: directory `https://acme.ucm.example.com:8443/acme/directory`
 5. **ACME → Let's Encrypt**: proxy base `https://acme.ucm.example.com:8443/acme/proxy/...`
 
 ### 2. REST API
@@ -259,12 +259,13 @@ curl -sk -b cookies.txt -X PATCH https://admin.ucm.example.com:8443/api/v2/setti
 
 Expected after PATCH: the URLs above reflect `acme.ucm.example.com:8443`.
 
-### 3. Contextual help (9 UI languages / 8+1 help)
+### 3. Contextual help (10 UI languages / 4+1 help)
 
 | UI language | Panel help file | i18n helpers |
 |-------------|-----------------|--------------|
 | en | `helpContent.js` + `helpGuides.js` | `en.json` |
-| fr, de, es, it, ja, pt, uk, zh | `help/<lang>/settings.js` | `<lang>.json` |
+| es, fr, ru, zh | `help/<lang>/settings.js` | `<lang>.json` |
+| de, it, ja, pt, uk | English `helpContent.js` / `helpGuides.js` with a notice | `<lang>.json` |
 
 1. Open **Settings** → floating help panel
 2. **"Public ACME vhost"** section (or translated equivalent) visible
@@ -310,8 +311,8 @@ Expected: account registration OK; failure only if DNS hook missing or TXT not p
 - [ ] `acme_public_base_url` and `acme_proxy_public_base_url` use the configured `acme.ucm.example.com`
 - [ ] A `*.ucm.example.com` cert covers **admin** and **ACME** (not the apex)
 - [ ] Certbot reaches the directory without timeout or hostname mismatch
-- [ ] `pytest tests/test_acme_public_url.py` — 21 passed
-- [ ] `npm run check:i18n` — 9 locales synchronized
+- [ ] `pytest tests/test_acme_public_url.py`: 31 passed
+- [ ] `npm run check:i18n`: 10 locales synchronized
 - [ ] Help panel + helpers mention the wildcard topology in all UI languages
 - [ ] Doc and examples: `example.com` only (no lab FQDN)
 

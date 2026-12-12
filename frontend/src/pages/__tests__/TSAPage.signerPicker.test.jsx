@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -26,15 +26,15 @@ vi.mock('../../contexts', () => ({
   useNotification: () => ({ showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn() }),
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
   useTheme: () => ({ theme: 'dark', setTheme: vi.fn(), resolvedTheme: 'dark', themes: ['light', 'dark'] }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
   AuthProvider: ({ children }) => children,
   ThemeProvider: ({ children }) => children,
   NotificationProvider: ({ children }) => children,
   MobileProvider: ({ children }) => children,
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
@@ -58,7 +58,7 @@ vi.mock('../../services/tsa.service', () => ({
   tsaService: {
     getConfig: vi.fn(),
     updateConfig: vi.fn().mockResolvedValue({ data: {} }),
-    getStats: vi.fn().mockResolvedValue({ data: { total_requests: 0 } }),
+    getStats: vi.fn().mockResolvedValue({ data: { total: 0 } }),
     getSignerCandidates: vi.fn(),
   },
 }))
@@ -91,16 +91,15 @@ function setConfig(overrides = {}) {
 }
 
 async function openSettingsTab() {
-  render(<MemoryRouter><TSAPage /></MemoryRouter>)
-  const settingsTabs = await screen.findAllByText('tsa.groups.settings')
-  fireEvent.click(settingsTabs[settingsTabs.length - 1])
+  render(<MemoryRouter initialEntries={['/tsa-config?tab=config']}><TSAPage /></MemoryRouter>)
+  await screen.findByText('tsa.signingCertDesc')
 }
 
 describe('TSAPage — dedicated signer certificate (#312)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     tsaService.updateConfig.mockResolvedValue({ data: {} })
-    tsaService.getStats.mockResolvedValue({ data: { total_requests: 0 } })
+    tsaService.getStats.mockResolvedValue({ data: { total: 0 } })
     tsaService.getSignerCandidates.mockResolvedValue({ data: CANDIDATES })
     setConfig()
   })
@@ -123,7 +122,7 @@ describe('TSAPage — dedicated signer certificate (#312)', () => {
   it('keeps the strict toggle disabled until a usable signer is saved', async () => {
     await openSettingsTab()
     const label = await screen.findByText('tsa.requireDedicatedCert')
-    const toggle = label.closest('label').querySelector('button[role="switch"]')
+    const toggle = label.closest('label').querySelector('input[type="checkbox"]')
     expect(toggle).toBeDisabled()
   })
 
@@ -133,7 +132,7 @@ describe('TSAPage — dedicated signer certificate (#312)', () => {
     await openSettingsTab()
     expect(await screen.findByText('tsa.signerUnsaved')).toBeInTheDocument()
     const label = screen.getByText('tsa.requireDedicatedCert')
-    const toggle = label.closest('label').querySelector('button[role="switch"]')
+    const toggle = label.closest('label').querySelector('input[type="checkbox"]')
     expect(toggle).toBeDisabled()
   })
 
@@ -141,7 +140,7 @@ describe('TSAPage — dedicated signer certificate (#312)', () => {
     setConfig({ signer_cert_refid: 'cert-ts-1', signer: USABLE_SIGNER })
     await openSettingsTab()
     const label = await screen.findByText('tsa.requireDedicatedCert')
-    const toggle = label.closest('label').querySelector('button[role="switch"]')
+    const toggle = label.closest('label').querySelector('input[type="checkbox"]')
     expect(toggle).not.toBeDisabled()
   })
 
@@ -150,15 +149,18 @@ describe('TSAPage — dedicated signer certificate (#312)', () => {
     setConfig({ signer_cert_refid: '', require_dedicated_cert: true, signer: { configured: false } })
     await openSettingsTab()
     const label = await screen.findByText('tsa.requireDedicatedCert')
-    const toggle = label.closest('label').querySelector('button[role="switch"]')
+    const toggle = label.closest('label').querySelector('input[type="checkbox"]')
     expect(toggle).not.toBeDisabled()
-    expect(screen.getByText('tsa.requireDedicatedCertBlocked')).toBeInTheDocument()
+    expect(screen.getByText('tsa.strictNoSigner')).toBeInTheDocument()
   })
+
 
   it('sends signer_cert_refid in the PATCH payload on save', async () => {
     setConfig({ signer_cert_refid: 'cert-ts-1', signer: USABLE_SIGNER })
     await openSettingsTab()
-    fireEvent.click(await screen.findByText('common.saveConfiguration'))
+    // Saving needs a change (the form's save bar): the signer stays in the payload
+    fireEvent.change(screen.getByRole('textbox', { name: 'tsa.policyOid' }), { target: { value: '1.3.6.1.4.1.55555.9' } })
+    fireEvent.click(await screen.findByText('common.save'))
     await waitFor(() => expect(tsaService.updateConfig).toHaveBeenCalled())
     expect(tsaService.updateConfig).toHaveBeenCalledWith(
       expect.objectContaining({ signer_cert_refid: 'cert-ts-1' })

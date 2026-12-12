@@ -9,8 +9,10 @@ from auth.unified import require_auth
 from utils.response import success_response, error_response
 from models import db, SystemConfig, CA, Certificate, AuditLog
 from services.audit_service import AuditService
+from utils.datetime_utils import utc_isoformat
 from services.settings_registry import effective
-from services.tsa_service import describe_configured_signer
+from services.tsa_service import (
+    configured_signer_refid, describe_configured_signer, tsa_signer_key_problem)
 import logging
 import re
 
@@ -60,9 +62,7 @@ def _signer_candidate_view(cert):
         eku_oids = {oid.dotted_string for oid in eku.value}
         if _TIME_STAMPING_OID not in eku_oids:
             return None
-        # The timestamp CMS is signed in RSA PKCS#1 v1.5 or ECDSA only
-        from cryptography.hazmat.primitives.asymmetric import ec, rsa
-        if not isinstance(parsed.public_key(), (rsa.RSAPublicKey, ec.EllipticCurvePublicKey)):
+        if tsa_signer_key_problem(parsed.public_key()):
             return None
 
         now = utc_now()
@@ -82,7 +82,7 @@ def _signer_candidate_view(cert):
         'subject_cn': cert.subject_cn or cert.common_name,
         'serial_number': cert.serial_number,
         'key_type': cert.key_type,
-        'valid_to': cert.valid_to.isoformat() if cert.valid_to else None,
+        'valid_to': utc_isoformat(cert.valid_to),
         'ca_name': cert.ca.descr if cert.ca else None,
         'eku_critical_exclusive': critical_exclusive,
     }
@@ -96,13 +96,35 @@ def _tsa_policy_refusal(ca, public_key):
     return 'Policy violation: ' + '; '.join(violations) if violations else None
 
 
+def _cabf_refusal(ca):
+    if ca is not None and ca.cabf_mode:
+        return (f'BR 7.1.2.3: {ca.descr} is in CA/Browser Forum mode: it neither signs timestamp tokens nor '
+                'issues their signer; choose a dedicated signer from a CA outside the mode')
+    return None
+
+
 def _ca_signer_refusal(ca):
+    if _cabf_refusal(ca):
+        return _cabf_refusal(ca)
     from services.ca.signature_scheme import ca_public_key
     try:
         public = ca_public_key(ca)
     except Exception:
         return None
-    return _tsa_policy_refusal(ca, public) if public is not None else None
+    if public is None:
+        return None
+    return tsa_signer_key_problem(public) or _tsa_policy_refusal(ca, public)
+
+
+def _stored_key_problem(cert):
+    """Why the key of stored *cert* cannot sign timestamps, None when it can or is unreadable."""
+    try:
+        import base64
+        from cryptography import x509
+        public_key = x509.load_pem_x509_certificate(base64.b64decode(cert.crt)).public_key()
+    except Exception:
+        return None
+    return tsa_signer_key_problem(public_key)
 
 
 def _validate_signer_refid(refid):
@@ -113,8 +135,9 @@ def _validate_signer_refid(refid):
     view = _signer_candidate_view(cert)
     if view is None:
         return (
+            _stored_key_problem(cert) or
             'The selected certificate cannot be a TSA signer: it must be a '
-            'non-revoked, unexpired certificate with an RSA or ECDSA key that UCM '
+            'non-revoked, unexpired certificate with an RSA, ECDSA or ML-DSA key that UCM '
             'holds and that carries the timeStamping EKU', None
         )
     # "Can decrypt" is the operative requirement — actually try it.
@@ -191,16 +214,12 @@ def get_tsa_config():
         'ca_id': ca_id,
         'ca_name': ca_name,
         'policy_oid': get_config('tsa_policy_oid', '1.2.3.4.1'),
-        # Off by default: pre-2.200 deployments sign with the CA certificate
-        # itself and must keep working. TSAService reads this key at signing
-        # time; before it was surfaced here the toggle was settable only by
-        # editing the database row directly.
-        'require_dedicated_cert':
-            get_config('tsa_require_dedicated_cert', 'false') == 'true',
+        # On unless the operator wrote false (RFC 3161 §2.3); the same reader as /tsa
+        'require_dedicated_cert': effective('tsa_require_dedicated_cert'),
         # Dedicated end-entity signer (#312). Empty string = the historical
         # CA-certificate signer. `signer` describes the configured certificate
         # (subject / serial / notAfter / chain status / usability).
-        'signer_cert_refid': get_config('tsa_signer_cert_refid', ''),
+        'signer_cert_refid': configured_signer_refid(),
         'signer': describe_configured_signer(),
     })
 
@@ -210,7 +229,16 @@ def get_tsa_config():
 def update_tsa_config():
     """Update TSA configuration in database"""
     data = request.json or {}
-    stored_signer = get_config('tsa_signer_cert_refid', '')
+    stored_signer = configured_signer_refid()
+    # In strict mode the CA only issues the dedicated signer: its key is judged as a token
+    # signer only in compatibility mode, including when this request switches to it
+    strict_before = effective('tsa_require_dedicated_cert')
+    strict = bool(data['require_dedicated_cert']) if 'require_dedicated_cert' in data else strict_before
+    # The signer this request leaves configured, as it is stored
+    dedicated = stored_signer
+    if 'signer_cert_refid' in data:
+        raw = data['signer_cert_refid']
+        dedicated = raw.strip() if isinstance(raw, str) else ''
 
     policy_oid = None
     if 'policy_oid' in data:
@@ -219,8 +247,7 @@ def update_tsa_config():
             return error_response('policy_oid must be a valid OID', 400)
 
     if 'signer_cert_refid' in data:
-        raw = data['signer_cert_refid']
-        refid = raw.strip() if isinstance(raw, str) else ''
+        refid = dedicated
         if refid:
             err, _cert = _validate_signer_refid(refid)
             if err:
@@ -228,7 +255,7 @@ def update_tsa_config():
         elif stored_signer and 'ca_refid' not in data and 'ca_id' not in data:
             # Dropping the dedicated signer hands the tokens to the configured CA
             ca = CA.query.filter_by(refid=get_config('tsa_ca_refid', '')).first()
-            problem = _ca_signer_refusal(ca) if ca is not None else None
+            problem = _ca_signer_refusal(ca) if ca is not None and not strict else None
             if problem:
                 return error_response(problem, 400)
         set_config('tsa_signer_cert_refid', refid)
@@ -236,6 +263,12 @@ def update_tsa_config():
     if 'enabled' in data:
         set_config('tsa_enabled', 'true' if data['enabled'] else 'false')
     if 'require_dedicated_cert' in data:
+        if strict_before and not strict and not dedicated and 'ca_refid' not in data and 'ca_id' not in data:
+            ca = CA.query.filter_by(refid=get_config('tsa_ca_refid', '')).first()
+            problem = _ca_signer_refusal(ca) if ca is not None else None
+            if problem:
+                return error_response(
+                    f'Turning off require_dedicated_cert makes the CA certificate sign the tokens: {problem}', 400)
         set_config(
             'tsa_require_dedicated_cert',
             'true' if data['require_dedicated_cert'] else 'false',
@@ -249,14 +282,15 @@ def update_tsa_config():
         else:
             ca = db.session.get(CA, data['ca_id']) if data['ca_id'] else None
             new_refid = ca.refid if ca else ''
-        dedicated = data['signer_cert_refid'] if 'signer_cert_refid' in data \
-            else get_config('tsa_signer_cert_refid', '')
         signer_dropped = not dedicated and stored_signer
-        if new_refid and (new_refid != get_config('tsa_ca_refid', '') or signer_dropped):
+        if new_refid and (new_refid != get_config('tsa_ca_refid', '') or signer_dropped
+                          or (strict_before and not strict)):
             problem = signing_ca_problem(ca) if new_refid != get_config('tsa_ca_refid', '') else None
-            if not problem and ca is not None and not dedicated:
+            if not problem and ca is not None and not dedicated and not strict:
                 # Without a dedicated signer, the CA certificate signs the tokens
                 problem = _ca_signer_refusal(ca)
+            if not problem and not dedicated:
+                problem = _cabf_refusal(ca)
             if problem:
                 return error_response(problem, 400)
         set_config('tsa_ca_refid', new_refid)
@@ -287,13 +321,16 @@ def list_signer_candidates():
     """Certificates eligible to be the dedicated TSA signer (#312).
 
     A candidate is a non-revoked, non-archived, unexpired certificate whose
-    private key UCM holds locally and that carries the timeStamping EKU.
+    private key UCM holds locally, may use outside its own role (#481), and
+    that carries the timeStamping EKU.
     """
+    from utils.kept_keys import not_kept
     rows = (
         Certificate.query
         .filter(Certificate.crt.isnot(None), Certificate.prv.isnot(None))
         .filter(Certificate.revoked.isnot(True))
         .filter(Certificate.archived.isnot(True))
+        .filter(not_kept())
         .all()
     )
     candidates = [v for v in (_signer_candidate_view(c) for c in rows) if v]
