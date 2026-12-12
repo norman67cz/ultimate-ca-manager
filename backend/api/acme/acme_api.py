@@ -211,6 +211,22 @@ def _identifier_subproblem(
     }
 
 
+def _order_identifier_refusal(identifiers, validator):
+    """Report all identifier failures from one validation stage."""
+    errors = []
+    for identifier in identifiers:
+        ok, error_type, detail = validator(identifier)
+        if not ok:
+            errors.append(_identifier_subproblem(identifier, error_type, detail))
+    if not errors:
+        return None
+    return acme_error(
+        'compound' if len(errors) > 1 else errors[0]['type'].rsplit(':', 1)[-1],
+        'Multiple identifiers could not be accepted' if len(errors) > 1 else errors[0]['detail'],
+        subproblems=errors,
+    )
+
+
 def _account_id_from_jws(jws_data: Dict[str, Any]) -> Optional[str]:
     """Extract account_id token from a JWS's protected header `kid`.
     
@@ -1043,28 +1059,9 @@ def new_order():
 
         # RFC 8555 §6.7.1: validate every identifier and report each
         # independent failure instead of stopping at the first one.
-        identifier_errors = []
-        for identifier in identifiers:
-            ok, err_type, err_detail = validate_local_acme_identifier(identifier)
-            if not ok:
-                identifier_errors.append(_identifier_subproblem(
-                    identifier, err_type, err_detail
-                ))
-        if identifier_errors:
-            primary_type = (
-                'compound' if len(identifier_errors) > 1
-                else identifier_errors[0]['type'].rsplit(':', 1)[-1]
-            )
-            detail = (
-                'Multiple identifiers could not be accepted'
-                if len(identifier_errors) > 1
-                else identifier_errors[0]['detail']
-            )
-            return acme_error(
-                primary_type,
-                detail,
-                subproblems=identifier_errors,
-            )
+        refused = _order_identifier_refusal(identifiers, validate_acme_identifier)
+        if refused is not None:
+            return refused
 
         wildcard_denied = domain_match.wildcard_refused(identifiers)
         if wildcard_denied:
@@ -1171,6 +1168,12 @@ def new_order():
         if refusal:
             return acme_error('malformed', refusal)
         refused = _cabf_order_refusal(service, identifiers, not_before, not_after)
+        if refused is not None:
+            return refused
+        # A syntactically valid short name must first receive the issuing CA's
+        # policy error (rejectedIdentifier with its BR clause in CABF mode).
+        # Outside that mode, keep the fork's Local ACME FQDN requirement.
+        refused = _order_identifier_refusal(identifiers, validate_local_acme_identifier)
         if refused is not None:
             return refused
         if eab_cred is not None:

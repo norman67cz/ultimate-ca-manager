@@ -7,6 +7,12 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- ACTIVE24 fork: Local ACME returns the issuing CA's CA/Browser Forum rejection for short DNS names before applying the private-domain FQDN rule; bare names remain refused outside that mode.
+
 ## [3.8] - 2026-12-11
 
 ### Added
