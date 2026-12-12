@@ -31,6 +31,7 @@ permissions:
 jobs:
   signed:
     name: Contributors have signed the CLA
+    if: ${{ github.repository == 'NeySlim/ultimate-ca-manager' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check signatures
