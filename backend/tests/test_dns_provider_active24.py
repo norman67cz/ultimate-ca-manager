@@ -239,3 +239,84 @@ def test_client_and_proxy_use_active24_value_cleanup(app, monkeypatch):
         finally:
             db.session.delete(row)
             db.session.commit()
+
+
+def test_create_reports_active24_field_validation(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(data={'items': [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7}]}),
+        Response(data={'data': []}),
+        Response(422, {'title': 'The given data was invalid.', 'violations': [
+            {'propertyPath': 'name', 'errors': [{'message': 'Record name rejected.'}]},
+            {'propertyPath': 'ttl', 'errors': ['TTL rejected.']},
+        ]}),
+    ])
+    ok, message = provider.create_txt_record('example.cz', '_acme-challenge.test.example.cz', 'challenge-value')
+    assert not ok
+    assert message == ('ACTIVE24 API error (HTTP 422): The given data was invalid.; '
+                       'name: Record name rejected.; ttl: TTL rejected.')
+    assert provider.session.request.call_count == 3
+    assert provider.session.request.call_args.args[0] == 'POST'
+    assert provider.session.request.call_args.kwargs['json']['name'] == '_acme-challenge.test'
+
+
+def test_validation_detail_redacts_secrets_and_omits_echoed_data(provider, caplog):
+    token = 'private-challenge-value'
+    echoed_auth = []
+
+    def refuse(method, url, **kwargs):
+        auth = kwargs['headers']['Authorization']
+        echoed_auth.extend([auth, auth.partition(' ')[2]])
+        return Response(422, {
+            'title': f"Invalid identifier super-secret {auth} {token}\nsecond line\x1b[31m",
+            'violations': [
+                {'propertyPath': 'content', 'errors': [{'message': f'Rejected {token}',
+                                                       'parameters': {'secret': 'omit-parameters'}}]},
+                {'propertyPath': 'name', 'errors': [{'code': 'dns.record.invalid'}]},
+            ],
+            'data': {'password': 'omit-echoed-data'},
+            'debug': 'omit-debug',
+        })
+
+    provider.session.request = Mock(side_effect=refuse)
+    ok, _, message = provider._request('POST', '/v2/service/7/dns/record', {'content': token})
+    assert not ok
+    assert 'content: Rejected ***' in message
+    assert 'name: dns.record.invalid' in message
+    assert '\n' not in message and '\x1b' not in message
+    assert message in caplog.text
+    for secret in ['identifier', 'super-secret', token, 'omit-echoed-data',
+                   'omit-parameters', 'omit-debug', *echoed_auth]:
+        assert secret not in message
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize('body', [ValueError('not JSON'), None, [], {},
+    {'title': {'unexpected': 'omit'}, 'violations': 'invalid'},
+    {'violations': [None, {'propertyPath': [], 'errors': [None, {}, {'message': []}]}]},
+])
+def test_validation_detail_malformed_body_keeps_http_error(provider, body):
+    provider.session.request = Mock(return_value=Response(422, body))
+    assert provider._request('GET', '/v2/service/7/dns/record') == (
+        False, None, 'ACTIVE24 API error (HTTP 422)')
+
+
+def test_validation_detail_redacts_before_truncation(provider):
+    body = {'title': 'x' * 495 + 'super-secret' + 'y' * 100}
+    provider.session.request = Mock(return_value=Response(422, body))
+    message = provider._request('POST', '/v2/service/7/dns/record')[2]
+    detail = message.split(': ', 1)[1]
+    assert detail == 'x' * 495 + '***yy…'
+    assert len(detail) == provider.MAX_ERROR_BODY_CHARS + 1
+
+
+
+def test_validation_detail_redacts_txt_value_from_list_filter(provider, caplog):
+    token = 'private-filter-value'
+    provider.session.request = Mock(return_value=Response(422, {
+        'violations': [{'propertyPath': 'content', 'errors': [{'message': f'Invalid {token}'}]}],
+    }))
+    records, message = provider._records('7', '_acme-challenge', token)
+    assert records is None
+    assert 'content: Invalid ***' in message
+    assert token not in message
+    assert token not in caplog.text

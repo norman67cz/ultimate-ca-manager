@@ -7,7 +7,9 @@ a původní produkční image
 Stav přípravy k 12. 12. 2026: PR #1 je sloučený do `main`, kód aplikace má
 verzi `3.8`. Ověřený merge commit je
 `4613abf68982e33c8e652998360bc8aa7c58f15a`.
-Navržený první publikační tag je **`active24-v3.8.1`**. Číslo `.1` označuje
+První publikační tag **`active24-v3.8.1`** již existuje na uvedeném commitu.
+Pro nové vydání s diagnostikou ACTIVE24 použijte **`active24-v3.8.2`** podle
+[postupu níže](#9-aktualizace-38-na-active24-v382). Číslo `.1` označuje
 vydání našeho image; interní verze UCM zůstává `3.8`.
 
 **Pořadí práce:** publikovat image → vyzkoušet migraci na kopii → stáhnout
@@ -315,3 +317,76 @@ Podrobnosti: [implementace ACTIVE24](ACTIVE24_IMPLEMENTATION.md).
 
 Tyto kontroly nenahrazují zkoušku migrace vaší produkční DB. Živý ACTIVE24
 provoz, vaše produkční konfigurace, HA a FIPS nebyly tímto ověřeny.
+
+## 9. Aktualizace 3.8 na active24-v3.8.2
+
+Toto vydání doplňuje podrobnosti validační chyby ACTIVE24 (HTTP 422) do logu
+a chyby obnovy. Konkrétní důvod odmítnutí API se zjistí až při dalším pokusu.
+Interní verze aplikace zůstává `3.8`; změna nepřidává databázovou migraci.
+Pro již aktualizovanou instalaci 3.8 se mezikrok 2.254.9 neopakuje.
+
+### Publikace po merge PR
+
+Nejprve vyčkejte na úspěšné CI a slučte PR s diagnostikou do `main`.
+Tag vytvořte až nad commitem obsahujícím tuto změnu. V pracovním klonu:
+
+```bash
+git fetch origin main --tags
+git log -3 --oneline origin/main
+git ls-remote origin 'refs/tags/active24-v3.8.2*'
+git tag --list active24-v3.8.2
+```
+
+Ověřte, že poslední změny obsahují sloučený PR s diagnostikou a že tag ještě
+neexistuje lokálně ani na GitHubu. Pokud existuje, nejprve ověřte jeho obsah;
+nepřepisujte jej a neposouvejte pomocí `--force`.
+
+```bash
+UCM_RELEASE_COMMIT=$(git rev-parse origin/main)
+git tag -a active24-v3.8.2 "$UCM_RELEASE_COMMIT" \
+  -m "ACTIVE24 3.8: DNS validation error diagnostics"
+git push origin refs/tags/active24-v3.8.2
+```
+
+Push tagu automaticky spustí publikaci přes workflow
+[Validate and build ACTIVE24 image](https://github.com/norman67cz/ultimate-ca-manager/actions/workflows/build-active24-image.yml).
+Vyčkejte na jeho úspěšné dokončení. Výsledný image:
+
+```text
+ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v3.8.2
+```
+
+### Nasazení na stávající produkci 3.8
+
+Stáhněte image ještě před odstávkou:
+
+```bash
+docker pull ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v3.8.2
+```
+
+Proveďte zálohu současné databáze, konfigurace a klíčů postupem odpovídajícím
+vašemu nasazení. SQLite kopírujte po zastavení všech zapisujících procesů;
+u PostgreSQL použijte konzistentní dump. Zachovejte původní image pro návrat.
+
+Ve stávajícím Compose změňte pouze hodnotu `image` služby `ucm`:
+
+```yaml
+image: ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v3.8.2
+```
+
+Použijte původní Compose projekt, volume a klíče, poté spusťte:
+
+```bash
+docker compose config --quiet
+docker compose up -d --no-deps --force-recreate ucm
+docker compose ps ucm
+docker compose logs --tail=100 ucm
+```
+
+Po zdravém startu proveďte jeden ruční pokus o obnovu dotčené objednávky
+v UCM. Při dalším odmítnutí hledejte za `HTTP 422` konkrétní pole a důvod
+validace. Přihlašovací údaje a odeslaný TXT token provider maskuje.
+Stávající TXT záznamy nemažte bez ověření, ke kterým objednávkám patří.
+
+Samotný merge tohoto PR image nepublikuje ani nenasadí. Publikaci spustí
+teprve odeslání tagu; produkční nasazení je samostatný krok výše.

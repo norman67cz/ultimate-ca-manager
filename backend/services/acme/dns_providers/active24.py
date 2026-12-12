@@ -70,14 +70,71 @@ class Active24DnsProvider(BaseDnsProvider):
         if response.status_code == 429:
             return False, None, "ACTIVE24 API rate limit reached"
         if response.status_code >= 400:
-            logger.warning("ACTIVE24 API %s %s returned HTTP %s", method.upper(), urlsplit(path).path, response.status_code)
-            return False, None, f"ACTIVE24 API error (HTTP {response.status_code})"
+            message = f"ACTIVE24 API error (HTTP {response.status_code})"
+            if response.status_code == 422:
+                detail = self._validation_detail(response, headers, payload, params)
+                if detail:
+                    message += f": {detail}"
+            logger.warning("ACTIVE24 API %s %s returned HTTP %s: %s",
+                           method.upper(), urlsplit(path).path, response.status_code, message)
+            return False, None, message
         if not response.content:
             return True, None, ""
         try:
             return True, response.json(), ""
         except ValueError:
             return False, None, "Invalid response from ACTIVE24 API"
+
+    def _validation_detail(self, response, headers, payload, params):
+        """Quote only validation messages, never the API's echoed request data.
+
+        ACTIVE24 v2 reports a title and violations with propertyPath/errors.
+        An error can be a string or an object containing a message/code.
+        Keep diagnostics bounded and on one line for logs and audit events.
+        """
+        try:
+            data = response.json()
+        except ValueError:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        details = []
+        if isinstance(data.get("title"), str):
+            details.append(data["title"])
+        violations = data.get("violations")
+        fields = {"type", "name", "content", "ttl", "priority", "port", "weight", "service"}
+        if isinstance(violations, list):
+            for violation in violations[:5]:
+                if not isinstance(violation, dict):
+                    continue
+                field = violation.get("propertyPath")
+                if not isinstance(field, str) or field not in fields:
+                    field = "record"
+                errors = violation.get("errors", [])
+                if not isinstance(errors, list):
+                    continue
+                for error in errors[:3]:
+                    if isinstance(error, dict):
+                        error = error.get("message") or error.get("code")
+                    if isinstance(error, str):
+                        details.append(f"{field}: {error}")
+
+        detail = "; ".join(details)
+        # Redact before truncating so a cut-off credential cannot leak a prefix.
+        auth = headers.get("Authorization", "")
+        secrets = [self.credentials.get("api_key"), self.credentials.get("api_secret"),
+                   auth, auth.partition(" ")[2]]
+        if isinstance(payload, dict):
+            secrets.append(payload.get("content"))
+        if isinstance(params, dict):
+            secrets.append(params.get("filters[content]"))
+        for secret in sorted((s for s in secrets if isinstance(s, str) and s), key=len, reverse=True):
+            detail = detail.replace(secret, "***")
+        detail = self.redact_secrets(detail)
+        detail = " ".join("".join(c if c.isprintable() else " " for c in detail).split())
+        if len(detail) > self.MAX_ERROR_BODY_CHARS:
+            detail = detail[:self.MAX_ERROR_BODY_CHARS] + "…"
+        return detail
 
     @staticmethod
     def _items(data):
