@@ -3,21 +3,23 @@
  * Manage backend (SQLite ↔ PostgreSQL): status, test, switch, migrate.
  */
 import { apiClient } from './apiClient'
+import { connectionTest } from './connectionTest'
 
 export const databaseService = {
   async getStatus() {
     return apiClient.get('/database/status')
   },
 
-  async testConnection(databaseUrl) {
+  testConnection: connectionTest(async (databaseUrl) => {
     return apiClient.post('/database/test', { database_url: databaseUrl })
+  }),
+
+  // proof: { password } or, for an account without one, { code }, checked again by the server
+  async switchBackend(databaseUrl, proof = {}) {
+    return apiClient.post('/database/switch', { database_url: databaseUrl, ...proof })
   },
 
-  async switchBackend(databaseUrl) {
-    return apiClient.post('/database/switch', { database_url: databaseUrl })
-  },
-
-  async migrateData(databaseUrl) {
-    return apiClient.post('/database/migrate', { database_url: databaseUrl })
+  async migrateData(databaseUrl, proof = {}) {
+    return apiClient.post('/database/migrate', { database_url: databaseUrl, ...proof })
   },
 }

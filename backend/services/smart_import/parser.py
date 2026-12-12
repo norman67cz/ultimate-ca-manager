@@ -16,13 +16,363 @@ from dataclasses import dataclass, field
 from enum import Enum
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.serialization import pkcs12, pkcs7
+from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import ExtensionOID
 
+from utils.cert_issuer import is_self_signed
+from utils.dn_parse import most_specific_common_name
+from utils.certificate_readability import UnreadableCertificate, not_der_reason, require_readable_extensions
+
 from fips_mode import FipsRestricted
 from utils.csr_extensions import csr_extensions
-from utils.pkcs12_import import refuse_pkcs12_import
+from utils.key_codec import MalformedKey, load_private_key_any, normalize_private_key_pem
+from utils import pkcs12_layers
+from utils.pkcs12_import import load_key_and_certificates, looks_like_pkcs12, refuse_pkcs12_import
+
+WRONG_PASSWORD = 'Private key could not be decrypted with any of the passwords given'
+NOT_TRIED = 'Password not tried: this import already made too many password attempts'
+
+# Key derivations one parse may run, whatever the number of passwords and encrypted objects
+# (a PKCS#12 PBE derives its key, then its IV: two; a MAC, PBES1 or PBES2 one)
+MAX_PASSWORD_ATTEMPTS = 64
+# Far above what OpenSSL and pyca produce: a costlier derivation is refused, never run
+MAX_KDF_ITERATIONS = 2_000_000
+
+_PBES2 = '1.2.840.113549.1.5.13'
+_PBKDF2 = '1.2.840.113549.1.5.12'
+_PBMAC1 = '1.2.840.113549.1.5.14'
+_SCRYPT = '1.3.6.1.4.1.11591.4.11'
+# PBES1 (RFC 8018) and PKCS#12 PBE (RFC 7292) parameters: SEQUENCE { salt, iterations }
+_SALT_ITERATIONS_ARCS = ('1.2.840.113549.1.5.', '1.2.840.113549.1.12.1.')
+_SEALED_PEM = re.compile(rb'-----BEGIN\s+ENCRYPTED\s+PRIVATE\s+KEY-----([A-Za-z0-9+/=\s]+)-----END')
+
+
+class PasswordNotTried(Exception):
+    """An encrypted object no password was tried on; the message says why."""
+
+
+class _Attempts:
+    """The key derivations left to one parse."""
+
+    def __init__(self, left: int = MAX_PASSWORD_ATTEMPTS):
+        self.left = left
+
+    def spend(self, count: int = 1) -> None:
+        """Spend *count* derivations, or none and refuse when fewer are left."""
+        if count > self.left:
+            raise PasswordNotTried(NOT_TRIED)
+        self.left -= count
+
+
+def _is_wrong_password(exc: Exception) -> bool:
+    """pyca's ValueError for an encrypted key the password does not open."""
+    return 'password' in str(exc).lower()
+
+
+def _sealed_algorithm(der: bytes) -> Optional[bytes]:
+    """DER of the encryptionAlgorithm of an EncryptedPrivateKeyInfo (RFC 5958), None for anything else."""
+    from pyasn1.codec.ber import decoder
+    from pyasn1.codec.der import encoder
+    from pyasn1_modules import rfc5958
+    try:
+        info, rest = decoder.decode(der, asn1Spec=rfc5958.EncryptedPrivateKeyInfo())
+    except Exception:
+        return None
+    return None if rest else encoder.encode(info['encryptionAlgorithm'])
+
+
+def _is_encrypted_pkcs8(der: bytes) -> bool:
+    """Whether *der* is an EncryptedPrivateKeyInfo, as 'ENCRYPTED' tells a PEM block."""
+    return _sealed_algorithm(der) is not None
+
+
+def _sealed_key_algorithm(data) -> Optional[bytes]:
+    """``_sealed_algorithm`` of an encrypted PKCS#8 given as PEM or DER."""
+    raw = data.encode() if isinstance(data, str) else bytes(data)
+    match = _SEALED_PEM.search(raw)
+    if match:
+        try:
+            raw = base64.b64decode(b''.join(match.group(1).split()))
+        except Exception:
+            return None
+    elif raw.lstrip().startswith(b'-----'):
+        return None
+    return _sealed_algorithm(raw)
+
+
+# A PEM block encrypted as RFC 1421 says (one MD5 round derives its key), as `openssl rsa -aes256` writes
+_PEM_ENCRYPTED = re.compile(r'Proc-Type:\s*4\s*,\s*ENCRYPTED')
+_SEALED_LABEL = re.compile(rb'BEGIN\s+ENCRYPTED\s+PRIVATE\s+KEY')
+
+# Every PEM header, whatever its label: each one gives an object, an error or a warning (#482)
+_PEM_BEGIN = re.compile(r'-----BEGIN\s+([^\r\n]*?)-----')
+_PEM_END = re.compile(r'-----END\s+([^\r\n]*?)-----')
+_READ_LABELS = frozenset({'CERTIFICATE', 'X509 CERTIFICATE', 'X.509 CERTIFICATE', 'TRUSTED CERTIFICATE',
+                          'PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'ENCRYPTED PRIVATE KEY', 'CERTIFICATE REQUEST', 'NEW CERTIFICATE REQUEST', 'PKCS7'})
+# The wrappers the import form puts binary files in
+_BINARY_LABELS = frozenset({'PKCS12', 'DER CERTIFICATE', 'DER KEY', 'BINARY DATA'})
+NOTHING_FOUND = 'no certificate, private key, CSR, PKCS#7 or PKCS#12 found'
+NOT_BINARY_OBJECT = 'not a certificate, private key, CSR, PKCS#7 or PKCS#12'
+PKCS12_NOT_OPENED = 'the PKCS#12 could not be opened with the password given'
+PKCS12_NEEDS_PASSWORD = 'the PKCS#12 needs its password'
+NOT_IMPORTED = 'is not imported: Smart Import reads certificates, private keys, CSRs, PKCS#7 and PKCS#12'
+TRUSTED_UNREAD = ('an OpenSSL TRUSTED CERTIFICATE whose certificate does not decode '
+                  'before its trust settings')
+LEGACY_LABEL = 'read as CERTIFICATE for backwards compatibility'
+NO_TRUST_SETTINGS = 'are not imported: UCM keeps no per-usage trust settings'
+UNINSPECTED_KEY = 'Password not tried: the encrypted private key could not be inspected'
+
+
+def _first_der_value(der: bytes) -> bytes:
+    """The first DER value of *der*, definite length: the certificate of a TRUSTED CERTIFICATE."""
+    if len(der) < 2:
+        raise ValueError('Too short')
+    count = der[1] & 0x7f if der[1] & 0x80 else 0
+    if der[1] == 0x80 or count > 4 or len(der) < 2 + count:
+        raise ValueError('Not a definite-length DER value')
+    length = int.from_bytes(der[2:2 + count], 'big') if count else der[1]
+    return der[:2 + count + length]
+
+
+def _der_element(buf: bytes, pos: int) -> Tuple[int, int, int]:
+    """(tag, value start, value end) of the definite-length DER element at *pos*."""
+    if pos + 2 > len(buf):
+        raise ValueError('Truncated DER')
+    tag, length, pos = buf[pos], buf[pos + 1], pos + 2
+    if length & 0x80:
+        count = length & 0x7f
+        if not 0 < count <= 4 or pos + count > len(buf):
+            raise ValueError('Not a definite-length DER value')
+        length, pos = int.from_bytes(buf[pos:pos + count], 'big'), pos + count
+    if pos + length > len(buf):
+        raise ValueError('Truncated DER')
+    return tag, pos, pos + length
+
+
+def _oid_name(body: bytes) -> str:
+    """The name of a DER OBJECT IDENTIFIER value, its dotted form when cryptography has none."""
+    arcs, value = [], 0
+    if not body or body[-1] & 0x80:
+        raise ValueError('Bad OBJECT IDENTIFIER')
+    for i, byte in enumerate(body):
+        if byte == 0x80 and (i == 0 or not body[i - 1] & 0x80):  # a padded subidentifier
+            raise ValueError('Bad OBJECT IDENTIFIER')
+        value = (value << 7) | (byte & 0x7f)
+        if not byte & 0x80:
+            arcs.append(value)
+            value = 0
+    first = min(arcs[0] // 40, 2)
+    dotted = '.'.join(map(str, [first, arcs[0] - 40 * first] + arcs[1:]))
+    name = getattr(x509.ObjectIdentifier(dotted), '_name', 'Unknown OID')
+    return dotted if name == 'Unknown OID' else name
+
+
+# OpenSSL's X509_CERT_AUX: trust SEQUENCE OF OID, reject [0] SEQUENCE OF OID, alias UTF8String,
+# keyid OCTET STRING, other [1] SEQUENCE OF AlgorithmIdentifier, each optional, in that order
+_AUX_FIELDS = (0x30, 0xa0, 0x0c, 0x04, 0xa1)
+
+
+def trust_settings(aux: bytes) -> Tuple[bool, List[str]]:
+    """(whether *aux*, what follows the certificate of a TRUSTED CERTIFICATE, holds anything; the uses
+    its [0] list rejects). Raises ValueError when it is not an X509_CERT_AUX."""
+    if not aux:
+        return False, []
+    tag, content, end = _der_element(aux, 0)
+    if tag != 0x30 or end != len(aux):
+        raise ValueError('Not an X509_CERT_AUX')
+    rejected, last, pos = [], -1, content
+    while pos < end:
+        tag, start, stop = _der_element(aux, pos)
+        if tag not in _AUX_FIELDS or _AUX_FIELDS.index(tag) <= last:
+            raise ValueError('Not an X509_CERT_AUX')
+        last = _AUX_FIELDS.index(tag)
+        item = start
+        while tag in (0x30, 0xa0, 0xa1) and item < stop:
+            inner, value, item = _der_element(aux, item)
+            if inner != (0x30 if tag == 0xa1 else 0x06):
+                raise ValueError('Not an X509_CERT_AUX')
+            if tag != 0xa1:
+                name = _oid_name(aux[value:item])
+                if tag == 0xa0:
+                    rejected.append(name)
+        if tag == 0x0c:
+            aux[start:stop].decode('utf-8')
+        pos = stop
+    return end > content, rejected
+
+
+def inspected_key(data, password):
+    """(data, password) to load a key given as PEM or DER with, outside a parse. An encrypted
+    PKCS#8 comes back as the DER whose derivation was costed, refused (PasswordNotTried) when too
+    costly or unreadable here; DER that is not one comes back without the password."""
+    raw = data.encode() if isinstance(data, str) else bytes(data)
+    if not password:
+        return raw, None
+    if _SEALED_LABEL.search(raw):
+        bodies = _SEALED_PEM.findall(raw)
+        if len(bodies) != 1 or len(_SEALED_LABEL.findall(raw)) != 1:
+            raise PasswordNotTried(UNINSPECTED_KEY)
+        try:
+            raw = base64.b64decode(b''.join(bodies[0].split()), validate=True)
+        except ValueError:
+            raise PasswordNotTried(UNINSPECTED_KEY) from None
+        if _sealed_algorithm(raw) is None:
+            raise PasswordNotTried(UNINSPECTED_KEY)
+    elif b'-----BEGIN ' in raw:
+        return raw, password  # PEM encryption (RFC 1421) derives with one MD5 round
+    sealed = _sealed_algorithm(raw)
+    if sealed is None:
+        return raw, None
+    refusal = kdf_refusal(sealed)
+    if refusal:
+        raise PasswordNotTried(refusal)
+    return raw, password
+
+
+def open_pkcs12(data: bytes, password=None):
+    """(key, certificate, additional certificates) of a PKCS#12, outside a parse, each derivation
+    costed and budgeted as a parse would; PasswordNotTried when one is refused."""
+    return _load_pkcs12(data, password, _Attempts())
+
+
+def kdf_refusal(algorithm_der: bytes) -> Optional[str]:
+    """Why the key derivation an AlgorithmIdentifier names is too costly to run, else None.
+    Parameters this cannot read are left to pyca, which reads them before deriving."""
+    from pyasn1.codec.ber import decoder
+    from pyasn1.codec.der import encoder
+    from pyasn1_modules import rfc5280, rfc7914, rfc8018
+    try:
+        alg, _ = decoder.decode(algorithm_der, asn1Spec=rfc5280.AlgorithmIdentifier())
+        oid = str(alg['algorithm'])
+        params = bytes(alg['parameters']) if alg['parameters'].isValue else b''
+        if oid in (_PBES2, _PBMAC1):
+            spec = rfc8018.PBES2_params() if oid == _PBES2 else rfc8018.PBMAC1_params()
+            return kdf_refusal(encoder.encode(decoder.decode(params, asn1Spec=spec)[0]['keyDerivationFunc']))
+        if oid == _SCRYPT:
+            p = decoder.decode(params, asn1Spec=rfc7914.Scrypt_params())[0]
+            n = int(p['costParameter'])
+            if pkcs12_layers.scrypt_refused(n, int(p['blockSize']), int(p['parallelizationParameter'])):
+                return f'Key derivation refused: scrypt with N={n} costs more than this instance runs'
+            return None
+        if oid == _PBKDF2:
+            iterations = int(decoder.decode(params, asn1Spec=rfc8018.PBKDF2_params())[0]['iterationCount'])
+        elif oid.startswith(_SALT_ITERATIONS_ARCS):
+            iterations = int(decoder.decode(params)[0][1])
+        else:
+            return None
+    except Exception:
+        return None
+    if iterations > MAX_KDF_ITERATIONS:
+        return f'Key derivation refused: {iterations} iterations, at most {MAX_KDF_ITERATIONS} are run'
+    return None
+
+
+def pkcs12_kdf_refusal(data: bytes) -> Optional[str]:
+    """``kdf_refusal`` for the MAC of a PKCS#12 and the encryptions readable without its password."""
+    from asn1crypto import core
+    from asn1crypto import pkcs12 as asn1_pkcs12
+    try:
+        pfx = asn1_pkcs12.Pfx.load(bytes(data))
+        algorithms = []
+        mac = pfx['mac_data']
+        if not isinstance(mac, core.Void):
+            iterations = mac['iterations'].native
+            if iterations > MAX_KDF_ITERATIONS:
+                return (f'Key derivation refused: a PKCS#12 MAC of {iterations} iterations, '
+                        f'at most {MAX_KDF_ITERATIONS} are run')
+            algorithms.append(mac['mac']['digest_algorithm'].dump())
+        for info in pfx.authenticated_safe:
+            kind = info['content_type'].native
+            if kind == 'encrypted_data':
+                algorithms.append(
+                    info['content']['encrypted_content_info']['content_encryption_algorithm'].dump())
+            elif kind == 'data':
+                algorithms += pkcs12_layers.shrouded_algorithms(info['content'].native)
+    except Exception:
+        return None
+    return next((r for r in map(kdf_refusal, algorithms) if r), None)
+
+
+def _password_failed(exc: Exception, data: bytes) -> bool:
+    """A wrong password can also unpad by chance: a decoding failure on an encrypted key is the password's."""
+    return _is_wrong_password(exc) or _is_encrypted_pkcs8(data)
+
+
+def _candidates(password) -> List[Optional[bytes]]:
+    """The passwords to try in turn: one, or several (the import form's per-file ones); [None] for none."""
+    values = [password] if password is None or isinstance(password, (str, bytes)) else list(password)
+    out: List[Optional[bytes]] = []
+    for value in values:
+        raw = value.encode() if isinstance(value, str) else value
+        if raw and raw not in out:
+            out.append(raw)
+    return out or [None]
+
+
+def _load_key(data, password, attempts: _Attempts):
+    """load_private_key_any with each candidate password; the last failure when none opens the key.
+    Each password tried on an encrypted key spends an attempt; a key that is not encrypted, none."""
+    sealed = _sealed_key_algorithm(data)
+    if sealed is None and not _PEM_ENCRYPTED.search(data if isinstance(data, str) else bytes(data).decode('latin-1')):
+        return load_private_key_any(data, password=None)
+    candidates = _candidates(password)
+    if sealed is not None and candidates[0] is not None and (refusal := kdf_refusal(sealed)):
+        raise PasswordNotTried(refusal)
+    failure = None
+    for pwd in candidates:
+        if pwd is not None:
+            attempts.spend()
+        try:
+            return load_private_key_any(data, password=pwd)
+        except (FipsRestricted, MalformedKey):
+            raise
+        except (TypeError, ValueError) as e:
+            failure = e
+    raise failure
+
+
+def _load_pkcs12(data: bytes, password, attempts: _Attempts):
+    """load_key_and_certificates with each candidate password; the last failure when none opens it.
+    The MAC and the encryptedData layers are opened here first, so a shrouded key inside is costed
+    before pyca derives it; every derivation, here or in pyca (MAC, layers, keys), spends an attempt."""
+    from asn1crypto import pkcs12 as asn1_pkcs12
+    if not looks_like_pkcs12(data):  # pyca would refuse it before deriving anything
+        raise ValueError('Not a PKCS#12')
+    refusal = pkcs12_kdf_refusal(data)
+    if refusal:
+        raise PasswordNotTried(refusal)
+    try:
+        pfx = asn1_pkcs12.Pfx.load(bytes(data))
+        pkcs12_layers.encrypted_layers(pfx)  # an unreadable AuthenticatedSafe refuses here
+        plain = [alg for contents in pkcs12_layers.plain_safe_contents(pfx)
+                 for alg in pkcs12_layers.shrouded_algorithms(contents)]
+    except pkcs12_layers.LayerUnsupported as e:
+        raise PasswordNotTried(str(e)) from e
+    except Exception as e:  # noqa: BLE001  # bags that cannot be inspected are not handed on
+        raise ValueError('Unreadable PKCS#12 bags') from e
+    failure = None
+    for pwd in _candidates(password):
+        try:
+            opened = pkcs12_layers.open_pfx(pfx, pwd, attempts.spend)
+            shrouded = plain + [alg for contents in opened.contents
+                                for alg in pkcs12_layers.shrouded_algorithms(contents)]
+        except pkcs12_layers.LayerUnsupported as e:
+            raise PasswordNotTried(str(e)) from e
+        except pkcs12_layers.WrongPassword as e:
+            failure = e
+            continue
+        refusal = next((r for r in map(kdf_refusal, shrouded) if r), None)
+        if refusal:
+            raise PasswordNotTried(refusal)
+        attempts.spend(opened.derivations + sum(map(pkcs12_layers.derivations, shrouded)))
+        try:
+            return load_key_and_certificates(data, pwd)
+        except FipsRestricted:
+            raise
+        except Exception as e:  # noqa: BLE001  # the next password may open it
+            failure = e
+    raise failure
 
 
 class ObjectType(Enum):
@@ -31,6 +381,11 @@ class ObjectType(Enum):
     CSR = "csr"
     PUBLIC_KEY = "public_key"
     UNKNOWN = "unknown"
+
+
+class ImportParts(tuple):
+    """The (file name or None, text) files of one import form, told apart from a single content by
+    their type: a list sent as `content` is never read as parts."""
 
 
 @dataclass
@@ -44,6 +399,9 @@ class ParsedObject:
     # Certificate-specific
     subject: str = ""
     issuer: str = ""
+    # Read on the loaded x509.Name: its RFC 4514 string may not parse back
+    subject_cn: Optional[str] = None
+    issuer_cn: Optional[str] = None
     serial_number: str = ""
     not_before: Optional[str] = None
     not_after: Optional[str] = None
@@ -59,8 +417,9 @@ class ParsedObject:
     
     # Key-specific
     key_algorithm: str = ""
-    key_size: int = 0
+    key_size: Optional[int] = 0  # None for a post-quantum key
     is_encrypted: bool = False
+    error: Optional[str] = None  # why a key that was read cannot be used
     
     # Matching info (filled by matcher)
     matched_cert_index: Optional[int] = None
@@ -89,6 +448,7 @@ class ParsedObject:
             "key_algorithm": self.key_algorithm,
             "key_size": self.key_size,
             "is_encrypted": self.is_encrypted,
+            "error": self.error,
             "matched_cert_index": self.matched_cert_index,
             "matched_key_index": self.matched_key_index,
             "chain_position": self.chain_position,
@@ -103,16 +463,20 @@ class SmartParser:
     """
     
     # PEM patterns
+    # RFC 7468 5.1: X509 and X.509 CERTIFICATE are read only as its backwards-compatibility exception,
+    # with a warning; TRUSTED CERTIFICATE is OpenSSL's certificate followed by its trust settings.
+    # The END label repeats the BEGIN one, or the block is not read.
     PEM_CERT_PATTERN = re.compile(
-        r'-----BEGIN\s+CERTIFICATE-----\s*\n'
+        r'-----BEGIN\s+(?P<label>(X509\s+|X\.509\s+|TRUSTED\s+)?CERTIFICATE)-----\s*\n'
         r'([A-Za-z0-9+/=\s]+)'
-        r'-----END\s+CERTIFICATE-----',
+        r'-----END\s+(?P=label)-----',
         re.MULTILINE
     )
     
     PEM_KEY_PATTERNS = [
-        re.compile(r'-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----', re.MULTILINE),
-        re.compile(r'-----BEGIN\s+EC\s+PRIVATE\s+KEY-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+EC\s+PRIVATE\s+KEY-----', re.MULTILINE),
+        # RFC 1421 encryption puts Proc-Type and DEK-Info header lines before the base64
+        re.compile(r'-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----\s*\n((?:[A-Za-z][A-Za-z0-9-]*:[^\n]*\n)*[A-Za-z0-9+/=\s]+)-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----', re.MULTILINE),
+        re.compile(r'-----BEGIN\s+EC\s+PRIVATE\s+KEY-----\s*\n((?:[A-Za-z][A-Za-z0-9-]*:[^\n]*\n)*[A-Za-z0-9+/=\s]+)-----END\s+EC\s+PRIVATE\s+KEY-----', re.MULTILINE),
         re.compile(r'-----BEGIN\s+ENCRYPTED\s+PRIVATE\s+KEY-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+ENCRYPTED\s+PRIVATE\s+KEY-----', re.MULTILINE),
         re.compile(r'-----BEGIN\s+PRIVATE\s+KEY-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+PRIVATE\s+KEY-----', re.MULTILINE),
     ]
@@ -126,20 +490,103 @@ class SmartParser:
         r'-----BEGIN\s+PKCS7-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+PKCS7-----',
         re.MULTILINE
     )
-    
-    def parse(self, content: str | bytes, password: Optional[str] = None) -> List[ParsedObject]:
+
+    def __init__(self, shared_budget: bool = False):
+        # shared_budget: every parse() of this parser draws on one budget (one request, several parses)
+        self._shared = shared_budget
+        self._attempts = _Attempts()
+
+    def parse(self, content: str | bytes, password=None) -> List[ParsedObject]:
         """
         Parse any input and return list of detected objects.
-        
+
         Args:
             content: PEM string, DER bytes, or base64-encoded data
-            password: Optional password for encrypted keys/PKCS12
-            
+            password: Optional password for encrypted keys/PKCS12, or a list of them tried in turn;
+                at most MAX_PASSWORD_ATTEMPTS tries on encrypted objects per call, or per parser
+                built with ``shared_budget``
+
         Returns:
-            List of ParsedObject instances
+            List of ParsedObject instances; what gave none is in ``problems``
         """
+        return self.parse_parts([(None, content)], password)
+
+    def parse_parts(self, parts, password=None) -> List[ParsedObject]:
+        """``parse`` of each (file name or None, content) in turn, under one password budget.
+        ``problems`` lists ('error' or 'warning', message) for each block or part that gave no object."""
+        if not self._shared:
+            self._attempts = _Attempts()
+        # The format probes below swallow their errors: an unreadable certificate is raised once they are done
+        self._unreadable: List[UnreadableCertificate] = []
+        self.problems: List[Tuple[str, str]] = []
+        self._trust_settings = 0
         objects: List[ParsedObject] = []
-        
+        for name, content in parts:
+            self._read_at: Dict[int, None] = {}
+            self._reasons: Dict[int, str] = {}
+            self._notes: Dict[int, Any] = {}
+            self._reason: Optional[str] = None
+            found = self._parse_content(content, password)
+            self.problems.extend(self._unread(name, found))
+            for obj in found:
+                obj.index = len(objects)
+                objects.append(obj)
+        if self._trust_settings:
+            # One line for every block whose settings reject nothing: a system bundle carries them on each
+            count = self._trust_settings
+            self.problems.append(('warning', f"The trust settings of {count} TRUSTED CERTIFICATE "
+                                             f"block{'s' if count > 1 else ''} {NO_TRUST_SETTINGS}"))
+        if self._unreadable:
+            raise self._unreadable[0]
+        return objects
+
+    def _read(self, position: int, found) -> None:
+        """Record that the block at *position* gave *found* (objects, or None when it gave none)."""
+        if found:
+            self._read_at[position] = None
+        elif self._reason:
+            self._reasons[position] = self._reason
+        self._reason = None
+
+    def _unread(self, name: Optional[str], objects: List[ParsedObject]) -> List[Tuple[str, str]]:
+        """The errors and warnings of one part: its blocks that gave no object, or the part itself."""
+        problems = []
+        begins = list(_PEM_BEGIN.finditer(self._text))
+        for n, match in enumerate(begins, 1):
+            label = ' '.join(match.group(1).split())
+            where = f'{name}, block {n} ({label})' if name else f'Block {n} ({label})'
+            if match.start() in self._read_at:
+                note = self._notes.get(match.start())
+                if note:
+                    problems.append(('warning', note(where, f'{name}, block {n}' if name else f'block {n}')))
+                continue
+            reason = self._reasons.get(match.start()) or self._label_mismatch(match, begins[n:n + 1], label)
+            if label in _BINARY_LABELS:
+                where = name or f'Block {n} (binary content)'
+                problems.append(('error', f'{where} could not be read: {reason or NOT_BINARY_OBJECT}'))
+                continue
+            if label in _READ_LABELS:
+                problems.append(('error', f'{where} could not be read' + (f': {reason}' if reason else '')))
+            else:
+                problems.append(('warning', f'{where} {NOT_IMPORTED}'))
+        if not objects and not any(kind == 'error' for kind, _ in problems):
+            found = self._reason or NOTHING_FOUND
+            problems.append(('error', f'{name}: {found}' if name else found[0].upper() + found[1:]))
+        return problems
+
+    def _label_mismatch(self, begin, following, label: str) -> Optional[str]:
+        """Why a block is unread when its END line, before the next BEGIN, names another label."""
+        stop = following[0].start() if following else len(self._text)
+        end = _PEM_END.search(self._text, begin.end(), stop)
+        # Raw text, as PEM_CERT_PATTERN's backreference compares it (spacing included)
+        if end and end.group(1) != begin.group(1):
+            return f"its BEGIN and END labels differ (END {' '.join(end.group(1).split())})"
+        return None
+
+    def _parse_content(self, content: str | bytes, password=None) -> List[ParsedObject]:
+        objects: List[ParsedObject] = []
+
+        self._text = ''
         # Convert bytes to string if needed (for PEM detection)
         if isinstance(content, bytes):
             # Try to decode as UTF-8 for PEM, otherwise treat as DER
@@ -150,6 +597,8 @@ class SmartParser:
                 return self._parse_binary(content, password)
         else:
             content_str = content
+        content_str = content_str.lstrip('\ufeff')
+        self._text = content_str
         
         # Check for pseudo-PEM wrappers for binary data (from frontend)
         objects.extend(self._parse_pseudo_pem_binary(content_str, password))
@@ -177,56 +626,31 @@ class SmartParser:
             
         return objects
     
-    def _parse_pseudo_pem_binary(self, content: str, password: Optional[str] = None) -> List[ParsedObject]:
+    def _parse_pseudo_pem_binary(self, content: str, password=None) -> List[ParsedObject]:
         """Parse pseudo-PEM wrapped binary data (PKCS12, DER) from frontend uploads"""
         objects: List[ParsedObject] = []
-        
-        # PKCS12 pattern
-        pkcs12_pattern = re.compile(
-            r'-----BEGIN\s+PKCS12-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+PKCS12-----',
-            re.MULTILINE
+        readers = (
+            (r'PKCS12', self._parse_pkcs12),
+            (r'DER\s+CERTIFICATE', lambda data, _password: self._parse_der_cert(data)),
+            (r'DER\s+KEY', self._parse_der_key),
+            (r'BINARY\s+DATA', self._parse_binary),
         )
-        for match in pkcs12_pattern.finditer(content):
-            try:
-                b64_data = match.group(1).replace('\n', '').replace('\r', '').replace(' ', '')
-                binary_data = base64.b64decode(b64_data)
-                objs = self._parse_pkcs12(binary_data, password)
-                objects.extend(objs)
-            except FipsRestricted:
-                raise
-            except Exception:
-                pass
-        
-        # DER certificate pattern
-        der_cert_pattern = re.compile(
-            r'-----BEGIN\s+DER\s+CERTIFICATE-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+DER\s+CERTIFICATE-----',
-            re.MULTILINE
-        )
-        for match in der_cert_pattern.finditer(content):
-            try:
-                b64_data = match.group(1).replace('\n', '').replace('\r', '').replace(' ', '')
-                binary_data = base64.b64decode(b64_data)
-                obj = self._parse_der_cert(binary_data)
-                if obj:
-                    objects.append(obj)
-            except Exception:
-                pass
-        
-        # DER key pattern
-        der_key_pattern = re.compile(
-            r'-----BEGIN\s+DER\s+KEY-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+DER\s+KEY-----',
-            re.MULTILINE
-        )
-        for match in der_key_pattern.finditer(content):
-            try:
-                b64_data = match.group(1).replace('\n', '').replace('\r', '').replace(' ', '')
-                binary_data = base64.b64decode(b64_data)
-                obj = self._parse_der_key(binary_data, password)
-                if obj:
-                    objects.append(obj)
-            except Exception:
-                pass
-        
+        for label, reader in readers:
+            pattern = re.compile(
+                rf'-----BEGIN\s+{label}-----\s*\n([A-Za-z0-9+/=\s]+)-----END\s+{label}-----', re.MULTILINE)
+            for match in pattern.finditer(content):
+                found = None
+                try:
+                    found = reader(base64.b64decode(''.join(match.group(1).split())), password)
+                except FipsRestricted:
+                    raise
+                except Exception:
+                    pass
+                found = [found] if isinstance(found, ParsedObject) else found or []
+                for obj in found:  # in the order of the content, after the objects before the block
+                    obj.index += match.start()
+                self._read(match.start(), found)
+                objects.extend(found)
         return objects
     
     def _looks_like_base64(self, content: str) -> bool:
@@ -239,15 +663,14 @@ class SmartParser:
             return len(clean) % 4 == 0
         return False
     
-    def _parse_binary(self, data: bytes, password: Optional[str] = None) -> List[ParsedObject]:
+    def _parse_binary(self, data: bytes, password=None) -> List[ParsedObject]:
         """Parse binary data (DER, PKCS12, PKCS7)"""
         objects: List[ParsedObject] = []
         
         # Try PKCS12 first (most common binary format)
         refuse_pkcs12_import(data)
         try:
-            pwd = password.encode() if password else None
-            private_key, cert, additional_certs = pkcs12.load_key_and_certificates(data, pwd)
+            private_key, cert, additional_certs = _load_pkcs12(data, password, self._attempts)
             
             idx = 0
             if cert:
@@ -271,27 +694,50 @@ class SmartParser:
                     
             if objects:
                 return objects
+        except FipsRestricted:
+            raise
+        except PasswordNotTried as e:
+            return [self._sealed_der_key(data, str(e))]
+        except pkcs12_layers.WrongPassword:
+            self._reason = PKCS12_NOT_OPENED if _candidates(password)[0] else PKCS12_NEEDS_PASSWORD
         except Exception:
             pass
-        
+
         # Try DER certificate
+        not_der = None
         try:
             cert = x509.load_der_x509_certificate(data, default_backend())
             obj = self._parse_x509_cert(cert)
             obj.raw_der = data
             return [obj]
-        except Exception:
-            pass
+        except Exception as e:  # said only when nothing else reads the bytes
+            not_der = not_der_reason(e, labelled=False)
         
         # Try DER private key
         try:
-            key = serialization.load_der_private_key(data, password=password.encode() if password else None)
+            key = _load_key(data, password, self._attempts)
             obj = self._parse_private_key(key)
             obj.raw_der = data
             return [obj]
+        except FipsRestricted:
+            raise
+        except MalformedKey as e:
+            return [self._malformed_der_key(data, e)]
+        except PasswordNotTried as e:
+            return [self._sealed_der_key(data, str(e))]
+        except ValueError as e:
+            if _candidates(password)[0] and _password_failed(e, data):
+                return [self._sealed_der_key(data)]
         except Exception:
             pass
         
+        # Try DER CSR, kept as PEM as the import reads it
+        try:
+            csr = x509.load_der_x509_csr(data, default_backend())
+            return [self._csr_object(csr, csr.public_bytes(serialization.Encoding.PEM).decode())]
+        except Exception:
+            pass
+
         # Try PKCS7
         try:
             certs = pkcs7.load_der_pkcs7_certificates(data)
@@ -303,7 +749,9 @@ class SmartParser:
                 return objects
         except Exception:
             pass
-        
+
+        if not objects and not_der and not self._reason:
+            self._reason = not_der
         return objects
     
     def _parse_pem_certificates(self, content: str) -> List[ParsedObject]:
@@ -311,21 +759,59 @@ class SmartParser:
         objects = []
         for match in self.PEM_CERT_PATTERN.finditer(content):
             pem_block = match.group(0)
+            legacy = (match.group(2) or '').strip()
             try:
-                cert = x509.load_pem_x509_certificate(pem_block.encode(), default_backend())
+                if legacy:
+                    der = base64.b64decode(''.join(match.group(3).split()))
+                    first = _first_der_value(der) if legacy == 'TRUSTED' else der
+                    cert = x509.load_der_x509_certificate(first, default_backend())
+                    pem_block = cert.public_bytes(serialization.Encoding.PEM).decode()
+                else:
+                    cert = x509.load_pem_x509_certificate(pem_block.encode(), default_backend())
+            except Exception as e:
+                reason = not_der_reason(e)
+                if legacy == 'TRUSTED':
+                    reason = f'{TRUSTED_UNREAD} ({reason})' if reason else TRUSTED_UNREAD
+                if reason:
+                    self._reason = reason
+                    self._read(match.start(), None)
+                continue
+            try:
                 obj = self._parse_x509_cert(cert)
-                obj.raw_pem = pem_block
-                obj.index = match.start()
-                objects.append(obj)
             except Exception:
                 continue
+            if legacy == 'TRUSTED':
+                self._note_trust_settings(match.start(), der[len(first):], cert)
+            elif legacy:
+                self._notes[match.start()] = lambda where, place: f'{where} {LEGACY_LABEL}'
+            obj.raw_pem = pem_block
+            obj.index = match.start()
+            objects.append(obj)
+            self._read(match.start(), True)
         return objects
-    
-    def _parse_pem_keys(self, content: str, password: Optional[str] = None) -> List[ParsedObject]:
+
+    def _note_trust_settings(self, position: int, aux: bytes, cert: x509.Certificate) -> None:
+        """Warn of trust settings left behind: named per block when they reject a use or do not decode,
+        counted otherwise. The alias is free text from the file and is never repeated."""
+        subject = cert.subject.rfc4514_string()
+        try:
+            present, rejected = trust_settings(aux)
+        except ValueError:
+            self._notes[position] = lambda where, place: (
+                f'The trust settings of {place} ({subject}) could not be decoded and {NO_TRUST_SETTINGS}')
+            return
+        if rejected:
+            uses = ', '.join(rejected)
+            self._notes[position] = lambda where, place: (
+                f'The trust settings of {place} ({subject}) reject {uses} and {NO_TRUST_SETTINGS}')
+        elif present:
+            self._trust_settings += 1
+
+    def _parse_pem_keys(self, content: str, password=None) -> List[ParsedObject]:
         """Extract all PEM private keys"""
         objects = []
         seen_positions = set()  # Deduplicate by position
-        pwd = password.encode() if password else None
+        pwd = _candidates(password)[0]  # whether any password was given
         
         for pattern in self.PEM_KEY_PATTERNS:
             for match in pattern.finditer(content):
@@ -333,29 +819,37 @@ class SmartParser:
                 if match.start() in seen_positions:
                     continue
                 seen_positions.add(match.start())
+                self._read(match.start(), True)  # read, or shown with its error
                 
                 pem_block = match.group(0)
                 is_encrypted = 'ENCRYPTED' in pem_block
                 
                 try:
-                    key = serialization.load_pem_private_key(
-                        pem_block.encode(),
-                        password=pwd,
-                        backend=default_backend()
-                    )
+                    key = _load_key(pem_block, password, self._attempts)
                     obj = self._parse_private_key(key)
-                    obj.raw_pem = pem_block
+                    # an encrypted block keeps the decrypted PKCS#8: matcher and importer read it without a password
+                    if not is_encrypted:
+                        pem_block = normalize_private_key_pem(pem_block)  # ML-DSA "both" -> seed
+                        obj.raw_pem = pem_block
                     obj.index = match.start()
                     obj.is_encrypted = is_encrypted
                     objects.append(obj)
-                except Exception:
-                    # Key might be encrypted without password
+                except FipsRestricted:
+                    raise
+                except MalformedKey as e:
+                    objects.append(ParsedObject(
+                        type=ObjectType.PRIVATE_KEY, raw_pem=pem_block, index=match.start(),
+                        is_encrypted=is_encrypted, key_algorithm="invalid", error=str(e)))
+                except Exception as e:
+                    # Encrypted without a password, with a wrong one or none tried: the latter two are errors
                     obj = ParsedObject(
                         type=ObjectType.PRIVATE_KEY,
                         raw_pem=pem_block,
                         index=match.start(),
                         is_encrypted=True,
-                        key_algorithm="unknown (encrypted)"
+                        key_algorithm="unknown (encrypted)",
+                        error=(str(e) if isinstance(e, PasswordNotTried)
+                               else WRONG_PASSWORD if pwd and is_encrypted else None),
                     )
                     objects.append(obj)
                     
@@ -364,42 +858,41 @@ class SmartParser:
     def _parse_pem_csrs(self, content: str) -> List[ParsedObject]:
         """Extract all PEM CSRs"""
         objects = []
-        
         for pattern in self.PEM_CSR_PATTERNS:
             for match in pattern.finditer(content):
                 pem_block = match.group(0)
                 try:
-                    csr = x509.load_pem_x509_csr(pem_block.encode(), default_backend())
-                    obj = ParsedObject(
-                        type=ObjectType.CSR,
-                        raw_pem=pem_block,
-                        index=match.start(),
-                        subject=csr.subject.rfc4514_string(),
-                    )
-                    
-                    # Extract key info from CSR
-                    obj.key_algorithm, obj.key_size = self._public_key_info(csr)
-                    
-                    # Extract SANs if present
-                    try:
-                        san_ext = csr_extensions(csr).get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-                        for name in san_ext.value:
-                            if isinstance(name, x509.DNSName):
-                                obj.san_dns.append(name.value)
-                            elif isinstance(name, x509.IPAddress):
-                                obj.san_ip.append(str(name.value))
-                            elif isinstance(name, x509.RFC822Name):
-                                obj.san_email.append(name.value)
-                            elif isinstance(name, x509.UniformResourceIdentifier):
-                                obj.san_uri.append(name.value)
-                    except x509.ExtensionNotFound:
-                        pass
-                        
-                    objects.append(obj)
+                    obj = self._csr_object(x509.load_pem_x509_csr(pem_block.encode(), default_backend()), pem_block)
                 except Exception:
                     continue
-                    
+                obj.index = match.start()
+                objects.append(obj)
+                self._read(match.start(), True)
         return objects
+
+    def _csr_object(self, csr: x509.CertificateSigningRequest, pem_block: str) -> ParsedObject:
+        """The CSR object of *csr*, its subject, key and SANs, kept as *pem_block*."""
+        obj = ParsedObject(
+            type=ObjectType.CSR,
+            raw_pem=pem_block,
+            subject=csr.subject.rfc4514_string(),
+            subject_cn=most_specific_common_name(csr.subject),
+        )
+        obj.key_algorithm, obj.key_size = self._public_key_info(csr)
+        try:
+            san_ext = csr_extensions(csr).get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+            for name in san_ext.value:
+                if isinstance(name, x509.DNSName):
+                    obj.san_dns.append(name.value)
+                elif isinstance(name, x509.IPAddress):
+                    obj.san_ip.append(str(name.value))
+                elif isinstance(name, x509.RFC822Name):
+                    obj.san_email.append(name.value)
+                elif isinstance(name, x509.UniformResourceIdentifier):
+                    obj.san_uri.append(name.value)
+        except x509.ExtensionNotFound:
+            pass
+        return obj
     
     def _parse_pem_pkcs7(self, content: str) -> List[ParsedObject]:
         """Extract certificates from PKCS7 PEM blocks"""
@@ -413,6 +906,7 @@ class SmartParser:
                     obj = self._parse_x509_cert(cert)
                     obj.index = match.start()
                     objects.append(obj)
+                self._read(match.start(), certs)
             except Exception:
                 continue
                 
@@ -420,10 +914,17 @@ class SmartParser:
     
     def _parse_x509_cert(self, cert: x509.Certificate) -> ParsedObject:
         """Convert x509.Certificate to ParsedObject"""
+        try:
+            require_readable_extensions(cert)
+        except UnreadableCertificate as e:
+            getattr(self, '_unreadable', []).append(e)
+            raise
         obj = ParsedObject(type=ObjectType.CERTIFICATE)
         
         obj.subject = cert.subject.rfc4514_string()
         obj.issuer = cert.issuer.rfc4514_string()
+        obj.subject_cn = most_specific_common_name(cert.subject)
+        obj.issuer_cn = most_specific_common_name(cert.issuer)
         obj.serial_number = str(cert.serial_number)
         obj.not_before = cert.not_valid_before_utc.isoformat() if hasattr(cert, 'not_valid_before_utc') else cert.not_valid_before.isoformat()
         obj.not_after = cert.not_valid_after_utc.isoformat() if hasattr(cert, 'not_valid_after_utc') else cert.not_valid_after.isoformat()
@@ -440,8 +941,8 @@ class SmartParser:
         except x509.ExtensionNotFound:
             obj.key_cert_sign = False
 
-        # Check if self-signed
-        obj.is_self_signed = (obj.subject == obj.issuer)
+        # Signed by its own key: a subordinate may carry its issuer's DN (#475)
+        obj.is_self_signed = is_self_signed(cert)
         
         # Extract SANs
         try:
@@ -494,13 +995,12 @@ class SmartParser:
         
         return obj
     
-    def _parse_pkcs12(self, data: bytes, password: Optional[str] = None) -> List[ParsedObject]:
+    def _parse_pkcs12(self, data: bytes, password=None) -> List[ParsedObject]:
         """Parse PKCS12 binary data"""
         objects = []
         refuse_pkcs12_import()
         try:
-            pwd = password.encode() if password else None
-            private_key, cert, additional_certs = pkcs12.load_key_and_certificates(data, pwd)
+            private_key, cert, additional_certs = _load_pkcs12(data, password, self._attempts)
             
             idx = 0
             if cert:
@@ -521,6 +1021,12 @@ class SmartParser:
                     obj.index = idx
                     objects.append(obj)
                     idx += 1
+        except FipsRestricted:
+            raise
+        except PasswordNotTried as e:
+            return [self._sealed_der_key(data, str(e))]
+        except pkcs12_layers.WrongPassword:
+            self._reason = PKCS12_NOT_OPENED if _candidates(password)[0] else PKCS12_NEEDS_PASSWORD
         except Exception:
             pass
         return objects
@@ -532,21 +1038,42 @@ class SmartParser:
             obj = self._parse_x509_cert(cert)
             obj.raw_der = data
             return obj
-        except Exception:
+        except Exception as e:
+            self._reason = not_der_reason(e) or self._reason
             return None
     
-    def _parse_der_key(self, data: bytes, password: Optional[str] = None) -> Optional[ParsedObject]:
+    def _parse_der_key(self, data: bytes, password=None) -> Optional[ParsedObject]:
         """Parse DER private key"""
         try:
-            pwd = password.encode() if password else None
-            key = serialization.load_der_private_key(data, password=pwd, backend=default_backend())
+            pwd = _candidates(password)[0]  # whether any password was given
+            key = _load_key(data, password, self._attempts)
             obj = self._parse_private_key(key)
             obj.raw_der = data
             return obj
+        except FipsRestricted:
+            raise
+        except MalformedKey as e:
+            return self._malformed_der_key(data, e)
+        except PasswordNotTried as e:
+            return self._sealed_der_key(data, str(e))
+        except ValueError as e:
+            return self._sealed_der_key(data) if pwd and _password_failed(e, data) else None
         except Exception:
             return None
+
+    @staticmethod
+    def _sealed_der_key(data: bytes, error: str = WRONG_PASSWORD) -> ParsedObject:
+        """An encrypted key, or PKCS#12, left unopened, with the reason."""
+        return ParsedObject(type=ObjectType.PRIVATE_KEY, raw_der=data, is_encrypted=True,
+                            key_algorithm="unknown (encrypted)", error=error)
+
+    @staticmethod
+    def _malformed_der_key(data: bytes, error: MalformedKey) -> ParsedObject:
+        """A DER key that was read but cannot be used, kept with its reason."""
+        return ParsedObject(type=ObjectType.PRIVATE_KEY, raw_der=data,
+                            key_algorithm="invalid", error=str(error))
     
-    def _public_key_info(self, cert_or_csr) -> Tuple[str, int]:
+    def _public_key_info(self, cert_or_csr) -> Tuple[str, Optional[int]]:
         """Algorithm and size of a certificate's or CSR's key; a key pyca cannot load keeps its name or OID."""
         from utils.foreign_algorithms import describe_public_key
         foreign = describe_public_key(cert_or_csr)
@@ -554,10 +1081,14 @@ class SmartParser:
             return foreign['label'], foreign['key_size']
         return self._get_key_info(cert_or_csr.public_key())
 
-    def _get_key_info(self, key) -> Tuple[str, int]:
-        """Extract algorithm and size from any key type"""
+    def _get_key_info(self, key) -> Tuple[str, Optional[int]]:
+        """Algorithm and size of any key type; a post-quantum key has no size (None)"""
         from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448
-        
+        from utils import key_algorithms
+
+        label = key_algorithms.label_for_public_key(key) or key_algorithms.label_for_private_key(key)
+        if key_algorithms.is_post_quantum(label):
+            return label, None
         if isinstance(key, (rsa.RSAPublicKey, rsa.RSAPrivateKey)):
             return "RSA", key.key_size
         elif isinstance(key, (ec.EllipticCurvePublicKey, ec.EllipticCurvePrivateKey)):

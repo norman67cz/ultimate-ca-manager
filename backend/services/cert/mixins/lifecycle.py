@@ -12,7 +12,13 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 from models import db, CA, CertificateTemplate, Certificate, SystemConfig
-from utils.validity import DEFAULT_CERTIFICATE_VALIDITY_DAYS
+from services.cert.unique_subject import SubjectTaken, refuse_taken_subject
+from utils.ca_serial_counter import (
+    log_commit_failure, next_ca_serial, retry_on_serial_collision,
+    rollback_unless_serial_collision)
+from models.compromised_key import remember_if_compromised
+from utils.signing_ca import chain_refusal
+from utils.validity import DEFAULT_CERTIFICATE_VALIDITY_DAYS, SECONDS_PER_DAY, stored_validity
 from utils.key_type import issue_key_type_from_template
 from services.file_regen_service import mirror_private_key
 from services.ocsp_service import OCSPService
@@ -20,13 +26,22 @@ from services.trust_store import TrustStoreService
 from utils.ct_client import embed_scts_in_certificate
 from utils.file_naming import cert_cert_path, cert_key_path, cert_csr_path, cleanup_old_files
 from utils.datetime_utils import utc_now, to_naive_utc
+from utils.issuance_defaults import default_issue_key_id, template_digest
+from utils.spki_digest import certificate_key_sha256
+from utils.serial_format import canonical_serial
+from utils.revocation_reasons import HOLD_REASONS, revocable
+from utils.db_transaction import deadlock_savepoint, is_deadlock
+from services.cert.issued_lookup import effective_revocation, record_reason_replaceable
 
 logger = logging.getLogger(__name__)
 
 from security.encryption import decrypt_private_key, encrypt_private_key
 
-_HOLD_REASONS = ('certificateHold', 'certificate_hold')
 _REVOCATION_FIELDS = ('revoked', 'revoked_at', 'revoke_reason', 'invalidity_at')
+
+
+class _AlreadyRevoked(ValueError):
+    """The refusal met under the lock: answered to the caller, not an error to log."""
 
 
 def _request_user_id(username):
@@ -60,9 +75,26 @@ def _restore_revocation_state(cert_id, previous):
         logger.error(f"Certificate {cert_id}: previous revocation state not restored: {e}")
 
 
+REVOKED_THEN_DELETED = ('Certificate {id} was revoked, then deleted: automatic renewal is off. '
+                        'Turn it back on to obtain a new certificate for these names.')
+
+
+def _propagate_to_acme_ca(partner, reason):
+    """The related member obtained over ACME is revoked at its CA too; ``(outcome, detail)``
+    of :func:`propagate_acme_revocation`, logged when the CA was not told."""
+    from services.acme.upstream_revocation import (
+        HOLD, NOT_ACME, REVOKED, local_only_message, propagate_acme_revocation)
+    outcome, detail = propagate_acme_revocation(partner, reason)
+    # A hold is never sent: nothing to warn about
+    if outcome not in (NOT_ACME, REVOKED, HOLD):
+        logger.warning("Related certificate %s: %s", partner.id, local_only_message(outcome, detail))
+    return outcome, detail
+
+
 class LifecycleMixin:
 
     @staticmethod
+    @retry_on_serial_collision
     def create_certificate(
         descr: str,
         caref: str,
@@ -80,6 +112,9 @@ class LifecycleMixin:
         template_id: Optional[int] = None,
         username: str = 'system',
         ocsp_must_staple: bool = False,
+        subject_holder: Optional[str] = None,
+        validity_seconds: Optional[int] = None,
+        notices: Optional[list] = None,
     ) -> Certificate:
         """
         Create a certificate signed by a CA
@@ -101,6 +136,9 @@ class LifecycleMixin:
             template_id: Certificate template ID (optional)
             username: User creating certificate
             ocsp_must_staple: Enable OCSP Must-Staple extension
+            subject_holder: who the subject is certified to (mTLS: 'user:<id>')
+            validity_seconds: the exact duration (#477), which wins over validity_days
+            notices: list that receives what was granted otherwise than asked
 
         Returns:
             Certificate model instance
@@ -121,10 +159,8 @@ class LifecycleMixin:
                 if key_type is None:
                     key_type = (issue_key_type_from_template(template.key_type)
                                 or key_type)
-                if validity_days is None:
-                    validity_days = template.validity_days or validity_days
-                if digest is None:
-                    digest = template.digest or digest
+                if validity_days is None and validity_seconds is None:
+                    validity_seconds = stored_validity(template)
                 from services.template_service import bucket_san_refusal
                 san_refusal = bucket_san_refusal(template, {
                     'san_dns': san_dns, 'san_ip': san_ip, 'san_uri': san_uri, 'san_email': san_email})
@@ -133,20 +169,22 @@ class LifecycleMixin:
                     raise PolicyViolation(san_refusal)
 
         if key_type is None:
-            key_type = '2048'
-        if validity_days is None:
-            validity_days = DEFAULT_CERTIFICATE_VALIDITY_DAYS
-        # A digest asked for (or the template's) is checked; the default yields
+            ca_row = CA.query.filter_by(refid=caref).first()
+            key_type = default_issue_key_id(ca_row.id if ca_row else None, template_id=template.id if template else None)
+        if validity_seconds is None:
+            validity_seconds = int(validity_days or DEFAULT_CERTIFICATE_VALIDITY_DAYS) * SECONDS_PER_DAY
+        # A digest asked for is checked; the template's (floored at the CA key's) and the default yield
         digest_explicit = digest is not None
         if digest is None:
-            digest = 'sha256'
+            # Only the divergence check reads it: signing takes the template's, floored at the CA key's
+            digest = template.digest if template is not None else None
 
         # Record divergences from the template on the final effective values
         # (#258) — inherited-as-default values compare equal and are not
         # flagged; an explicit override is.
         from services.template_service import compute_template_overrides
         template_overrides = compute_template_overrides(
-            template, key_type=key_type, validity_days=validity_days, digest=digest)
+            template, key_type=key_type, validity_seconds=validity_seconds, digest=digest)
 
         # Validate SAN emails if provided
         if san_email:
@@ -167,8 +205,9 @@ class LifecycleMixin:
             raise ValueError("CA is awaiting its certificate - cannot sign certificates")
         if ca.offline:
             raise ValueError("CA is offline; restore it before issuing")
-        if ca.revoked_in_chain:
-            raise ValueError("CA is revoked and can no longer sign")
+        refusal = chain_refusal(ca, "CA is revoked and can no longer sign")
+        if refusal:
+            raise ValueError(refusal)
 
         # Load CA certificate
         ca_cert_pem = base64.b64decode(ca.crt)
@@ -189,16 +228,32 @@ class LifecycleMixin:
         # Issuance policies (#397): key type and signature hash
         from services.policy_service import PolicyEvaluationService, PolicyViolation
         from services.template_service import _normalize_key_type_label
+        # The policies' validity cap binds this path too: the capped duration is the one issued
+        capped = {}
         sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
             PolicyEvaluationService.applicable_policies(
                 ca.id, template_id, (dn or {}).get('CN'), san_dns),
-            ca_private_key, digest, explicit=digest_explicit,
+            ca_private_key,
+            digest if digest_explicit else template_digest(template, ca_private_key),
+            explicit=digest_explicit,
             context={'operation': 'issuance', 'subject': (dn or {}).get('CN'), 'ca_id': ca.id},
-            key_type=_normalize_key_type_label(key_type) or key_type, validity_days=validity_days)
+            key_type=_normalize_key_type_label(key_type) or key_type, validity_seconds=validity_seconds,
+            capped=capped)
         if violations:
             raise PolicyViolation('Policy violation: ' + '; '.join(violations))
+        if capped.get('policy') and capped['validity'] < validity_seconds:
+            from utils import notices as notices_mod
+            if notices is not None:
+                notices.append(notices_mod.duration_shortened(
+                    validity_seconds, capped['validity'],
+                    notices_mod.policy_duration_reason(capped['policy'], capped['validity'])))
+            validity_seconds = capped['validity']
         if sign_hash is not None:
             digest = sign_hash.name
+        elif template_overrides:
+            # A CA key that fixes its own hash ignored the digest: nothing diverged there
+            template_overrides = compute_template_overrides(
+                template, key_type=key_type, validity_seconds=validity_seconds)
 
         # Build subject
         subject = TrustStoreService.build_subject(dn)
@@ -237,7 +292,7 @@ class LifecycleMixin:
             ca_cert=ca_cert,
             ca_private_key=ca_private_key,
             cert_type=cert_type,
-            validity_days=validity_days,
+            validity_seconds=validity_seconds,
             digest=digest,
             key_type=key_type,
             san_dns=san_dns,
@@ -250,6 +305,7 @@ class LifecycleMixin:
             cps_uri=cps_uri,
             cps_oid=cps_oid,
             ocsp_must_staple=ocsp_must_staple,
+            issuer_ca=ca,
         )
 
         # Parse certificate
@@ -259,6 +315,9 @@ class LifecycleMixin:
         # internal template: when enabled it is replaced by a CA-signed
         # pre-certificate for CT submission, then by the final SCT-bearing
         # certificate before anything is persisted or returned.
+        # Refused before the CT logs see a pre-certificate, and again under the CA row lock
+        refuse_taken_subject(ca, cert, holder=subject_holder, source='mtls', requester=username,
+                             locked=False)
         from utils.ct_client import apply_ct_policy
         signed_cert, embedded_scts = apply_ct_policy(cert, ca_cert, ca_private_key)
         if signed_cert is not cert:
@@ -266,7 +325,7 @@ class LifecycleMixin:
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
 
         # Increment CA serial
-        ca.serial = (ca.serial or 0) + 1
+        next_ca_serial(ca)
 
         # Encrypt private key if encryption is enabled and key is stored
         prv_encoded = None
@@ -302,15 +361,21 @@ class LifecycleMixin:
             # Other fields
             revoked=False,
             imported_from='generated',
-            created_by=username
+            created_by=username,
+            subject_holder=subject_holder,
         )
 
         db.session.add(certificate)
         try:
+            # The CA row was locked by next_ca_serial above; the pre-certificate is never stored
+            refuse_taken_subject(ca, cert, own=[certificate], holder=subject_holder,
+                                 source='mtls', requester=username)
             db.session.commit()
+        except SubjectTaken:
+            raise
         except Exception as _commit_err:
-            db.session.rollback()
-            logger.error(f"Certificate creation not committed: {_commit_err}", exc_info=True)
+            rollback_unless_serial_collision(_commit_err)
+            log_commit_failure(logger, "Certificate creation not committed", _commit_err)
             raise
 
         # Audit log
@@ -364,15 +429,23 @@ class LifecycleMixin:
         reason: str = 'unspecified',
         username: str = 'system',
         invalidity_at=None,
+        revoke_related: bool = True,
+        related_acme: Optional[list] = None,
+        close_revocation_requests: bool = True,
     ) -> Certificate:
         """
-        Revoke a certificate
+        Revoke a certificate, and the other member of its related pair unless
+        *revoke_related* is False
 
         Args:
             cert_id: Certificate ID
             reason: Revocation reason
             username: User revoking
             invalidity_at: Optional RFC 5280 §5.3.2 invalidityDate (datetime)
+            related_acme: When given, receives ``(partner_id, outcome, detail)`` of the
+                related member's propagation to its ACME CA
+            close_revocation_requests: False leaves its pending revocation requests open, for a
+                caller that deletes the certificate and closes them then (#490)
 
         Returns:
             Updated certificate
@@ -383,54 +456,99 @@ class LifecycleMixin:
         certificate = db.session.get(Certificate, cert_id)
         if not certificate:
             raise ValueError("Certificate not found")
-        if certificate.revoked:
+        if not revocable(certificate, reason):
             raise ValueError("Certificate already revoked")
 
         ca = CA.query.filter_by(refid=certificate.caref).first() if certificate.caref else None
-        is_hold = reason in _HOLD_REASONS
-        previous = {field: getattr(certificate, field) for field in _REVOCATION_FIELDS}
+        # BR 7.2.2: a CA in CA/Browser Forum mode neither suspends nor revokes outside its table
+        from services.cabf.revocation import refuse_reason
+        refuse_reason(ca, reason)
+        is_hold = reason in HOLD_REASONS
         now = utc_now()
-        rejected_renewals = []
-        try:
-            certificate.revoked = True
-            certificate.revoked_at = now
-            certificate.revoke_reason = reason
-            if invalidity_at is not None:
-                certificate.invalidity_at = invalidity_at
-
-            # A Microsoft certificate has no caref: nothing for a UCM CRL to publish
-            if ca is not None:
-                valid_to = to_naive_utc(certificate.valid_to) or now + timedelta(days=365)
+        # Staged in a savepoint (PostgreSQL): a deadlock (40P01, a key import taking the CA rows the
+        # other way) rolls back only it, releasing its locks, the caller's writes kept, and it is
+        # staged once more; a second one, or any other error, rolls the whole transaction back
+        for attempt in (1, 2):
+            rejected_renewals = []
+            savepoint = None
+            try:
+                savepoint = deadlock_savepoint()
+                # The record is locked before the row is written, the order unholds and the hourly
+                # pass follow (PostgreSQL), so none of them deadlocks; the CA rows come last, share
+                # locked by note_publication. A row the upgrade step 144 left pending keeps its
+                # spelling; records never do
                 record = RevokedSerial.query.filter_by(
-                    caref=certificate.caref, serial_number=certificate.serial_number).first()
-                if record is None:
-                    record = RevokedSerial(caref=certificate.caref,
-                                           serial_number=certificate.serial_number)
-                    db.session.add(record)
-                record.revoked_at = now
-                record.revoke_reason = reason
-                record.invalidity_at = certificate.invalidity_at
-                record.valid_to = valid_to
-                record.certificate_id = certificate.id
-            elif certificate.caref:
-                logger.warning("Certificate %s: CA %s not found, no revocation record written",
-                               cert_id, certificate.caref)
+                    caref=certificate.caref, serial_number=canonical_serial(certificate.serial_number)
+                ).with_for_update().first() if ca is not None else None
+                # The row as it stands under its own lock: an unhold or a revocation committed
+                # while this one waited is seen, and only changed columns are sent
+                db.session.refresh(certificate, with_for_update=True)
+                # RFC 9608: a noRevAvail certificate gets no record for a CRL to list; read under the
+                # lock, so a row renewed in place into a long certificate meanwhile is recorded
+                local_only = bool(certificate.no_rev_avail)
+                if not revocable(certificate, reason):
+                    raise _AlreadyRevoked("Certificate already revoked")
+                # A hold made final: dated now, so the delta lists the change; invalid since the hold
+                # (the row's, or its record's when only the record holds it)
+                held = effective_revocation(certificate)
+                held_since = held.revoked_at if held is not None else None
+                previous = {field: getattr(certificate, field) for field in _REVOCATION_FIELDS}
+                certificate.revoked = True
+                certificate.revoked_at = now
+                certificate.revoke_reason = reason
+                if invalidity_at is not None:
+                    certificate.invalidity_at = invalidity_at
+                elif held_since is not None and certificate.invalidity_at is None:
+                    certificate.invalidity_at = held_since
 
-            # A hold is temporary: the requests about the certificate stay open
-            if not is_hold:
-                rejected_renewals = resolve_moot_requests(
-                    'renewal', 'certificate_id', certificate.id, outcome='rejected',
-                    username=username, user_id=_request_user_id(username),
-                    reason='Certificate revoked', commit=False)
-                resolve_moot_requests(
-                    'revocation', 'certificate_id', certificate.id, outcome='approved',
-                    username=username, user_id=_request_user_id(username),
-                    certificate_id=certificate.id, reason='Revoked directly', commit=False)
-            db.session.flush()
-        except Exception:
-            db.session.rollback()
-            logger.error("Revocation of certificate %s not staged", cert_id, exc_info=True)
-            raise
+                # A Microsoft certificate has no caref: nothing for a UCM CRL to publish
+                if local_only:
+                    pass
+                elif ca is not None:
+                    valid_to = to_naive_utc(certificate.valid_to) or now + timedelta(days=365)
+                    fresh = record is None
+                    if fresh:
+                        record = RevokedSerial(caref=certificate.caref,
+                                               serial_number=certificate.serial_number)
+                        db.session.add(record)
+                    if fresh or record_reason_replaceable(record, reason):
+                        record.revoked_at = now
+                        record.revoke_reason = reason
+                        record.invalidity_at = certificate.invalidity_at
+                    record.valid_to = valid_to
+                    record.certificate_id = certificate.id
+                    record.public_key_sha256 = certificate_key_sha256(certificate.crt)  # None, never raises
+                    from services.cert.local_revocation import note_publication
+                    note_publication(record, ca, fresh, hold=True)
+                elif certificate.caref:
+                    logger.warning("Certificate %s: CA %s not found, no revocation record written",
+                                   cert_id, certificate.caref)
+
+                # A hold is temporary: the requests about the certificate stay open
+                if not is_hold:
+                    rejected_renewals = resolve_moot_requests(
+                        'renewal', 'certificate_id', certificate.id, outcome='rejected',
+                        username=username, user_id=_request_user_id(username),
+                        reason='Certificate revoked', commit=False)
+                    if close_revocation_requests:
+                        resolve_moot_requests(
+                            'revocation', 'certificate_id', certificate.id, outcome='approved',
+                            username=username, user_id=_request_user_id(username),
+                            certificate_id=certificate.id, reason='Revoked directly', commit=False)
+                db.session.flush()
+                remember_if_compromised(certificate)
+                if savepoint is not None:
+                    savepoint.commit()
+                break
+            except Exception as e:
+                if attempt == 1 and savepoint is not None and is_deadlock(e):
+                    savepoint.rollback()
+                    logger.warning("Revocation of certificate %s met a deadlock, staged again", cert_id)
+                    continue
+                db.session.rollback()
+                if not isinstance(e, _AlreadyRevoked):
+                    logger.error("Revocation of certificate %s not staged", cert_id, exc_info=True)
+                raise
         rejected_snapshots = request_snapshots(rejected_renewals)
 
         try:
@@ -456,7 +574,7 @@ class LifecycleMixin:
             username=_audit_actor(username))
         record_cancellations()
 
-        if ca is not None and ca.cdp_enabled:
+        if ca is not None and ca.cdp_enabled and not local_only:
             try:
                 from services.crl_service import CRLService
                 CRLService.generate_crl(ca_id, username=username)
@@ -473,9 +591,45 @@ class LifecycleMixin:
         for responder_ca_id in OCSPService.responder_cas_for_certificate(cert_id):
             OCSPService.invalidate_ca_cache(responder_ca_id)
 
+        # A client certificate revoked opens nothing more, and the sessions it opened end now
+        try:
+            from auth.certificate_sessions import close_certificate_sessions
+            from services.mtls_enrollment import enrolments_for_certificate
+            close_certificate_sessions(enrolments_for_certificate(db.session.get(Certificate, cert_id)),
+                                       f'certificate revoked ({reason})', username=_audit_actor(username))
+        except Exception as e:  # noqa: BLE001 - the revocation stands
+            db.session.rollback()
+            logger.error(f"Sessions of revoked certificate {cert_id} not looked up: {e}")
+
         from services.webhook_service import emit_cert_revoked
         emit_cert_revoked(cert_dict, reason=reason, ca_refid=cert_dict.get('caref'), actor=username)
         notify_rejected(rejected_snapshots, reason='Certificate revoked', actor=username)
+
+        if revoke_related:
+            from services.cert.related_pair import revocation_partner
+            partner = revocation_partner(db.session.get(Certificate, cert_id))
+            if partner is not None and revocable(partner, reason):
+                partner_id = partner.id
+                try:
+                    partner = LifecycleMixin.revoke_certificate(
+                        partner_id, reason=reason, username=username,
+                        invalidity_at=invalidity_at, revoke_related=False)
+                except Exception:
+                    # The member asked for stays revoked; the other one is said, not hidden
+                    logger.error("Certificate %s revoked, its related certificate %s was not",
+                                 cert_id, partner_id, exc_info=True)
+                else:
+                    outcome, detail = _propagate_to_acme_ca(partner, reason)
+                    if related_acme is not None:
+                        related_acme.append((partner_id, outcome, detail))
+        else:
+            from services.cert.related_pair import hand_over_link
+            try:
+                if hand_over_link(db.session.get(Certificate, cert_id)) is not None:
+                    db.session.commit()
+            except Exception:
+                db.session.rollback()
+                logger.error("Related link of revoked certificate %s not handed over", cert_id, exc_info=True)
 
         return db.session.get(Certificate, cert_id)
 
@@ -491,17 +645,44 @@ class LifecycleMixin:
         Returns:
             True if deleted
         """
-        from models import RevokedSerial, DeployBinding, DeployDelivery
-        from models.acme_models import AcmeOrder, AcmeClientOrder
-        from models.msca import MSCARequest
-        from models.policy import ApprovalRequest
-        from services.approval_gate import resolve_moot_requests, request_snapshots
         from services.audit_service import AuditService
 
         certificate = db.session.get(Certificate, cert_id)
         if not certificate:
             return False
 
+        staged = LifecycleMixin.stage_certificate_deletion(certificate, username)
+        if staged is None:
+            return False
+        try:
+            LifecycleMixin.stage_certificate_row_removal(certificate, staged)
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to delete certificate {cert_id}: {e}", exc_info=True)
+            # The exception (often SQL) stays in the log, never in the ledger
+            AuditService.log_action(
+                action='cert_deleted', resource_type='certificate', resource_id=str(cert_id),
+                resource_name=staged.name,
+                details=f'Failed to delete certificate {staged.name}: the database refused the deletion',
+                success=False, username=_audit_actor(username))
+            return False
+
+        LifecycleMixin.finish_certificate_deletion(staged, username)
+        return True
+
+    @staticmethod
+    def stage_certificate_deletion(certificate, username: str = 'system', strict: bool = False):
+        """Stage what references ``certificate`` before its row goes; returns what the row removal
+        and ``finish_certificate_deletion`` need. ``strict`` (one transaction for many rows, #490):
+        any failure raises and the caller rolls back; otherwise None when detaching fails."""
+        from models import RevokedSerial, DeployBinding, DeployDelivery
+        from models.acme_models import AcmeOrder, AcmeClientOrder
+        from models.msca import MSCARequest
+        from models.policy import ApprovalRequest
+        from services.approval_gate import resolve_moot_requests, request_snapshots
+
+        cert_id = certificate.id
         snapshot = certificate.to_dict()
         name = certificate.descr or certificate.subject or f'Cert #{cert_id}'
         ca_refid = certificate.caref
@@ -522,7 +703,14 @@ class LifecycleMixin:
             cert_snapshots = request_snapshots(closed_cert)
             ApprovalRequest.query.filter(ApprovalRequest.certificate_id == cert_id).delete(
                 synchronize_session='fetch')
+            # SQLite runs no ON DELETE CASCADE: the EST key generator and SCEP RA pointers go explicitly
+            from models.est_signer_cert import EstSignerCert
+            from models.scep_ra_cert import ScepRaCert
+            EstSignerCert.query.filter_by(certificate_id=cert_id).delete(synchronize_session='fetch')
+            ScepRaCert.query.filter_by(certificate_id=cert_id).delete(synchronize_session='fetch')
 
+            from services.binding_attention import forget_successor
+            forget_successor(certificate)
             binding_ids = [row.id for row in DeployBinding.query.filter_by(certificate_id=cert_id)]
             if binding_ids:
                 DeployDelivery.query.filter(
@@ -532,27 +720,45 @@ class LifecycleMixin:
                 DeployBinding.query.filter(DeployBinding.id.in_(binding_ids)).delete(
                     synchronize_session='fetch')
         except Exception as e:
+            if strict:
+                raise
             db.session.rollback()
             logger.error(f"Certificate {cert_id} not deleted: detaching its requests failed: {e}",
                          exc_info=True)
-            return False
+            return None
 
         # The revocation record outlives the certificate: unlinked, never cascaded
         try:
+            digest = certificate_key_sha256(certificate.crt)
+            remember_if_compromised(certificate, digest)  # revoked before the table existed
+            if digest:  # a record older than the column learns the key before the row goes
+                # Only the row's own serial: an earlier one, renewed in place, had another key
+                RevokedSerial.query.filter(RevokedSerial.certificate_id == cert_id,
+                                           RevokedSerial.serial_number == canonical_serial(certificate.serial_number),
+                                           RevokedSerial.public_key_sha256.is_(None)).update(
+                    {RevokedSerial.public_key_sha256: digest}, synchronize_session='fetch')
             RevokedSerial.query.filter(RevokedSerial.certificate_id == cert_id).update(
                 {RevokedSerial.certificate_id: None}, synchronize_session='fetch')
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"Certificate {cert_id}: revocation records not unlinked: {e}")
 
         # PostgreSQL refuses the delete while an ACME order points at the row
         try:
+            unlinked = {AcmeClientOrder.certificate_id: None}
+            if certificate.revoked:  # revoked then deleted: never issued again unasked
+                unlinked.update({AcmeClientOrder.renewal_enabled: False,
+                                 AcmeClientOrder.error_message: REVOKED_THEN_DELETED.format(id=cert_id)})
             AcmeClientOrder.query.filter(AcmeClientOrder.certificate_id == cert_id).update(
-                {AcmeClientOrder.certificate_id: None}, synchronize_session='fetch')
+                unlinked, synchronize_session='fetch')
             AcmeClientOrder.query.filter(AcmeClientOrder.source_certificate_id == cert_id).update(
                 {AcmeClientOrder.source_certificate_id: None}, synchronize_session='fetch')
             AcmeOrder.query.filter(AcmeOrder.certificate_id == cert_id).update(
                 {AcmeOrder.certificate_id: None}, synchronize_session='fetch')
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"Certificate {cert_id}: ACME order references not cleared: {e}")
 
         # Same for the Microsoft CA requests that name it as CSR or certificate
@@ -562,34 +768,47 @@ class LifecycleMixin:
             MSCARequest.query.filter(MSCARequest.csr_id == cert_id).update(
                 {MSCARequest.csr_id: None}, synchronize_session='fetch')
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"Certificate {cert_id}: Microsoft CA request references not cleared: {e}")
+
+        # A related pair loses its link with the row (SQLite may hand the id out again)
+        try:
+            from services.cert.related_pair import unlink_rows_naming
+            unlink_rows_naming(cert_id)
+        except Exception as e:
+            if strict:
+                raise
+            logger.error(f"Certificate {cert_id}: related certificate links not cleared: {e}")
 
         # The disk is touched only once the row is gone: a failed commit keeps both
         file_paths = (cert_cert_path(certificate), cert_csr_path(certificate),
                       cert_key_path(certificate))
         legacy_files = SimpleNamespace(refid=certificate.refid)
 
-        responder_cas = OCSPService.responder_cas_for_certificate(cert_id)
-        try:
-            for responder_ca_id in responder_cas:
-                SystemConfig.query.filter_by(key=f'ocsp_responder_cert_{responder_ca_id}').delete(
-                    synchronize_session='fetch')
-            db.session.delete(certificate)
-            db.session.commit()
-        except Exception as e:
-            db.session.rollback()
-            logger.error(f"Failed to delete certificate {cert_id}: {e}", exc_info=True)
-            # The exception (often SQL) stays in the log, never in the ledger
-            AuditService.log_action(
-                action='cert_deleted', resource_type='certificate', resource_id=str(cert_id),
-                resource_name=name,
-                details=f'Failed to delete certificate {name}: the database refused the deletion',
-                success=False, username=_audit_actor(username))
-            return False
+        return SimpleNamespace(id=cert_id, name=name, snapshot=snapshot, ca_refid=ca_refid,
+                               csr_snapshots=csr_snapshots, cert_snapshots=cert_snapshots,
+                               file_paths=file_paths, legacy_files=legacy_files,
+                               responder_cas=OCSPService.responder_cas_for_certificate(cert_id))
 
+    @staticmethod
+    def stage_certificate_row_removal(certificate, staged) -> None:
+        """The settings named after the row, then the row itself, staged; the caller commits."""
+        for responder_ca_id in staged.responder_cas:
+            SystemConfig.query.filter_by(key=f'ocsp_responder_cert_{responder_ca_id}').delete(
+                synchronize_session='fetch')
+        # Kept under the number, the SCTs would belong to the next certificate given it
+        SystemConfig.query.filter_by(key=f'cert_scts_{staged.id}').delete(synchronize_session='fetch')
+        db.session.delete(certificate)
+
+    @staticmethod
+    def finish_certificate_deletion(staged, username: str = 'system') -> None:
+        """After the commit: files, audit, OCSP caches, webhook and notices."""
+        from services.audit_service import AuditService
+        cert_id, name = staged.id, staged.name
         try:
-            cleanup_old_files(certificate=legacy_files)
-            for path in file_paths:
+            cleanup_old_files(certificate=staged.legacy_files)
+            for path in staged.file_paths:
                 if path.exists():
                     path.unlink()
         except Exception as e:
@@ -599,12 +818,11 @@ class LifecycleMixin:
             action='cert_deleted', resource_type='certificate', resource_id=str(cert_id),
             resource_name=name, details=f'Deleted certificate: {name}', success=True,
             username=_audit_actor(username))
-        for responder_ca_id in responder_cas:
+        for responder_ca_id in staged.responder_cas:
             OCSPService.invalidate_ca_cache(responder_ca_id)
 
         from services.webhook_service import emit_cert_deleted
         from services.approval_gate import notify_rejected
-        emit_cert_deleted(snapshot, ca_refid=ca_refid, actor=username)
-        notify_rejected(csr_snapshots, reason='Request deleted', actor=username)
-        notify_rejected(cert_snapshots, reason='Certificate deleted', actor=username)
-        return True
+        emit_cert_deleted(staged.snapshot, ca_refid=staged.ca_refid, actor=username)
+        notify_rejected(staged.csr_snapshots, reason='Request deleted', actor=username)
+        notify_rejected(staged.cert_snapshots, reason='Certificate deleted', actor=username)

@@ -10,13 +10,17 @@ Supports:
 
 from flask import Blueprint, request, g
 from fips_mode import FipsRestricted
+from utils.ha import HaRestricted
 from auth.unified import require_auth
 from utils.secret_target import MASKS, changed_targets, retarget_error
-from utils.response import success_response, error_response, created_response, no_content_response
+from utils.response import (success_response, error_response, created_response, no_content_response,
+                            test_passed_response, test_verdict_response)
 from services import compliance_signer
-from services.hsm import HsmService
-from services.hsm.base_provider import HsmError, HsmConnectionError, HsmOperationError, HsmConfigError
-from models import db, CA
+from services.hsm import HsmService, key_binding
+from utils.process_lock import LockBusyError
+from services.hsm.base_provider import (
+    HsmError, HsmKeyExistsError, HsmConnectionError, HsmOperationError, HsmConfigError, HsmSecretUnreadable)
+from models import db
 from models.hsm import HsmProvider, HsmKey
 from services.audit_service import AuditService
 import logging
@@ -124,6 +128,8 @@ def create_provider():
         
         return created_response(data=provider.to_dict())
         
+    except (FipsRestricted, HaRestricted):
+        raise
     except ValueError as e:
         logger.warning(f"HSM provider validation error: {e}")
         return error_response('Invalid provider configuration', 400)
@@ -169,7 +175,8 @@ def _hsm_retarget_error(provider, config):
     from models.hsm import _is_sensitive_key
     if not isinstance(config, dict):
         return None
-    existing = provider.get_config() if provider.config else {}
+    # A secret this node cannot open is still kept by set_config: it counts as kept
+    existing = provider.editable_config() if provider.config else {}
     keeping = any(_is_sensitive_key(k) and isinstance(v, str) and v in MASKS and existing.get(k)
                   for k, v in config.items())
     # The service carries the previous PIN over unless a new PIN comes with the request
@@ -186,7 +193,7 @@ def _hsm_targets(provider, existing, config):
 
 
 def _hsm_target_moved(provider, config):
-    existing = provider.get_config() if provider.config else {}
+    existing = provider.editable_config() if provider.config else {}
     return bool(changed_targets(*_hsm_targets(provider, existing, config)))
 
 
@@ -255,6 +262,8 @@ def update_provider(provider_id):
         
         return success_response(data=updated.to_dict(include_config=True))
         
+    except (FipsRestricted, HaRestricted):
+        raise
     except ValueError as e:
         logger.warning(f"HSM provider update validation error: {e}")
         return error_response('Invalid provider configuration', 400)
@@ -290,20 +299,12 @@ def delete_provider(provider_id):
     
     name = provider.name
 
-    # Block deletion if any CA still references a key from this provider.
-    # Without this check the cascade-delete on hsm_keys would orphan the CA's
-    # hsm_key_id FK and break signing on the next request.
-    bound_cas = (
-        db.session.query(CA.id, CA.descr)
-        .join(HsmKey, CA.hsm_key_id == HsmKey.id)
-        .filter(HsmKey.provider_id == provider_id)
-        .all()
-    )
-    if bound_cas:
-        names = ', '.join(f"#{cid} {cdesc or ''}".strip() for cid, cdesc in bound_cas[:5])
-        more = '' if len(bound_cas) <= 5 else f' (+{len(bound_cas) - 5} more)'
+    # The cascade on hsm_keys would leave an X.509 or SSH CA without its signing key
+    held = key_binding.holders(provider_id=provider_id)
+    if held:
         return error_response(
-            f"Cannot delete provider: {len(bound_cas)} CA(s) still use its keys: {names}{more}",
+            f"Cannot delete provider: its keys back {len(held)} authorit{'y' if len(held) == 1 else 'ies'}: "
+            f"{key_binding.summary(held)}",
             409,
         )
 
@@ -365,8 +366,11 @@ def test_provider(provider_id):
             username=_audit_user()[1],
         )
         
-        return success_response(data=result)
-        
+        if result.get('success'):
+            return test_passed_response(result.get('message') or 'Connection successful', data=result)
+        reason = result.pop('reason', None) or 'failed'
+        return test_verdict_response(result.get('message'), reason=reason, data=result)
+
     except HsmConfigError as e:
         logger.warning(f"HSM config error: {e}")
         return error_response('HSM configuration error', 400)
@@ -391,7 +395,9 @@ def sync_provider_keys(provider_id):
             resource_type='hsm_provider',
             resource_id=provider_id,
             resource_name=provider.name,
-            details=f"Synced keys: +{result['added']} -{result['removed']} ={result['unchanged']}",
+            details=(f"Synced keys: +{result['added']} -{result['removed']} ={result['unchanged']}; "
+                     f"Changed key material referenced by authorities: "
+                     f"{result['changed_referenced_key_ids']}"),
             success=True,
             user_id=_audit_user()[0],
             username=_audit_user()[1],
@@ -399,6 +405,10 @@ def sync_provider_keys(provider_id):
         
         return success_response(data=result)
         
+    except HaRestricted:
+        raise
+    except HsmSecretUnreadable as e:
+        return error_response(str(e), 400)  # names the field, never its value
     except HsmError as e:
         logger.error(f"HSM sync error: {e}")
         return error_response('HSM synchronization error', 500)
@@ -432,9 +442,8 @@ def list_keys():
     keys = HsmService.list_keys(provider_id=provider_id)
 
     if unused:
-        # Filter to signing-capable asymmetric keys not yet bound to any CA
-        from models import CA
-        bound_ids = {row[0] for row in db.session.query(CA.hsm_key_id).filter(CA.hsm_key_id.isnot(None)).all()}
+        # Signing-capable asymmetric keys no X.509 or SSH CA holds yet, through this row or another
+        bound_ids = key_binding.taken_key_ids()
         keys = [
             k for k in keys
             if k.get('id') not in bound_ids
@@ -492,7 +501,11 @@ def generate_key(provider_id):
             400
         )
     
-    refusal = HsmService.brainpool_refusal(provider.type, algorithm)
+    # bool("false") is True: text would make the key exportable
+    if not isinstance(extractable, bool):
+        return error_response('extractable must be true or false', 400)
+
+    refusal = HsmService.algorithm_refusal(provider.type, algorithm)
     if refusal:
         return error_response(refusal, 400)
 
@@ -502,7 +515,7 @@ def generate_key(provider_id):
             label=label,
             algorithm=algorithm,
             purpose=purpose,
-            extractable=bool(extractable)
+            extractable=extractable
         )
         
         AuditService.log_action(
@@ -518,11 +531,14 @@ def generate_key(provider_id):
         
         return created_response(data=key.to_dict())
         
-    except FipsRestricted:
+    except (FipsRestricted, HaRestricted):
         raise
     except ValueError as e:
+        # Only the service's own checks raise ValueError (provider failures become HsmError)
         logger.warning(f"HSM key generation validation error: {e}")
-        return error_response('Invalid key parameters', 400)
+        return error_response(str(e), 400)
+    except (HsmKeyExistsError, LockBusyError) as e:
+        return error_response(str(e), 409)
     except HsmError as e:
         logger.error(f"HSM key generation error: {e}")
         return error_response('HSM key generation error', 500)
@@ -554,15 +570,9 @@ def delete_key(key_id):
     label = key.label
     provider_name = key.provider.name
 
-    # Block deletion if any CA still references this key.
-    bound = CA.query.filter_by(hsm_key_id=key_id).all()
-    if bound:
-        names = ', '.join(f"#{c.id} {c.descr or ''}".strip() for c in bound[:5])
-        more = '' if len(bound) <= 5 else f' (+{len(bound) - 5} more)'
-        return error_response(
-            f"Cannot delete key: {len(bound)} CA(s) depend on it: {names}{more}",
-            409,
-        )
+    held = key_binding.holders(key_id=key_id)
+    if held:
+        return error_response(f"Cannot delete key: it backs the {key_binding.summary(held)}", 409)
 
     try:
         HsmService.delete_key(key_id)
@@ -612,6 +622,15 @@ def get_public_key(key_id):
         return error_response('Failed to get public key', 500)
 
 
+def _refused_sign(key, message):
+    """409 for the key of an authority, audited as every refused signature of the route."""
+    user_id, username = _audit_user()
+    AuditService.log_action(action='hsm_key_used_sign', resource_type='hsm_key', resource_id=key.id,
+                            resource_name=key.label, details=f'Sign refused: {message}', success=False,
+                            user_id=user_id, username=username)
+    return error_response(message, 409)
+
+
 @bp.route('/api/v2/hsm/keys/<int:key_id>/sign', methods=['POST'])
 @require_auth(['write:hsm'])
 def sign_data(key_id):
@@ -628,7 +647,11 @@ def sign_data(key_id):
     
     if key.purpose not in ('signing', 'all'):
         return error_response('This key is not authorized for signing', 400)
-    
+    # An authority's key signs through it, where a CA in the CA/Browser Forum mode checks first
+    held = key_binding.token_key_holders(key)
+    if held:
+        return _refused_sign(key, f"Cannot sign with this key: it backs the {key_binding.summary(held)}")
+
     data = request.get_json()
     if not data:
         return error_response('Request body required', 400)
@@ -683,6 +706,21 @@ def sign_data(key_id):
 
         return success_response(data={'signature': signature_b64})
 
+    except FipsRestricted as e:
+        # Audited like any failed signature; the app handler answers 400 with the FIPS problem type
+        AuditService.log_action(
+            action='hsm_key_used_sign',
+            resource_type='hsm_key',
+            resource_id=key_id,
+            resource_name=key.label,
+            details=f'Sign refused: {e}',
+            success=False,
+            user_id=user_id,
+            username=username,
+        )
+        raise
+    except key_binding.HsmKeyBound as e:  # bound since the check above
+        return _refused_sign(key, str(e))
     except HsmError as e:
         logger.error(f"HSM signing error: {e}")
         AuditService.log_action(
@@ -816,7 +854,7 @@ def get_dependencies_status():
         'provider': 'pkcs11',
         'label': 'PKCS#11 (SoftHSM, Thales, nCipher, AWS CloudHSM)',
         'installed': pkcs11_installed,
-        'packages': ['python-pkcs11>=0.7.0'],
+        'packages': ['python-pkcs11>=0.9.5'],
         'install_command': 'pip install python-pkcs11',
         'system_packages': {
             'debian': 'apt install softhsm2',
@@ -836,7 +874,7 @@ def get_dependencies_status():
         'provider': 'azure-keyvault',
         'label': 'Azure Key Vault',
         'installed': azure_installed,
-        'packages': ['azure-keyvault-keys>=4.9.0', 'azure-identity>=1.15.0'],
+        'packages': ['azure-keyvault-keys>=4.12.0', 'azure-identity>=1.27'],
         'install_command': 'pip install azure-keyvault-keys azure-identity'
     })
     
@@ -851,7 +889,7 @@ def get_dependencies_status():
         'provider': 'google-kms',
         'label': 'Google Cloud KMS',
         'installed': gcp_installed,
-        'packages': ['google-cloud-kms>=2.21.0'],
+        'packages': ['google-cloud-kms>=3.11.0'],
         'install_command': 'pip install google-cloud-kms'
     })
     

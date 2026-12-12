@@ -3,6 +3,7 @@ Remote Syslog Forwarder for Audit Logs
 Forwards audit events to a remote syslog server via UDP, TCP, or TCP+TLS.
 """
 
+import os
 import re
 import socket
 import ssl
@@ -32,6 +33,8 @@ SEVERITY_MAP = {
 
 # How long the resolved HOSTNAME is cached before re-reading system_name
 _HOSTNAME_CACHE_TTL = 300
+# Another process (the scheduler, another node) may have saved the settings: re-read this often
+REFRESH_SECONDS = 5.0
 
 
 def _sd_escape(value) -> str:
@@ -58,8 +61,47 @@ class SyslogForwarder:
             cls._instance._initialized = False
         return cls._instance
 
-    # All available event categories (resource_type values)
+    # The categories an operator can deselect; a resource type in none of them is always sent
     ALL_CATEGORIES = ['certificate', 'ca', 'csr', 'user', 'acme', 'scep', 'system']
+    SETTING_KEYS = ('syslog_enabled', 'syslog_host', 'syslog_port', 'syslog_protocol', 'syslog_tls',
+                    'syslog_tls_verify', 'syslog_framing', 'syslog_categories')
+    _PREFIXES = (('acme_', 'acme'), ('scep_', 'scep'))
+    _ALIASES = {'sso': 'user', 'user_certificate': 'certificate',
+                'ssh_certificate': 'certificate', 'ssh_ca': 'ca'}
+
+    # Under Users only sign-in activity can be muted: account changes (role, password, MFA) always leave
+    _USER_ACTIVITY = ('login', 'logout')
+    # Under System, key, encryption, restore, database and settings changes always leave too
+    _SYSTEM_ALWAYS = frozenset({
+        'master_key_downloaded', 'encryption_enabled', 'encryption_disabled', 'system_encrypt',
+        'system_restore', 'database_reset', 'database.switch', 'settings_update',
+        'private_key_files_purged', 'backup_delete', 'log_bundle_downloaded'})
+
+    @classmethod
+    def category_of(cls, resource_type, action=None):
+        """The deselectable category an event belongs to, or None."""
+        category = cls._category_of_type(resource_type)
+        if category == 'user' and not str(action or '').startswith(cls._USER_ACTIVITY):
+            return None
+        if category == 'system' and action in cls._SYSTEM_ALWAYS:
+            return None
+        return category
+
+    @classmethod
+    def _category_of_type(cls, resource_type):
+        if not resource_type:
+            return None
+        if resource_type in cls.ALL_CATEGORIES:
+            return resource_type
+        for prefix, category in cls._PREFIXES:
+            if resource_type.startswith(prefix):
+                return category
+        return cls._ALIASES.get(resource_type)
+
+    def _wanted(self, resource_type, action=None) -> bool:
+        # No box checked is read back from the database as all of them: same here
+        category = self.category_of(resource_type, action)
+        return not self._categories or category is None or category in self._categories
 
     def _initialize(self):
         self._enabled = False
@@ -71,8 +113,11 @@ class SyslogForwarder:
         self._framing = 'line'
         self._categories = list(self.ALL_CATEGORIES)  # all enabled by default
         self._socket = None
+        self._socket_pid = None
         self._hostname = ''
         self._hostname_resolved_at = 0.0
+        self._stored = None  # the rows last applied: a refresh applies only a change to them
+        self._checked_at = float('-inf')
         self._initialized = True
 
     def _resolve_hostname(self) -> str:
@@ -85,14 +130,18 @@ class SyslogForwarder:
             return self._hostname
 
         name = ''
+        read = True
         try:
             from models import SystemConfig
             cfg = SystemConfig.query.filter_by(key='system_name').first()
             name = _sanitize_hostname(cfg.value if cfg else '')
         except Exception:
-            pass
+            read = False
         if not name:
             name = _sanitize_hostname(safe_call(socket.gethostname))
+        if not read:
+            # A fallback taken because SQL was refused must not hide system_name for minutes
+            return name or '-'
 
         self._hostname = name or '-'
         self._hostname_resolved_at = now
@@ -116,7 +165,7 @@ class SyslogForwarder:
         self._framing = framing.lower() if framing else default_framing
         if self._framing not in ('octet', 'line'):
             raise ValueError("Syslog framing must be 'octet' or 'line'")
-        self._categories = categories if categories is not None else list(self.ALL_CATEGORIES)
+        self._categories = list(categories) if categories else list(self.ALL_CATEGORIES)
         # Force re-resolution of the HOSTNAME field on next send
         self._hostname = ''
         self._hostname_resolved_at = 0.0
@@ -129,12 +178,29 @@ class SyslogForwarder:
 
     def _close(self):
         """Close existing socket."""
+        self.forget_inherited_socket()
         if self._socket:
             safe_call(self._socket.close)
             self._socket = None
 
+    def forget_inherited_socket(self):
+        """Drop a connection opened by the process this one was forked from.
+
+        Frames from both would interleave on it. Only this copy of the descriptor
+        is closed: no FIN, no TLS close_notify, the parent's stream is untouched.
+        """
+        sock = getattr(self, '_socket', None)
+        if sock is None or self._socket_pid == os.getpid():
+            return
+        self._socket = None
+        try:
+            os.close(sock.detach())
+        except OSError:
+            pass
+
     def _get_socket(self):
         """Get or create socket connection."""
+        self.forget_inherited_socket()
         if self._socket:
             return self._socket
 
@@ -154,6 +220,7 @@ class SyslogForwarder:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.settimeout(5)
                 self._socket = sock
+            self._socket_pid = os.getpid()
             return self._socket
         except Exception as e:
             logger.error(f"Syslog connection failed: {e}")
@@ -176,7 +243,10 @@ class SyslogForwarder:
         pri = (facility_code * 8) + severity_code
 
         timestamp = audit_log.timestamp.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if audit_log.timestamp else utc_now().strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-        hostname = self._resolve_hostname()
+        # A staged entry carries the name resolved while SQL was still allowed
+        hostname = getattr(audit_log, 'syslog_hostname', None)
+        if not isinstance(hostname, str) or not hostname:
+            hostname = self._resolve_hostname()
 
         # Structured data
         sd_parts = []
@@ -208,9 +278,8 @@ class SyslogForwarder:
         if not self._enabled or not self._host:
             return False
 
-        # Filter by event category
-        resource_type = getattr(audit_log, 'resource_type', None) or ''
-        if self._categories and resource_type and resource_type not in self._categories:
+        if not self._wanted(getattr(audit_log, 'resource_type', None),
+                            getattr(audit_log, 'action', None)):
             return False
 
         try:
@@ -247,7 +316,7 @@ class SyslogForwarder:
     def test_connection(self) -> dict:
         """Test syslog connection by sending a test message."""
         if not self._host:
-            return {'success': False, 'error': 'No host configured'}
+            return {'success': False, 'error': 'No host configured', 'reason': 'not_configured'}
 
         self._close()
 
@@ -270,35 +339,75 @@ class SyslogForwarder:
 
             return {'success': True, 'message': f'Test message sent via {self._protocol.upper()} to {self._host}:{self._port}'}
         except Exception as e:
+            from utils.response import connection_failure_reason
             self._close()
-            return {'success': False, 'error': str(e)}
+            return {'success': False, 'error': str(e), 'reason': connection_failure_reason(e)}
 
-    def load_from_db(self):
-        """Load syslog config from database."""
-        if not self._initialized:
-            self._initialize()
+    def _read_stored(self) -> dict:
+        """The stored settings, read without flushing what the caller has pending.
+
+        Not from an after_commit hook: the session refuses SQL there.
+        """
+        from models import db, SystemConfig
+        with db.session.no_autoflush:
+            rows = db.session.query(SystemConfig.key, SystemConfig.value) \
+                .filter(SystemConfig.key.in_(self.SETTING_KEYS)).all()
+        return {key: value for key, value in rows}
+
+    def _apply_stored(self, stored):
+        categories_raw = stored.get('syslog_categories', '')
+        categories = [c.strip() for c in categories_raw.split(',') if c.strip()] if categories_raw else list(self.ALL_CATEGORIES)
         try:
-            from models import SystemConfig
-            def _get(key, default=None):
-                c = SystemConfig.query.filter_by(key=key).first()
-                return c.value if c else default
-
-            categories_raw = _get('syslog_categories', '')
-            categories = [c.strip() for c in categories_raw.split(',') if c.strip()] if categories_raw else list(self.ALL_CATEGORIES)
-
             self.configure(
-                enabled=_get('syslog_enabled', 'false').lower() == 'true',
-                host=_get('syslog_host', ''),
-                port=int(_get('syslog_port', '514')),
-                protocol=_get('syslog_protocol', 'udp'),
-                tls=_get('syslog_tls', 'false').lower() == 'true',
-                tls_verify=_get('syslog_tls_verify', 'true').lower() == 'true',
-                framing=_get('syslog_framing'),
+                enabled=stored.get('syslog_enabled', 'false').lower() == 'true',
+                host=stored.get('syslog_host', ''),
+                port=int(stored.get('syslog_port', '514')),
+                protocol=stored.get('syslog_protocol', 'udp'),
+                tls=stored.get('syslog_tls', 'false').lower() == 'true',
+                tls_verify=stored.get('syslog_tls_verify', 'true').lower() == 'true',
+                framing=stored.get('syslog_framing'),
                 categories=categories,
             )
         except Exception as e:
+            logger.warning(f"Stored syslog settings not applied, forwarding disabled: {e}")
+            checked_at = self._checked_at
+            self._close()
+            self._initialize()
+            self._checked_at = checked_at
+        self._stored = stored
+
+    def load_from_db(self):
+        """Apply the stored settings unless they are the ones this process last applied."""
+        if not self._initialized:
+            self._initialize()
+        try:
+            stored = self._read_stored()
+        except Exception as e:
             logger.debug(f"Syslog config load skipped: {e}")
             self._initialize()
+            self._checked_at = time.monotonic()  # retried by reload_if_changed(), not on every line
+            return
+        self._checked_at = time.monotonic()
+        if stored != self._stored:
+            self._apply_stored(stored)
+
+    def postpone_reload(self):
+        """The next REFRESH_SECONDS keep the current target (an entry meant for it is on its way)."""
+        self._checked_at = time.monotonic()
+
+    def reload_if_changed(self):
+        """Apply a change another process saved; the rows are read at most every REFRESH_SECONDS."""
+        now = time.monotonic()
+        if now - getattr(self, '_checked_at', float('-inf')) < REFRESH_SECONDS:
+            return
+        self._checked_at = now
+        try:
+            stored = self._read_stored()
+        except Exception as e:
+            logger.debug(f"Syslog settings not re-read, the current target stays: {e}")
+            return
+        if stored != getattr(self, '_stored', None):
+            self._apply_stored(stored)
 
     @property
     def is_enabled(self):

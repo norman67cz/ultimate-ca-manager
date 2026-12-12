@@ -10,16 +10,23 @@ import requests
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import ExtensionOID
+from utils.cert_issuer import is_self_signed, stored_private_key_matches
 from flask import Blueprint, request, g
 from auth.unified import require_auth, has_permission
 from models import db, CA, Certificate
-from utils.response import success_response, error_response
+from models.ca_parent_lock import PARENT_GONE, ParentGone
+from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.db_transaction import safe_commit
 from utils.key_codec import store_pem_bytes
+from fips_mode import FipsRestricted
+from utils.key_type import weak_ca_key_refusal
+from utils.certificate_readability import stored_pem_refusal
 from utils.safe_requests import create_session
 from utils.ssrf_protection import (
-    pin_host, validate_url_not_cloud_metadata, validated_addresses)
+    HostUnresolvable, pin_host, validate_url_not_cloud_metadata, validated_addresses)
 from services.audit_service import AuditService
+from services.ca import cross_certs
+from services.cert.issued_lookup import apply_persisted_revocation
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -63,6 +70,84 @@ def _encoded_private_key(row):
     if row.get('prv_payload'):
         return store_pem_bytes(row['prv_payload'].encode('utf-8'))
     return None
+
+
+def _decoded_private_key(row):
+    """The PEM of the key ``_encoded_private_key`` stores for an OPNsense row, or None when it
+    carries none. A ``prv`` that is not base64 comes back as it is: it is a key that cannot be read."""
+    if row.get('prv'):
+        try:
+            return base64.b64decode(row['prv'])
+        except ValueError:
+            return row['prv']
+    return row.get('prv_payload') or None
+
+
+def _signing_parent(ca):
+    """The caref of the stored CA whose key signed *ca*'s certificate, None for a root or an unknown parent."""
+    from services.import_service import relink_parent_caref
+    try:
+        cert = x509.load_pem_x509_certificate(base64.b64decode(ca.crt))
+    except ValueError:
+        return None
+    return relink_parent_caref(cert, None, exclude_ca_id=ca.id)
+
+
+def _keep_attached_key(ca, entry, stats):
+    """Store the key an OPNsense cross entry carries (the counterpart's own) under the guards of the key import.
+
+    Returns True when stored; the caller records the audit entry after its commit."""
+    key = _encoded_private_key(entry)
+    if not key:
+        return
+    label = f"Private key of cross-certificate '{entry.get('descr')}' not imported: CA '{ca.descr}'"
+    if ca.offline or ca.hsm_key_id or ca.is_pending:
+        stats['errors'].append(f"{label} is offline, HSM-bound or awaiting its certificate")
+        return
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from utils.key_codec import load_pem_bytes
+        loaded = serialization.load_pem_private_key(load_pem_bytes(key), password=None)
+    except Exception:
+        stats['errors'].append(f"{label}: the key could not be read")
+        return
+    weak = weak_ca_key_refusal(loaded)
+    if weak:
+        stats['errors'].append(f"{label}: {weak}")
+        return
+    cert = x509.load_pem_x509_certificate(base64.b64decode(ca.crt))
+    if ca.prv:
+        if stored_private_key_matches(ca.prv, cert) is not True or \
+                stored_private_key_matches(key, cert) is not True:
+            stats['errors'].append(f"{label} already has a different key")
+        return
+    if stored_private_key_matches(key, cert) is not True:
+        stats['errors'].append(f"{label}: the key does not match its certificate")
+        return
+    ca.prv = key
+    return True
+
+
+def _is_self_signed(encoded_crt):
+    try:
+        return is_self_signed(x509.load_pem_x509_certificate(base64.b64decode(encoded_crt)))
+    except Exception:
+        return False
+
+
+def _entry_issuer_refid(ca, encoded_crt):
+    """The refid of the stored CA that signed the appliance entry's certificate:
+    *ca*, the one the entry names, when its key verifies it, else whichever stored
+    CA does; None when none does (the entry's caref is only a claim)."""
+    from utils.cert_issuer import ca_signed, signing_ca_for
+    try:
+        cert = x509.load_pem_x509_certificate(base64.b64decode(encoded_crt))
+    except Exception:
+        return None
+    if ca_signed(ca, cert):
+        return ca.refid
+    signer = signing_ca_for(cert)
+    return signer.refid if signer else None
 
 
 def _parse_cert(encoded_crt):
@@ -195,7 +280,7 @@ def _canonical_host(host):
     return canonical
 
 
-def _appliance_base_url(host, port):
+def _appliance_base_url(host, port, as_test=False):
     """The URL the appliance will actually be asked for, or a refusal.
 
     Both routes checked `https://{host}` against the deny-list and then
@@ -209,6 +294,8 @@ def _appliance_base_url(host, port):
     So the port is required to be a port, the host to be nothing but a host
     written the way the client will resolve it, and the deny-list is asked
     about the URL that will be requested rather than about a prefix of it.
+
+    With `as_test`, a host the DNS does not resolve is a failed test (unreachable).
 
     Returns ((base_url, pin), None) or (None, error response), where `pin`
     is the host and the addresses it was vetted on: the name is resolved once
@@ -257,6 +344,8 @@ def _appliance_base_url(host, port):
         validate_url_not_cloud_metadata(base_url)
         pin = validated_addresses(base_url)
     except ValueError as exc:
+        if as_test and isinstance(exc, HostUnresolvable):
+            return None, test_verdict_response(f'Connection failed: {exc}', reason='unreachable')
         logger.warning(f"OPNsense SSRF blocked: {exc}")
         return None, error_response(
             'OPNsense host must not target cloud metadata services or '
@@ -276,6 +365,10 @@ def _pinned(pin):
     host, addresses = pin
     with pin_host(host, addresses):
         yield
+
+
+class NotAnInventory(Exception):
+    """The appliance answered 200 with something other than the trust API's JSON object."""
 
 
 def _fetch_rows(session, base_url, api_key, api_secret, resource, pin):
@@ -303,8 +396,19 @@ def _fetch_rows(session, base_url, api_key, api_secret, resource, pin):
             "the API of the host it was given, and does not follow it "
             "elsewhere")
     if response.status_code != 200:
-        raise requests.HTTPError(f"API returned status {response.status_code}")
-    return response.json().get('rows') or []
+        raise requests.HTTPError(f"API returned status {response.status_code}", response=response)
+    # A 200 that is not the API's JSON object (a login page, a proxy's error page) is not an inventory
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise NotAnInventory(f"{url} answered 200 without the API's JSON; check the host and port")
+    rows = body.get('rows') or []
+    # The inventory is a list of objects; anything else is not the API's answer either
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise NotAnInventory(f"{url} answered 200 without a list of rows; check the host and port")
+    return rows
 
 
 @bp.route('/api/v2/import/opnsense/test', methods=['POST'])
@@ -364,7 +468,7 @@ def test_connection():
     
     # Narrow SSRF guard — OPNsense is by design a LAN firewall (RFC1918).
     # Block only cloud metadata + loopback, on the URL actually requested.
-    checked, refusal = _appliance_base_url(host, port)
+    checked, refusal = _appliance_base_url(host, port, as_test=True)
     if refusal is not None:
         return refusal
     base_url, pin = checked
@@ -409,17 +513,13 @@ def test_connection():
             })
         
         logger.info(f"OpnSense test successful: {len(ca_rows)} CAs, {len(cert_rows)} certificates")
-        return success_response(data={
-            "items": items,
-            "stats": {
-                "cas": len(ca_rows),
-                "certificates": len(cert_rows)
-            }
-        })
-    
+        return test_passed_response(
+            f"Connected: {len(ca_rows)} CA(s), {len(cert_rows)} certificate(s)",
+            data={"items": items, "stats": {"cas": len(ca_rows), "certificates": len(cert_rows)}})
+
     except requests.exceptions.Timeout:
         logger.error(f"OpnSense connection timeout: {host}:{port}")
-        return error_response("Connection timeout. Check host and port.", 408)
+        return test_verdict_response("Connection timeout. Check host and port.", reason='timeout')
 
     # SSLError MUST precede ConnectionError (it is a subclass): the generic
     # handler's "Check host and port." misdiagnoses a certificate failure —
@@ -428,14 +528,24 @@ def test_connection():
     # this form's actual checkbox.
     except requests.exceptions.SSLError as e:
         logger.error(f"OpnSense TLS certificate verification failed: {host}:{port}: {e}")
-        return error_response(
+        return test_verdict_response(
             "SSL certificate verification failed. Enable 'Ignore SSL "
             "certificate (self-signed)' or install a certificate trusted "
-            "by UCM on the OPNsense GUI.", 400)
+            "by UCM on the OPNsense GUI.", reason='tls')
 
     except requests.exceptions.ConnectionError:
         logger.error(f"OpnSense connection failed: {host}:{port}")
-        return error_response("Connection failed. Check host and port.", 503)
+        return test_verdict_response("Connection failed. Check host and port.", reason='unreachable')
+
+    except requests.exceptions.HTTPError as e:
+        # The appliance answered, but not with its inventory: refused key, redirect, error page
+        status = getattr(e.response, 'status_code', None)
+        logger.error(f"OpnSense API refused the test: {host}:{port}: {e}")
+        return test_verdict_response(str(e), reason='auth' if status in (401, 403) else 'failed')
+
+    except NotAnInventory as e:
+        logger.error(f"OpnSense test: {host}:{port}: {e}")
+        return test_verdict_response(str(e), reason='failed')
 
     except Exception as e:
         logger.exception(f"OpnSense test error: {str(e)}")
@@ -511,6 +621,8 @@ def import_items():
         "certs_skipped": 0,
         "errors": []
     }
+    # Announced once committed: certificate.imported per row created
+    created_certs = []
     
     try:
         ca_rows = _fetch_rows(session, base_url, api_key, api_secret, 'ca', pin)
@@ -533,10 +645,14 @@ def import_items():
         if ca_selected and not has_permission('write:cas', g.permissions):
             return error_response('write:cas permission required to import CAs', 403)
 
-        # Import CAs first so certificate caref links can resolve in the same transaction.
-        for item_id in selected_ids:
-            if item_id not in all_cas:
-                continue
+        # Import CAs first so certificate caref links can resolve in the same transaction;
+        # self-signed ones before their cross-certificates, which attach to them.
+        created_cas = []
+        attached_cross = []
+        keys_stored = []
+        attached_refids = {}
+        for item_id in sorted((i for i in selected_ids if i in all_cas),
+                              key=lambda i: not _is_self_signed(_encoded_cert(all_cas[i]))):
 
             ca_data = all_cas[item_id]
             ca_refid = _refid(ca_data)
@@ -547,12 +663,33 @@ def import_items():
                 stats['errors'].append(f"CA '{_display_name(ca_data, item_id)}' is missing refid or certificate data")
                 continue
             
+            unreadable = stored_pem_refusal(crt)
+            if unreadable:
+                stats['cas_skipped'] += 1
+                stats['errors'].append(f"CA '{_display_name(ca_data, item_id)}': {unreadable}")
+                continue
+
             # Check if already exists by refid
             existing = CA.query.filter_by(refid=ca_refid).first()
             if existing:
                 stats['cas_skipped'] += 1
                 continue
             
+            # A cross-certificate of a CA already held is attached to it, not stored as a second CA
+            try:
+                attached = cross_certs.attach_to_counterpart(crt, 'import')
+            except cross_certs.CrossCertError as e:
+                stats['cas_skipped'] += 1
+                stats['errors'].append(f"CA '{ca_data.get('descr')}': {e.message}")
+                continue
+            if attached:
+                attached_cross.append(attached)
+                attached_refids[ca_refid] = attached[0].refid
+                stats['cas_cross_attached'] = stats.get('cas_cross_attached', 0) + 1
+                if _keep_attached_key(attached[0], ca_data, stats):
+                    keys_stored.append(attached[0])
+                continue
+
             # Check for duplicate by description (same CA, different refid from OPNsense)
             duplicate_by_name = CA.query.filter_by(
                 descr=ca_data.get('descr'),
@@ -565,6 +702,12 @@ def import_items():
                 stats['errors'].append(f"CA '{ca_data.get('descr')}' already exists with refid {duplicate_by_name.refid}")
                 continue
             
+            weak = weak_ca_key_refusal(_decoded_private_key(ca_data))
+            if weak:
+                stats['cas_skipped'] += 1
+                stats['errors'].append(f"CA '{_display_name(ca_data, item_id)}' not imported: {weak}")
+                continue
+
             cert_info = _parse_cert(crt)
             try:
                 serial = int(ca_data.get('serial') or 0)
@@ -589,7 +732,22 @@ def import_items():
             )
             
             db.session.add(ca)
+            created_cas.append(ca)
             stats['cas_imported'] += 1
+
+        # Linked once the whole batch exists, so a CA listed before its parent is chained too
+        db.session.flush()
+        from services.ca_service import CAService
+        for ca in created_cas:
+            ca.caref = _signing_parent(ca)
+        # Revoked by its issuer before the import (record or served CRL): it arrives revoked (#343, #494)
+        for ca in created_cas:
+            CAService.apply_persisted_revocation(ca)
+        # BR 1.1: a refusal (CabfRefused) refuses the whole import
+        from services.cabf import activation as cabf_activation
+        cabf_activation.flow_down_linked(created_cas)
+        from services.ca import parent_confirmation
+        unverifiable_parents = parent_confirmation.notices([ca for ca in created_cas if not ca.caref])
 
         for item_id in selected_ids:
             if item_id in all_certs:
@@ -603,6 +761,12 @@ def import_items():
                     stats['errors'].append(f"Certificate '{_display_name(cert_data, item_id)}' is missing refid or certificate data")
                     continue
                 
+                unreadable = stored_pem_refusal(crt)
+                if unreadable:
+                    stats['certs_skipped'] += 1
+                    stats['errors'].append(f"Certificate '{_display_name(cert_data, item_id)}': {unreadable}")
+                    continue
+
                 # Check if already exists by refid
                 existing = Certificate.query.filter_by(refid=cert_refid).first()
                 if existing:
@@ -623,8 +787,15 @@ def import_items():
                 
                 cert_info = _parse_cert(crt)
                 caref = cert_data.get('caref') or None
-                if caref and not CA.query.filter_by(refid=caref).first():
-                    caref = None
+                caref = attached_refids.get(caref, caref)
+                if caref:
+                    caref = _entry_issuer_refid(CA.query.filter_by(refid=caref).first(), crt)
+                # uix_certificates_ca_serial: a config may hold the same certificate twice
+                if Certificate.stored_under(caref, cert_info['serial_number']):
+                    stats['certs_skipped'] += 1
+                    stats['errors'].append(f"Certificate '{_display_name(cert_data, item_id)}': serial "
+                                           f"{cert_info['serial_number']} {Certificate.DUPLICATE_SERIAL}")
+                    continue
                  
                 # Create certificate
                 cert = Certificate(
@@ -648,14 +819,25 @@ def import_items():
                     imported_from='opnsense',
                     created_by='import'
                 )
+                apply_persisted_revocation(cert)
                 
                 db.session.add(cert)
+                created_certs.append(cert)
                 stats['certs_imported'] += 1
         
         # Commit all changes
         ok, _err = safe_commit(logger, "Failed to import OPNsense data")
         if not ok:
             return _err
+        for ca, row in attached_cross:
+            cross_certs.announce(ca, 'attached', row, 'import')
+        from services.webhook_service import emit_cert_imported
+        for cert in created_certs:
+            emit_cert_imported(cert.to_dict(), ca_refid=cert.caref, actor=g.current_user.username)
+        for ca in keys_stored:
+            AuditService.log_action(action='ca_key_imported', resource_type='ca', resource_id=ca.id,
+                                    resource_name=ca.descr, details=f'Private key imported for CA: {ca.descr}',
+                                    success=True)
         
         AuditService.log_action(
             action='opnsense_import',
@@ -672,8 +854,11 @@ def import_items():
                 "cas": stats['cas_imported'],
                 "certificates": stats['certs_imported']
             },
+            "cross_certificates_attached": stats.get('cas_cross_attached', 0),
             "skipped": stats['cas_skipped'] + stats['certs_skipped'],
-            "errors": stats['errors']
+            "errors": stats['errors'],
+            # CAs left without a parent whose signature cannot be checked here, with the one proposed
+            "unverifiable_parents": unverifiable_parents,
         })
     
     except requests.exceptions.SSLError as e:
@@ -686,6 +871,12 @@ def import_items():
             "certificate (self-signed)' or install a certificate trusted "
             "by UCM on the OPNsense GUI.", 400)
 
+    except FipsRestricted:
+        db.session.rollback()
+        raise  # the app handler answers 400 with the FIPS or CA/Browser Forum problem type
+    except ParentGone:
+        db.session.rollback()
+        return error_response(PARENT_GONE, 409)
     except Exception as e:
         db.session.rollback()
         logger.exception(f"OpnSense import failed: {str(e)}")

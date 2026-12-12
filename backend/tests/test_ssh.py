@@ -25,7 +25,8 @@ import pytest
 import json
 import os
 import sys
-from tests.conftest import get_json, assert_success, assert_error
+from tests.conftest import get_json, assert_success, assert_error, assert_refused
+from tests.ssh_cleanup import ssh_rows_stay_in_their_module  # noqa: F401
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -53,13 +54,14 @@ def put_json(client, url, data):
     return client.put(url, data=json.dumps(data), content_type=CONTENT_JSON)
 
 
-def _create_ssh_ca(auth_client, ca_type='user', descr=None, key_type='ed25519'):
+def _create_ssh_ca(auth_client, ca_type='user', descr=None, key_type='ed25519', **extra):
     """Helper to create an SSH CA and return the response data."""
     payload = {
         'descr': descr or f'Test {ca_type.capitalize()} CA',
         'ca_type': ca_type,
         'key_type': key_type,
         'allow_any_principal': True,
+        **extra,
     }
     r = post_json(auth_client, '/api/v2/ssh/cas', payload)
     assert r.status_code == 201, f'Create SSH CA failed ({r.status_code}): {r.data}'
@@ -544,7 +546,7 @@ class TestSignSSHCertificate:
         assert data['valid_to'] is not None
 
     def test_sign_certificate_custom_key_id(self, auth_client):
-        ca = _create_ssh_ca(auth_client, descr='KeyID CA')
+        ca = _create_ssh_ca(auth_client, descr='KeyID CA', allow_custom_key_id=True)
         pub_key = _generate_test_ssh_key()
         payload = {
             'ca_id': ca['id'],
@@ -597,7 +599,7 @@ class TestSignSSHCertificate:
             'principals': ['testuser'],
         }
         r = post_json(auth_client, '/api/v2/ssh/certificates', payload)
-        assert r.status_code in (400, 404, 500)
+        assert_refused(r, 400, 'SSH CA not found: 999999')
 
     def test_sign_certificate_invalid_public_key(self, auth_client):
         ca = _create_ssh_ca(auth_client, descr='Bad Key CA')
@@ -608,7 +610,7 @@ class TestSignSSHCertificate:
             'principals': ['testuser'],
         }
         r = post_json(auth_client, '/api/v2/ssh/certificates', payload)
-        assert r.status_code in (400, 500)
+        assert_refused(r, 400, 'Invalid SSH public key format')
 
     def test_sign_increments_serial(self, auth_client):
         """Each certificate from the same CA should have an incrementing serial."""
@@ -705,7 +707,7 @@ class TestListSSHCertificates:
             assert cert['cert_type'] == 'user'
 
     def test_list_certificates_search(self, auth_client):
-        ca = _create_ssh_ca(auth_client, descr='Search Cert CA')
+        ca = _create_ssh_ca(auth_client, descr='Search Cert CA', allow_custom_key_id=True)
         pub_key = _generate_test_ssh_key()
         post_json(auth_client, '/api/v2/ssh/certificates', {
             'ca_id': ca['id'], 'public_key': pub_key,
@@ -755,7 +757,7 @@ class TestGetSSHCertificate:
 class TestDeleteSSHCertificate:
     """DELETE /api/v2/ssh/certificates/<id>"""
 
-    def test_delete_certificate(self, auth_client):
+    def test_delete_certificate(self, app, auth_client):
         ca = _create_ssh_ca(auth_client, descr='Delete Cert CA')
         pub_key = _generate_test_ssh_key()
         r = post_json(auth_client, '/api/v2/ssh/certificates', {
@@ -764,10 +766,14 @@ class TestDeleteSSHCertificate:
         })
         cert = assert_success(r, status=201)
 
-        # A valid certificate cannot be deleted: it is revoked first
-        revoked = post_json(auth_client, f'/api/v2/ssh/certificates/{cert["id"]}/revoke',
-                            {'reason': 'unspecified'})
-        assert_success(revoked)
+        # A certificate is deleted once expired, revoked or not (the KRL needs it until then)
+        from datetime import timedelta
+        from models import db
+        from models.ssh import SSHCertificate
+        from utils.datetime_utils import utc_now
+        with app.app_context():
+            db.session.get(SSHCertificate, cert['id']).valid_to = utc_now() - timedelta(seconds=1)
+            db.session.commit()
         r = auth_client.delete(f'/api/v2/ssh/certificates/{cert["id"]}')
         assert r.status_code == 204
 

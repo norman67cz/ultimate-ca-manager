@@ -26,9 +26,11 @@ let _loaded = false
 let _pendingKeys = new Set()
 const _listeners = new Set()
 
-function _notify() {
+// `event.signedOut`: a session that was open has just ended (not a check that found none);
+// `event.signedIn`: the server copy of an account that has just signed in (not a session restored)
+function _notify(event = {}) {
   for (const cb of _listeners) {
-    try { cb(_prefs) } catch { /* swallow listener errors */ }
+    try { cb(_prefs, event) } catch { /* swallow listener errors */ }
   }
 }
 
@@ -46,20 +48,21 @@ export function subscribePreferences(cb) {
 }
 
 export function setAuthenticated(value) {
+  const wasSignedIn = _authenticated
   _authenticated = !!value
   if (!_authenticated) {
     _prefs = {}
     _loaded = false
     _pendingKeys = new Set()
-    _notify()
+    _notify({ signedOut: wasSignedIn })
   }
 }
 
 /**
  * Apply a server-provided preferences object (replaces local state).
- * Called by AuthContext after login / verify succeeds.
+ * Called by AuthContext after login / verify succeeds; `event` goes to the subscribers.
  */
-export function applyServerPreferences(prefs) {
+export function applyServerPreferences(prefs, event = {}) {
   if (!prefs || typeof prefs !== 'object') return
   const local = _prefs
   const pending = _pendingKeys
@@ -68,7 +71,7 @@ export function applyServerPreferences(prefs) {
   // Changes made while loading win over the server copy, then go out in one full PUT.
   for (const key of pending) _prefs[key] = local[key]
   _loaded = true
-  _notify()
+  _notify(event)
   if (pending.size && _authenticated) _save()
 }
 

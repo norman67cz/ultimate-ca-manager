@@ -20,7 +20,8 @@ class Route53DnsProvider(BaseDnsProvider):
     - aws_region: AWS Region (default: us-east-1)
     
     Create credentials at: AWS Console > IAM > Users > Security credentials
-    Required permissions: route53:ChangeResourceRecordSets, route53:ListHostedZones, route53:GetHostedZone
+    Required permissions: route53:ChangeResourceRecordSets, route53:ListResourceRecordSets,
+    route53:ListHostedZones, route53:GetHostedZone
     """
     
     PROVIDER_TYPE = "route53"
@@ -92,7 +93,26 @@ class Route53DnsProvider(BaseDnsProvider):
         # Ensure record name ends with dot (FQDN)
         fqdn = record_name if record_name.endswith('.') else f"{record_name}."
         
+        quoted = f'"{record_value}"'
         try:
+            # UPSERT replaces the whole set: re-send the existing values with the new one.
+            try:
+                existing = client.list_resource_record_sets(
+                    HostedZoneId=zone['Id'], StartRecordName=fqdn, StartRecordType='TXT', MaxItems='1'
+                ).get('ResourceRecordSets', [])
+            except Exception as e:
+                # A key without route53:ListResourceRecordSets keeps the single-value write it had
+                if (getattr(e, 'response', None) or {}).get('Error', {}).get('Code') != 'AccessDenied':
+                    raise
+                logger.warning(f"Route53: cannot read {record_name}, writing the new value alone: {self._failure(e)}")
+                existing = []
+            current = next((r for r in existing
+                            if r['Name'].lower() == fqdn.lower() and r['Type'] == 'TXT'), None)
+            if current and ('AliasTarget' in current or 'SetIdentifier' in current):
+                return False, f"{record_name} is an alias or routing-policy TXT record; not overwriting it"
+            values = [r['Value'] for r in (current or {}).get('ResourceRecords', [])]
+            if quoted in values:
+                return True, "Record already present"
             response = client.change_resource_record_sets(
                 HostedZoneId=zone['Id'],
                 ChangeBatch={
@@ -102,10 +122,8 @@ class Route53DnsProvider(BaseDnsProvider):
                         'ResourceRecordSet': {
                             'Name': fqdn,
                             'Type': 'TXT',
-                            'TTL': ttl,
-                            'ResourceRecords': [
-                                {'Value': f'"{record_value}"'}
-                            ]
+                            'TTL': current.get('TTL', ttl) if current else ttl,
+                            'ResourceRecords': [{'Value': v} for v in values + [quoted]]
                         }
                     }]
                 }
@@ -119,7 +137,7 @@ class Route53DnsProvider(BaseDnsProvider):
             logger.error(f"Route53 create record failed: {self._failure(e)}")
             return False, self._failure(e)
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         """Delete TXT record via Route53"""
         zone = self._get_zone(domain)
         if not zone:
@@ -140,22 +158,29 @@ class Route53DnsProvider(BaseDnsProvider):
             records = response.get('ResourceRecordSets', [])
             txt_record = None
             for r in records:
-                if r['Name'] == fqdn and r['Type'] == 'TXT':
+                if r['Name'].lower() == fqdn.lower() and r['Type'] == 'TXT':
                     txt_record = r
                     break
             
             if not txt_record:
                 return True, "Record not found (already deleted?)"
+            if 'AliasTarget' in txt_record or 'SetIdentifier' in txt_record:
+                return False, f"{record_name} is an alias or routing-policy TXT record; not deleting it"
             
-            # Delete the record
+            # Other values belong to other challenges: UPSERT them back, DELETE (exact set) only when none remain
+            values = txt_record.get('ResourceRecords', [])
+            remaining = [r for r in values if not self.txt_matches(r.get('Value'), record_value)]
+            if len(remaining) == len(values):
+                return True, "Record not found (already deleted?)"
+            if remaining:
+                change = {'Action': 'UPSERT', 'ResourceRecordSet': {**txt_record, 'ResourceRecords': remaining}}
+            else:
+                change = {'Action': 'DELETE', 'ResourceRecordSet': txt_record}
             client.change_resource_record_sets(
                 HostedZoneId=zone['Id'],
                 ChangeBatch={
                     'Comment': 'ACME cleanup',
-                    'Changes': [{
-                        'Action': 'DELETE',
-                        'ResourceRecordSet': txt_record
-                    }]
+                    'Changes': [change]
                 }
             )
             

@@ -13,12 +13,14 @@ reader that *decides* already does, so adopting the registry changes what the
 API reports and nothing else. One entry is an exception, `mtls_enabled`,
 where the deciding reader was itself wrong.
 
-Why two flavours of boolean, rather than one:
+Why several flavours of boolean, rather than one:
 
 * `permissive` reads `yes` / `on` / `1` as true, which is what most runtime
   readers do and what an operator hand-editing the table expects;
 * `strict` accepts only the exact string `true`, which is what the readers
-  that configure a socket or grandfather a protocol endpoint do.
+  that configure a socket or grandfather a protocol endpoint do;
+* `strict_off` refuses only on the exact string `false`, for a safeguard that
+  must stay on when its row is garbled (the dedicated TSA signer).
 
 Picking one flavour for everything would silently flip real behaviour. A key
 whose deciding reader is strict keeps strict; the flavour is part of what the
@@ -39,6 +41,11 @@ _FALSE_WORDS = frozenset({'false', '0', 'no', 'off'})
 # style, while the settings dropdown -- which has exactly these options --
 # shows no selection at all. So the row may only hold one of them.
 DATE_FORMATS = ('short', 'iso', 'eu', 'us', 'long')
+
+# The interface's theme families and modes (frontend ThemeContext.jsx); the
+# instance default and the guide's drawn pages accept these and nothing else.
+THEME_FAMILIES = ('atelier', 'aurore', 'sunset', 'metal', 'verre', 'encre', 'phosphore')
+THEME_MODES = ('system', 'dark', 'light')
 
 
 def as_boolean_word(value) -> Optional[str]:
@@ -75,6 +82,11 @@ def bool_permissive(raw: str, default: bool) -> bool:
 def bool_strict(raw: str, default: bool) -> bool:
     """Only the exact word `true` enables. Anything else disables."""
     return str(raw).strip().lower() == 'true'
+
+
+def bool_strict_off(raw: str, default: bool) -> bool:
+    """Only the exact word `false` disables. Anything else enables (fails closed)."""
+    return str(raw).strip().lower() != 'false'
 
 
 def integer(raw: str, default: int) -> int:
@@ -133,6 +145,13 @@ SETTINGS = {
         'the row did not exist before 2.200, so a missing row is an enabled '
         'service; services/tsa_service.tsa_is_enabled decides and is strict'),
 
+    # --- absent means "on", and only the exact word turns it off: RFC 3161 §2.3 wants a
+    # dedicated signer; a 2.x TSA signing with its CA had the explicit false written (step 162)
+    'tsa_require_dedicated_cert': Setting(
+        True, bool_strict_off,
+        'services/tsa_service decides: the CA certificate signs timestamps only '
+        'when the operator wrote false'),
+
     # --- absent means "on", read forgivingly ------------------------------
     'hsts_enabled': Setting(
         True, bool_permissive,
@@ -152,6 +171,14 @@ SETTINGS = {
             raw if raw in DATE_FORMATS else default),
         'stores/dateFormatStore.js honours these five names and ignores '
         'anything else, so a word outside the list is the default here too'),
+
+    # --- the theme of whoever chose none, sign-in page included (#485) ------
+    'instance_theme_family': Setting(
+        'atelier', lambda raw, default: raw if raw in THEME_FAMILIES else default,
+        'the interface reads a family outside its list as Atelier'),
+    'instance_theme_mode': Setting(
+        'system', lambda raw, default: raw if raw in THEME_MODES else default,
+        'system follows the browser, as an account that chose nothing does'),
 
     # --- absent means "off" ------------------------------------------------
     'mtls_enabled': Setting(
@@ -220,8 +247,8 @@ def effective(key: str):
     """
     setting = SETTINGS[key]
     try:
-        from models import SystemConfig
-        row = SystemConfig.query.filter_by(key=key).first()
+        from utils.config_snapshot import config_row
+        row = config_row(key)
     except Exception as exc:                       # no table yet, no app, ...
         logger.debug('settings registry could not read %s: %s', key, exc)
         return setting.fallback()

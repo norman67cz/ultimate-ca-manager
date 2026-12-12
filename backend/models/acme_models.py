@@ -2,13 +2,16 @@
 ACME Protocol Models (RFC 8555)
 Automatic Certificate Management Environment
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from . import db
 import ipaddress
+import logging
 import re
 import secrets
 import json
 from utils.datetime_utils import utc_now, utc_isoformat
+
+logger = logging.getLogger(__name__)
 
 
 class AcmeAccount(db.Model):
@@ -65,6 +68,10 @@ class AcmeAccount(db.Model):
 class AcmeOrder(db.Model):
     """ACME Order - RFC 8555 Section 7.1.3"""
     __tablename__ = 'acme_orders'
+    # The dashboard queue lists the orders that failed recently (migration 139); a certificate's
+    # orders are found by certificate_id (upgrade step 157, the ACME routes, revocation)
+    __table_args__ = (db.Index('ix_acme_orders_status_created_at', 'status', 'created_at'),
+                      db.Index('ix_acme_orders_certificate_id', 'certificate_id'))
     
     id = db.Column(db.Integer, primary_key=True)
     order_id = db.Column(db.String(64), unique=True, nullable=False, index=True, default=lambda: secrets.token_urlsafe(32))
@@ -143,7 +150,8 @@ class AcmeAuthorization(db.Model):
     
     id = db.Column(db.Integer, primary_key=True)
     authorization_id = db.Column(db.String(64), unique=True, nullable=False, index=True, default=lambda: secrets.token_urlsafe(32))
-    order_id = db.Column(db.String(64), db.ForeignKey('acme_orders.order_id'), nullable=True)
+    # Indexed: the order purge finds an order's authorizations by it (migration 171)
+    order_id = db.Column(db.String(64), db.ForeignKey('acme_orders.order_id'), nullable=True, index=True)
     account_id = db.Column(db.String(64), db.ForeignKey('acme_accounts.account_id'), nullable=True)
     
     identifier = db.Column(db.Text, nullable=False)  # JSON of {"type": "dns", "value": "example.com"}
@@ -206,7 +214,8 @@ class AcmeChallenge(db.Model):
     
     id = db.Column(db.Integer, primary_key=True)
     challenge_id = db.Column(db.String(64), unique=True, nullable=False, index=True, default=lambda: secrets.token_urlsafe(32))
-    authorization_id = db.Column(db.String(64), db.ForeignKey('acme_authorizations.authorization_id'), nullable=False)
+    # Indexed: the order purge finds an authorization's challenges by it (migration 171)
+    authorization_id = db.Column(db.String(64), db.ForeignKey('acme_authorizations.authorization_id'), nullable=False, index=True)
     
     type = db.Column(db.String(20), nullable=False)  # http-01, dns-01, tls-alpn-01
     status = db.Column(db.String(20), default='pending', nullable=False)
@@ -277,6 +286,8 @@ class AcmeNonce(db.Model):
 class DnsProvider(db.Model):
     """DNS Provider for automated DNS-01 challenge validation"""
     __tablename__ = 'dns_providers'
+    # Unique since migration 124: a restore tells providers apart by name.
+    __table_args__ = (db.Index('uq_dns_providers_name', 'name', unique=True),)
     
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False)
@@ -343,6 +354,9 @@ class DnsProvider(db.Model):
 class AcmeClientOrder(db.Model):
     """ACME Client Order - Orders initiated BY UCM to external ACME (Let's Encrypt)"""
     __tablename__ = 'acme_client_orders'
+
+    # From this many failed scheduled renewals on, one attempt a day
+    RENEWAL_FAILURES_BEFORE_DAILY = 5
     
     id = db.Column(db.Integer, primary_key=True)
     
@@ -383,8 +397,8 @@ class AcmeClientOrder(db.Model):
         db.Integer, db.ForeignKey('acme_client_accounts.id'), nullable=True, index=True
     )
     
-    # Resulting certificate (after issuance)
-    certificate_id = db.Column(db.Integer, db.ForeignKey('certificates.id'))
+    # Resulting certificate (after issuance); indexed for the work queue (migration 139)
+    certificate_id = db.Column(db.Integer, db.ForeignKey('certificates.id'), index=True)
     
     # Auto-renewal settings
     renewal_enabled = db.Column(db.Boolean, default=True)
@@ -394,6 +408,19 @@ class AcmeClientOrder(db.Model):
     # Error tracking
     error_message = db.Column(db.Text)
     last_error_at = db.Column(db.DateTime)
+
+    # Key sent in a finalize request, kept until its certificate is imported (``pending_key``)
+    _pending_key = db.Column('pending_key', db.Text)
+    # Lease of the renewal or finalization running on this order (services/acme/order_lease.py)
+    renewal_claimed_at = db.Column(db.DateTime)
+    # JSON list of replaced certificates whose revocation the CA has not confirmed yet
+    upstream_revocations = db.Column(db.Text)
+    # JSON list of {certificate_id, serial, fingerprint} a renewal moved off into a new row:
+    # still this account's. Matched by serial and SHA-256 fingerprint, the id is informative
+    replaced_certificates = db.Column(db.Text)
+    # On the order a renewal opens: the order it renews
+    renewal_of_order_id = db.Column(
+        db.Integer, db.ForeignKey('acme_client_orders.id', ondelete='SET NULL'), nullable=True, index=True)
     
     # Proxy order fields
     is_proxy_order = db.Column(db.Boolean, default=False)
@@ -401,6 +428,8 @@ class AcmeClientOrder(db.Model):
     client_jwk_thumbprint = db.Column(db.String(64))
     upstream_order_url = db.Column(db.Text)
     upstream_authz_urls = db.Column(db.Text)  # JSON array of authorization URLs
+    # Upstream authz URLs this order's client deactivated (RFC 8555 §7.5.2), JSON array
+    deactivated_authz_urls = db.Column(db.Text)
     # Link to local AcmeAccount (the proxy client account that initiated this order).
     # Nullable for direct (non-proxy) client orders or legacy rows pre-migration 021.
     account_id = db.Column(db.String(64), db.ForeignKey('acme_accounts.account_id'),
@@ -415,10 +444,85 @@ class AcmeClientOrder(db.Model):
     dns_provider = db.relationship('DnsProvider', back_populates='client_orders')
     certificate = db.relationship('Certificate', foreign_keys=[certificate_id])
     account = db.relationship('AcmeAccount', foreign_keys=[account_id])
+    # SQLite does not honour the link's ondelete: the ORM deletes them with the order
+    proxy_links = db.relationship('AcmeProxyChallengeLink', cascade='all, delete-orphan')
     acme_client_account = db.relationship(
         'AcmeClientAccount', foreign_keys=[acme_client_account_id]
     )
     
+    @property
+    def pending_key(self):
+        """PEM private key awaiting its certificate; None when there is none.
+        Stored like ``Certificate.prv``, under the master key when it is enabled."""
+        if not self._pending_key:
+            return None
+        from utils.key_codec import load_pem_bytes
+        try:
+            return load_pem_bytes(self._pending_key, context=f'ACME order {self.id}').decode()
+        except ValueError as exc:  # under another master key, or damaged: no usable key
+            logger.warning("Pending key of ACME order %s not readable: %s", self.id, exc)
+            return None
+
+    @pending_key.setter
+    def pending_key(self, value):
+        if value:
+            from utils.key_codec import store_pem_bytes
+            self._pending_key = store_pem_bytes(value.encode())
+        else:
+            self._pending_key = None
+
+    @staticmethod
+    def parse_upstream_revocations(text):
+        try:
+            entries = json.loads(text) if text else []
+        except ValueError:
+            return []
+        return entries if isinstance(entries, list) else []
+
+    @property
+    def upstream_revocations_list(self):
+        return self.parse_upstream_revocations(self.upstream_revocations)
+
+    @upstream_revocations_list.setter
+    def upstream_revocations_list(self, entries):
+        self.upstream_revocations = json.dumps(entries) if entries else None
+
+    @staticmethod
+    def _fingerprint(certificate) -> str:
+        return (getattr(certificate, 'thumbprint_sha256', '') or '').replace(':', '').lower()
+
+    def _replaced_entries(self) -> list:
+        try:
+            entries = json.loads(self.replaced_certificates) if self.replaced_certificates else []
+        except ValueError:
+            return []
+        return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+    def names_replaced(self, certificate) -> bool:
+        """Whether a renewal of this order moved off ``certificate``.
+
+        Serial and fingerprint survive a restore elsewhere; an entry without a
+        fingerprint (written before 2.253) falls back on the row number.
+        """
+        fingerprint = self._fingerprint(certificate)
+        for entry in self._replaced_entries():
+            if entry.get('serial') != certificate.serial_number:
+                continue
+            if entry.get('fingerprint') and fingerprint:
+                if entry['fingerprint'] == fingerprint:
+                    return True
+            elif entry.get('certificate_id') == certificate.id:
+                return True
+        return False
+
+    def add_replaced(self, certificate) -> None:
+        if certificate is None or self.names_replaced(certificate):
+            return
+        entries = self._replaced_entries()
+        entries.append({'certificate_id': certificate.id, 'serial': certificate.serial_number,
+                        'fingerprint': self._fingerprint(certificate) or None})
+        self.replaced_certificates = json.dumps(entries)
+
     @property
     def domains_list(self):
         """Parse domains JSON to list"""
@@ -446,7 +550,50 @@ class AcmeClientOrder(db.Model):
     def set_challenges_dict(self, challenges):
         """Set challenges from dict"""
         self.challenges_data = json.dumps(challenges)
+
+    # Proxy challenge states written with the server's naive local time before they were UTC
+    _LOCAL_TIME_STATES = ('submitted_at', 'abandoned_at', 'failed_at')
+
+    def challenges_for_api(self):
+        """challenges_dict with each proxy challenge state's time in UTC, ending in Z."""
+        from utils.datetime_utils import utc_iso_text
+        challenges = self.challenges_dict
+        for state in challenges.values() if isinstance(challenges, dict) else ():
+            if not isinstance(state, dict):
+                continue
+            for key in ('started_at',) + self._LOCAL_TIME_STATES:
+                value = state.get(key)
+                if not isinstance(value, str):
+                    continue
+                try:
+                    moment = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                except ValueError:
+                    continue
+                if moment.tzinfo is None and key in self._LOCAL_TIME_STATES:
+                    state[key] = utc_isoformat(moment.astimezone(timezone.utc))
+                else:
+                    state[key] = utc_iso_text(value)
+        return challenges
+
+    @property
+    def deactivated_authz_list(self):
+        """Upstream authz URLs deactivated by this order's client."""
+        try:
+            urls = json.loads(self.deactivated_authz_urls or '[]')
+        except (TypeError, ValueError):
+            return []
+        return [url for url in urls if isinstance(url, str)] if isinstance(urls, list) else []
+
+    def mark_authz_deactivated(self, authz_url):
+        urls = self.deactivated_authz_list
+        if authz_url not in urls:
+            self.deactivated_authz_urls = json.dumps(urls + [authz_url])
     
+    @property
+    def renewal_retry_daily(self):
+        """True once failed scheduled renewals have slowed to one attempt a day."""
+        return (self.renewal_failures or 0) >= self.RENEWAL_FAILURES_BEFORE_DAILY
+
     @property
     def primary_domain(self):
         """Get the primary (first) domain"""
@@ -495,11 +642,17 @@ class AcmeClientOrder(db.Model):
             'source_certificate_id': self.source_certificate_id,
             'status': self.status,
             'order_url': self.order_url,
-            'challenges': self.challenges_dict,
+            'challenges': self.challenges_for_api(),
             'dns_provider_id': self.dns_provider_id,
             'dns_provider_name': self.dns_provider.name if self.dns_provider else None,
             'certificate_id': self.certificate_id,
             'renewal_enabled': self.renewal_enabled,
+            'opened_by_renewal': self.renewal_of_order_id is not None,
+            'renewal_failures': self.renewal_failures or 0,
+            'renewal_retry_daily': self.renewal_retry_daily,
+            'upstream_revocations_owed': len(self.upstream_revocations_list),
+            'last_renewal_at': utc_isoformat(self.last_renewal_at),
+            'last_error_at': utc_isoformat(self.last_error_at),
             'error_message': self.error_message,
             'is_proxy_order': bool(self.is_proxy_order),
             'acme_client_account_id': self.acme_client_account_id,
@@ -514,6 +667,23 @@ class AcmeClientOrder(db.Model):
     
     def __repr__(self):
         return f'<AcmeClientOrder {self.primary_domain} status={self.status}>'
+
+
+class AcmeProxyChallengeLink(db.Model):
+    """Which proxy order, identifier and authorization an upstream challenge belongs to,
+    per requester: shared by every worker and node, unlike a process cache."""
+    __tablename__ = 'acme_proxy_challenge_links'
+    # Ids never reused, as step 142 creates the table
+    __table_args__ = {'sqlite_autoincrement': True}
+
+    id = db.Column(db.Integer, primary_key=True)
+    # SHA-256 of (challenge URL, requester account, requester thumbprint)
+    key_sha256 = db.Column(db.String(64), unique=True, nullable=False)
+    order_id = db.Column(db.Integer, db.ForeignKey('acme_client_orders.id', ondelete='CASCADE'),
+                         nullable=False, index=True)
+    identifier = db.Column(db.String(255))
+    authz_url = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=utc_now, nullable=False, index=True)
 
 
 class AcmeDomain(db.Model):
@@ -618,6 +788,11 @@ class AcmeEabCredential(db.Model):
     notes = db.Column(db.Text, nullable=True)
     # JSON list of domain patterns; NULL = unrestricted, [] = nothing allowed.
     _allowed_domains = db.Column('allowed_domains', db.Text, nullable=True)
+    # JSON lists (#491): validation types (dv, ov, iv, ev, none) and ACME profile names,
+    # NULL = unrestricted, [] = nothing; quota rules {count, window_seconds, validation_type}.
+    _allowed_validation_types = db.Column('allowed_validation_types', db.Text, nullable=True)
+    _allowed_profiles = db.Column('allowed_profiles', db.Text, nullable=True)
+    _quotas = db.Column('quotas', db.Text, nullable=True)
 
     # --- Encrypted property accessor ---
 
@@ -662,6 +837,9 @@ class AcmeEabCredential(db.Model):
             'used_by_account_id': self.used_by_account_id,
             'revoked_at': utc_isoformat(self.revoked_at) if self.revoked_at else None,
             'allowed_domains': self.allowed_domains,
+            'allowed_validation_types': self.allowed_validation_types,
+            'allowed_profiles': self.allowed_profiles,
+            'quotas': self.quotas,
         }
         if include_secret:
             data['hmac_key'] = self.hmac_key_b64
@@ -735,6 +913,70 @@ class AcmeEabCredential(db.Model):
                 patterns.append(pattern)
         return patterns
 
+    # --- Validation type, profile and quota restrictions (#491) ---
+
+    @staticmethod
+    def _json_list(raw):
+        """The stored list; None for NULL; [] when unreadable, so it blocks everything."""
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    @staticmethod
+    def _dump_list(value, field):
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return json.dumps(list(value))
+        raise TypeError(f'{field} must be a list or None')
+
+    @property
+    def allowed_validation_types(self):
+        kinds = self._json_list(self._allowed_validation_types)
+        if kinds is None:
+            return None
+        return [k for k in dict.fromkeys(str(k).lower() for k in kinds if isinstance(k, str))
+                if k in EAB_VALIDATION_TYPES]
+
+    @allowed_validation_types.setter
+    def allowed_validation_types(self, value):
+        self._allowed_validation_types = self._dump_list(value, 'allowed_validation_types')
+
+    @property
+    def allowed_profiles(self):
+        names = self._json_list(self._allowed_profiles)
+        if names is None:
+            return None
+        return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+    @allowed_profiles.setter
+    def allowed_profiles(self, value):
+        self._allowed_profiles = self._dump_list(value, 'allowed_profiles')
+
+    @property
+    def quotas(self):
+        """The quota rules; None when unlimited. An unreadable rule reads as a limit of zero."""
+        rules = self._json_list(self._quotas)
+        if rules is None:
+            return None
+        if not rules and self._quotas.strip() != '[]':
+            return [_NOTHING_ALLOWED]
+        out = []
+        for rule in rules:
+            try:
+                out.extend(clean_eab_quotas([rule]))
+            except ValueError:
+                out.append(_NOTHING_ALLOWED)
+        return out
+
+    @quotas.setter
+    def quotas(self, value):
+        self._quotas = self._dump_list(value, 'quotas')
+
     def allows_identifier(self, identifier: dict) -> bool:
         """Whether this credential may request ``identifier`` ({type, value})."""
         patterns = self.allowed_domains
@@ -764,6 +1006,89 @@ class AcmeEabCredential(db.Model):
             elif pattern == value:
                 return True
         return False
+
+
+# The validation types an EAB may restrict: those of certificates.validation_type, and 'none'
+# for a certificate without a CA/Browser Forum reserved policy
+EAB_VALIDATION_TYPES = ('dv', 'ov', 'iv', 'ev', 'none')
+EAB_QUOTA_MAX_RULES = 20
+EAB_QUOTA_MAX_COUNT = 1_000_000
+EAB_QUOTA_MIN_WINDOW = 1
+EAB_QUOTA_MAX_WINDOW = 3650 * 86400  # utils.validity.MAX_VALIDITY_DAYS, ten years
+_NOTHING_ALLOWED = {'count': 0, 'window_seconds': EAB_QUOTA_MAX_WINDOW, 'validation_type': None}
+
+
+def _whole(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def clean_eab_validation_types(raw):
+    """None, or the validated lower-case list; ValueError with a message."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(k, str) for k in raw):
+        raise ValueError('allowed_validation_types must be null or an array of strings')
+    kinds = list(dict.fromkeys(k.strip().lower() for k in raw))
+    unknown = [k for k in kinds if k not in EAB_VALIDATION_TYPES]
+    if unknown:
+        raise ValueError(f"Unknown validation type: {', '.join(unknown)} "
+                         f"(expected {', '.join(EAB_VALIDATION_TYPES)})")
+    return kinds
+
+
+def clean_eab_profiles(raw):
+    """None, or the list of profile names, de-duplicated; ValueError with a message."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(n, str) for n in raw):
+        raise ValueError('allowed_profiles must be null or an array of strings')
+    names = list(dict.fromkeys(n.strip() for n in raw if n.strip()))
+    if len(names) > 100 or any(len(n) > 255 for n in names):
+        raise ValueError('allowed_profiles accepts at most 100 names of 255 characters')
+    return names
+
+
+def clean_eab_quotas(raw):
+    """None, or the list of rules {count, window_seconds, validation_type}; ValueError."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError('quotas must be null or an array of rules')
+    if len(raw) > EAB_QUOTA_MAX_RULES:
+        raise ValueError(f'quotas accepts at most {EAB_QUOTA_MAX_RULES} rules')
+    rules = []
+    for rule in raw:
+        if not isinstance(rule, dict):
+            raise ValueError('Each quota rule must be an object {count, window_seconds, validation_type}')
+        count, window, kind = rule.get('count'), rule.get('window_seconds'), rule.get('validation_type')
+        if not _whole(count) or not 1 <= count <= EAB_QUOTA_MAX_COUNT:
+            raise ValueError(f'Quota count must be a whole number from 1 to {EAB_QUOTA_MAX_COUNT}')
+        if not _whole(window) or not EAB_QUOTA_MIN_WINDOW <= window <= EAB_QUOTA_MAX_WINDOW:
+            raise ValueError(f'Quota window_seconds must be a whole number from {EAB_QUOTA_MIN_WINDOW} '
+                             f'to {EAB_QUOTA_MAX_WINDOW} (ten years)')
+        if kind is not None:
+            if not isinstance(kind, str) or kind.strip().lower() not in EAB_VALIDATION_TYPES:
+                raise ValueError(f"Unknown quota validation type: {kind} "
+                                 f"(expected null or one of {', '.join(EAB_VALIDATION_TYPES)})")
+            kind = kind.strip().lower()
+        rules.append({'count': count, 'window_seconds': window, 'validation_type': kind})
+    return rules
+
+
+class AcmeEabIssuance(db.Model):
+    """One certificate issued, or being issued, under an EAB credential: what its quotas count (#491).
+
+    Keyed on the credential's kid, which a restore keeps and no other credential reuses; a row is
+    written under the credential's row lock before signing and removed when the signing fails.
+    """
+    __tablename__ = 'acme_eab_issuances'
+    __table_args__ = (db.Index('ix_acme_eab_issuances_kid_issued_at', 'eab_kid', 'issued_at'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    eab_kid = db.Column(db.String(255), nullable=False)
+    order_id = db.Column(db.String(64))
+    validation_type = db.Column(db.String(4), nullable=False)
+    issued_at = db.Column(db.DateTime, nullable=False)
 
 
 _LABEL_RE = re.compile(r'^(?!-)[a-z0-9_-]{1,63}(?<!-)$')

@@ -8,11 +8,13 @@
  * asked, while the Account page (which goes through ExportModal) sent
  * include_key: false for that same certificate and format.
  *
- * Both surfaces now render ExportModal, so the request is decided by what the
- * operator ticked rather than by which page they happened to start from.
+ * Both surfaces now render an export dialog with the same props (ExportModal on the Account
+ * page, the Certificates zone's ExportDialog in the dock of this page), so the request is
+ * decided by what the operator ticked rather than by which page they happened to start from.
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router'
 
 const serviceMocks = vi.hoisted(() => ({
   getAll: vi.fn(),
@@ -23,30 +25,35 @@ const serviceMocks = vi.hoisted(() => ({
   delete: vi.fn(),
 }))
 const downloadBlob = vi.hoisted(() => vi.fn())
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  i18n: {
+    t: (key, fallback) => (typeof fallback === 'string' ? fallback : key),
+    i18n: { language: 'en', changeLanguage: () => {}, on: () => {}, off: () => {} },
+  },
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(true), showPrompt: () => {},
+  },
+}))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key, fallback) => (typeof fallback === 'string' ? fallback : key),
-    i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
-  }),
+  useTranslation: () => stable.i18n,
   Trans: ({ children }) => children,
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(true), showPrompt: vi.fn(),
-  }),
+  useNotification: () => stable.notify,
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
 }))
 
-vi.mock('../../contexts/WindowManagerContext', () => ({
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+vi.mock('../../contexts/InspectorContext', () => ({
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 vi.mock('../../hooks', async () => {
@@ -81,9 +88,9 @@ const ROW = {
 }
 
 async function openRowExport() {
-  render(<UserCertificatesPage />)
-  await screen.findByTitle('common.export')
-  fireEvent.click(screen.getByTitle('common.export'))
+  render(<MemoryRouter><UserCertificatesPage /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole('button', { name: ROW.name }))
+  fireEvent.click(await screen.findByRole('button', { name: 'common.export' }))
   await screen.findByText('PEM')
 }
 
@@ -99,7 +106,7 @@ describe('user certificate export sends what was actually asked for', () => {
 
   it('does not ship the private key with a plain PEM export', async () => {
     await openRowExport()
-    fireEvent.click(screen.getByText('Download'))
+    fireEvent.click(screen.getByText('export.download'))
 
     await waitFor(() => expect(serviceMocks.export).toHaveBeenCalledTimes(1))
     const [id, format, options] = serviceMocks.export.mock.calls[0]
@@ -112,15 +119,15 @@ describe('user certificate export sends what was actually asked for', () => {
 
   it('offers the same formats as every other export surface', async () => {
     await openRowExport()
-    ;['PEM', 'DER', 'P7B / PKCS#7', 'P12 / PKCS#12', 'JKS'].forEach(label =>
+    ;['PEM', 'DER', 'PKCS#7', 'PKCS#12', 'JKS'].forEach(label =>
       expect(screen.getByText(label)).toBeInTheDocument()
     )
   })
 
   it('ships the key only when the operator ticks it', async () => {
     await openRowExport()
-    fireEvent.click(screen.getByText('Include private key'))
-    fireEvent.click(screen.getByText('Download'))
+    fireEvent.click(screen.getByText('export.includeKey'))
+    fireEvent.click(screen.getByText('export.download'))
 
     await waitFor(() => expect(serviceMocks.export).toHaveBeenCalledTimes(1))
     expect(serviceMocks.export.mock.calls[0][2].includeKey).toBe(true)

@@ -5,6 +5,7 @@ CRL & OCSP Routes v2.0
 from flask import Blueprint, request, g
 from auth.unified import require_auth
 from fips_mode import FipsRestricted
+from utils.encryption import SecretUnreadable
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
 from utils.protocol_url import get_protocol_base_url
@@ -12,7 +13,9 @@ from utils.trusted_proxy import client_ip
 from models import db, CA, AuditLog
 from models.crl import CRLMetadata
 from services.crl_service import CRLService
+from services.crl import CRLSigningKeyMismatch
 from services.audit_service import AuditService
+from services.cabf import CabfRefused, revocation as cabf_revocation
 from datetime import timedelta
 import logging
 
@@ -25,12 +28,11 @@ CRL_ALLOWED_DIGESTS = ('sha256', 'sha384', 'sha512')
 
 def _next_publish(ca, crl):
     """Next scheduled publication (#207) — None when no cadence is configured."""
-    if not ca or not ca.crl_publish_interval_hours or not crl:
+    interval = cabf_revocation.publish_interval_hours(ca) if ca else None
+    if not interval or not crl:
         return None
     from utils.datetime_utils import utc_isoformat
-    return utc_isoformat(
-        crl.this_update + timedelta(hours=ca.crl_publish_interval_hours)
-    )
+    return utc_isoformat(crl.this_update + timedelta(hours=interval))
 
 
 @bp.route('/api/v2/crl', methods=['GET'])
@@ -152,6 +154,12 @@ def regenerate_crl(ca_id):
         )
     except FipsRestricted:
         raise  # the app handler answers 400 with the FIPS problem type
+    except CRLSigningKeyMismatch as e:
+        return error_response(str(e), 409)
+    except SecretUnreadable as e:
+        # The message names the secret, never its value: the operator knows what to restore
+        logger.error(f'Failed to regenerate CRL: {e}')
+        return error_response(str(e), 500)
     except Exception as e:
         logger.error(f'Failed to regenerate CRL: {e}')
         return error_response("Failed to regenerate CRL", 500)
@@ -167,9 +175,21 @@ def toggle_auto_regen(ca_id):
     
     data = request.get_json() or {}
     enabled = data.get('enabled', not ca.cdp_enabled)  # Toggle if not specified
-    
+    from services.cabf import revocation as cabf_revocation
+    refusal = cabf_revocation.cdp_off_refusal(ca, enabled)
+    if refusal:
+        return error_response(refusal, 409)
+
     try:
         ca.cdp_enabled = enabled
+        if not enabled:
+            # Written, then judged on the mode as a concurrent activation committed it (BR 4.9.7)
+            db.session.flush()
+            db.session.refresh(ca, ['cabf_mode'])
+            refusal = cabf_revocation.cdp_off_refusal(ca, enabled)
+            if refusal:
+                db.session.rollback()
+                return error_response(refusal, 409)
         
         # Auto-generate CDP URL if enabling and no URLs configured
         primary_cdp = ca.get_primary_cdp_url()
@@ -236,7 +256,9 @@ def regenerate_delta_crl(ca_id):
         return error_response('CDP is not enabled for this CA', 400)
     if not ca.delta_crl_enabled:
         return error_response('Delta CRL is not enabled for this CA', 400)
-    
+    if cabf_revocation.in_mode(ca):
+        raise CabfRefused(cabf_revocation.crl_setting_violations(ca, None, None, True))
+
     try:
         username = getattr(g, 'user', {}).get('username', 'admin') if hasattr(g, 'user') else 'admin'
         crl_metadata = CRLService.generate_delta_crl(ca.id, username=username)
@@ -246,6 +268,8 @@ def regenerate_delta_crl(ca_id):
             data['caref'] = ca.refid
         
         return success_response(data=data, message='Delta CRL generated successfully')
+    except CRLSigningKeyMismatch as e:
+        return error_response(str(e), 409)
     except ValueError as e:
         logger.warning(f'Delta CRL generation rejected for CA {ca_id}: {e}')
         msg = str(e)
@@ -316,11 +340,26 @@ def configure_crl(ca_id):
                 ca.crl_publish_interval_hours = interval
 
         if 'digest' in data:
-            digest = str(data['digest']).lower().strip()
-            if digest not in CRL_ALLOWED_DIGESTS:
+            digest = str(data['digest'] or '').lower().strip()
+            if ca.effective_crl_digest() is None:
+                # A key that fixes its own hash (ML-DSA, EdDSA) takes no digest, empty clears one
+                if digest:
+                    db.session.rollback()
+                    return error_response(
+                        f'{ca.key_type} signs without a separate digest: leave the CRL digest empty', 400)
+                ca.crl_digest = None
+            elif digest not in CRL_ALLOWED_DIGESTS:
                 return error_response(
                     f"digest must be one of {', '.join(CRL_ALLOWED_DIGESTS)}", 400)
-            ca.crl_digest = digest
+            else:
+                ca.crl_digest = digest
+
+        # R1, R2 of a CA in CA/Browser Forum mode (BR 4.9.7, 7.2)
+        refused = cabf_revocation.crl_setting_violations(
+            ca, ca.crl_validity_days, ca.crl_publish_interval_hours, False)
+        if refused:
+            db.session.rollback()
+            raise CabfRefused(refused)
 
         effective_validity = ca.crl_validity_days or 7
         if (ca.crl_publish_interval_hours
@@ -349,7 +388,7 @@ def configure_crl(ca_id):
             details=(
                 f"CRL schedule: validity={ca.crl_validity_days or 7}d, "
                 f"publish={ca.crl_publish_interval_hours}h, "
-                f"digest={ca.effective_crl_digest()}"
+                f"digest={ca.effective_crl_digest() or 'none (the key signs without one)'}"
             ),
             success=True
         )
@@ -366,6 +405,8 @@ def configure_crl(ca_id):
             },
             message='CRL schedule updated'
         )
+    except CabfRefused:
+        raise  # the app handler answers 400 with the requirements
     except (ValueError, TypeError):
         db.session.rollback()
         return error_response('Invalid CRL schedule values', 400)
@@ -385,6 +426,8 @@ def configure_delta_crl(ca_id):
     
     data = request.get_json() or {}
     
+    if data.get('enabled') and cabf_revocation.in_mode(ca):
+        raise CabfRefused(cabf_revocation.crl_setting_violations(ca, None, None, True))
     try:
         if 'enabled' in data:
             ca.delta_crl_enabled = bool(data['enabled'])
@@ -446,17 +489,17 @@ def get_ocsp_status():
 @bp.route('/api/v2/ocsp/stats', methods=['GET'])
 @require_auth(['read:certificates'])
 def get_ocsp_stats():
-    """Get OCSP statistics from cached responses"""
+    """OCSP requests answered since the service started, and how many came from the cache"""
+    from api.ocsp_routes import request_stats
     from models.ocsp import OCSPResponse
+    stats = request_stats()
     try:
-        total = OCSPResponse.query.count()
-        return success_response(data={
-            'total_requests': total,
-            'cache_hits': total,
-        })
+        cached = OCSPResponse.query.count()
     except Exception as e:
         logger.error(f"OCSP stats query failed: {e}")
-        return success_response(data={
-            'total_requests': 0,
-            'cache_hits': 0,
-        })
+        cached = 0
+    return success_response(data={
+        'total_requests': stats['requests'],
+        'cache_hits': stats['cache_hits'],
+        'cached_responses': cached,
+    })

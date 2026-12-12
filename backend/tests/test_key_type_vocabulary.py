@@ -24,6 +24,7 @@ from services.template_service import TEMPLATE_KEY_TYPES
 from utils import key_algorithms
 from utils.ca_profile import default_digest_for_key_type
 from utils.key_type import parse_csr_key_type, parse_issue_key_type
+from api.v2.cas.crud import _resolve_local_key_type
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REGISTRY = os.path.join(_REPO, 'frontend', 'src', 'lib', 'keyAlgorithms.js')
@@ -53,10 +54,11 @@ def _generated(rows):
 
 
 class TestTheScreensOfferWhatTheApiAccepts:
-    def test_the_canonical_set_is_the_six_plus_brainpool(self):
+    def test_the_canonical_set_is_the_six_plus_brainpool_and_mldsa(self):
         assert CANONICAL == {'RSA-2048', 'RSA-3072', 'RSA-4096',
                              'EC-P256', 'EC-P384', 'EC-P521',
-                             'EC-BP256', 'EC-BP384', 'EC-BP512'}
+                             'EC-BP256', 'EC-BP384', 'EC-BP512',
+                             *key_algorithms.labels('ML-DSA')}
 
     def test_the_registry_the_screens_read_offers_all_of_them(self, js_registry):
         offered = {r['label'] for r in _generated(js_registry)}
@@ -74,17 +76,37 @@ class TestTheScreensOfferWhatTheApiAccepts:
                 assert row['digest'] == default_digest_for_key_type(backend.trust_store_id), row['label']
             else:
                 assert row['digest'] is None, row['label']
-            assert row['fips'] == backend.fips_approved, row['label']
+            # null on the screens: the server's module decides (the effective policy's fips_key_types)
+            assert row['fips'] == (None if backend.fips_by_module else backend.fips_static), row['label']
+            assert row['securityLevel'] == backend.security_level, row['label']
+
+    def test_both_registries_list_the_same_keys_in_the_same_order(self, js_registry):
+        assert [r['label'] for r in js_registry] == list(key_algorithms.labels())
+
+    def test_mldsa_is_generated_in_software_and_on_hsms_with_the_api_contract(self, js_registry):
+        pq = [r for r in js_registry if r['family'] == 'ML-DSA']
+        assert [r['label'] for r in pq] == ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']
+        for row in pq:
+            param = row['label'].rsplit('-', 1)[1]
+            assert (row['group'], row['bits'], row['digest'], row['generate']) == ('pq', None, None, True)
+            assert (row['issue'], row['ca'], row['csr']) == (['ml-dsa', param], ['ML-DSA', param], row['label'])
+            # The HSM types whose provider signs ML-DSA; Azure Key Vault has none
+            assert row['providers'] == ['pkcs11', 'openbao', 'google-kms']
+        from services.hsm import HsmService
+        for provider_type, provider_class in HsmService._provider_registry.items():
+            if provider_type in pq[0]['providers']:
+                assert provider_class.SIGNS_ML_DSA, provider_type
+            elif provider_type == 'azure-keyvault':
+                assert not provider_class.SIGNS_ML_DSA
 
     def test_each_form_value_parses_to_the_same_key(self, js_registry):
         for row in _generated(js_registry):
             expected = key_algorithms.get(row['label']).trust_store_id
             assert parse_issue_key_type(*row['issue']) == expected, row['label']
             assert parse_csr_key_type(row['csr']) == expected, row['label']
-            if row['ca'][0] == 'ECDSA':
-                assert parse_issue_key_type('ecdsa', row['ca'][1]) == expected, row['label']
-            else:
-                assert row['ca'][1] == expected, row['label']
+            # keySize as the CA form sends it: a number for bits and levels, a curve name as is
+            size = int(row['ca'][1]) if row['ca'][1].isdigit() else row['ca'][1]
+            assert _resolve_local_key_type({'keyAlgo': row['ca'][0], 'keySize': size}) == (expected, None), row['label']
 
 
 class TestTheOtherVocabulariesAreLeftAlone:

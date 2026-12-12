@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CheckCircle, XCircle } from '@phosphor-icons/react'
-import { Button, Badge, Input } from '../../components'
-import { ToggleSwitch } from '../../components/ui/ToggleSwitch'
+import { Btn } from '../../components/atelier'
+import { Input, ToggleSwitch } from '../../components/atelier/Form'
 import { ssoService, rolesService } from '../../services'
+import { ssoTestPassed } from './sso/ssoTestVerdict'
 import { useNotification } from '../../contexts'
 import { secretInputProps, secretRequiredForTarget } from '../../lib/secretTarget'
 
@@ -11,12 +11,52 @@ import { secretInputProps, secretRequiredForTarget } from '../../lib/secretTarge
 const SECRET_TARGETS = {
   oauth2: ['oauth2_client_secret', ['oauth2_client_id', 'oauth2_auth_url', 'oauth2_token_url',
     'oauth2_userinfo_url', 'oauth2_issuer', 'oauth2_jwks_uri', 'oauth2_verify_ssl', 'oauth2_ca_bundle']],
-  ldap: ['ldap_bind_password', ['ldap_server', 'ldap_port', 'ldap_use_ssl', 'ldap_bind_dn',
-    'ldap_verify_ssl', 'ldap_ca_bundle']],
+  ldap: ['ldap_bind_password', ['ldap_server', 'ldap_port', 'ldap_use_ssl', 'ldap_start_tls',
+    'ldap_bind_dn', 'ldap_verify_ssl', 'ldap_ca_bundle']],
 }
 import SsoLdapFields from './sso/SsoLdapFields'
 import SsoOAuth2Fields from './sso/SsoOAuth2Fields'
 import SsoSamlFields, { NAMEID_UNSPECIFIED } from './sso/SsoSamlFields'
+
+// Entra keeps {tenant} in its URLs and issuer for the administrator to replace (the server
+// refuses it left in). GitHub is not an OpenID Connect provider: no ID token to verify.
+const OAUTH2_PRESETS = {
+  azure: { fields: {
+    oauth2_auth_url: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize',
+    oauth2_token_url: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token',
+    oauth2_userinfo_url: 'https://graph.microsoft.com/oidc/userinfo',
+    oauth2_scopes: 'openid profile email',
+    oauth2_issuer: 'https://login.microsoftonline.com/{tenant}/v2.0',
+    id_token_verify: true,
+  } },
+  google: { fields: {
+    oauth2_auth_url: 'https://accounts.google.com/o/oauth2/v2/auth',
+    oauth2_token_url: 'https://oauth2.googleapis.com/token',
+    oauth2_userinfo_url: 'https://openidconnect.googleapis.com/v1/userinfo',
+    oauth2_scopes: 'openid profile email',
+    oauth2_issuer: 'https://accounts.google.com',
+    id_token_verify: true,
+  } },
+  github: { fields: {
+    oauth2_auth_url: 'https://github.com/login/oauth/authorize',
+    oauth2_token_url: 'https://github.com/login/oauth/access_token',
+    oauth2_userinfo_url: 'https://api.github.com/user',
+    oauth2_scopes: 'read:user user:email',
+    oauth2_issuer: '',
+    id_token_verify: false,
+  }, mapping: { login: 'username' } },
+}
+// What a field a preset set goes back to when another preset is chosen
+const PRESET_RESET = { oauth2_issuer: '', id_token_verify: true }
+
+const mapsUsername = (mapping) => Object.entries(mapping || {}).some(([k, v]) => k === 'username' || v === 'username')
+const withPresetRows = (mapping, rows) => (rows && !mapsUsername(mapping) ? { ...mapping, ...rows } : mapping)
+const withoutPresetRows = (mapping, rows) => {
+  if (!rows) return mapping
+  const kept = { ...mapping }
+  for (const [key, value] of Object.entries(rows)) if (kept[key] === value) delete kept[key]
+  return kept
+}
 
 // Stored as JSON array string in DB — display as comma-separated text
 const requiredGroupsToText = (raw) => {
@@ -29,6 +69,9 @@ const requiredGroupsToText = (raw) => {
   return raw
 }
 
+// A stored list one per line; a value the server could not read is shown as it is
+const tenantLines = (value) => (Array.isArray(value) ? value.join('\n') : (value || ''))
+
 export default function SsoProviderForm({ provider, forcedType, onSave, onCancel }) {
   const { t } = useTranslation()
   const { showSuccess, showError } = useNotification()
@@ -39,7 +82,8 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     provider_type: providerType,
     enabled: provider?.enabled ?? false,
     is_default: provider?.is_default ?? false,
-    default_role: provider?.default_role || 'viewer',
+    // Empty: users no mapping rule matches are refused.
+    default_role: provider ? (provider.default_role ?? '') : 'viewer',
     auto_create_users: provider?.auto_create_users ?? true,
     auto_update_users: provider?.auto_update_users ?? true,
     sync_role_on_login: provider?.sync_role_on_login ?? false,
@@ -50,6 +94,8 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     ldap_server: provider?.ldap_server || '',
     ldap_port: provider?.ldap_port || 389,
     ldap_use_ssl: provider?.ldap_use_ssl ?? false,
+    // RFC 4513 §6.3.3: a new provider never sends a clear text password by default.
+    ldap_start_tls: provider ? (provider.ldap_start_tls ?? false) : true,
     ldap_verify_ssl: provider?.ldap_verify_ssl ?? true,
     ldap_ca_bundle: '',
     ldap_bind_dn: provider?.ldap_bind_dn || '',
@@ -58,6 +104,8 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     ldap_user_filter: provider?.ldap_user_filter || '(uid={username})',
     ldap_group_filter: provider?.ldap_group_filter || '',
     ldap_group_member_attr: provider?.ldap_group_member_attr || 'member',
+    ldap_group_base_dn: provider?.ldap_group_base_dn || '',
+    ldap_nested_groups: provider?.ldap_nested_groups === true,
     ldap_username_attr: provider?.ldap_username_attr || 'uid',
     ldap_email_attr: provider?.ldap_email_attr || 'mail',
     ldap_fullname_attr: provider?.ldap_fullname_attr || 'cn',
@@ -75,6 +123,9 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     oauth2_ca_bundle: '',
     oauth2_issuer: provider?.oauth2_issuer || '',
     oauth2_jwks_uri: provider?.oauth2_jwks_uri || '',
+    // Entra multi-tenant: accepted tenant ids, and those whose roles are honoured, one per line
+    oauth2_tenants: tenantLines(provider?.oauth2_tenants),
+    oauth2_role_tenants: tenantLines(provider?.oauth2_role_tenants),
     id_token_verify: provider?.id_token_verify ?? true,
     // SAML
     saml_metadata_url: provider?.saml_metadata_url || '',
@@ -159,9 +210,15 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     setTestingConnection(true)
     setConnectionStatus(null)
     try {
-      await ssoService.testProvider(provider.id)
-      setConnectionStatus('success')
-      showSuccess(t('sso.testConnectionSuccess'))
+      // A pass is the answer's verdict, as on the provider list, not the absence of an HTTP error
+      const response = await ssoService.testProvider(provider.id)
+      if (ssoTestPassed(response)) {
+        setConnectionStatus('success')
+        showSuccess(t('sso.testConnectionSuccess'))
+      } else {
+        setConnectionStatus('error')
+        showError(response?.data?.message || t('sso.testConnectionFailed'))
+      }
     } catch (err) {
       setConnectionStatus('error')
       showError(err.message || t('sso.testConnectionFailed'))
@@ -204,6 +261,11 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     if (!data.ldap_ca_bundle) delete data.ldap_ca_bundle
     if (data.provider_type === 'oauth2') {
       data.oauth2_scopes = data.oauth2_scopes.split(/\s+/).filter(Boolean)
+      data.oauth2_tenants = (data.oauth2_tenants || '').split(/[\s,;]+/).filter(Boolean)
+      data.oauth2_role_tenants = (data.oauth2_role_tenants || '').split(/[\s,;]+/).filter(Boolean)
+    } else {
+      delete data.oauth2_tenants
+      delete data.oauth2_role_tenants
     }
     if (data.provider_type === 'ldap') {
       const groups = (data.ldap_required_groups || '').split(',').map(s => s.trim()).filter(Boolean)
@@ -222,33 +284,25 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     onSave(data)
   }
 
+  // Switching preset first puts back what the previous one set and nobody changed since
   const applyOAuth2Preset = (preset) => {
+    const previous = OAUTH2_PRESETS[oauth2Preset]
+    const next = OAUTH2_PRESETS[preset]
     setOauth2Preset(preset)
-    if (preset === 'azure') {
-      setFormData(prev => ({
-        ...prev,
-        oauth2_auth_url: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize',
-        oauth2_token_url: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token',
-        oauth2_userinfo_url: 'https://graph.microsoft.com/oidc/userinfo',
-        oauth2_scopes: 'openid profile email',
-      }))
-    } else if (preset === 'google') {
-      setFormData(prev => ({
-        ...prev,
-        oauth2_auth_url: 'https://accounts.google.com/o/oauth2/v2/auth',
-        oauth2_token_url: 'https://oauth2.googleapis.com/token',
-        oauth2_userinfo_url: 'https://openidconnect.googleapis.com/v1/userinfo',
-        oauth2_scopes: 'openid profile email',
-      }))
-    } else if (preset === 'github') {
-      setFormData(prev => ({
-        ...prev,
-        oauth2_auth_url: 'https://github.com/login/oauth/authorize',
-        oauth2_token_url: 'https://github.com/login/oauth/access_token',
-        oauth2_userinfo_url: 'https://api.github.com/user',
-        oauth2_scopes: 'read:user user:email',
-      }))
-    }
+    setFormData(prev => {
+      const data = { ...prev }
+      if (previous) {
+        for (const [field, value] of Object.entries(PRESET_RESET)) {
+          if (data[field] === previous.fields[field]) data[field] = value
+        }
+        data.attribute_mapping = withoutPresetRows(data.attribute_mapping, previous.mapping)
+      }
+      if (next) {
+        Object.assign(data, next.fields)
+        data.attribute_mapping = withPresetRows(data.attribute_mapping, next.mapping)
+      }
+      return data
+    })
   }
 
   const baseUrl = window.location.origin
@@ -263,102 +317,75 @@ export default function SsoProviderForm({ provider, forcedType, onSave, onCancel
     { value: 'operator', label: t('common.operator') },
     { value: 'auditor', label: t('common.auditor') },
     { value: 'viewer', label: t('common.viewer') },
+    { value: 'none', label: t('common.noAccess') },
   ]
-
-  const connectionBadge = connectionStatus === 'success'
-    ? <Badge variant="success" size="sm" className="ml-2"><CheckCircle size={12} weight="bold" className="mr-1" />{t('sso.testConnectionSuccess')}</Badge>
-    : connectionStatus === 'error'
-    ? <Badge variant="error" size="sm" className="ml-2"><XCircle size={12} weight="bold" className="mr-1" />{t('sso.testConnectionFailed')}</Badge>
-    : null
 
   const isLdap = formData.provider_type === 'ldap'
   const isOauth2 = formData.provider_type === 'oauth2'
   const isSaml = formData.provider_type === 'saml'
 
-  const sharedProps = { formData, handleChange, provider, testingConnection, connectionBadge, roleOptions, customRoles, handleTestConnection,
+  // '' refuses whom no rule matches: named apart from No access, which signs in without rights
+  // No default role: refused unless a rule matches; a new account under a rule without base role gets Viewer
+  const defaultRoleOptions = [{ value: '', label: t('sso.defaultRoleNone') }, ...roleOptions]
+
+  // A sign-in test runs on the saved provider: the screen says so when the form differs
+  const dirty = JSON.stringify(formData) !== JSON.stringify(savedForm)
+
+  const sharedProps = { formData, handleChange, provider, testingConnection, connectionStatus, roleOptions, defaultRoleOptions, customRoles, handleTestConnection, dirty,
     secretProps: secretTarget ? secretInputProps(t, secretTarget) : {} }
 
+  // The mockup's dialog form: the fields in `.form-fields`, each part of the provider folded, then the actions
   return (
-    <form onSubmit={handleSubmit} className="p-4 space-y-4">
-      {/* General Settings */}
-      <div className="space-y-3">
-        <div className="grid grid-cols-2 gap-4">
-          <Input
-            label={t('common.providerName')}
-            value={formData.name}
-            onChange={e => handleChange('name', e.target.value)}
-            required
-            placeholder={t('sso.providerNamePlaceholder')}
+    <form onSubmit={handleSubmit}>
+      <div className="form-fields">
+        <Input id="sso-name" label={t('common.providerName')} value={formData.name} onChange={e => handleChange('name', e.target.value)}
+          required placeholder={t('sso.providerNamePlaceholder')} data-autofocus="" />
+        <Input id="sso-display-name" label={t('sso.displayName')} value={formData.display_name} onChange={e => handleChange('display_name', e.target.value)}
+          placeholder={t('sso.displayNamePlaceholder')} />
+        <ToggleSwitch checked={formData.enabled} onChange={(val) => handleChange('enabled', val)} label={t('common.enableProvider')} />
+        <ToggleSwitch checked={formData.is_default} onChange={(val) => handleChange('is_default', val)} label={t('sso.isDefault')} />
+        <ToggleSwitch checked={formData.enforce_2fa} onChange={(val) => handleChange('enforce_2fa', val)}
+          label={t('sso.enforce2fa')} description={t('sso.enforce2faHelp')} />
+
+        {isLdap && (
+          <SsoLdapFields
+            {...sharedProps}
+            testMappingUsername={testMappingUsername}
+            setTestMappingUsername={setTestMappingUsername}
+            testingMapping={testingMapping}
+            testMappingResult={testMappingResult}
+            handleTestMapping={handleTestMapping}
+            setFormData={setFormData}
           />
-          <Input
-            label={t('sso.displayName')}
-            value={formData.display_name}
-            onChange={e => handleChange('display_name', e.target.value)}
-            placeholder={t('sso.displayNamePlaceholder')}
+        )}
+
+        {isOauth2 && (
+          <SsoOAuth2Fields
+            {...sharedProps}
+            oauth2Preset={oauth2Preset}
+            applyOAuth2Preset={applyOAuth2Preset}
+            oauthCallbackUrl={oauthCallbackUrl}
           />
-        </div>
-        <div className="flex gap-6">
-          <ToggleSwitch
-            checked={formData.enabled}
-            onChange={(val) => handleChange('enabled', val)}
-            label={t('common.enableProvider')}
+        )}
+
+        {isSaml && (
+          <SsoSamlFields
+            {...sharedProps}
+            fetchingMetadata={fetchingMetadata}
+            fetchIdpMetadata={fetchIdpMetadata}
+            availableCerts={availableCerts}
+            spEntityId={spEntityId}
+            spMetadataUrl={spInfo?.metadata_url || `${baseUrl}/api/v2/sso/saml/metadata`}
+            spOriginUnconfigured={spInfo ? !spInfo.origin_configured : false}
+            samlAcsUrl={samlAcsUrl}
+            samlSloUrl={samlSloUrl}
           />
-          <ToggleSwitch
-            checked={formData.is_default}
-            onChange={(val) => handleChange('is_default', val)}
-            label={t('sso.isDefault')}
-          />
-        </div>
-        <ToggleSwitch
-          checked={formData.enforce_2fa}
-          onChange={(val) => handleChange('enforce_2fa', val)}
-          label={t('sso.enforce2fa')}
-          description={t('sso.enforce2faHelp')}
-        />
+        )}
       </div>
 
-      {isLdap && (
-        <SsoLdapFields
-          {...sharedProps}
-          testMappingUsername={testMappingUsername}
-          setTestMappingUsername={setTestMappingUsername}
-          testingMapping={testingMapping}
-          testMappingResult={testMappingResult}
-          handleTestMapping={handleTestMapping}
-          setFormData={setFormData}
-        />
-      )}
-
-      {isOauth2 && (
-        <SsoOAuth2Fields
-          {...sharedProps}
-          oauth2Preset={oauth2Preset}
-          applyOAuth2Preset={applyOAuth2Preset}
-          oauthCallbackUrl={oauthCallbackUrl}
-        />
-      )}
-
-      {isSaml && (
-        <SsoSamlFields
-          {...sharedProps}
-          fetchingMetadata={fetchingMetadata}
-          fetchIdpMetadata={fetchIdpMetadata}
-          availableCerts={availableCerts}
-          spEntityId={spEntityId}
-          spMetadataUrl={spInfo?.metadata_url || `${baseUrl}/api/v2/sso/saml/metadata`}
-          spOriginUnconfigured={spInfo ? !spInfo.origin_configured : false}
-          samlAcsUrl={samlAcsUrl}
-          samlSloUrl={samlSloUrl}
-        />
-      )}
-
-      <div className="flex justify-end gap-2 pt-4 border-t border-border">
-        <Button type="button" variant="secondary" onClick={onCancel}>
-          {t('common.cancel')}
-        </Button>
-        <Button type="submit">
-          {provider ? t('common.save') : t('common.create')}
-        </Button>
+      <div className="modal-actions">
+        <button type="button" className="btn" data-action="close-modal" onClick={onCancel}>{t('common.cancel')}</button>
+        <Btn type="submit" tone="primary" icon="check">{provider ? t('common.save') : t('common.create')}</Btn>
       </div>
     </form>
   )

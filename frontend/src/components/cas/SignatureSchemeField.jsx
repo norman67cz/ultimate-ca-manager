@@ -4,25 +4,22 @@
  */
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CompactField } from '../DetailCard'
-import { Button } from '../Button'
+import { FactRow, RowAction } from '../atelier/Detail'
 import { casService } from '../../services'
 import { useNotification } from '../../contexts/NotificationContext'
 import { PSS_HSM_TYPES } from '../../lib/signatureName'
+import { caKeyParts } from '../../lib/keyAlgorithms'
 
 export function SignatureSchemeField({ ca, canWrite = false, onChanged }) {
   const { t } = useTranslation()
-  // key_type is 'RSA 3072' or 'EC secp384r1'
-  if ((ca.key_type || '').split(' ')[0] !== 'RSA') return null
+  if (caKeyParts(ca.key_type).family !== 'RSA') return null
   const isPss = ca.signature_scheme === 'pss'
   // Back to v1.5 is always possible; PSS needs a key that can sign it
   const pssPossible = ca.has_private_key && (!ca.uses_hsm || PSS_HSM_TYPES.includes(ca.hsm_provider_type))
 
   return (
-    <CompactField autoIcon="signatureAlgorithm" label={t('cas.signatureScheme')}>
-      <span>{t(isPss ? 'cas.signatureSchemePss' : 'cas.signatureSchemePkcs1v15')}</span>
-      {canWrite && !ca.revoked && (isPss || pssPossible) && <SchemeSwitch ca={ca} isPss={isPss} onChanged={onChanged} />}
-    </CompactField>
+    <FactRow product label={t('cas.signatureScheme')} value={t(isPss ? 'cas.signatureSchemePss' : 'cas.signatureSchemePkcs1v15')}
+      action={canWrite && !ca.revoked && (isPss || pssPossible) ? <SchemeSwitch ca={ca} isPss={isPss} onChanged={onChanged} /> : null} />
   )
 }
 
@@ -52,9 +49,8 @@ function SchemeSwitch({ ca, isPss, onChanged }) {
   }
 
   return (
-    <Button type="button" size="xs" variant="secondary" className="ml-2"
-      onClick={handleSwitch} disabled={switching}>
+    <RowAction onClick={handleSwitch} disabled={switching}>
       {action}
-    </Button>
+    </RowAction>
   )
 }

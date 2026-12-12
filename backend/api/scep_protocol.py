@@ -9,12 +9,13 @@ import logging
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from flask import Blueprint, make_response, request
-from sqlalchemy import and_
+from sqlalchemy import or_
 
 from fips_mode import FipsRestricted
 from models import CA, SystemConfig, db
 from services.scep.crypto_helpers import create_degenerate_pkcs7, create_signed_pkcs7
 from services.scep.scep_service import SCEPService
+from utils.signing_ca import chain_refusal
 from utils.trusted_proxy import client_ip
 
 logger = logging.getLogger(__name__)
@@ -85,12 +86,13 @@ def _profile_challenge_state(profile):
     return challenge, utc_now() > age_limit
 
 
-def get_scep_service(profile_slug=None):
+def get_scep_service(profile_slug=None, with_ra=False):
     """Get a configured SCEP service instance.
 
     Without ``profile_slug``: the global SystemConfig-based endpoint
     (unchanged pre-profiles behaviour). With a slug: the named profile's CA,
-    challenge, approval policy and template (issue #228).
+    challenge, approval policy and template (issue #228). *with_ra*: a profile
+    with ``ra_enabled`` serves its RA certificate (#481), refused when none can.
     """
     # Get SCEP configuration
     enabled = get_config('scep_enabled', 'true') == 'true'
@@ -133,8 +135,9 @@ def get_scep_service(profile_slug=None):
     if ca.offline:
         return _reject(f"CA {ca.descr!r} is offline; restore it before using it for SCEP")
 
-    if ca.revoked_in_chain:
-        return _reject(f"CA {ca.descr!r} is revoked and can no longer sign")
+    refusal = chain_refusal(ca, f"CA {ca.descr!r} is revoked and can no longer sign")
+    if refusal:
+        return _reject(refusal)
 
     # SCEP enrollment decrypts the client's PKCS#7 envelope with the CA's
     # RSA private key (RFC 8894 §3.4). HSM-resident signing keys do not
@@ -172,11 +175,8 @@ def get_scep_service(profile_slug=None):
 
         if profile.intune_enabled:
             try:
-                from services.scep.intune_client import IntuneScepClient
-                tenant_id, client_id, client_secret = profile.intune_credentials()
-                intune_client = IntuneScepClient(
-                    tenant_id=tenant_id, client_id=client_id, client_secret=client_secret,
-                )
+                from services.scep import intune_client as intune
+                intune_client = intune.client_for_profile(profile)
             except Exception as e:
                 return _reject(
                     f"SCEP profile {profile.name!r} has Intune validation "
@@ -203,12 +203,28 @@ def get_scep_service(profile_slug=None):
             intune_client=intune_client,
             profile_id=profile.id if profile is not None else None,
         )
-        return service, None
     except FipsRestricted as e:
         return _reject(str(e))
     except Exception as e:
         logger.error(f"SCEP service init failed: {e}")
         return None, "SCEP service initialization failed"
+    # After the FIPS refusal, which names the key more precisely
+    if not str(ca.key_type).startswith('RSA'):
+        return _reject(f"CA {ca.descr!r} key is {ca.key_type}: SCEP clients encrypt their request to an RSA key")
+    if with_ra and profile is not None and profile.ra_enabled:
+        from services.scep.ra_cert import RaUnavailable
+        try:
+            service.serve_ra(profile)
+        except RaUnavailable as e:
+            # The cause (CA offline, issuance error) stays in the log, not in the client's answer
+            logger.warning("SCEP: %s", e)
+            return _reject(f"SCEP profile {profile.name!r} has no RA certificate available")
+    return service, None
+
+
+def _scep_can_decrypt(ca):
+    """SCEP decrypts the client's envelope with a local RSA key (RFC 8894 §3.4)."""
+    return not ca.uses_hsm and str(ca.key_type).startswith('RSA')
 
 
 @bp.route('/scep/pkiclient.exe', methods=['GET', 'POST'])
@@ -222,6 +238,11 @@ def scep_endpoint(profile_slug=None):
     - GetCACert: Get CA certificate
     - PKIOperation: Certificate enrollment (GET=poll, POST=enroll)
     """
+    # The plain HTTP protocol port passes SCEP through; serve it only on opt-in
+    from protocol_http_server import NOT_SERVED_MESSAGE, PLAIN_HTTP_ENVIRON_KEY
+    if request.environ.get(PLAIN_HTTP_ENVIRON_KEY) and get_config('scep_plain_http', 'false') != 'true':
+        return make_error_response(NOT_SERVED_MESSAGE.decode(), 404)
+
     operation = request.args.get('operation', '')
 
     # Log every inbound request. Only failures were logged before, so a silent
@@ -235,7 +256,9 @@ def scep_endpoint(profile_slug=None):
     )
 
     if not operation:
-        # Return capabilities by default (common client behavior)
+        # RFC 8894 §4.3: a POST can only be PKIOperation; a bare GET gets the capabilities
+        if request.method == 'POST':
+            return handle_pki_operation(profile_slug)
         return handle_get_ca_caps(profile_slug)
     elif operation == 'GetCACaps':
         return handle_get_ca_caps(profile_slug)
@@ -266,7 +289,7 @@ def handle_get_ca_caps(profile_slug=None):
 
 def handle_get_ca_cert(profile_slug=None):
     """Handle GetCACert operation - return CA certificate (RFC 8894 §3.2)"""
-    service, error = get_scep_service(profile_slug)
+    service, error = get_scep_service(profile_slug, with_ra=True)
 
     if error:
         return refusal_response(error)
@@ -285,7 +308,11 @@ def handle_get_ca_cert(profile_slug=None):
         except Exception:
             pass
 
-        if service.ca.caref and chain_enabled:
+        if service.ra_cert is not None:
+            # A profile's RA (#481): the RA, then the CA up to the root, whatever the setting
+            ca_data = create_degenerate_pkcs7([service.ra_cert, *service.get_ca_chain()])
+            content_type = 'application/x-x509-ca-ra-cert'
+        elif service.ca.caref and chain_enabled:
             ca_data = create_degenerate_pkcs7(service.get_ca_chain())
             content_type = 'application/x-x509-ca-ra-cert'
         else:
@@ -314,42 +341,8 @@ def handle_get_next_ca_cert(profile_slug=None):
         return refusal_response(error)
 
     try:
-        ca = service.ca
-
-        # Look for a newer CA cert that is part of the same chain (same parent)
-        # as the current CA, OR a self-renewed root with the same description.
-        #
-        # The previous code used a Python ternary inside a SQLAlchemy filter
-        # expression — Python evaluates it once at request time using the
-        # truthiness of CA.caref (a Column object, always truthy), so the
-        # ``CA.id != ca.id`` branch was dead code and the resulting SQL
-        # silently filtered on the wrong column. Use proper SQLAlchemy
-        # disjunction instead.
-        if ca.caref:
-            same_chain = CA.caref == ca.caref
-        else:
-            # Root CA: just look for siblings with the same descriptor.
-            same_chain = CA.descr == ca.descr
-
-        next_ca = (
-            CA.query
-            .filter(and_(same_chain, CA.id != ca.id, CA.descr == ca.descr))
-            .order_by(CA.id.desc())
-            .first()
-        )
-
-        if not next_ca or not next_ca.crt:
-            return make_error_response("No rollover CA certificate available", 404)
-
-        # Parse the next CA cert to verify it's actually newer.
-        try:
-            next_cert = x509.load_pem_x509_certificate(
-                base64.b64decode(next_ca.crt), default_backend()
-            )
-            if next_cert.not_valid_after_utc <= service.ca_cert.not_valid_after_utc:
-                return make_error_response("No rollover CA certificate available", 404)
-        except Exception as e:
-            logger.warning(f"SCEP rollover certificate is invalid: {e}")
+        next_cert = _rollover_certificate(service.ca, service.ca_cert)
+        if next_cert is None:
             return make_error_response("No rollover CA certificate available", 404)
 
         # RFC 8894 §4.7.1 requires an outer SignedData signed by the current
@@ -371,9 +364,32 @@ def handle_get_next_ca_cert(profile_slug=None):
         return make_error_response("SCEP server error", 500)
 
 
+def _rollover_certificate(ca, ca_cert):
+    """The current CA's successor: same parent and subject DN, usable for
+    SCEP issuance, and taking over before the current certificate expires."""
+    same_parent = (CA.caref == ca.caref) if ca.caref else or_(CA.caref.is_(None), CA.caref == '')
+    best = None
+    for candidate in CA.query.filter(same_parent, CA.id != ca.id).all():
+        if (not candidate.crt or candidate.offline or candidate.revoked_in_chain
+                or not candidate.has_private_key or not _scep_can_decrypt(candidate)):
+            continue
+        try:
+            cert = x509.load_pem_x509_certificate(base64.b64decode(candidate.crt), default_backend())
+        except Exception as e:
+            logger.warning(f"SCEP rollover candidate {candidate.id} is invalid: {e}")
+            continue
+        if (cert.subject != ca_cert.subject
+                or cert.not_valid_after_utc <= ca_cert.not_valid_after_utc
+                or cert.not_valid_before_utc > ca_cert.not_valid_after_utc):
+            continue
+        if best is None or cert.not_valid_after_utc > best.not_valid_after_utc:
+            best = cert
+    return best
+
+
 def handle_pki_operation(profile_slug=None):
     """Handle PKIOperation - certificate enrollment"""
-    service, error = get_scep_service(profile_slug)
+    service, error = get_scep_service(profile_slug, with_ra=True)
 
     if error:
         return refusal_response(error)
@@ -401,7 +417,8 @@ def handle_pki_operation(profile_slug=None):
             if len(message_b64) > MAX_PKI_BODY_BYTES:
                 return make_error_response("PKIOperation body too large", 413)
             try:
-                pkcs7_data = base64.b64decode(message_b64)
+                # An unencoded '+' reaches us as a space; base64 has no space of its own
+                pkcs7_data = base64.b64decode(message_b64.replace(' ', '+'))
             except Exception:
                 return make_error_response("Invalid base64 in 'message' parameter", 400)
 

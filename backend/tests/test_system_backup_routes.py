@@ -13,8 +13,12 @@ import pytest
 
 import fips_mode
 from config.settings import Config
-from services.backup import manifest
+from services.backup import manifest, storage
 from services.backup.locking import backup_operation_lock
+from tests.fresh_app import fresh_app_fixtures
+from tests.restore_support import post_to_the_end
+
+app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures()
 
 PASSWORD = 'Correct-Horse-Battery-9'
 
@@ -33,10 +37,16 @@ def backup_dir(app, tmp_path, monkeypatch):
 
 @pytest.fixture
 def audit_spy(monkeypatch):
+    from models import db
     from services.audit_service import AuditService
     calls = []
-    monkeypatch.setattr(AuditService, 'log_action',
-                        staticmethod(lambda **kw: calls.append(kw)))
+
+    # Commits and returns the line as log_action does: a backup job concludes in that commit
+    def log_action(**kw):
+        calls.append(kw)
+        db.session.commit()
+        return kw
+    monkeypatch.setattr(AuditService, 'log_action', staticmethod(log_action))
     return calls
 
 
@@ -426,7 +436,7 @@ class TestRetentionNow:
         response = auth_client.post('/api/v2/system/backups/run-retention')
 
         assert response.status_code == 200, response.data
-        assert response.get_json()['data'] == {'removed': 3}
+        assert response.get_json()['data'] == {'removed': 3, 'warning': None}
         assert _message(response) == 'Retention applied: removed 3 backup(s)'
         assert [c['action'] for c in audit_spy] == ['backup_delete']
 
@@ -486,7 +496,7 @@ class TestCreate:
         def fake(self, password, **kwargs):
             seen.append(kwargs.get('kdf', 'absent'))
             return b'UCMB' + b'\x03' * 60
-        monkeypatch.setattr(BackupService, 'create_backup', fake)
+        monkeypatch.setattr(BackupService, 'iter_backup', fake)
         payload = {'password': PASSWORD}
         if kdf:
             payload['kdf'] = kdf
@@ -518,7 +528,7 @@ class TestCreate:
 
         def fail(self, *args, **kwargs):
             raise raised
-        monkeypatch.setattr(BackupService, 'create_backup', fail)
+        monkeypatch.setattr(BackupService, 'iter_backup', fail)
 
         response = _create(auth_client, {'password': PASSWORD})
 
@@ -532,7 +542,7 @@ class TestCreate:
 
         def fail(self, *args, **kwargs):
             raise fips_mode.FipsRestricted('Argon2id backups not available in FIPS mode')
-        monkeypatch.setattr(BackupService, 'create_backup', fail)
+        monkeypatch.setattr(BackupService, 'iter_backup', fail)
 
         response = _create(auth_client, {'password': PASSWORD})
 
@@ -540,6 +550,56 @@ class TestCreate:
         body = response.get_json()
         assert body['type'] == fips_mode.PROBLEM_TYPE
         assert body['message'] == 'Argon2id backups not available in FIPS mode'
+
+
+class TestOneLockForArchivesAndRestores:
+    """A backup reading the database while a restore commits records half of
+    each; the export and the restore take the same backup lock."""
+
+    @pytest.fixture
+    def quick_export_wait(self, monkeypatch):
+        from services.jobs import backup as backup_job
+        monkeypatch.setattr(backup_job, 'LOCK_WAIT_SECONDS', 0.3)
+
+    @pytest.mark.parametrize('url', ['/api/v2/system/backup/create',
+                                     '/api/v2/settings/backup/create'])
+    def test_a_backup_does_not_export_while_the_lock_is_held(
+            self, auth_client, monkeypatch, lock_held_elsewhere, quick_export_wait, url):
+        from services.backup_service import BackupService
+        exported = []
+        monkeypatch.setattr(BackupService, 'iter_backup',
+                            lambda self, *a, **k: exported.append(1) or b'UCMB' + b'\x03' * 60)
+
+        response = auth_client.post(url, data=json.dumps({'password': PASSWORD}),
+                                    content_type='application/json')
+
+        assert response.status_code == 409, response.data
+        assert exported == []
+
+    @pytest.mark.parametrize('url', ['/api/v2/system/restore',
+                                     '/api/v2/settings/backup/restore'])
+    def test_a_restore_does_not_start_while_a_backup_holds_the_lock(
+            self, auth_client, fake_restore, lock_held_elsewhere, url):
+        calls, _ = fake_restore
+
+        response = _restore(auth_client, url=url)
+
+        assert response.status_code == 409, response.data
+        assert calls == []
+
+    def test_a_restore_holds_the_lock_it_shares_with_the_backups(
+            self, auth_client, monkeypatch, backup_dir):
+        from services.backup.locking import operation_lock_depth
+        from services.backup_service import BackupService
+        depth = []
+
+        def fake(self, blob, password, **kwargs):
+            depth.append(operation_lock_depth())
+            return {'sections_carried': []}
+        monkeypatch.setattr(BackupService, 'restore_backup', fake)
+
+        assert _restore(auth_client).status_code == 200
+        assert depth == [1]
 
 
 # ---------------------------------------------------------------------------
@@ -550,7 +610,7 @@ def _restore(client, blob=b'x', password=PASSWORD, url='/api/v2/system/restore',
              **fields):
     data = {'file': (io.BytesIO(blob), 'r.ucmbkp'), 'password': password}
     data.update(fields)
-    return client.post(url, data=data, content_type='multipart/form-data')
+    return post_to_the_end(client, url, data=data, content_type='multipart/form-data')
 
 
 @pytest.fixture
@@ -573,10 +633,18 @@ def fake_restore(monkeypatch):
 @pytest.fixture
 def invalidations(monkeypatch):
     import services.backup.restore.invalidate as invalidate
+    from models import db
     from utils import service_manager
     done = []
-    monkeypatch.setattr(invalidate, 'invalidate_after_restore',
-                        lambda *a, **k: done.append(1) or {'sessions_revoked': 4})
+
+    # The restore job's sessions step: its mark is claimed and committed, as the real one does
+    def revoke(claim):
+        done.append(1)
+        counts = {'sessions_revoked': 4}
+        assert claim(counts)
+        db.session.commit()
+        return counts
+    monkeypatch.setattr(invalidate, 'revoke_sessions_with', revoke)
     monkeypatch.setattr(service_manager, 'restart_service',
                         lambda: (True, 'restart requested'))
     return done
@@ -627,8 +695,8 @@ class TestRestore:
 
     def test_an_oversized_upload_is_refused(self, auth_client, fake_restore,
                                             monkeypatch):
-        from api.v2.system import backup as route
-        monkeypatch.setattr(route, 'MAX_RESTORE_UPLOAD_BYTES', 8)
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 8)
         calls, _ = fake_restore
 
         response = _restore(auth_client, b'x' * 9)
@@ -696,7 +764,7 @@ class TestRestore:
         assert response.status_code == 200, response.data
         data = response.get_json()['data']
         assert invalidations == [1]
-        assert data['invalidated'] == {'sessions_revoked': 4}
+        assert data['invalidated']['sessions_revoked'] == 4
         assert data['restart_requested'] is True
         assert data['restart_detail'] == 'restart requested'
         assert data['admin_allowlist_cleared'] is True
@@ -755,7 +823,7 @@ def audit_down(monkeypatch):
 class TestAnAuditFailureDoesNotUndoTheAnswer:
     def test_create(self, auth_client, backup_dir, audit_down, monkeypatch):
         from services.backup_service import BackupService
-        monkeypatch.setattr(BackupService, 'create_backup',
+        monkeypatch.setattr(BackupService, 'iter_backup',
                             lambda self, password, **kw: b'UCMB' + b'\x03' * 60)
 
         response = _create(auth_client, {'password': PASSWORD})
@@ -788,5 +856,162 @@ class TestAnAuditFailureDoesNotUndoTheAnswer:
         response = auth_client.post('/api/v2/system/backups/run-retention')
 
         assert response.status_code == 200, response.data
-        assert response.get_json()['data'] == {'removed': 1}
+        assert response.get_json()['data'] == {'removed': 1, 'warning': None}
         assert not path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Upload ceiling of a restore (BACKUP_MAX_UPLOAD_MB)
+# ---------------------------------------------------------------------------
+
+class TestRestoreUploadCeiling:
+    RESTORE_URLS = ('/api/v2/system/restore', '/api/v2/settings/backup/restore')
+
+    def test_an_archive_above_the_global_ceiling_reaches_the_restore(
+            self, app, auth_client, fake_restore, monkeypatch):
+        monkeypatch.setitem(app.config, 'MAX_CONTENT_LENGTH', 4096)
+        calls, _ = fake_restore
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, b'x' * 8192, url=url)
+            assert response.status_code != 413, (url, response.data)
+        assert len(calls) == 2
+        # Every other route keeps the global ceiling
+        other = auth_client.post('/api/v2/system/backup', data=b'{"p": "' + b'x' * 8192 + b'"}',
+                                 content_type='application/json')
+        assert other.status_code == 413
+
+    def test_an_archive_above_the_restore_ceiling_names_the_setting(
+            self, auth_client, fake_restore, monkeypatch):
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 1024)
+        calls, _ = fake_restore
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, b'x' * (storage.RESTORE_FORM_MARGIN + 4096),
+                                url=url)
+            assert response.status_code == 413, (url, response.data)
+            assert 'BACKUP_MAX_UPLOAD_MB' in _message(response)
+        assert calls == []
+
+    @pytest.mark.parametrize('raw, expected', [('64', 64), ('0', 1), ('lots', 512), ('', 512)])
+    def test_the_setting_never_stops_the_server_from_starting(self, monkeypatch, raw, expected):
+        from config.settings import backup_max_upload_mb
+        monkeypatch.setenv('BACKUP_MAX_UPLOAD_MB', raw)
+        assert backup_max_upload_mb() == expected
+
+    def test_the_ceiling_is_read_from_the_setting(self, monkeypatch):
+        from services.backup import storage
+        monkeypatch.setattr(Config, 'BACKUP_MAX_UPLOAD_MB', 3)
+        assert storage.restore_upload_limit() == 3 * 1024 * 1024
+
+    @pytest.mark.parametrize('url', ['/api/v2/system/backup', '/api/v2/settings/backup/create'])
+    @pytest.mark.parametrize('ceiling', [
+        ('storage', 'restore_upload_limit', lambda: 10),
+        ('container', 'PLAINTEXT_PER_ARCHIVE_BYTE', 0),
+        ('container', 'ARCHIVE_BYTES_PER_JSON_CONTAINER', 10 ** 12),
+    ])
+    def test_the_v1_to_v3_ceilings_do_not_warn_about_a_v4_archive(
+            self, auth_client, backup_dir, audit_spy, monkeypatch, url, ceiling):
+        """A v4 archive is read chunk by chunk: none of these bound its restore."""
+        from services.backup import container, storage
+        module, name, value = ceiling
+        monkeypatch.setattr({'storage': storage, 'container': container}[module], name, value)
+
+        response = _create(auth_client, {'password': PASSWORD}, url=url)
+
+        assert response.status_code == 200, response.data
+        body = response.get_json()
+        assert 'restore_limit_warning' not in body['data']
+        assert 'BACKUP_MAX_UPLOAD_MB' not in body['message']
+
+    def test_an_archive_a_restore_accepts_carries_no_warning(
+            self, auth_client, backup_dir, audit_spy):
+        response = _create(auth_client, {'password': PASSWORD})
+
+        assert response.status_code == 200, response.data
+        assert 'restore_limit_warning' not in response.get_json()['data']
+
+
+class TestAV4ArchiveIsNotBoundByTheUploadCeiling:
+    RESTORE_URLS = ('/api/v2/system/restore', '/api/v2/settings/backup/restore')
+
+    @pytest.fixture
+    def empty_v4(self, app):
+        """A real v4 archive carrying no section: restoring it changes nothing."""
+        from services.backup.manifest import SECTIONS
+        from services.backup_service import BackupService
+        with app.app_context():
+            return BackupService().create_backup(
+                PASSWORD, include={name: False for name in SECTIONS})
+
+    def test_a_v4_above_both_ceilings_is_restored(
+            self, app, auth_client, empty_v4, invalidations, monkeypatch):
+        from services.backup import storage
+        assert empty_v4[4] == 4
+        monkeypatch.setitem(app.config, 'MAX_CONTENT_LENGTH', len(empty_v4) // 2)
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: len(empty_v4) // 4)
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, empty_v4, url=url)
+            assert response.status_code == 200, (url, response.data)
+            assert 'carried no data' in _message(response)
+
+    def test_the_same_size_as_v3_is_still_refused_naming_the_setting(
+            self, app, auth_client, empty_v4, fake_restore, monkeypatch):
+        from services.backup import storage
+        legacy = b'UCMB\x03' + empty_v4[5:]
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 64)
+        monkeypatch.setattr(storage, 'RESTORE_FORM_MARGIN', 64)
+        calls, _ = fake_restore
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, legacy, url=url)
+            assert response.status_code == 413, (url, response.data)
+            assert 'BACKUP_MAX_UPLOAD_MB' in _message(response)
+        assert calls == []
+
+    def test_backup_max_archive_mb_bounds_a_v4(
+            self, auth_client, empty_v4, monkeypatch):
+        from services.backup import storage
+        monkeypatch.setattr(storage, 'restore_archive_limit', lambda: len(empty_v4) - 1)
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, empty_v4, url=url)
+            assert response.status_code == 413, (url, response.data)
+            assert 'BACKUP_MAX_ARCHIVE_MB' in _message(response)
+
+    def test_a_body_past_backup_max_archive_mb_is_refused_naming_it(
+            self, auth_client, fake_restore, monkeypatch):
+        from config.settings import Config
+        from services.backup import storage
+        monkeypatch.setattr(Config, 'BACKUP_MAX_ARCHIVE_MB', 1)
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 1024)
+        calls, _ = fake_restore
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, b'x' * (storage.restore_body_limit() + 1), url=url)
+            assert response.status_code == 413, (url, response.data)
+            assert 'BACKUP_MAX_ARCHIVE_MB' in _message(response)
+        assert calls == []
+
+    @pytest.mark.parametrize('raw, expected', [('0', 0), ('2048', 2048), ('-5', 0), ('lots', 0)])
+    def test_the_setting_never_stops_the_server_from_starting(self, monkeypatch, raw, expected):
+        from config.settings import backup_max_archive_mb
+        monkeypatch.setenv('BACKUP_MAX_ARCHIVE_MB', raw)
+        assert backup_max_archive_mb() == expected
+
+    def test_without_the_setting_a_restore_reads_any_body(self, monkeypatch):
+        import sys
+        from config.settings import Config
+        from services.backup import storage
+        monkeypatch.setattr(Config, 'BACKUP_MAX_ARCHIVE_MB', 0)
+        assert storage.restore_body_limit() == sys.maxsize
+
+    def test_a_body_past_both_ceilings_names_both_settings(
+            self, auth_client, fake_restore, monkeypatch):
+        from config.settings import Config
+        from services.backup import storage
+        monkeypatch.setattr(Config, 'BACKUP_MAX_ARCHIVE_MB', 1)
+        monkeypatch.setattr(storage, 'restore_upload_limit', lambda: 2 * 1024 * 1024)
+        calls, _ = fake_restore
+        for url in self.RESTORE_URLS:
+            response = _restore(auth_client, b'x' * (storage.restore_body_limit() + 1), url=url)
+            assert response.status_code == 413, (url, response.data)
+            assert 'BACKUP_MAX_ARCHIVE_MB' in _message(response)
+            assert 'BACKUP_MAX_UPLOAD_MB' in _message(response)
+        assert calls == []

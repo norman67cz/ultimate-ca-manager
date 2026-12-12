@@ -6,10 +6,14 @@ making it impossible for label/URL to drift apart.
 """
 from datetime import datetime
 from models import db
+from utils.datetime_utils import utc_isoformat
 
 
 class AcmeClientAccount(db.Model):
     __tablename__ = 'acme_client_accounts'
+    # Unique since migration 124: several accounts may share a directory URL,
+    # the label is what tells them apart.
+    __table_args__ = (db.Index('uq_acme_client_accounts_label', 'label', unique=True),)
 
     # Defaults for per-CA timing (slow authorities need longer polls).
     DEFAULT_ORDER_POLL_TIMEOUT_SEC = 180
@@ -94,6 +98,23 @@ class AcmeClientAccount(db.Model):
         val = self.http_timeout_sec
         return val if val is not None else self.DEFAULT_HTTP_TIMEOUT_SEC
 
+    def held_key_algorithm(self):
+        """Algorithm of the account key already held, None while there is no key."""
+        if not self.account_key:
+            return None
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+        from security.encryption import decrypt_text
+        try:
+            key = serialization.load_pem_private_key(decrypt_text(self.account_key).encode(), password=None)
+        except Exception:
+            return self.account_key_algorithm
+        if isinstance(key, rsa.RSAPrivateKey):
+            return 'RS256'
+        if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP384R1):
+            return 'ES384'
+        return 'ES256'
+
     def to_dict(self, include_secrets: bool = False) -> dict:
         d = {
             'id': self.id,
@@ -101,7 +122,7 @@ class AcmeClientAccount(db.Model):
             'label': self.label,
             'email': self.email,
             'account_url': self.account_url,
-            'account_key_algorithm': self.account_key_algorithm,
+            'account_key_algorithm': self.held_key_algorithm() or self.account_key_algorithm,
             'eab_kid': self.eab_kid,
             'is_default': self.is_default,
             'proxy_slug': self.proxy_slug,
@@ -112,8 +133,8 @@ class AcmeClientAccount(db.Model):
             'order_poll_interval_sec': self.get_order_poll_interval_sec(),
             'http_timeout_sec': self.get_http_timeout_sec(),
             'preferred_chain': self.preferred_chain,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'created_at': utc_isoformat(self.created_at),
+            'updated_at': utc_isoformat(self.updated_at),
             'eab_hmac_key_set': bool(self.eab_hmac_key),
             'account_key_set': bool(self.account_key),
         }

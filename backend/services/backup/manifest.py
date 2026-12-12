@@ -18,7 +18,7 @@ a new table or a new column fails the suite until it is either exported or
 excluded here, on purpose and in writing.
 """
 from dataclasses import dataclass, field
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -57,11 +57,11 @@ class Section:
     application writes it with is named here:
 
     * `master` for `security.encryption.encrypt_text`, the key-encryption key;
-    * `database` for `utils.encryption.encrypt_if_needed`, the database key.
+    * `database` for `utils.encryption.encrypt_if_needed`, the database key;
+    * `fields` for a JSON object whose sensitive values are each under the database key.
 
     A plain column absent from this mapping is one the application reads
-    directly, in the clear: the MFA secret `pyotp` is handed, the Argon2
-    hashes of the backup codes, the JSON configuration of an HSM provider.
+    directly, in the clear: the Argon2 hashes of the backup codes.
     Encrypting those would hand the application a ciphertext it never
     decrypts. `tests/test_backup_manifest.py` refuses a secret that is
     neither a property, nor named here, nor named there as read in the
@@ -89,9 +89,12 @@ SECTIONS: Dict[str, Section] = {
             'last_login': 'usage statistic',
             'password_reset_token': 'short-lived, and a restore must not carry a usable reset',
             'password_reset_expires': 'goes with the reset token',
+            'totp_last_step': 'live replay guard of the TOTP codes',
+            'session_version': 'live session state: an older value would reopen sessions closed since the backup',
+            'has_sso_identity': 'derived from user_sso_identities, set again once the restore wrote them',
         },
         secrets=('totp_secret', 'backup_codes'),
-        references={'custom_role_id': 'custom_roles', 'sso_provider_id': 'sso_providers'},
+        references={'custom_role_id': 'custom_roles'},
     ),
     'certificate_authorities': Section(
         model='models:CA',
@@ -105,8 +108,15 @@ SECTIONS: Dict[str, Section] = {
     'certificates': Section(
         model='models:Certificate',
         identity=('refid',),
-        exclude={**_SURROGATE},
-        references={'template_id': 'certificate_templates', 'owner_group_id': 'groups'},
+        exclude={**_SURROGATE,
+                 'key_bits': 'derived from crt on restore, by the listener on Certificate.crt',
+                 'sig_hash': 'derived from crt on restore, by the listener on Certificate.crt',
+                 'subject_key': 'derived from crt on restore, by the listener on Certificate.crt',
+                 'validation_type': 'derived from crt on restore, by the listener on Certificate.crt',
+                 'no_rev_avail': 'derived from crt on restore, by the listener on Certificate.crt'},
+        references={'template_id': 'certificate_templates', 'owner_group_id': 'groups',
+                    'related_certificate_id': 'certificates',
+                    'windows_profile_id': 'windows_enrollment_profiles'},
         custom=True,
         handled={'crt': 'certificate_pem', 'prv': 'private_key_pem_encrypted',
                  'csr': 'csr_pem'},
@@ -117,6 +127,23 @@ SECTIONS: Dict[str, Section] = {
         exclude={**_SURROGATE, 'created_at': 'bookkeeping, revoked_at is the fact'},
         references={'certificate_id': 'certificates'},
         custom=True,
+    ),
+    'compromised_keys': Section(
+        model='models.compromised_key:CompromisedKeyRecord',
+        identity=('public_key_sha256',),
+        exclude={**_SURROGATE},
+    ),
+    # Keys UCM generated: a CA in CA/Browser Forum mode keeps refusing them (BR 6.1.1.3)
+    'generated_keys': Section(
+        model='models.generated_key:GeneratedKeyRecord',
+        identity=('public_key_sha256',),
+        exclude={**_SURROGATE},
+    ),
+    # The CRL number reached by each issuer: a restore continues from it
+    'crl_number_counters': Section(
+        model='models.crl:CRLNumberCounter',
+        identity=('issuer_key',),
+        exclude={**_SURROGATE, 'updated_at': 'bookkeeping, last_number is the fact'},
     ),
     'groups': Section(
         model='models.group:Group',
@@ -130,6 +157,19 @@ SECTIONS: Dict[str, Section] = {
         # A role built on another one. The number is the source's, so the
         # restored role inherited from whichever role happened to hold it.
         references={'inherits_from': 'custom_roles'},
+    ),
+    # The CAs a limited permission covers; the CA number follows its refid (#464)
+    'custom_role_ca_scopes': Section(
+        model='models.ca_scope:CustomRoleCAScope',
+        identity=('role_id', 'ca_id'),
+        exclude={**_SURROGATE},
+        references={'role_id': 'custom_roles', 'ca_id': 'certificate_authorities'},
+    ),
+    'group_ca_scopes': Section(
+        model='models.ca_scope:GroupCAScope',
+        identity=('group_id', 'ca_id'),
+        exclude={**_SURROGATE},
+        references={'group_id': 'groups', 'ca_id': 'certificate_authorities'},
     ),
     'role_permissions': Section(
         model='models.rbac:RolePermission',
@@ -147,6 +187,18 @@ SECTIONS: Dict[str, Section] = {
         identity=('ca_id', 'template_id'),
         exclude={**_SURROGATE},
         references={'ca_id': 'certificate_authorities', 'template_id': 'certificate_templates'},
+    ),
+    'ca_cross_certificates': Section(
+        model='models.ca_cross_certificate:CACrossCertificate',
+        identity=('fingerprint_sha256',),
+        exclude={**_SURROGATE},
+        references={'ca_id': 'certificate_authorities'},
+    ),
+    'ca_previous_certificates': Section(
+        model='models.ca_previous_certificate:CAPreviousCertificate',
+        identity=('fingerprint_sha256',),
+        exclude={**_SURROGATE},
+        references={'ca_id': 'certificate_authorities'},
     ),
     'trusted_certificates': Section(
         model='models.truststore:TrustedCertificate',
@@ -169,6 +221,7 @@ SECTIONS: Dict[str, Section] = {
             'error_message': 'live connection state',
         },
         secrets=('config',),
+        stored={'config': 'fields'},
         references={'created_by': 'users'},
     ),
     'hsm_keys': Section(
@@ -187,7 +240,8 @@ SECTIONS: Dict[str, Section] = {
     ),
     'auth_certificates': Section(
         model='models.auth_certificate:AuthCertificate',
-        identity=('cert_fingerprint',),
+        # Unique since migration 130; the restorer looks for the fingerprint first
+        identity=('cert_issuer', 'cert_serial'),
         exclude={**_SURROGATE, 'last_used_at': 'usage statistic'},
         references={'user_id': 'users'},
     ),
@@ -221,8 +275,7 @@ SECTIONS: Dict[str, Section] = {
         identity=('certificate_id', 'created_at'),
         exclude={**_SURROGATE},
         references={'certificate_id': 'certificates', 'policy_id': 'certificate_policies',
-                    'requester_id': 'users'},
-        optional=True,
+                    'requester_id': 'users', 'ca_id': 'certificate_authorities'},
     ),
     'dns_providers': Section(
         model='models.acme_models:DnsProvider',
@@ -262,43 +315,51 @@ SECTIONS: Dict[str, Section] = {
     ),
     'acme_client_accounts': Section(
         model='models.acme_client_account:AcmeClientAccount',
-        # The label is part of the identity because the pair
-        # (directory_url, email) is not one: migration 077 dropped the
-        # uniqueness of `directory_url` on purpose (#276), so an
-        # administrator may hold several accounts at the same authority,
-        # under the same shared mailbox, told apart only by what they called
-        # them. Identified by the pair alone, the two collapsed into one
-        # index entry: the second archived account overwrote the first, and
-        # an order restored beside them was attached to whichever of the two
-        # the index had kept.
-        identity=('directory_url', 'email', 'label'),
+        # Several accounts may share a directory URL and a mailbox (#276):
+        # the label tells them apart, unique since migration 124. Before the
+        # plan, restore/names.py matches an archived account by
+        # (directory_url, account_url) and renames it when its label clashes.
+        identity=('label',),
         exclude={**_SURROGATE},
         secrets=('account_key', 'eab_hmac_key'),
+        # eab_hmac_key is a property that writes under the KEK itself: no layer to name
         stored={'account_key': 'master'},
     ),
     'acme_client_orders': Section(
         model='models.acme_models:AcmeClientOrder',
-        identity=('order_url',),
-        exclude={**_SURROGATE},
+        # What never changes on an order: a renewal hands the parent its
+        # child's `order_url`, and two rows left by the renewal doubling share one.
+        identity=('environment', 'domains', 'created_at'),
+        exclude={
+            **_SURROGATE,
+            'renewal_claimed_at': 'lease of a renewal running on the source, meaningless elsewhere',
+        },
+        # Property `pending_key`: exported as a PEM, the setter re-encrypts it on restore.
+        secrets=('pending_key',),
         # `account_id` names the local ACME account by its account id, the
         # string the protocol itself uses, and is deliberately not a
         # reference: see the note above `references`.
-        #
-        # `acme_client_account_id` is a number, and names the account at the
-        # external CA the order was placed with. Exported as it stood, the
-        # source's number landed here on whichever account happened to hold
-        # it: a renewal placed against a different CA, or against nothing.
         references={'dns_provider_id': 'dns_providers',
                     'acme_client_account_id': 'acme_client_accounts',
                     'certificate_id': 'certificates',
-                    'source_certificate_id': 'certificates'},
-        optional=True,
+                    'source_certificate_id': 'certificates',
+                    'renewal_of_order_id': 'acme_client_orders'},
+    ),
+    'acme_dns_update_keys': Section(
+        model='models.acme_dns_update:AcmeDnsUpdateKey',
+        identity=('name',),
+        exclude={**_SURROGATE, 'last_used_at': 'usage statistic'},
+        # Property `secret`: the setter re-encrypts on restore.
+        secrets=('secret',),
+        references={'acme_client_account_id': 'acme_client_accounts',
+                    'eab_credential_id': 'acme_eab_credentials',
+                    'created_by_user_id': 'users'},
     ),
     'ssh_cas': Section(
         model='models.ssh:SSHCertificateAuthority',
         identity=('refid',),
         exclude={**_SURROGATE},
-        references={'owner_group_id': 'groups'},
+        references={'owner_group_id': 'groups', 'hsm_key_id': 'hsm_keys'},
         custom=True,
         handled={'private_key': 'private_key_pem_encrypted'},
     ),
@@ -308,6 +369,14 @@ SECTIONS: Dict[str, Section] = {
         exclude={**_SURROGATE},
         references={'ssh_ca_id': 'ssh_cas',
                     'owner_group_id': 'groups'},
+    ),
+    'ssh_hosts': Section(
+        model='models.ssh:SSHHost',
+        identity=('refid',),
+        exclude={**_SURROGATE, 'token_id': 'the enrollment token, never in an archive',
+                 'challenge': 'a pending renewal challenge, valid for minutes',
+                 'challenge_expires_at': 'a pending renewal challenge, valid for minutes'},
+        references={'ssh_ca_id': 'ssh_cas', 'certificate_id': 'ssh_certificates'},
     ),
     'microsoft_cas': Section(
         model='models.msca:MicrosoftCA',
@@ -366,16 +435,41 @@ SECTIONS: Dict[str, Section] = {
         references={'template_id': 'certificate_templates',
                     'intune_app_id': 'intune_apps'},
     ),
+    'scep_ra_certs': Section(
+        model='models.scep_ra_cert:ScepRaCert',
+        # Carried, unlike the EST key generator pointer: a restore keeps the RA its clients
+        # encrypt to, the previous one included, so the requests pending under them complete
+        identity=('profile_id', 'role'),
+        exclude={**_SURROGATE},
+        references={'profile_id': 'scep_profiles', 'certificate_id': 'certificates'},
+    ),
     'ad_connector': Section(
         model='models.ad_connector:ADConnectorConfig',
-        identity=('id',),
+        identity=('name',),
         exclude={
+            **_SURROGATE,
             'last_test_at': 'live connection state',
             'last_test_result': 'live connection state',
             'health': 'live connection state: this installation\'s view of '
                       'which domain controllers answered, meaningless on another',
         },
         secrets=('bind_password',),
+    ),
+    'windows_enrollment_profiles': Section(
+        model='models.windows_profile:WindowsEnrollmentProfile',
+        identity=('name',),
+        exclude={**_SURROGATE},
+        # The keytab travels like the connector's bind password, re-encrypted on restore
+        secrets=('keytab',),
+        stored={'keytab': 'master'},
+        references={'connector_id': 'ad_connector'},
+    ),
+    'windows_profile_templates': Section(
+        model='models.windows_profile:WindowsProfileTemplate',
+        identity=('profile_id', 'template_id'),
+        exclude={**_SURROGATE},
+        references={'profile_id': 'windows_enrollment_profiles',
+                    'template_id': 'certificate_templates'},
     ),
     'webhook_endpoints': Section(
         model='services.webhook_service:WebhookEndpoint',
@@ -385,6 +479,7 @@ SECTIONS: Dict[str, Section] = {
             'last_success': 'delivery statistic',
             'last_failure': 'delivery statistic',
             'failure_count': 'delivery statistic',
+            '_auth_token': "under this installation's key; the token travels in the clear as auth_token",
         },
         secrets=('secret', 'auth_token'),
         stored={'secret': 'database'},
@@ -398,14 +493,15 @@ SECTIONS: Dict[str, Section] = {
             'last_failure_at': 'delivery statistic',
             'failure_count': 'delivery statistic',
         },
-        secrets=('private_key',),
-        stored={'private_key': 'master'},
+        secrets=('private_key', 'http_headers'),
+        stored={'private_key': 'master', 'http_headers': 'master'},
     ),
     'deploy_bindings': Section(
         model='models.deploy:DeployBinding',
         identity=('target_id', 'certificate_id'),
         exclude={**_SURROGATE},
-        references={'target_id': 'deploy_targets', 'certificate_id': 'certificates'},
+        references={'target_id': 'deploy_targets', 'certificate_id': 'certificates',
+                    'attention_successor_id': 'certificates'},
     ),
     'crl_deploy_bindings': Section(
         model='models.deploy:CRLDeployBinding',
@@ -430,7 +526,8 @@ SECTIONS: Dict[str, Section] = {
     ),
     'discovered_certificates': Section(
         model='models.discovered_certificate:DiscoveredCertificate',
-        identity=('fingerprint_sha256', 'target', 'port'),
+        # The endpoint, as the table's unique constraint has it: its certificate changes
+        identity=('target', 'port', 'sni_hostname'),
         exclude={**_SURROGATE},
         references={'scan_profile_id': 'scan_profiles',
                     'ucm_certificate_id': 'certificates'},
@@ -438,21 +535,25 @@ SECTIONS: Dict[str, Section] = {
     ),
     'scep_requests': Section(
         model='models.scep:SCEPRequest',
-        identity=('transaction_id',),
+        # Unique per CA only (RFC 8894 §3.2.1.1), as the table's constraint says
+        identity=('transaction_id', 'ca_refid'),
         exclude={**_SURROGATE},
+        references={'profile_id': 'scep_profiles'},
         optional=True,
     ),
     'key_recovery_requests': Section(
         model='models.key_recovery:KeyRecoveryRequest',
         identity=('cert_refid', 'requested_at'),
         exclude={**_SURROGATE},
-        references={'cert_id': 'certificates'},
-        optional=True,
+        # `cert_id` is no reference: the restorer points it at the certificate
+        # of `cert_refid` here, and cancels an open request whose certificate is not.
+        references={'requested_by_id': 'users', 'decided_by_id': 'users'},
     ),
     'audit_logs': Section(
         model='models.audit_log:AuditLog',
         identity=('entry_hash',),
-        exclude={**_SURROGATE},
+        # The id is carried: the entry's seal covers it (restore/audit_ids.py)
+        exclude={},
         optional=True,
     ),
     'configuration': Section(
@@ -466,6 +567,14 @@ SECTIONS: Dict[str, Section] = {
         identity=('group_id', 'user_id'),
         exclude={**_SURROGATE},
         references={'group_id': 'groups', 'user_id': 'users'},
+    ),
+    # The providers that open each account; one whose provider the restore cannot place is
+    # left as an orphan of an unknown IdP, which no sign-in takes back by itself.
+    'user_sso_identities': Section(
+        model='models.user:UserSSOIdentity',
+        identity=('user_id', 'provider_id', 'orphan_of'),
+        exclude={**_SURROGATE},
+        references={'user_id': 'users', 'provider_id': 'sso_providers'},
     ),
     'webauthn_credentials': Section(
         model='models.webauthn:WebAuthnCredential',
@@ -481,17 +590,82 @@ EXCLUDED_TABLES: Dict[str, str] = {
     'acme_nonces': 'single-use protocol nonces, valid for minutes',
     'acme_orders': 'in-flight protocol state; a client retries against the restored server',
     'acme_authorizations': 'in-flight protocol state, tied to orders',
+    'acme_eab_issuances': ('what the EAB quotas count over their windows: runtime state, '
+                           'a restore starts each window again'),
     'acme_challenges': 'in-flight protocol state, tied to authorizations',
+    'acme_proxy_dns_challenges': ('expected TXT values of in-flight proxy orders, valid for at most 24 hours; '
+                                  'rebuilt when the client fetches the authorization'),
+    'acme_proxy_challenge_links': ('which in-flight proxy order a challenge belongs to, kept 24 hours; '
+                                   'rebuilt when the client fetches the authorization'),
     'crls': 'regenerated from the CAs and their revocation records',
-    'crl_metadata': 'regenerated with the CRLs',
+    'ssh_krls': 'the published KRL of each SSH CA, rebuilt from its revoked certificates',
+    'ssh_host_enrollment_tokens': 'single-use tokens valid for hours at most; a new one is created for a host',
+    'crl_metadata': 'regenerated with the CRLs; their numbering travels in crl_number_counters',
     'ocsp_responses': 'a response cache, rebuilt on demand',
+    'est_signer_certs': 'which certificate signs EST key packages; a new one is issued on first use',
     'notification_log': 'delivery history, not configuration',
     'webhook_deliveries': 'delivery queue and history; endpoints are exported',
     'deploy_deliveries': 'delivery queue and history; targets and bindings are exported',
     'user_sessions': 'live sessions, deliberately not carried into a restore',
     'pro_sso_sessions': 'live SSO sessions',
+    'flask_sessions': 'the SQL session store (PostgreSQL without Redis): live sessions, emptied after every restore',
     'pro_sso_saml_message_ids': 'pending SAML request ids and a replay cache, valid for minutes',
+    'pro_sso_sign_in_tests': 'OIDC and SAML sign-in tests: reports valid for minutes, emptied rows kept a day',
     'webauthn_challenges': 'single-use registration and login challenges',
+    'related_cert_requests': 'a replay cache of relatedCertRequests, each honoured for at most 7 days',
+    'cluster_nodes': 'heartbeats of the running HA nodes: runtime state of one cluster, never restored',
+    'scheduler_requests': 'pending run-now requests of one cluster: runtime state, never restored',
+    'cluster_commands': 'HA reload and restart queue of one cluster: runtime state, never restored',
+    'cluster_maintenance': 'the HA maintenance a restore holds while it runs: runtime state, never restored',
+    'encryption_keys': ('data-encryption keys wrapped by this installation\'s key-encryption key: '
+                        'the archive carries the values in the clear and the target encrypts them '
+                        'under its own key'),
+    'websocket_relay': 'WebSocket events waiting minutes for the web workers: runtime state, never restored',
+    'shared_files': ('the Kerberos keytab file every node writes, rebuilt from the profiles '
+                     'when their section is restored and at startup, and the HTTPS pair, '
+                     'carried as the https_server files instead'),
+    'backup_archives': 'the HA archive store: earlier archives, never carried inside a new one',
+    'backup_archive_chunks': 'the bytes of the HA archive store, never carried inside a new archive',
+    'file_removals': 'paths a restore removed, deleted by each node from its own disk: never restored',
+    'background_jobs': ('backups, restores and audit verifications in progress or done: runtime state '
+                        'of this installation, kept across a restore, never exported'),
+    'second_factor_failures': 'second-factor and WebAuthn lockout counters: runtime state, never restored',
     'schema_migrations': 'migration bookkeeping of the target, never of the source',
     'alembic_version': 'migration bookkeeping of the target',
 }
+
+
+@dataclass(frozen=True)
+class SettingReference:
+    """A setting that names a row by its number, in its key, its value, or both."""
+
+    pattern: str                    # regular expression matching the whole key
+    value: Optional[str] = None     # section the value names (a number, or a refid)
+    key: Optional[str] = None       # section the number in the key (group 1) names
+
+
+# Settings holding a row number: carried with the identity of that row
+# (`settings_refs` in the configuration section) and renumbered on restore.
+# A refid reads the same everywhere and is not one of them: est_ca_refid,
+# tsa_ca_refid, tsa_signer_cert_refid, mtls_trusted_ca_id, https_bound_certificate_refid, https_binding_left_behind_for,
+# est_labels. The number in `ca_url_alias_<n>` is the one published URLs carry,
+# and stays the source's.
+SETTING_REFERENCES: Tuple[SettingReference, ...] = (
+    SettingReference(r'scep_ca_id', value='certificate_authorities'),
+    SettingReference(r'acme\.issuing_ca_id', value='certificate_authorities'),
+    SettingReference(r'acme_public_tls_cert_id', value='certificates'),
+    SettingReference(r'acme\.proxy\.acme_account_id', value='acme_client_accounts'),
+    SettingReference(r'ocsp_responder_cert_(\d+)', key='certificate_authorities',
+                     value='certificates'),
+    SettingReference(r'scep_challenge_(\d+)(?:_generated_at)?', key='certificate_authorities'),
+    SettingReference(r'cert_scts_(\d+)', key='certificates'),
+    SettingReference(r'ca_url_cross_.+', value='ca_cross_certificates'),
+)
+
+# Settings naming a CA by refid: carried as they are by a backup (a refid reads the
+# same everywhere), but a CA they name is not deleted (services/deletion_blockers.py).
+CA_REFID_SETTINGS: Tuple[SettingReference, ...] = (
+    SettingReference(r'est_ca_refid', value='certificate_authorities'),
+    SettingReference(r'tsa_ca_refid', value='certificate_authorities'),
+    SettingReference(r'mtls_trusted_ca_id', value='certificate_authorities'),
+)

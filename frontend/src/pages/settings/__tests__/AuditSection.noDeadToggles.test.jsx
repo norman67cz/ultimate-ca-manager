@@ -10,19 +10,14 @@ vi.mock('react-i18next', () => ({
 }))
 
 vi.mock('../../../components', () => ({
-  Select: () => null,
   Button: ({ children, loading: _loading, ...props }) => <button {...props}>{children}</button>,
   Input: ({ label, helperText: _helperText, ...props }) => <input aria-label={label} {...props} />,
-  DetailHeader: ({ title }) => <header>{title}</header>,
-  DetailSection: ({ title, children }) => <section><h2>{title}</h2>{children}</section>,
-  DetailContent: ({ children }) => <div>{children}</div>,
 }))
-vi.mock('../../../components/ui/ToggleSwitch', () => ({ ToggleSwitch: ({ label }) => <span>{label}</span> }))
 
 import AuditSection from '../AuditSection'
 
 describe('AuditSection offers only what the backend applies', () => {
-  it('has no on/off switch and no per-event checkboxes, and keeps the retention save', () => {
+  it('has no on/off switch and no per-event checkboxes, and keeps the retention field', () => {
     render(
       <AuditSection
         settings={{}}
@@ -42,6 +37,5 @@ describe('AuditSection offers only what the backend applies', () => {
     expect(screen.queryByText('settings.eventsToLog')).toBeNull()
     expect(screen.queryByText('settings.eventUserLoginLogout')).toBeNull()
     expect(screen.getByLabelText('settings.logRetention')).toBeTruthy()
-    expect(screen.getAllByText('common.saveChanges').length).toBeGreaterThan(0)
   })
 })

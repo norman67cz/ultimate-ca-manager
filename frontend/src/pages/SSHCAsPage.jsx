@@ -1,26 +1,29 @@
 /**
- * SSHCAsPage - SSH Certificate Authority management
- * Pattern: ResponsiveLayout + ResponsiveDataTable + Modal actions
- *
- * DESKTOP: Dense table with hover rows, inline slide-over details
- * MOBILE: Card-style list with full-screen details
+ * Autorités SSH: the mockup's ssh module, a simplePage() list (Type, Clé, then the product's
+ * certificate count and creation date) with its one-object dock, on the server's SSH CAs. What
+ * the product has more (type chips, search, creation on a key or an HSM key, import, edit,
+ * removal, the public key, the KRL, the setup scripts and commands) takes the mockup's head
+ * actions, row actions, dock actions, record rows, further dock tabs and form dialog.
  */
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useNavigate } from 'react-router'
 import {
-  Key, Plus, Trash, PencilSimple, Download, Copy, Upload,
-  ShieldCheck, User, Clock, Fingerprint, Terminal, Check, WindowsLogo
-} from '@phosphor-icons/react'
-import {
-  ResponsiveLayout, ResponsiveDataTable, Badge, Button, Input, Select,
-  FormModal, Modal, Textarea,
-  CompactSection, CompactGrid, CompactField, CompactHeader
-} from '../components'
-import { sshCasService } from '../services'
-import { useNotification, useMobile } from '../contexts'
-import { usePermission, useClipboard, usePersistedState, useCRUDPage } from '../hooks'
-import { formatDate , downloadBlob} from '../lib/utils'
-import { SSH_EDDSA_KEY_TYPES, SSH_FIPS_DEFAULT_KEY_TYPE, sshKeyOptions, useFipsMode } from '../lib/policyAlgorithms'
+  Zone, Btn, IconBtn, Pill, PageHead, Toolbar, SearchField, ListView, Dock, DockBody,
+  Section, Facts, EmptyBlock, NoMatch, Input, Select, Textarea, ChoiceField, FormModal, Notice,
+  useClientList, useSortParam,
+} from '../components/atelier'
+import { sshCasService, hsmService } from '../services'
+import { useNotification } from '../contexts'
+import { usePermission, useClipboard, useCRUDPage } from '../hooks'
+import { useDockSelection } from '../components/atelier/useDockParam'
+import { copyRow, fact } from '../components/atelier/facts'
+import { PhoneMoreActions } from './pki/PhoneMoreActions'
+import { CertMenu } from './certificates/inspector/CertMenu'
+import { formatDate, downloadBlob, extractData } from '../lib/utils'
+import { SSH_EDDSA_KEY_TYPES, SSH_FIPS_DEFAULT_KEY_TYPE, sshEddsaRefused, sshKeyOptions, useKeyPlatform } from '../lib/policyAlgorithms'
+import { findAlgorithm, isUsable, GROUP_RSA, GROUP_NIST } from '../lib/keyAlgorithms'
+import { sanitizeFilename } from '../lib/exportDownload'
 
 const KEY_ALGORITHM_OPTIONS = [
   { value: 'ed25519', label: 'Ed25519' },
@@ -38,45 +41,85 @@ const DEFAULT_EXTENSIONS = [
   { value: 'permit-user-rc', labelKey: 'sshCas.extensions.permitUserRc' },
 ]
 
+const BY_NAME = { key: 'name', asc: true }
+const SSH_CA_SORT_KEYS = ['name', 'type', 'key', 'certs', 'created']
+
+// An HSM key decides the SSH key type it signs with: 'EC-P384' -> 'ecdsa-p384', 'RSA-3072' -> 'rsa'.
+// Only RSA and NIST ECDSA: the HSM wrappers do not sign Ed25519, and OpenSSH has no Brainpool or ML-DSA type.
+function hsmSshKeyType(algorithm) {
+  const row = findAlgorithm(algorithm)
+  if (row?.group === GROUP_RSA) return 'rsa'
+  if (row?.group === GROUP_NIST) return `ecdsa-p${row.bits}`
+  return null
+}
+
+// The size of an OpenSSH RSA public key ("ssh-rsa", e, n: RFC 4253 §6.6), or null
+function sshRsaBits(publicKey) {
+  try {
+    const bytes = Uint8Array.from(atob((publicKey || '').trim().split(/\s+/)[1] || ''), (c) => c.charCodeAt(0))
+    const view = new DataView(bytes.buffer)
+    let at = 0
+    const field = () => {
+      const size = view.getUint32(at)
+      if (at + 4 + size > bytes.length) throw new RangeError('truncated key')
+      const out = bytes.subarray(at + 4, at + 4 + size)
+      at += 4 + size
+      return out
+    }
+    if (new TextDecoder().decode(field()) !== 'ssh-rsa') return null
+    field()
+    const modulus = field()
+    let first = 0
+    while (first < modulus.length && modulus[first] === 0) first += 1
+    if (first === modulus.length) return null
+    return (modulus.length - first - 1) * 8 + (32 - Math.clz32(modulus[first]))
+  } catch {
+    return null
+  }
+}
+
+// An existing CA's own key: an RSA key, HSM or imported, may be other than the 4096 bits a new one gets
+function editKeyOptions(ca) {
+  const bits = ca?.key_type === 'rsa' ? sshRsaBits(ca.public_key) : null
+  return KEY_ALGORITHM_OPTIONS.map((o) => (o.value === 'rsa' ? { ...o, label: bits ? `RSA ${bits}` : 'RSA' } : o))
+}
+
+function principalList(ca) {
+  const listed = ca?.allowed_principals
+  if (Array.isArray(listed)) return listed
+  return (listed || '').split(',').map((p) => p.trim()).filter(Boolean)
+}
+
+const SSH_CA_SECTIONS = ['overview', 'install', 'config', 'key']
+
 export default function SSHCAsPage() {
   const { t } = useTranslation()
-  const { isMobile } = useMobile()
+  const navigate = useNavigate()
   const { showSuccess, showError, showConfirm } = useNotification()
   const { canWrite, canDelete } = usePermission()
   const { copy: clipboardCopy, isCopied } = useClipboard()
 
-  // Hook: CRUD state
   const loadFn = useCallback(async () => {
     const res = await sshCasService.getAll()
     return res.data || []
   }, [])
   const {
-    items: sshCas, setItems: setSSHCAs,
-    loading,
-    selectedItem: selectedCA, setSelectedItem: setSelectedCA,
+    items: sshCas, loading,
     showModal, setShowModal,
     editing: editingCA, setEditing: setEditingCA,
     loadData,
   } = useCRUDPage({ loadFn, loadErrorMsg: t('messages.errors.loadFailed.sshCas') })
 
-  // Modals (page-specific)
   const [showImportModal, setShowImportModal] = useState(false)
   const [importCaType, setImportCaType] = useState('user')
   const [importPrivateKey, setImportPrivateKey] = useState('')
+  const [query, setQuery] = useState('')
+  const [typeView, setTypeView] = useState('')
+  const [menuOpen, setMenuOpen] = useState(false)
+  // The open authority and its section live in the URL (`item`, `section`); found in the full list, not the page
+  const { selected: selectedCA, select: setSelectedCA, section, setSection } = useDockSelection(sshCas, { ready: !loading, sections: SSH_CA_SECTIONS })
 
-  // Pagination
-  const [page, setPage] = useState(1)
-  const [perPage, setPerPage] = useState(25)
-
-  // Filters
-  const [filterType, setFilterType] = usePersistedState('ucm-filter-ssh-cas-type', [])
-
-    const handleApplyFilterPreset = useCallback((filters) => {
-    if (filters.ca_type) setFilterType(Array.isArray(filters.ca_type) ? filters.ca_type : [filters.ca_type])
-    else setFilterType([])
-  }, [])
-
-// ============= ACTIONS =============
+  // ============= ACTIONS =============
 
   const handleCreate = async (data) => {
     try {
@@ -85,43 +128,39 @@ export default function SSHCAsPage() {
       setShowModal(false)
       setEditingCA(null)
       loadData()
-      if (response?.data?.id) setSelectedCA(response.data)
+      if (response?.data?.id) { setSelectedCA(response.data); setSection('overview') }
     } catch (error) {
       showError(error.message || t('messages.errors.createFailed.sshCa'))
+      // The dialog puts the message under the field it belongs to
+      throw error
     }
   }
 
   const handleUpdate = async (data) => {
     try {
-      await sshCasService.update(editingCA.id, data)
+      const response = await sshCasService.update(editingCA.id, data)
       showSuccess(t('messages.success.update.sshCa'))
       setShowModal(false)
       setEditingCA(null)
       loadData()
-      if (selectedCA?.id === editingCA.id) {
-        setSelectedCA({ ...selectedCA, ...data })
-      }
+      // The panel shows the CA the server saved, never the form's fields
+      if (selectedCA?.id === editingCA.id && response?.data) setSelectedCA({ ...selectedCA, ...response.data })
     } catch (error) {
       showError(error.message || t('messages.errors.updateFailed.sshCa'))
+      throw error
     }
   }
 
-  const handleImportCA = async (e) => {
-    e.preventDefault()
-    const formData = new FormData(e.target)
+  const closeImport = () => { setShowImportModal(false); setImportCaType('user'); setImportPrivateKey('') }
+  const handleImportCA = async (data) => {
     try {
       const response = await sshCasService.importCA({
-        descr: formData.get('descr'),
-        ca_type: importCaType,
-        private_key: importPrivateKey,
-        comment: formData.get('comment'),
+        descr: data.descr, ca_type: importCaType, private_key: importPrivateKey, comment: data.comment,
       })
       showSuccess(t('messages.success.create.sshCa'))
-      setShowImportModal(false)
-      setImportCaType('user')
-      setImportPrivateKey('')
+      closeImport()
       loadData()
-      if (response?.data?.id) setSelectedCA(response.data)
+      if (response?.data?.id) { setSelectedCA(response.data); setSection('overview') }
     } catch (error) {
       setImportPrivateKey('')
       showError(error.message || t('messages.errors.createFailed.sshCa'))
@@ -130,9 +169,7 @@ export default function SSHCAsPage() {
 
   const handleDelete = async (ca) => {
     const confirmed = await showConfirm(t('messages.confirm.delete.sshCa'), {
-      title: t('sshCas.deleteCA'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
+      title: t('sshCas.deleteCA'), confirmText: t('common.delete'), variant: 'danger',
     })
     if (!confirmed) return
     try {
@@ -149,8 +186,7 @@ export default function SSHCAsPage() {
     try {
       // getPublicKey already returns the raw key text
       const publicKey = await sshCasService.getPublicKey(ca.id)
-      const blob = new Blob([publicKey], { type: 'text/plain' })
-      downloadBlob(blob, `${ca.descr || 'ssh-ca'}_key.pub`)
+      downloadBlob(new Blob([publicKey], { type: 'text/plain' }), `${ca.descr || 'ssh-ca'}_key.pub`)
     } catch (error) {
       showError(error.message || t('messages.errors.downloadFailed.publicKey'))
     }
@@ -158,8 +194,7 @@ export default function SSHCAsPage() {
 
   const handleDownloadKRL = async (ca) => {
     try {
-      const blob = await sshCasService.getKRL(ca.id)
-      downloadBlob(blob, `${ca.descr || 'ssh-ca'}_krl.bin`)
+      downloadBlob(await sshCasService.getKRL(ca.id), `${ca.descr || 'ssh-ca'}_krl.bin`)
     } catch (error) {
       showError(error.message || t('messages.errors.downloadFailed.krl'))
     }
@@ -168,8 +203,7 @@ export default function SSHCAsPage() {
   const handleDownloadSetupScript = async (ca, platform = 'unix') => {
     try {
       const blob = await sshCasService.getSetupScript(ca.id, platform)
-      const ext = platform === 'windows' ? 'ps1' : 'sh'
-      downloadBlob(blob, `ssh_ca_setup_${(ca.descr || 'ca').replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`)
+      downloadBlob(blob, `ssh_ca_setup_${sanitizeFilename(ca.descr || 'ca')}.${platform === 'windows' ? 'ps1' : 'sh'}`)
     } catch (error) {
       showError(error.message || t('common.operationFailed'))
     }
@@ -177,660 +211,404 @@ export default function SSHCAsPage() {
 
   const handleCopyPublicKey = async (ca) => {
     try {
-      const publicKey = await sshCasService.getPublicKey(ca.id)
-      await clipboardCopy(publicKey, 'publicKey')
+      await clipboardCopy(await sshCasService.getPublicKey(ca.id), 'publicKey')
       showSuccess(t('sshCas.publicKeyCopied'))
     } catch (error) {
       showError(error.message || t('messages.errors.copyFailed.publicKey'))
     }
   }
 
-  const getCurlCommand = (ca) => {
-    const baseUrl = window.location.origin
-    return `curl -sSL ${baseUrl}/ssh/setup/${ca.refid} | sudo bash`
-  }
-
+  const getCurlCommand = (ca) => `curl -sSL ${window.location.origin}/ssh/setup/${ca.refid} | sudo bash`
+  // The agent: a user CA's KRL kept in sshd; a host CA enrolls with a token from SSH Hosts
+  const getAgentCommand = (ca) => (ca.ca_type === 'host'
+    ? `curl -fsSL ${window.location.origin}/ssh/setup/${ca.refid}/agent | UCM_ENROLL_TOKEN=<token> sudo --preserve-env=UCM_ENROLL_TOKEN sh`
+    : `curl -fsSL ${window.location.origin}/ssh/setup/${ca.refid}/agent | sudo sh`)
+  // Self-elevating one-liner: a new admin PowerShell window that stays open, the script run through iex
   const getPowershellCommand = (ca) => {
-    const baseUrl = window.location.origin
-    // Self-elevating one-liner: opens a NEW admin PowerShell window (-Verb RunAs),
-    // keeps it open (-NoExit), bypasses ExecutionPolicy, and runs the script via iex.
-    // The script itself handles pause + transcript logging.
-    const url = `${baseUrl}/ssh/setup/${ca.refid}?platform=windows`
+    const url = `${window.location.origin}/ssh/setup/${ca.refid}?platform=windows`
     return `Start-Process powershell -Verb RunAs "-NoExit -ExecutionPolicy Bypass -Command iwr '${url}' -UseBasicParsing|iex"`
   }
-
-  const handleCopyCurlCommand = async (ca) => {
+  const copyCommand = async (text, key, done) => {
     try {
-      await clipboardCopy(getCurlCommand(ca), 'curl')
-      showSuccess(t('sshCas.curlCopied'))
+      await clipboardCopy(text, key)
+      showSuccess(t(done))
     } catch (error) {
       showError(error.message || t('messages.errors.copyFailed.publicKey'))
     }
   }
 
-  const handleCopyPowershellCommand = async (ca) => {
-    try {
-      await clipboardCopy(getPowershellCommand(ca), 'powershell')
-      showSuccess(t('sshCas.powershellCopied'))
-    } catch (error) {
-      showError(error.message || t('messages.errors.copyFailed.publicKey'))
-    }
-  }
+  // ============= LIST =============
 
-  // ============= FILTERED DATA =============
+  const typeLabel = (ca) => (ca.ca_type === 'user' ? t('sshCas.typeUser') : t('sshCas.typeHost'))
+  const hsmPill = (ca) => (ca.key_source === 'hsm' || ca.uses_hsm ? <Pill label="HSM" icon="chip" /> : null)
+  const keyCell = (ca) => <><span className="mono">{ca.key_type || '—'}</span>{hsmPill(ca) && <> {hsmPill(ca)}</>}</>
 
-  const filteredCAs = useMemo(() => {
-    if (filterType.length === 0) return sshCas
-    return sshCas.filter(ca => filterType.includes(ca.ca_type))
-  }, [sshCas, filterType])
+  const searched = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return sshCas.filter((ca) => !q || ['descr', 'ca_type', 'key_type', 'fingerprint', 'hsm_key_label'].some((k) => String(ca[k] || '').toLowerCase().includes(q)))
+  }, [sshCas, query])
+  const shown = searched.filter((ca) => !typeView || ca.ca_type === typeView)
+  const views = [
+    { id: '', label: t('common.all'), count: searched.length },
+    { id: 'user', label: t('sshCas.typeUser'), count: searched.filter((ca) => ca.ca_type === 'user').length },
+    { id: 'host', label: t('sshCas.typeHost'), count: searched.filter((ca) => ca.ca_type === 'host').length },
+  ]
+  // Sorted in memory (the API sends every authority), the sort in the address
+  const sortParam = useSortParam(BY_NAME, SSH_CA_SORT_KEYS)
+  const list = useClientList(shown, {
+    sortParam,
+    resetKey: `${query}|${typeView}`,
+    sorts: { name: (ca) => ca.descr, type: typeLabel, key: (ca) => ca.key_type, certs: (ca) => ca.cert_count || 0, created: (ca) => ca.created_at && Date.parse(ca.created_at) },
+  })
+  const narrowed = Boolean(query.trim() || typeView)
+  const openCreate = () => { setEditingCA(null); setShowModal(true) }
+  const openEdit = (ca) => { setEditingCA(ca); setShowModal(true) }
+  const create = canWrite('ssh_cas') ? { label: t('sshCas.createCA'), icon: 'plus', onClick: openCreate, primary: true } : undefined
 
-  // ============= STATS =============
+  const footer = list.paged
+    ? { range: t('sshCas.pageRange', { start: list.start, end: list.end, count: list.total }) }
+    : { range: t('sshCas.range', { shown: list.total, count: sshCas.length }) }
 
-  const stats = useMemo(() => {
-    const userCAs = sshCas.filter(ca => ca.ca_type === 'user').length
-    const hostCAs = sshCas.filter(ca => ca.ca_type === 'host').length
-    const totalCerts = sshCas.reduce((acc, ca) => acc + (ca.cert_count || 0), 0)
-    return [
-      { icon: Key, label: t('sshCas.stats.total'), value: sshCas.length, variant: 'primary' },
-      { icon: User, label: t('sshCas.stats.userCas'), value: userCAs, variant: 'teal' },
-      { icon: ShieldCheck, label: t('sshCas.stats.hostCas'), value: hostCAs, variant: 'violet' },
-      { icon: Terminal, label: t('sshCas.stats.certificates'), value: totalCerts, variant: 'default' },
-    ]
-  }, [sshCas, t])
+  const open = selectedCA
+  const openCA = (ca) => { if (open?.id !== ca.id) setSection('overview'); setSelectedCA(ca) }
+  const principals = open ? principalList(open) : []
+  // A value the authority has, else the absence in grey
 
-  // ============= COLUMNS =============
+  // The panel keeps its two everyday actions; the others, deletion last, in its « ⋯ » menu (CSR, templates)
+  const menuItems = open ? [
+    { id: 'krl', icon: 'download', label: t('sshCas.downloadKrl'), onClick: () => handleDownloadKRL(open) },
+    canWrite('ssh_cas') && { id: 'edit', icon: 'settings', label: t('common.edit'), write: true, onClick: () => openEdit(open) },
+    canDelete('ssh_cas') && { id: 'delete', icon: 'close', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) },
+  ].filter(Boolean) : []
 
-  const columns = useMemo(() => [
-    {
-      key: 'descr',
-      header: t('sshCas.description'),
-      priority: 1,
-      sortable: true,
-      render: (val, row) => {
-        const isUser = row.ca_type === 'user'
-        return (
-          <div className="flex items-center gap-2">
-            <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-              isUser ? 'icon-bg-teal' : 'icon-bg-violet'
-            }`}>
-              {isUser ? <User size={14} weight="duotone" /> : <ShieldCheck size={14} weight="duotone" />}
-            </div>
-            <span className="font-medium truncate">{val || t('common.unnamed')}</span>
+  const dock = open && (
+    <Dock label={t('atelier.detailOf', { name: t('sshCas.title') })} tabsLabel={t('atelier.openItem')} activeKey={open.id}
+      tabs={[{ key: open.id, title: open.descr || t('common.unnamed'), icon: 'terminal' }]} onClose={() => setSelectedCA(null)}>
+      <DockBody icon="terminal" title={open.descr || t('common.unnamed')} badge={<Pill label={typeLabel(open)} icon={open.ca_type === 'user' ? 'users' : 'server'} />}
+        section={section} onSection={setSection} sectionsLabel={t('atelier.sectionsOf', { name: open.descr || '' })}
+        sections={[['overview', t('atelier.overview')], ['install', t('sshCas.quickInstall')], ['config', t('sshCas.configuration')], ['key', t('sshCas.publicKey')]]}
+        actions={<>
+          <Btn icon="download" id="ssh-ca-pubkey" onClick={() => handleDownloadPublicKey(open)}>{t('sshCas.downloadPublicKey')}</Btn>
+          <Btn icon={isCopied('publicKey') ? 'check' : 'copy'} id="ssh-ca-copy" onClick={() => handleCopyPublicKey(open)}>
+            {isCopied('publicKey') ? t('sshCas.publicKeyCopied') : t('sshCas.copyPublicKey')}
+          </Btn>
+          <IconBtn quiet icon="more" title={false} label={t('sshCas.moreActions', { name: open.descr || '' })} data-ssh-ca-menu={open.id} onClick={() => setMenuOpen(true)} />
+        </>}>
+        {section === 'overview' && (
+          <div className="module-detail">
+            <Section title={t('atelier.properties')}>
+              <Facts items={[
+                [t('sshCas.caType'), typeLabel(open)],
+                [t('sshCas.keyType'), keyCell(open)],
+                open.key_source === 'hsm' && fact(t('cas.detail.hsmKey'), open.hsm_key_label && <span className="mono">{open.hsm_key_label}</span>),
+                // An SSH fingerprint is base64, not colon-separated bytes: it wraps in the chip instead of running under its copy button
+                open.fingerprint ? copyRow(t('sshCas.fingerprint'), open.fingerprint, undefined, { long: true }) : fact(t('sshCas.fingerprint'), null),
+                fact(t('sshCas.serialCounter'), open.serial_counter),
+                [t('sshCas.stats.certificates'), open.cert_count || 0],
+                fact(t('common.created'), open.created_at && formatDate(open.created_at)),
+                fact(t('common.createdBy'), open.created_by),
+              ]} />
+            </Section>
+            <Section title={t('atelier.summary')}>
+              <p className="summary">{open.allow_custom_key_id ? t('sshCas.keyIdChosenByRequester') : t('sshCas.keyIdSetByCa')}</p>
+            </Section>
           </div>
-        )
-      },
-      mobileRender: (val, row) => {
-        const isUser = row.ca_type === 'user'
-        return (
-          <div className="flex items-center justify-between gap-2 w-full">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-                isUser ? 'icon-bg-teal' : 'icon-bg-violet'
-              }`}>
-                {isUser ? <User size={14} weight="duotone" /> : <ShieldCheck size={14} weight="duotone" />}
+        )}
+        {section === 'install' && (
+          <div className="module-detail">
+            <Section title={t('sshCas.quickInstall')}>
+              <p className="muted small">{t('sshCas.quickInstallLinuxDescription')}</p>
+              <div className="command-line">
+                <code className="mono">{getCurlCommand(open)}</code>
+                <IconBtn icon={isCopied('curl') ? 'check' : 'copy'} label={t('common.copy')} onClick={() => copyCommand(getCurlCommand(open), 'curl', 'sshCas.curlCopied')} />
               </div>
-              <span className="font-medium truncate">{val || t('common.unnamed')}</span>
-            </div>
-            <Badge variant={isUser ? 'teal' : 'violet'} size="sm" dot>
-              {isUser ? t('sshCas.typeUser') : t('sshCas.typeHost')}
-            </Badge>
-          </div>
-        )
-      }
-    },
-    {
-      key: 'ca_type',
-      header: t('sshCas.caType'),
-      priority: 2,
-      sortable: true,
-      hideOnMobile: true,
-      render: (val) => (
-        <Badge variant={val === 'user' ? 'teal' : 'violet'} size="sm" icon={val === 'user' ? User : ShieldCheck}>
-          {val === 'user' ? t('sshCas.typeUser') : t('sshCas.typeHost')}
-        </Badge>
-      )
-    },
-    {
-      key: 'key_type',
-      header: t('sshCas.keyType'),
-      priority: 3,
-      hideOnMobile: true,
-      sortable: true,
-      render: (val) => (
-        <span className="text-sm text-text-secondary font-mono">
-          {val || '—'}
-        </span>
-      ),
-      mobileRender: (val) => (
-        <div className="flex items-center gap-2 text-xs">
-          <span className="text-text-tertiary">{t('sshCas.keyType')}:</span>
-          <span className="text-text-secondary font-mono">{val || '—'}</span>
-        </div>
-      )
-    },
-    {
-      key: 'fingerprint',
-      header: t('sshCas.fingerprint'),
-      priority: 4,
-      hideOnMobile: true,
-      render: (val) => (
-        <span className="text-xs text-text-secondary font-mono truncate max-w-[200px]">
-          {val ? `${val.substring(0, 24)}…` : '—'}
-        </span>
-      )
-    },
-    {
-      key: 'cert_count',
-      header: t('sshCas.stats.certificates'),
-      priority: 3,
-      hideOnMobile: true,
-      sortable: true,
-      render: (val) => (
-        <Badge variant={val > 0 ? 'primary' : 'secondary'} size="sm" icon={Terminal}>
-          {val || 0}
-        </Badge>
-      )
-    },
-    {
-      key: 'created_at',
-      header: t('common.created'),
-      priority: 4,
-      hideOnMobile: true,
-      sortable: true,
-      render: (val) => (
-        <span className="text-xs text-text-secondary">{formatDate(val)}</span>
-      )
-    }
-  ], [t])
-
-  // ============= ROW ACTIONS =============
-
-  const rowActions = useCallback((row) => [
-    ...(canWrite('ssh') ? [
-      { label: t('common.edit'), icon: PencilSimple, onClick: () => { setEditingCA(row); setShowModal(true) } }
-    ] : []),
-    { label: t('sshCas.downloadPublicKey'), icon: Download, onClick: () => handleDownloadPublicKey(row) },
-    ...(canDelete('ssh') ? [
-      { label: t('common.delete'), icon: Trash, variant: 'danger', onClick: () => handleDelete(row) }
-    ] : [])
-  ], [canWrite, canDelete, t])
-
-  // ============= DETAIL PANEL =============
-
-  const detailContent = selectedCA && (
-    <div className="p-3 space-y-4">
-      <CompactHeader
-        icon={selectedCA.ca_type === 'user' ? User : ShieldCheck}
-        iconClass={selectedCA.ca_type === 'user' ? 'icon-bg-teal' : 'icon-bg-violet'}
-        title={selectedCA.descr || t('common.unnamed')}
-        subtitle={t('sshCas.stats.certificates') + ': ' + (selectedCA.cert_count || 0)}
-        badge={
-          <Badge variant={selectedCA.ca_type === 'user' ? 'teal' : 'violet'} size="sm">
-            {selectedCA.ca_type === 'user' ? t('sshCas.typeUser') : t('sshCas.typeHost')}
-          </Badge>
-        }
-      />
-
-      {/* Actions */}
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" variant="secondary" onClick={() => handleDownloadPublicKey(selectedCA)}>
-          <Download size={14} /> {t('sshCas.downloadPublicKey')}
-        </Button>
-        <Button type="button" size="sm" variant="secondary" onClick={() => handleDownloadKRL(selectedCA)}>
-          <Download size={14} /> {t('sshCas.downloadKrl')}
-        </Button>
-        <Button type="button" size="sm" variant="secondary" onClick={() => handleCopyPublicKey(selectedCA)}>
-          {isCopied('publicKey') ? <Check size={14} /> : <Copy size={14} />}
-          {isCopied('publicKey') ? t('sshCas.publicKeyCopied') : t('sshCas.copyPublicKey')}
-        </Button>
-        <Button type="button" size="sm" variant="primary" onClick={() => handleDownloadSetupScript(selectedCA, 'unix')}>
-          <Terminal size={14} /> {t('sshCas.downloadSetupScriptLinux')}
-        </Button>
-        <Button type="button" size="sm" variant="primary" onClick={() => handleDownloadSetupScript(selectedCA, 'windows')}>
-          <WindowsLogo size={14} /> {t('sshCas.downloadSetupScriptWindows')}
-        </Button>
-        {canWrite('ssh') && (
-          <Button type="button" size="sm" variant="secondary" onClick={() => { setEditingCA(selectedCA); setShowModal(true) }}>
-            <PencilSimple size={14} /> {t('common.edit')}
-          </Button>
-        )}
-        {canDelete('ssh') && (
-          <Button type="button" size="sm" variant="danger" onClick={() => handleDelete(selectedCA)}>
-            <Trash size={14} /> {t('common.delete')}
-          </Button>
-        )}
-      </div>
-
-      {/* Quick Install */}
-      <CompactSection title={t('sshCas.quickInstall')} icon={Terminal}>
-        <p className="text-xs text-secondary mb-2">{t('sshCas.quickInstallLinuxDescription')}</p>
-        <div className="flex items-center gap-2 mb-3">
-          <code className="flex-1 text-xs bg-tertiary rounded px-3 py-2 font-mono text-primary overflow-x-auto whitespace-nowrap">
-            {getCurlCommand(selectedCA)}
-          </code>
-          <Button type="button" size="sm" variant="secondary" onClick={() => handleCopyCurlCommand(selectedCA)}>
-            {isCopied('curl') ? <Check size={14} /> : <Copy size={14} />}
-          </Button>
-        </div>
-        <p className="text-xs text-secondary mb-2">{t('sshCas.quickInstallWindowsDescription')}</p>
-        <div className="flex items-center gap-2">
-          <code className="flex-1 text-xs bg-tertiary rounded px-3 py-2 font-mono text-primary overflow-x-auto whitespace-nowrap">
-            {getPowershellCommand(selectedCA)}
-          </code>
-          <Button type="button" size="sm" variant="secondary" onClick={() => handleCopyPowershellCommand(selectedCA)}>
-            {isCopied('powershell') ? <Check size={14} /> : <Copy size={14} />}
-          </Button>
-        </div>
-      </CompactSection>
-
-      {/* CA Information */}
-      <CompactSection title={t('sshCas.caInformation')} icon={Key}>
-        <CompactGrid columns={2}>
-          <CompactField
-            autoIcon="type"
-            label={t('sshCas.caType')}
-            value={selectedCA.ca_type === 'user' ? t('sshCas.typeUser') : t('sshCas.typeHost')}
-          />
-          <CompactField
-            autoIcon="keyType"
-            label={t('sshCas.keyType')}
-            value={selectedCA.key_type || '—'}
-          />
-          <CompactField
-            label={t('sshCas.fingerprint')}
-            icon={Fingerprint}
-            value={selectedCA.fingerprint || '—'}
-            mono
-            copyable
-          />
-          <CompactField
-            label={t('sshCas.serialCounter')}
-            value={selectedCA.serial_counter ?? '—'}
-          />
-          <CompactField
-            autoIcon="createdAt"
-            label={t('common.created')}
-            value={formatDate(selectedCA.created_at)}
-          />
-          <CompactField
-            autoIcon="createdBy"
-            label={t('common.createdBy')}
-            value={selectedCA.created_by || '—'}
-          />
-        </CompactGrid>
-      </CompactSection>
-
-      {/* Configuration */}
-      <CompactSection title={t('sshCas.configuration')} icon={Clock} collapsible>
-        <CompactGrid columns={2}>
-          <CompactField
-            autoIcon="default"
-            label={t('sshCas.defaultTtl')}
-            value={selectedCA.default_ttl || '—'}
-          />
-          <CompactField
-            autoIcon="maximum"
-            label={t('sshCas.maxTtl')}
-            value={selectedCA.max_ttl || '—'}
-          />
-        </CompactGrid>
-
-        {selectedCA.default_extensions?.length > 0 && (
-          <div className="mt-3 space-y-1">
-            <div className="text-xs font-semibold text-text-primary">
-              {t('sshCas.defaultExtensions')}
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {selectedCA.default_extensions.map(ext => (
-                <Badge key={ext} variant="teal" size="sm">{ext}</Badge>
-              ))}
-            </div>
+              <p className="muted small">{t('sshCas.quickInstallWindowsDescription')}</p>
+              <div className="command-line">
+                <code className="mono">{getPowershellCommand(open)}</code>
+                <IconBtn icon={isCopied('powershell') ? 'check' : 'copy'} label={t('common.copy')} onClick={() => copyCommand(getPowershellCommand(open), 'powershell', 'sshCas.powershellCopied')} />
+              </div>
+            </Section>
+            <Section title={t('sshCas.agent')}>
+              <p className="muted small">{open.ca_type === 'host' ? t('sshCas.agentHostDescription') : t('sshCas.agentUserDescription')}</p>
+              <div className="command-line">
+                <code className="mono">{getAgentCommand(open)}</code>
+                <IconBtn icon={isCopied('agent') ? 'check' : 'copy'} label={t('common.copy')} onClick={() => copyCommand(getAgentCommand(open), 'agent', 'sshCas.curlCopied')} />
+              </div>
+              {open.ca_type === 'host' && <p className="copy-url"><Btn icon="terminal" id="ssh-ca-hosts" to="/ssh/hosts?view=tokens">{t('sshHosts.token.title')}</Btn></p>}
+            </Section>
+            <Section title={t('sshCas.downloadSetupScript')}>
+              <p className="muted small">{t('sshCas.setupScriptDescription')}</p>
+              <div className="copy-url">
+                <Btn icon="terminal" onClick={() => handleDownloadSetupScript(open, 'unix')}>{t('sshCas.downloadSetupScriptLinux')}</Btn>
+                <Btn icon="monitor" onClick={() => handleDownloadSetupScript(open, 'windows')}>{t('sshCas.downloadSetupScriptWindows')}</Btn>
+              </div>
+            </Section>
           </div>
         )}
-
-        {!principalList(selectedCA).length && (
-          <div className="mt-3">
-            {selectedCA.allow_any_principal
-              ? <Badge variant="warning" size="sm">{t('sshCas.anyPrincipal')}</Badge>
-              : <p className="text-xs text-text-secondary">{t('sshCas.noPrincipalSignsNothing')}</p>}
+        {section === 'config' && (
+          <div className="module-detail">
+            <Section title={t('sshCas.configuration')}>
+              <Facts items={[
+                // A lifetime of 0 is no lifetime set
+                fact(t('sshCas.defaultTtl'), open.default_ttl || null),
+                fact(t('sshCas.maxTtl'), open.max_ttl || null),
+                // A list or a sentence goes under its term in a narrow panel
+                open.default_extensions?.length ? { label: t('sshCas.defaultExtensions'), value: open.default_extensions.join(', '), long: true } : { label: t('sshCas.defaultExtensions'), absent: t('sshCas.noExtensions') },
+                // The principal rule is a state: any principal a warning, none a CA that signs nothing
+                principals.length ? { label: t('sshCas.allowedPrincipals'), value: principals.join(', '), long: true }
+                  : { label: t('sshCas.allowedPrincipals'), state: open.allow_any_principal ? ['warn', t('sshCas.anyPrincipal')] : ['bad', t('sshCas.noPrincipalSignsNothing')] },
+                { label: t('sshCertificates.keyId'), value: open.allow_custom_key_id ? t('sshCas.keyIdChosenByRequester') : t('sshCas.keyIdSetByCa'), long: true },
+              ]} />
+            </Section>
           </div>
         )}
-
-        {principalList(selectedCA).length > 0 && (
-          <div className="mt-3 space-y-1">
-            <div className="text-xs font-semibold text-text-primary">
-              {t('sshCas.allowedPrincipals')}
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {principalList(selectedCA).map(principal => (
-                <Badge key={principal} variant="primary" size="sm">{principal}</Badge>
-              ))}
-            </div>
+        {section === 'key' && (
+          <div className="module-detail">
+            <Section title={t('sshCas.publicKey')}>
+              {open.public_key ? <pre className="mono public-key">{open.public_key}</pre> : <p className="muted small">—</p>}
+            </Section>
           </div>
         )}
-      </CompactSection>
-
-      {/* Public Key */}
-      {selectedCA.public_key && (
-        <CompactSection title={t('sshCas.publicKey')} icon={Key} collapsible defaultOpen={false}>
-          <div className="relative">
-            <pre className="text-2xs font-mono text-text-secondary break-all bg-tertiary-op50 p-2 rounded whitespace-pre-wrap max-h-32 overflow-y-auto">
-              {selectedCA.public_key}
-            </pre>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="absolute top-1 right-1"
-              onClick={() => handleCopyPublicKey(selectedCA)}
-            >
-              {isCopied('publicKey') ? <Check size={12} /> : <Copy size={12} />}
-            </Button>
-          </div>
-        </CompactSection>
-      )}
-    </div>
+      </DockBody>
+    </Dock>
   )
-
-  // ============= RENDER =============
 
   return (
-    <>
-      <ResponsiveLayout
-        title={t('sshCas.title')}
-        subtitle={t('sshCas.subtitle', { count: sshCas.length })}
-        icon={Key}
-        stats={stats}
-        helpPageKey="sshCas"
-        splitView={true}
-        splitEmptyContent={
-          <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-14 h-14 rounded-xl bg-bg-tertiary flex items-center justify-center mb-3">
-              <Key size={24} className="text-text-tertiary" weight="duotone" />
-            </div>
-            <p className="text-sm text-text-secondary">{t('sshCas.selectCA')}</p>
-          </div>
-        }
-        slideOverOpen={!!selectedCA}
-        slideOverTitle={selectedCA?.descr || t('sshCas.title')}
-        slideOverContent={detailContent}
-        slideOverWidth="lg"
-        onSlideOverClose={() => setSelectedCA(null)}
-      >
-        <ResponsiveDataTable
-          data={filteredCAs}
-          columns={columns}
-          loading={loading}
-          onRowClick={setSelectedCA}
-          selectedId={selectedCA?.id}
-          searchable
-          searchPlaceholder={t('sshCas.searchPlaceholder')}
-          searchKeys={['descr', 'ca_type', 'key_type', 'fingerprint']}
-          toolbarFilters={[
-            {
-              key: 'ca_type',
-              label: t('common.type'),
-              type: 'multiSelect',
-              value: filterType,
-              onChange: setFilterType,
-              placeholder: t('common.allTypes'),
-              options: [
-                { value: 'user', label: t('sshCas.typeUser') },
-                { value: 'host', label: t('sshCas.typeHost') }
-              ]
-            }
-          ]}
-          filterPresetsKey="ucm-ssh-cas-presets"
-          densityStorageKey="ucm-ssh-cas-density"
-          onApplyFilterPreset={handleApplyFilterPreset}
-          toolbarActions={canWrite('ssh') && (
-            isMobile ? (
-              <div className="flex gap-2">
-                <Button type="button" size="lg" onClick={() => setShowImportModal(true)} className="w-11 h-11 p-0" variant="secondary">
-                  <Upload size={22} weight="bold" />
-                </Button>
-                <Button type="button" size="lg" onClick={() => { setEditingCA(null); setShowModal(true) }} className="w-11 h-11 p-0">
-                  <Plus size={22} weight="bold" />
-                </Button>
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                <Button type="button" size="sm" variant="secondary" onClick={() => setShowImportModal(true)}>
-                  <Upload size={14} weight="bold" />
-                  {t('common.import')}
-                </Button>
-                <Button type="button" size="sm" onClick={() => { setEditingCA(null); setShowModal(true) }}>
-                  <Plus size={14} weight="bold" />
-                  {t('sshCas.createCA')}
-                </Button>
-              </div>
-            )
-          )}
-          rowActions={rowActions}
-          sortable
-          defaultSort={{ key: 'descr', direction: 'asc' }}
-          pagination={true}
-          emptyIcon={Key}
-          emptyTitle={t('sshCas.noData')}
-          emptyDescription={t('sshCas.noDataDescription')}
-          emptyAction={canWrite('ssh') && (
-            <Button type="button" onClick={() => { setEditingCA(null); setShowModal(true) }}>
-              <Plus size={16} /> {t('sshCas.createCA')}
-            </Button>
-          )}
-        />
-      </ResponsiveLayout>
-
-      {/* Create / Edit Modal */}
+    <Zone dock={dock} after={<>
+      {menuOpen && open && <CertMenu title={t('sshCas.actionsTitle')} name={open.descr || t('common.unnamed')} items={menuItems} onClose={() => setMenuOpen(false)} />}
       {showModal && (
-        <SSHCAModal
-          ca={editingCA}
-          onSave={editingCA ? handleUpdate : handleCreate}
-          onClose={() => { setShowModal(false); setEditingCA(null) }}
-        />
+        <SSHCAModal ca={editingCA} onSave={editingCA ? handleUpdate : handleCreate} onClose={() => { setShowModal(false); setEditingCA(null) }} />
       )}
-
-      {/* Import CA Modal */}
-      <Modal open={showImportModal} onOpenChange={(open) => { setShowImportModal(open); if (!open) { setImportCaType('user'); setImportPrivateKey('') } }} title={t('sshCas.importCA')} size="lg">
-        <form onSubmit={handleImportCA} className="p-4 space-y-4">
-          <p className="text-sm text-secondary">{t('sshCas.importCADescription')}</p>
-          <Input label={t('sshCas.description')} name="descr" required />
-          <Select
-            label={t('sshCas.caType')}
-            value={importCaType}
-            onChange={setImportCaType}
-            options={[
-              { value: 'user', label: t('sshCas.typeUser') },
-              { value: 'host', label: t('sshCas.typeHost') },
-            ]}
-          />
-          <Textarea
-            label={t('sshCas.privateKey')}
-            value={importPrivateKey}
-            onChange={(e) => setImportPrivateKey(e.target.value)}
-            placeholder={t('sshCas.privateKeyPlaceholder')}
-            rows={8}
-            required
-          />
-          <Input label={t('common.notes')} name="comment" />
-          <div className="flex justify-end gap-2 pt-4 border-t border-border">
-            <Button type="button" variant="secondary" onClick={() => setShowImportModal(false)}>
-              {t('common.cancel')}
-            </Button>
-            <Button type="submit">{t('common.import')}</Button>
-          </div>
-        </form>
-      </Modal>
-    </>
+      <FormModal open={showImportModal} onClose={closeImport} title={t('sshCas.importCA')} subtitle={t('sshCas.importCADescription')} size="lg"
+        onSubmit={handleImportCA} submitLabel={t('common.import')} submitIcon="upload">
+        <Input label={t('sshCas.description')} name="descr" required />
+        <Select label={t('sshCas.caType')} value={importCaType} onChange={setImportCaType}
+          options={[{ value: 'user', label: t('sshCas.typeUser') }, { value: 'host', label: t('sshCas.typeHost') }]} />
+        <Textarea label={t('sshCas.privateKey')} mono value={importPrivateKey} onChange={(e) => setImportPrivateKey(e.target.value)}
+          placeholder={t('sshCas.privateKeyPlaceholder')} rows={8} required />
+        <Input label={t('common.notes')} name="comment" full />
+      </FormModal>
+    </>}>
+      <PageHead title={t('sshCas.title')} total={t('sshCas.subtitle', { count: sshCas.length })} intent={t('sshCas.intent')}
+        actions={<>
+          <Btn tone="quiet" icon="terminal" id="ssh-switch" to="/ssh/certificates">{t('sshCertificates.title')}</Btn>
+          {canWrite('ssh_cas') && <Btn tone="quiet" icon="upload" id="ssh-ca-import" write onClick={() => setShowImportModal(true)}>{t('common.import')}</Btn>}
+          <PhoneMoreActions title={t('sshCas.title')} items={[
+            { id: 'ssh-switch', icon: 'terminal', label: t('sshCertificates.title'), onClick: () => navigate('/ssh/certificates') },
+            canWrite('ssh_cas') && { id: 'import', icon: 'upload', label: t('common.import'), write: true, onClick: () => setShowImportModal(true) },
+          ]} />
+          {create && <Btn tone="primary" icon="plus" id="ssh-ca-new" onClick={create.onClick}>{create.label}</Btn>}
+        </>} />
+      <ListView label={t('sshCas.title')} caption={t('sshCas.caption')} icon="terminal" list={list} nameSort="name" loading={loading && !sshCas.length}
+        filters={{ views, active: typeView, onChange: setTypeView, label: t('sshCas.filterByType'),
+          aside: <span id="ssh-cert-total" className="phone-aside">{t('sshCas.certTotal')} {sshCas.reduce((n, ca) => n + (ca.cert_count || 0), 0)}</span> }}
+        toolbar={(
+          <Toolbar>
+            <SearchField id="ssh-ca-search" name="q" label={t('sshCas.searchPlaceholder')} placeholder={t('sshCas.searchPlaceholder')} value={query}
+              onChange={setQuery} />
+          </Toolbar>
+        )}
+        title={(ca) => ca.descr || t('common.unnamed')} status={() => null} openedId={open?.id} onOpen={openCA}
+        // No long free text: the name takes the room left
+        columns={[
+          { id: 'type', label: t('sshCas.caType'), cell: typeLabel, kind: 'fit', priority: 3, sort: 'type' },
+          { id: 'key', label: t('sshCas.keyType'), cell: keyCell, kind: 'fit', priority: 3, sort: 'key' },
+          { id: 'certs', label: t('sshCas.stats.certificates'), cell: (ca) => ca.cert_count || 0, kind: 'number', priority: 3, sort: 'certs' },
+          { id: 'created', label: t('certificates.creationColumn'), cell: (ca) => formatDate(ca.created_at), kind: 'fit', priority: 3, labelled: true, muted: true, sort: 'created' },
+        ]}
+        rowActions={(ca) => [
+          ...(canWrite('ssh_cas') ? [{ icon: 'settings', label: t('common.edit'), write: true, onClick: openEdit }] : []),
+          { icon: 'download', label: t('sshCas.downloadPublicKey'), onClick: handleDownloadPublicKey },
+          ...(canDelete('ssh_cas') ? [{ icon: 'close', label: t('common.delete'), write: true, onClick: () => handleDelete(ca) }] : []),
+        ]}
+        empty={narrowed && sshCas.length ? (
+          <NoMatch title={t('table.noResults')} text={t('table.adjustFilters')} resetLabel={t('table.clearFilters')} onReset={() => { setQuery(''); setTypeView('') }} />
+        ) : (
+          <EmptyBlock id="ssh-cas" icon="terminal" title={t('sshCas.noData')} text={t('sshCas.noDataDescription')} action={create} />
+        )}
+        footer={footer} />
+    </Zone>
   )
 }
 
-// ============= SSH CA FORM MODAL =============
-
-function principalList(ca) {
-  const listed = ca?.allowed_principals
-  if (Array.isArray(listed)) return listed
-  return (listed || '').split(',').map(p => p.trim()).filter(Boolean)
-}
+// ============= SSH CA FORM DIALOG =============
 
 function SSHCAModal({ ca, onSave, onClose }) {
   const { t } = useTranslation()
+  // Binding a key takes the right to see the HSM inventory (the server answers 403 otherwise)
+  const hsmAllowed = usePermission().canRead('hsm')
   const [loading, setLoading] = useState(false)
+  // An existing CA keeps the key it was created with: only a new one chooses
+  const [keySource, setKeySource] = useState(ca?.key_source === 'hsm' ? 'hsm' : 'software')
+  const [hsmProviders, setHsmProviders] = useState([])
+  const [hsmKeys, setHsmKeys] = useState([])
+  const [hsmProviderId, setHsmProviderId] = useState('')
+  const [hsmKeyId, setHsmKeyId] = useState('')
+  const [hsmProvidersLoading, setHsmProvidersLoading] = useState(false)
+  const [hsmKeysLoading, setHsmKeysLoading] = useState(false)
+  const [fieldErrors, setFieldErrors] = useState({})
   const [formData, setFormData] = useState({
     description: ca?.descr || '',
     ca_type: ca?.ca_type || 'user',
-    key_algorithm: ca?.key_algorithm || 'ed25519',
+    // The API names the algorithm of a CA `key_type`
+    key_algorithm: ca?.key_type || 'ed25519',
     default_ttl: ca?.default_ttl || '',
     max_ttl: ca?.max_ttl || '',
     default_extensions: ca?.default_extensions || ['permit-pty', 'permit-agent-forwarding'],
-    allowed_principals: Array.isArray(ca?.allowed_principals)
-      ? ca.allowed_principals.join(', ')
-      : (ca?.allowed_principals || ''),
+    allowed_principals: Array.isArray(ca?.allowed_principals) ? ca.allowed_principals.join(', ') : (ca?.allowed_principals || ''),
     allow_any_principal: !!ca?.allow_any_principal,
+    allow_custom_key_id: !!ca?.allow_custom_key_id,
   })
 
-  const handleChange = (field, value) => setFormData(prev => ({ ...prev, [field]: value }))
+  const handleChange = (field, value) => setFormData((prev) => ({ ...prev, [field]: value }))
 
-  // FIPS mode offers no Ed25519: a new CA then defaults to ECDSA P-256
-  const fips = useFipsMode()
+  // FIPS mode on a module without Ed25519: a new CA then defaults to ECDSA P-256
+  const { fips, fipsKeys } = useKeyPlatform()
+  const eddsaRefused = sshEddsaRefused(fips, fipsKeys)
   useEffect(() => {
-    if (!fips || ca) return
-    setFormData(prev => (SSH_EDDSA_KEY_TYPES.includes(prev.key_algorithm)
-      ? { ...prev, key_algorithm: SSH_FIPS_DEFAULT_KEY_TYPE } : prev))
-  }, [fips, ca])
+    if (!eddsaRefused || ca) return
+    setFormData((prev) => (SSH_EDDSA_KEY_TYPES.includes(prev.key_algorithm) ? { ...prev, key_algorithm: SSH_FIPS_DEFAULT_KEY_TYPE } : prev))
+  }, [eddsaRefused, ca])
 
-  const toggleExtension = (ext) => {
-    setFormData(prev => {
-      const exts = prev.default_extensions
-      return {
-        ...prev,
-        default_extensions: exts.includes(ext)
-          ? exts.filter(e => e !== ext)
-          : [...exts, ext]
-      }
-    })
-  }
+  // Providers and keys exist only to pick a key for a NEW CA: an existing one already names its key
+  useEffect(() => {
+    if (ca || keySource !== 'hsm') return undefined
+    let live = true
+    setHsmProvidersLoading(true)
+    hsmService.getProviders()
+      .then((res) => { if (live) setHsmProviders((extractData(res) || []).filter((p) => p.enabled)) })
+      .catch(() => { if (live) setHsmProviders([]) })
+      .finally(() => { if (live) setHsmProvidersLoading(false) })
+    return () => { live = false }
+  }, [ca, keySource])
+
+  useEffect(() => {
+    if (ca || keySource !== 'hsm' || !hsmProviderId) return undefined
+    let live = true
+    setHsmKeysLoading(true)
+    // An HSM key backs one authority, X.509 or SSH: only the free ones are offered
+    hsmService.getSigningKeys({ providerId: parseInt(hsmProviderId, 10), unused: true })
+      .then((res) => { if (live) setHsmKeys(extractData(res) || []) })
+      .catch(() => { if (live) setHsmKeys([]) })
+      .finally(() => { if (live) setHsmKeysLoading(false) })
+    return () => { live = false }
+  }, [ca, keySource, hsmProviderId])
+
+  const usableHsmKeys = useMemo(() => hsmKeys.filter((k) => k.key_type === 'asymmetric' && ['signing', 'all'].includes(k.purpose)
+    && isUsable(findAlgorithm(k.algorithm), { fips, fipsKeys }) && hsmSshKeyType(k.algorithm) !== null), [hsmKeys, fips, fipsKeys])
+  const selectedHsmKey = usableHsmKeys.find((k) => String(k.id) === hsmKeyId)
+
+  const toggleExtension = (ext) => setFormData((prev) => ({
+    ...prev,
+    default_extensions: prev.default_extensions.includes(ext) ? prev.default_extensions.filter((e) => e !== ext) : [...prev.default_extensions, ext],
+  }))
 
   const handleSubmit = async () => {
     setLoading(true)
     try {
-      const principals = formData.allowed_principals
-        .split(',')
-        .map(p => p.trim())
-        .filter(Boolean)
-      await onSave({
+      const principals = formData.allowed_principals.split(',').map((p) => p.trim()).filter(Boolean)
+      const payload = {
         descr: formData.description,
         ca_type: formData.ca_type,
-        key_type: formData.key_algorithm,
-        default_ttl: formData.default_ttl || undefined,
-        max_ttl: formData.max_ttl || undefined,
+        // On edit an emptied field is sent as null so the server clears it
+        default_ttl: formData.default_ttl || (ca ? null : undefined),
+        max_ttl: formData.max_ttl || (ca ? null : undefined),
         default_extensions: formData.ca_type === 'user' ? formData.default_extensions : [],
         // An empty list is sent too: on edit, clearing the field must clear it
         allowed_principals: principals,
         allow_any_principal: formData.allow_any_principal,
-      })
+        allow_custom_key_id: formData.allow_custom_key_id,
+      }
+      // An existing CA keeps its key: only a new one names it
+      if (!ca && keySource === 'software') payload.key_type = formData.key_algorithm
+      // An HSM CA: the server reads the key type off the token itself
+      else if (!ca) payload.hsm_key_id = parseInt(hsmKeyId, 10)
+      setFieldErrors({})
+      await onSave(payload)
+    } catch (error) {
+      // The page has shown the message as a toast; it also belongs under the field it is about
+      if (keySource === 'hsm' && error?.message) setFieldErrors({ hsm_key: error.message })
     } finally {
       setLoading(false)
     }
   }
 
-  const checkboxCls = 'flex items-center gap-1.5 text-sm text-text-primary cursor-pointer select-none'
-
+  const storageHint = ca ? t('sshCas.modal.keyStorageLockedHelp') : !hsmAllowed ? t('sshCas.modal.hsmNeedsRead') : undefined
   return (
-    <FormModal
-      open={true}
-      onClose={onClose}
-      title={ca ? t('sshCas.editCA') : t('sshCas.createCA')}
-      size="lg"
-      onSubmit={handleSubmit}
-      submitLabel={ca ? t('common.save') : t('common.create')}
-      loading={loading}
-      disabled={loading || !formData.description.trim()}
-    >
-      <Input
-        label={t('sshCas.description')}
-        value={formData.description}
-        onChange={e => handleChange('description', e.target.value)}
-        placeholder={t('sshCas.modal.descriptionPlaceholder')}
-        required
-      />
+    <FormModal open onClose={onClose} title={ca ? t('sshCas.editCA') : t('sshCas.createCA')} size="lg" onSubmit={handleSubmit}
+      submitLabel={ca ? t('common.save') : t('common.create')} loading={loading}
+      disabled={loading || !formData.description.trim() || (!ca && keySource === 'hsm' && (hsmProvidersLoading || hsmKeysLoading || !hsmProviderId || !hsmKeyId))}>
+      <Input label={t('sshCas.description')} value={formData.description} onChange={(e) => handleChange('description', e.target.value)}
+        placeholder={t('sshCas.modal.descriptionPlaceholder')} required full data-autofocus />
 
-      <div className="grid grid-cols-2 gap-4">
-        <Select
-          label={t('sshCas.caType')}
-          value={formData.ca_type}
-          onChange={value => handleChange('ca_type', value)}
-          options={[
-            { value: 'user', label: t('sshCas.typeUser') },
-            { value: 'host', label: t('sshCas.typeHost') },
-          ]}
-          disabled={!!ca}
-        />
-        <Select
-          label={t('sshCas.keyAlgorithm')}
-          value={formData.key_algorithm}
-          onChange={value => handleChange('key_algorithm', value)}
-          options={ca ? KEY_ALGORITHM_OPTIONS : sshKeyOptions(KEY_ALGORITHM_OPTIONS, fips)}
-          disabled={!!ca}
-        />
-      </div>
+      <ChoiceField name="sshCaKeyStorage" legend={t('cas.create.keyStorage')} value={keySource} hint={storageHint}
+        onChange={(mode) => { setKeySource(mode); setFieldErrors({}) }} disabled={!!ca}
+        options={[
+          { value: 'software', label: t('cas.create.keyStorageLocal') },
+          { value: 'hsm', label: t('cas.create.keyStorageHsm'), disabled: !hsmAllowed },
+        ]} />
 
-      <div className="grid grid-cols-2 gap-4">
-        <Input
-          label={t('sshCas.defaultTtl')}
-          value={formData.default_ttl}
-          onChange={e => handleChange('default_ttl', e.target.value)}
-          placeholder={t('sshCas.modal.ttlPlaceholder')}
-        />
-        <Input
-          label={t('sshCas.maxTtl')}
-          value={formData.max_ttl}
-          onChange={e => handleChange('max_ttl', e.target.value)}
-          placeholder={t('sshCas.modal.ttlPlaceholder')}
-        />
-      </div>
+      <Select label={t('sshCas.caType')} value={formData.ca_type} onChange={(value) => { handleChange('ca_type', value); setFieldErrors({}) }}
+        options={[{ value: 'user', label: t('sshCas.typeUser') }, { value: 'host', label: t('sshCas.typeHost') }]} disabled={!!ca} />
+      {keySource === 'hsm' && !ca ? (
+        <Select label={t('cas.create.hsmProvider')} value={hsmProviderId} onChange={(value) => { setHsmProviderId(value); setHsmKeyId(''); setFieldErrors({}) }}
+          options={hsmProviders.map((p) => ({ value: String(p.id), label: `${p.name} (${p.provider_type})` }))}
+          placeholder={hsmProvidersLoading ? t('common.loading') : undefined} disabled={hsmProvidersLoading} />
+      ) : (
+        <Select label={t('sshCas.keyAlgorithm')} value={formData.key_algorithm} onChange={(value) => handleChange('key_algorithm', value)}
+          options={ca ? editKeyOptions(ca) : sshKeyOptions(KEY_ALGORITHM_OPTIONS, fips, fipsKeys)} disabled={!!ca} />
+      )}
 
-      {/* Default extensions — only for user CAs */}
+      {/* An HSM-backed CA names the key it signs with; nothing here generates one */}
+      {keySource === 'hsm' && !ca && (
+        !hsmProvidersLoading && hsmProviders.length === 0 ? (
+          <div className="field full"><Notice tone="warn">{t('cas.create.hsmNoProviders')}</Notice></div>
+        ) : hsmProviderId && !hsmKeysLoading && usableHsmKeys.length === 0 ? (
+          <div className="field full"><Notice tone="warn">{t('sshCas.modal.hsmNoUsableKeys')}</Notice></div>
+        ) : (
+          <Select label={t('cas.create.hsmExistingKey')} value={hsmKeyId} onChange={(value) => { setHsmKeyId(value); setFieldErrors({}) }} full
+            options={usableHsmKeys.map((k) => ({ value: String(k.id), label: `${k.label} (${k.algorithm})` }))}
+            placeholder={hsmKeysLoading ? t('common.loading') : undefined} disabled={!hsmProviderId || hsmKeysLoading}
+            error={fieldErrors.hsm_key}
+            helperText={selectedHsmKey ? t('sshCas.modal.hsmDerivedKey', { keyType: hsmSshKeyType(selectedHsmKey.algorithm) }) : t('sshCas.modal.hsmKeyHelper')} />
+        )
+      )}
+
+      {ca?.key_source === 'hsm' && <Input label={t('cas.detail.hsmKey')} value={ca.hsm_key_label || '—'} disabled full />}
+
+      <Input label={t('sshCas.defaultTtl')} value={formData.default_ttl} onChange={(e) => handleChange('default_ttl', e.target.value)} placeholder={t('sshCas.modal.ttlPlaceholder')} />
+      <Input label={t('sshCas.maxTtl')} value={formData.max_ttl} onChange={(e) => handleChange('max_ttl', e.target.value)} placeholder={t('sshCas.modal.ttlPlaceholder')} />
+
+      {/* Default extensions: only for user CAs */}
       {formData.ca_type === 'user' && (
-        <div className="border-t border-border pt-4">
-          <label className="block text-xs font-medium text-text-secondary mb-2">
-            {t('sshCas.defaultExtensions')}
-          </label>
-          <div className="flex flex-wrap gap-x-4 gap-y-2">
-            {DEFAULT_EXTENSIONS.map(ext => (
-              <label key={ext.value} className={checkboxCls}>
-                <input
-                  type="checkbox"
-                  checked={formData.default_extensions.includes(ext.value)}
-                  onChange={() => toggleExtension(ext.value)}
-                  className="accent-accent-primary"
-                />
+        <fieldset className="field full">
+          <legend>{t('sshCas.defaultExtensions')}</legend>
+          <div className="choice-grid">
+            {DEFAULT_EXTENSIONS.map((ext) => (
+              <label key={ext.value} className="checkbox-line">
+                <input type="checkbox" checked={formData.default_extensions.includes(ext.value)} onChange={() => toggleExtension(ext.value)} />
                 {t(ext.labelKey)}
               </label>
             ))}
           </div>
-        </div>
+        </fieldset>
       )}
 
-      <Input
-        label={t('sshCas.allowedPrincipals')}
-        value={formData.allowed_principals}
-        onChange={e => handleChange('allowed_principals', e.target.value)}
-        placeholder={t('sshCas.modal.principalsPlaceholder')}
-        helperText={t('sshCas.modal.principalsHelperText')}
-      />
-
-      <div>
-        <label className={checkboxCls}>
-          <input
-            type="checkbox"
-            checked={formData.allow_any_principal}
-            onChange={e => handleChange('allow_any_principal', e.target.checked)}
-            className="accent-accent-primary"
-          />
+      <Input label={t('sshCas.allowedPrincipals')} value={formData.allowed_principals} onChange={(e) => handleChange('allowed_principals', e.target.value)}
+        placeholder={t('sshCas.modal.principalsPlaceholder')} helperText={t('sshCas.modal.principalsHelperText')} full />
+      <div className="field full">
+        <label className="checkbox-line">
+          <input type="checkbox" checked={formData.allow_any_principal} aria-describedby="hint-ssh-any" onChange={(e) => handleChange('allow_any_principal', e.target.checked)} />
           {t('sshCas.modal.allowAnyPrincipal')}
         </label>
-        <p className="mt-1 text-xs text-text-secondary">{t('sshCas.modal.allowAnyPrincipalHelp')}</p>
+        <small id="hint-ssh-any">{t('sshCas.modal.allowAnyPrincipalHelp')}</small>
+      </div>
+      <div className="field full">
+        <label className="checkbox-line">
+          <input type="checkbox" checked={formData.allow_custom_key_id} aria-describedby="hint-ssh-keyid" onChange={(e) => handleChange('allow_custom_key_id', e.target.checked)} />
+          {t('sshCas.modal.allowCustomKeyId')}
+        </label>
+        <small id="hint-ssh-keyid">{t('sshCas.modal.allowCustomKeyIdHelp')}</small>
       </div>
     </FormModal>
   )

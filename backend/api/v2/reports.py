@@ -3,10 +3,11 @@ Report API - UCM
 Endpoints for generating and scheduling reports.
 """
 from flask import Blueprint, request, Response
+from auth import ca_scope
 from auth.unified import require_auth
-from utils.response import success_response, error_response
+from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.db_transaction import safe_commit
-from utils.sanitize import sanitize_filename
+from utils.sanitize import content_disposition
 from services.report_service import ReportService, schedulable_reports, send_report
 from models import db, SystemConfig
 import json
@@ -32,6 +33,26 @@ DEFAULT_SCHEDULE = {
 }
 
 
+CERTIFICATES_REQUIRED = 'This report lists certificates: it also requires the read:certificates permission'
+
+
+def _scope_where():
+    """``(where, ca_where)``: the conditions keeping a report to what the caller reads (#464)."""
+    where = () if ca_scope.scope_of('read:certificates') is ca_scope.ALL else (
+        ca_scope.certificate_filter('read:certificates'),)
+    ca_where = () if ca_scope.scope_of('read:cas') is ca_scope.ALL else (ca_scope.ca_filter('read:cas'),)
+    return where, ca_where
+
+
+def _certificates_refused(report_type=None):
+    """403 when a report of certificates is asked without read:certificates on any CA, else None."""
+    if report_type is not None and report_type not in ReportService.CERTIFICATE_REPORTS:
+        return None
+    if ca_scope.scope_of('read:certificates'):
+        return None
+    return error_response(CERTIFICATES_REQUIRED, 403)
+
+
 @bp.route('/api/v2/reports/types', methods=['GET'])
 @require_auth(['read:audit'])
 def list_report_types():
@@ -40,7 +61,7 @@ def list_report_types():
 
 
 @bp.route('/api/v2/reports/generate', methods=['POST'])
-@require_auth(['read:audit', 'export:audit'])
+@require_auth(['read:audit', 'export:audit'], ca_scoped=True)
 def generate_report():
     """Generate a report on-demand"""
     data = request.get_json() or {}
@@ -51,6 +72,9 @@ def generate_report():
     
     if report_type not in ReportService.REPORT_TYPES:
         return error_response("Unknown report type", 400)
+    refused = _certificates_refused(report_type)
+    if refused:
+        return refused
     
     params = data.get('params', {})
     if params and not isinstance(params, dict):
@@ -59,7 +83,8 @@ def generate_report():
         return error_response('Too many parameters (max 50)', 400)
     
     try:
-        report = ReportService.generate_report(report_type, params)
+        where, ca_where = _scope_where()
+        report = ReportService.generate_report(report_type, params, where=where, ca_where=ca_where)
         return success_response(data=report)
     except Exception as e:
         logger.error(f'Report generation failed: {e}')
@@ -67,11 +92,14 @@ def generate_report():
 
 
 @bp.route('/api/v2/reports/download/<report_type>', methods=['GET'])
-@require_auth(['read:audit', 'export:audit'])
+@require_auth(['read:audit', 'export:audit'], ca_scoped=True)
 def download_report(report_type):
     """Download a report as CSV"""
     if report_type not in ReportService.REPORT_TYPES:
         return error_response("Unknown report type", 400)
+    refused = _certificates_refused(report_type)
+    if refused:
+        return refused
     
     format_val = request.args.get('format', 'csv')
     if format_val not in ('csv', 'json'):
@@ -87,14 +115,15 @@ def download_report(report_type):
     params = {'format': format_val, 'days': days}
     
     try:
-        report = ReportService.generate_report(report_type, params)
+        where, ca_where = _scope_where()
+        report = ReportService.generate_report(report_type, params, where=where, ca_where=ca_where)
         
         if params['format'] == 'csv':
             return Response(
                 report['content'],
                 mimetype='text/csv',
                 headers={
-                    'Content-Disposition': f'attachment; filename=ucm-report-{sanitize_filename(report_type)}.csv'
+                    'Content-Disposition': content_disposition(report_type, '.csv', prefix='ucm-report-')
                 }
             )
         else:
@@ -102,7 +131,7 @@ def download_report(report_type):
                 report['content'],
                 mimetype='application/json',
                 headers={
-                    'Content-Disposition': f'attachment; filename=ucm-report-{sanitize_filename(report_type)}.json'
+                    'Content-Disposition': content_disposition(report_type, '.json', prefix='ucm-report-')
                 }
             )
     except Exception as e:
@@ -111,12 +140,16 @@ def download_report(report_type):
 
 
 @bp.route('/api/v2/reports/executive-pdf', methods=['GET'])
-@require_auth(['read:audit', 'export:audit'])
+@require_auth(['read:audit', 'export:audit'], ca_scoped=True)
 def download_executive_pdf():
     """Generate and download executive PDF report with charts."""
+    refused = _certificates_refused()
+    if refused:
+        return refused
     try:
         from services.pdf_report_service import PDFReportService
-        pdf_bytes = PDFReportService.generate_executive_report()
+        where, ca_where = _scope_where()
+        pdf_bytes = PDFReportService.generate_executive_report(where=where, ca_where=ca_where)
         return Response(
             pdf_bytes,
             mimetype='application/pdf',
@@ -136,17 +169,20 @@ def download_executive_pdf():
 @require_auth(['read:audit'])
 def get_pdf_templates():
     """Get available PDF report templates and sections."""
-    from services.pdf_report_service import PDFReportService
+    from services.reporting.templates import ALL_SECTIONS, TEMPLATES
     return success_response(data={
-        'templates': PDFReportService.TEMPLATES,
-        'sections': PDFReportService.ALL_SECTIONS,
+        'templates': TEMPLATES,
+        'sections': ALL_SECTIONS,
     })
 
 
 @bp.route('/api/v2/reports/pdf/generate', methods=['POST'])
-@require_auth(['read:audit', 'export:audit'])
+@require_auth(['read:audit', 'export:audit'], ca_scoped=True)
 def generate_custom_pdf():
     """Generate a custom PDF report with selected sections."""
+    refused = _certificates_refused()
+    if refused:
+        return refused
     try:
         from services.pdf_report_service import PDFReportService
 
@@ -167,13 +203,14 @@ def generate_custom_pdf():
             # Default to all sections
             sections = None
 
-        pdf_bytes = PDFReportService.generate_executive_report(sections=sections)
+        where, ca_where = _scope_where()
+        pdf_bytes = PDFReportService.generate_executive_report(sections=sections, where=where, ca_where=ca_where)
         filename = f'ucm-report-{template or "custom"}-{__import__("datetime").date.today().isoformat()}.pdf'
         return Response(
             pdf_bytes,
             mimetype='application/pdf',
             headers={
-                'Content-Disposition': f'attachment; filename={sanitize_filename(filename)}'
+                'Content-Disposition': content_disposition(filename)
             }
         )
     except ImportError as e:
@@ -189,9 +226,10 @@ def generate_custom_pdf():
 def get_schedule_settings():
     """Get report schedule settings for all report types"""
     schedules = {}
-    for report_key in schedulable_reports():
-        config_key = f'report_schedule_{report_key}'
-        raw = _get_config(config_key, '')
+    keys = schedulable_reports()
+    stored = _get_configs([f'report_schedule_{k}' for k in keys])
+    for report_key in keys:
+        raw = stored.get(f'report_schedule_{report_key}', '')
         if raw:
             try:
                 schedules[report_key] = json.loads(raw)
@@ -295,10 +333,19 @@ def send_test_report():
             fmt = None
     fmt = ReportService.attachment_format(fmt)
 
+    from services.email_service import unreadable_smtp_secret
+    unreadable = unreadable_smtp_secret()
+    if unreadable:
+        return test_verdict_response(unreadable, reason='secret_unreadable')
+
     try:
         if not send_report(report_type, [recipient], fmt):
-            return error_response("Failed to send test report", 502)
-        return success_response(message="Test report sent successfully")
+            from services.email_service import EmailService, SMTP_NOT_CONFIGURED
+            smtp = EmailService.get_smtp_config()
+            if not smtp or not smtp.enabled:
+                return test_verdict_response(SMTP_NOT_CONFIGURED, reason='not_configured')
+            return test_verdict_response("Failed to send test report")
+        return test_passed_response("Test report sent successfully")
     except Exception as e:
         logger.error(f'Failed to send test report: {e}')
         return error_response("Failed to send test report", 500)
@@ -312,6 +359,11 @@ def _get_config(key: str, default: str = '') -> str:
     """Get config value from database"""
     config = SystemConfig.query.filter_by(key=key).first()
     return config.value if config else default
+
+
+def _get_configs(keys) -> dict:
+    """{key: value} of the stored keys, in one query."""
+    return {r.key: r.value for r in SystemConfig.query.filter(SystemConfig.key.in_(list(keys))).all()}
 
 
 def _set_config(key: str, value: str):

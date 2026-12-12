@@ -26,6 +26,8 @@ from models.acme_models import (
 )
 from services.acme.acme_service import AcmeService
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 def _int_to_b64(n):
     raw = n.to_bytes((n.bit_length() + 7) // 8, 'big')
@@ -805,7 +807,8 @@ class TestRfc8555ErrorTypes:
         assert response.status_code == 400
         assert response.get_json()['type'].endswith(':badPublicKey')
 
-    @pytest.mark.parametrize('reason', [-1, 7, 11, '1', None, True])
+    # 8 (removeFromCRL) belongs to delta CRLs only (RFC 5280 §5.3.1)
+    @pytest.mark.parametrize('reason', [-1, 7, 8, 11, '1', None, True])
     def test_invalid_revocation_reason(self, client, acme_account, reason):
         path = '/acme/revoke-cert'
         jws = _build_jws(
@@ -855,6 +858,13 @@ class TestRfc8555StateMachine:
             class Response:
                 text = 'wrong-key-authorization'
                 status_code = 200
+                headers = {}
+
+                def iter_content(self, chunk_size=1):
+                    yield self.text.encode()
+
+                def close(self):
+                    pass
 
                 @staticmethod
                 def raise_for_status():
@@ -884,7 +894,7 @@ class TestRfc8555StateMachine:
                     {'type': 'dns', 'value': 'second-failure.example.com'},
                 ],
             )
-            authorizations = order.authorizations.all()
+            authorizations = order.authorizations.order_by(AcmeAuthorization.id).all()
             first_challenge = authorizations[0].challenges.first()
             second_challenge = authorizations[1].challenges.first()
 
@@ -1037,7 +1047,8 @@ class TestRfc8555StateMachine:
         def reject_caa(_service, candidate_order_id, _csr_pem):
             current = AcmeOrder.query.filter_by(order_id=candidate_order_id).first()
             observed['status'] = current.status
-            return False, 'CAA check failed: issuer is not authorized'
+            # What the CAA check's own refusal returns: the type is named, not read from the text
+            return _service._caa_refusal('CAA check failed: issuer is not authorized')
 
         monkeypatch.setattr(AcmeService, 'finalize_order', reject_caa)
         path = f'/acme/order/{order_id}/finalize'
@@ -1103,8 +1114,10 @@ class TestRfc8555StateMachine:
 
             assert success is False
             assert error == 'signing failed'
+            # A request failure: badCSR, the route then reopens the order (RFC 8555 §7.4)
+            assert service._last_finalize_error_type == 'badCSR'
             db.session.refresh(order)
-            assert order.status == 'invalid'
+            assert order.status == 'processing'
 
 
 class TestExternalAccountBinding:
@@ -1252,6 +1265,7 @@ class TestKeyChangeConflict:
             )
             db.session.add(victim)
             db.session.commit()
+            victim_id = victim.account_id
 
         attacker_key = acme_account['key']
         attacker_jwk = acme_account['jwk']
@@ -1279,6 +1293,8 @@ class TestKeyChangeConflict:
                         data=json.dumps(outer),
                         content_type='application/jose+json')
         assert r.status_code == 409, r.get_data(as_text=True)
+        # RFC 8555 §7.3.5: the 409 names the account that holds the new key
+        assert r.headers.get('Location', '').endswith(f'/acme/acct/{victim_id}')
 
         # Attacker key must be unchanged.
         with app.app_context():
@@ -1359,6 +1375,24 @@ class TestSiblingChallengeDeprovisioning:
         assert [c['type'] for c in payload['challenges']] == ['dns-01']
 
 
+@pytest.fixture(scope='module')
+def dedicated_ca(app, create_ca):
+    """The refid of a CA only one class issues under, created once and deleted after the module."""
+    made = {}
+
+    def _get(cn):
+        if cn not in made:
+            made[cn] = create_ca(cn=cn)['refid']
+        return made[cn]
+    yield _get
+    from models import CA
+    from tests.seeded_rows import delete_cas
+    with app.app_context():
+        db.session.rollback()
+        delete_cas(CA.query.filter(CA.refid.in_(list(made.values()))))
+        db.session.commit()
+
+
 class TestARefusedRevocationRevokesNothing:
     """A revocation the server refuses leaves the certificate alone.
 
@@ -1376,21 +1410,22 @@ class TestARefusedRevocationRevokesNothing:
     """
 
     @pytest.fixture(autouse=True)
-    def _cleaned_up(self, app):
+    def _cleaned_up(self, app, dedicated_ca):
         """The row is removed afterwards.
 
         The suite shares one database per worker and does not roll back
-        between tests, and this row deliberately names an authority that does
-        not exist. Left behind, it reached the migration round-trip in
-        `test_database_admin.py` and failed it there.
+        between tests: left behind, the row reached the migration round-trip
+        in `test_database_admin.py` and failed it there. It is issued under a
+        CA of its own, which PostgreSQL requires to exist.
         """
+        self.caref = dedicated_ca('Revoke refusal CA')
         yield
         from models import Certificate, RevokedSerial
         with app.app_context():
             RevokedSerial.query.filter_by(
-                caref='revoke-refusal-ca').delete(synchronize_session=False)
+                caref=self.caref).delete(synchronize_session=False)
             Certificate.query.filter_by(
-                caref='revoke-refusal-ca').delete(synchronize_session=False)
+                caref=self.caref).delete(synchronize_session=False)
             db.session.commit()
 
     def _a_certificate_and_its_key(self, app):
@@ -1419,7 +1454,7 @@ class TestARefusedRevocationRevokesNothing:
             row = Certificate(
                 refid=uuid.uuid4().hex[:13],
                 descr='revoke-refusal.example',
-                caref='revoke-refusal-ca',
+                caref=self.caref,
                 serial_number=format(cert.serial_number, 'x'),
                 crt=b64.b64encode(pem.encode()).decode(),
                 valid_from=now.replace(tzinfo=None) - timedelta(days=1),
@@ -1470,3 +1505,93 @@ class TestARefusedRevocationRevokesNothing:
             assert listed is None, (
                 'the serial reached the revocation list on a revocation the '
                 'server refused')
+
+
+class TestRevocationByAForgedCertificate:
+    """revoke-cert acts on the stored certificate only when the one sent is it, byte for byte."""
+
+    @pytest.fixture(autouse=True)
+    def _cleaned_up(self, app, dedicated_ca):
+        self.CAREF = dedicated_ca('Revoke forge CA')
+        yield
+        from models import Certificate, RevokedSerial
+        with app.app_context():
+            RevokedSerial.query.filter_by(caref=self.CAREF).delete(synchronize_session=False)
+            Certificate.query.filter_by(caref=self.CAREF).delete(synchronize_session=False)
+            db.session.commit()
+
+    @staticmethod
+    def _self_signed(key, serial):
+        now = utc_now()
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'revoke-forge.example')])
+        return (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(serial)
+                .not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=30))
+                .sign(key, hashes.SHA256()))
+
+    def _victim(self, app):
+        from models import Certificate
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cert = self._self_signed(key, x509.random_serial_number())
+        with app.app_context():
+            row = Certificate(
+                refid=uuid.uuid4().hex[:13], descr='revoke-forge.example', caref=self.CAREF,
+                serial_number=format(cert.serial_number, 'X'),
+                crt=b64.b64encode(cert.public_bytes(serialization.Encoding.PEM)).decode())
+            db.session.add(row)
+            db.session.commit()
+            return row.id, key, cert
+
+    def _revoke_with(self, client, key, cert, reason=1):
+        pub = key.public_key().public_numbers()
+        jwk = {'kty': 'RSA', 'n': _int_to_b64(pub.n), 'e': _int_to_b64(pub.e)}
+        der = cert.public_bytes(serialization.Encoding.DER)
+        path = '/acme/revoke-cert'
+        return _post_jws(client, path, _build_jws(
+            f'http://localhost{path}',
+            {'certificate': b64.urlsafe_b64encode(der).rstrip(b'=').decode(), 'reason': reason},
+            key, jwk=jwk, nonce=_nonce(client)))
+
+    def test_a_forged_certificate_with_the_same_serial_revokes_nothing(self, app, client):
+        from models import Certificate
+        cert_id, _, victim = self._victim(app)
+        attacker = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        forged = self._self_signed(attacker, victim.serial_number)
+        r = self._revoke_with(client, attacker, forged)
+        assert r.status_code == 404, r.get_json()
+        with app.app_context():
+            assert not db.session.get(Certificate, cert_id).revoked
+
+    def test_a_hold_is_made_final_once(self, app, client):
+        # RFC 5280 §5.2.4: certificateHold to a final reason is a status change
+        from models import Certificate
+        cert_id, key, cert = self._victim(app)
+        assert self._revoke_with(client, key, cert, reason=6).status_code == 200
+        r = self._revoke_with(client, key, cert, reason=6)
+        assert r.status_code == 400 and 'alreadyRevoked' in r.get_json()['type']
+        r = self._revoke_with(client, key, cert, reason=1)
+        assert r.status_code == 200, r.get_json()
+        with app.app_context():
+            assert db.session.get(Certificate, cert_id).revoke_reason == 'keyCompromise'
+        r = self._revoke_with(client, key, cert, reason=4)
+        assert r.status_code == 400 and 'alreadyRevoked' in r.get_json()['type']
+
+    def test_remove_from_crl_never_ends_a_hold(self, app, client):
+        # RFC 5280 §5.3.1: removeFromCRL is a delta CRL entry, not a final reason
+        from models import Certificate
+        cert_id, key, cert = self._victim(app)
+        assert self._revoke_with(client, key, cert, reason=6).status_code == 200
+        # Refused as a reason before the certificate is looked at (RFC 8555 §7.6)
+        r = self._revoke_with(client, key, cert, reason=8)
+        assert r.status_code == 400 and 'badRevocationReason' in r.get_json()['type']
+        with app.app_context():
+            assert db.session.get(Certificate, cert_id).revoke_reason == 'certificateHold'
+
+    def test_the_key_of_the_stored_certificate_still_revokes_it(self, app, client):
+        from models import Certificate
+        cert_id, key, cert = self._victim(app)
+        r = self._revoke_with(client, key, cert)
+        assert r.status_code == 200, r.get_json()
+        with app.app_context():
+            assert db.session.get(Certificate, cert_id).revoked

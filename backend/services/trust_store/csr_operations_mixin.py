@@ -2,22 +2,27 @@
 CSR operations mixin for TrustStoreService
 """
 import ipaddress
+import math
+import re
 import logging
-from datetime import timedelta
-from typing import List, Optional, Tuple
+from datetime import datetime
+from typing import List, NamedTuple, Optional, Tuple
 
 from cryptography import x509
 from utils.csr_extensions import csr_extensions
-from utils.san_parse import cn_looks_like_hostname
+from utils.request_names import (RequestRejected, cn_implied_names, cn_may_name_host,
+                                 cn_without_name_notice, refuse_malformed_request,
+                                 subject_email_names)
 from utils.eku_validation import add_ocsp_nocheck_if_responder
 from cryptography.x509.oid import NameOID, ExtensionOID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.backends import default_backend
 
-from utils.datetime_utils import utc_now, cert_not_before
-from utils.ca_signing_window import check_issuer_window, clamp_not_after
+from utils.datetime_utils import CERT_NOT_BEFORE_SKEW, utc_now, cert_not_before
+from utils.ca_signing_window import check_issuer_window, clamp_not_after, granted_not_after
+from utils.validity import SECONDS_PER_DAY, format_duration
 from utils.x509_aki import authority_key_identifier_from_issuer
-from utils.leaf_key_usage import constrain_builder_key_usage
+from utils.leaf_key_usage import builder_key_usage, constrain_builder_key_usage, key_usage_notice
 from .constants import hash_algorithm
 from .key_operations_mixin import KeyOperationsMixin
 from .constraints_mixin import ConstraintsMixin
@@ -27,20 +32,36 @@ logger = logging.getLogger(__name__)
 
 _MS_CERTIFICATE_TEMPLATE_OID = x509.ObjectIdentifier('1.3.6.1.4.1.311.21.7')
 
+# Trunk certificate types whose default Key Usage is the issue form's profile
+_PROFILE_FOR_CERT_TYPE = {
+    'usr_cert': 'client', 'client_cert': 'client', 'user': 'client',
+    'code_signing': 'code_signing', 'email_cert': 'email',
+    'combined_cert': 'combined', 'combined_server_client': 'combined',
+}
+
 
 from utils.signing_hash import signing_hash_for, rsa_padding_for
 from utils.qc_statements import add_certificate_policies, add_qc_statements, template_policy_oids
+from utils.custom_extensions import add_custom_extensions
 
 
-def _certificate_template_extension(template_oid, major=100, minor=0):
-    """Build the Microsoft CertificateTemplateOID extension (MS-CRTD):
+# Revision of every template, as XCEP announces it (100 is AD CS's first v2 revision)
+MS_TEMPLATE_MAJOR_VERSION = 100
+MS_TEMPLATE_MINOR_VERSION = 0
+
+
+def _duration_words(seconds):
+    """A policy cap as the refusal says it: "30 days" when whole, else its units."""
+    return f'{seconds // SECONDS_PER_DAY} days' if seconds % SECONDS_PER_DAY == 0 else format_duration(seconds)
+
+
+def _certificate_template_extension(template_oid, major=MS_TEMPLATE_MAJOR_VERSION,
+                                    minor=MS_TEMPLATE_MINOR_VERSION):
+    """Build the Microsoft CertificateTemplateOID extension (MS-WCCE 2.2.2.7.7.2):
     ``SEQUENCE { templateID OBJECT IDENTIFIER, major INTEGER, minor
     INTEGER }``. ``cryptography`` has no native type for it, so it's
-    hand-built with asn1crypto and wrapped as UnrecognizedExtension —
-    same approach already used for CMC parsing in
-    services/wstep/rst_parser.py. major/minor are arbitrary (Windows
-    doesn't validate them against anything server-side); 100/0 mirrors
-    a typical real ADCS template's default major version."""
+    hand-built with asn1crypto and wrapped as UnrecognizedExtension.
+    XCEP announces the same value, which CertEnroll copies into its request."""
     from asn1crypto import core as asn1_core
 
     class _TemplateVersion(asn1_core.Integer):
@@ -78,6 +99,17 @@ def _ad_security_extension(sid_string):
     ``_certificate_template_extension`` above. Byte-for-byte verified
     against a real ADCS-issued certificate's own extension for the same
     SID (see test_ad_security_extension.py)."""
+    spec = _security_ext_spec()
+    entry = spec._child_spec({
+        'type': _NTDS_OBJECT_SID_OID,
+        'value': sid_string.encode('ascii'),
+    })
+    der = spec([entry]).dump()
+    return x509.UnrecognizedExtension(_SID_SECURITY_EXT_OID, der)
+
+
+def _security_ext_spec():
+    """asn1crypto spec of the SID security extension: SEQUENCE OF [0] {OID, [0] EXPLICIT OCTET STRING}."""
     from asn1crypto import core as asn1_core
 
     class _SidValue(asn1_core.OctetString):
@@ -94,12 +126,23 @@ def _ad_security_extension(sid_string):
     class _SecurityExt(asn1_core.SequenceOf):
         _child_spec = _SecurityExtEntry
 
-    entry = _SecurityExtEntry({
-        'type': _NTDS_OBJECT_SID_OID,
-        'value': sid_string.encode('ascii'),
-    })
-    der = _SecurityExt([entry]).dump()
-    return x509.UnrecognizedExtension(_SID_SECURITY_EXT_OID, der)
+    return _SecurityExt
+
+
+_SID_STRING = re.compile(r'S-1-[0-9]{1,15}(-[0-9]{1,10}){1,15}')
+
+
+def ad_security_extension_sid(cert):
+    """The SID ``cert``'s SID security extension carries, or None when it is absent or not
+    exactly what ``_ad_security_extension`` writes for one SID: a renewal re-encodes it byte for byte."""
+    try:
+        raw = cert.extensions.get_extension_for_oid(_SID_SECURITY_EXT_OID).value.value
+        sid = _security_ext_spec().load(raw)[0]['value'].native.decode('ascii')
+    except Exception:
+        return None
+    if not _SID_STRING.fullmatch(sid) or _ad_security_extension(sid).value != raw:
+        return None
+    return sid
 
 
 # CA-only constraints a leaf never carries; the allow-list below is what
@@ -113,7 +156,7 @@ _LEAF_CA_ONLY_EXTENSION_OIDS = frozenset({
 # The only extensions a leaf CSR may contribute to the issued certificate.
 # Everything else on a leaf is the issuer's to set: CRL Distribution Points,
 # AIA and Certificate Policies come from the CA configuration below, the
-# Microsoft template and SID security extensions only from the WSTEP kwargs,
+# Microsoft template and SID security extensions only from the caller's kwargs,
 # SKI/AKI from the keys. Copying unknown extensions verbatim let an enrollee
 # that reached this trunk through ACME, EST or WSTEP choose the revocation
 # endpoints of its own certificate, or carry a szOID_NTDS_CA_SECURITY_EXT of
@@ -370,7 +413,7 @@ def _filter_csr_ekus(eku_oids, cert_type, allow_sensitive_ekus, renewal_of=None)
         # MORE than a CSR requesting nothing. Fall back to the type's profile.
         kept = _default_ekus_for_cert_type(cert_type)
         if not kept:
-            raise ValueError(
+            raise RequestRejected(
                 "CSR requests only Extended Key Usages that are not permitted "
                 f"for certificate type {cert_type!r}"
             )
@@ -401,7 +444,7 @@ def _capped_basic_constraints(csr_constraints, ca_cert):
         return csr_constraints
 
     if parent_limit <= 0:
-        raise ValueError(
+        raise RequestRejected(
             "Issuing CA has pathLenConstraint 0 and may not issue a subordinate CA"
         )
 
@@ -445,32 +488,117 @@ def _key_usage_with_ca_signing(usage, enabled):
     )
 
 
-def _synthesize_san_from_subject(subject):
-    """SAN entries implied by a subject's CN/email attributes -- same
-    derivation ``sign_csr`` already applied when a CSR carries no SAN
-    extension of its own. Factored out so this can be computed once and
-    reused both for NameConstraints validation and for actually building the
-    certificate's SAN extension, so the two can't drift apart (see
-    ``sign_csr``'s ``override_subject`` handling)."""
-    san_names = []
-    for attr in subject:
-        if attr.oid == NameOID.COMMON_NAME:
-            cn_val = attr.value
-            try:
-                ip = ipaddress.ip_address(cn_val)
-                san_names.append(x509.IPAddress(ip))
-            except ValueError:
-                if '@' in cn_val:
-                    san_names.append(x509.RFC822Name(cn_val))
-                else:
-                    san_names.append(x509.DNSName(cn_val))
-            break
-    for attr in subject:
-        if attr.oid == NameOID.EMAIL_ADDRESS:
-            email_val = attr.value
-            if not any(isinstance(n, x509.RFC822Name) and n.value == email_val for n in san_names):
-                san_names.append(x509.RFC822Name(email_val))
-    return san_names
+def _synthesize_san_from_subject(subject, cert_type='server_cert'):
+    """SAN entries a request without its own SAN gets from its subject, for
+    every CSR path (utils.request_names.cn_implied_names)."""
+    return cn_implied_names(subject, cert_type)
+
+
+class CertificateNames(NamedTuple):
+    subject: x509.Name
+    sans: list
+    rebuilt: bool  # the CSR's SAN extension gives way to ``sans``
+    has_csr_san: bool
+    override_san: Optional[list]
+
+
+def certificate_names(csr, cert_type='server_cert', *, csr_exts=None, override_subject=None,
+                      override_san=None, renewal_of=None, extra_san=None, san_template=None,
+                      notices=None) -> CertificateNames:
+    """Subject and SAN entries of the certificate *csr* is signed into (see sign_csr's arguments),
+    template SAN types and name syntax checked; the one rule of the signature and its preview."""
+    if csr_exts is None:
+        csr_exts = csr_extensions(csr)
+    # Effective subject: an override (if any) wins outright; otherwise
+    # fall back to populating CN from the CSR's own first SAN DNS name
+    # or IP address if the CSR's subject is empty.
+    subject = override_subject if override_subject is not None else csr.subject
+    if not list(subject):
+        try:
+            san_ext = csr_exts.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+            for name in san_ext.value:
+                value = (name.value if isinstance(name, x509.DNSName)
+                         else str(name.value) if isinstance(name, x509.IPAddress) else None)
+                # ub-common-name is 64: a longer name stays in the SAN only
+                if value and len(value) <= 64:
+                    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, value)])
+                    break
+        except x509.ExtensionNotFound:
+            pass
+
+    # Effective SAN for constraint-checking: the CSR's own SAN extension
+    # if it has one, else whatever will be auto-synthesized from the
+    # (possibly overridden) subject below -- NameConstraints must see
+    # the name that will actually land on the certificate, not an empty
+    # list just because the CSR itself omitted SAN.
+    try:
+        san_ext = csr_exts.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        csr_sans = list(san_ext.value)
+        has_csr_san = True
+    except x509.ExtensionNotFound:
+        csr_sans = None
+        has_csr_san = False
+
+    if override_san is None and not has_csr_san and renewal_of is not None:
+        # A renewal keeps its identity: the renewed certificate's names, or none,
+        # never a name built from the CN (RFC 7030 §4.2.2)
+        try:
+            override_san = list(renewal_of.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName).value)
+        except x509.ExtensionNotFound:
+            override_san = []
+    san_rebuilt = bool(extra_san)
+    if override_san is not None:
+        effective_sans = override_san
+    elif has_csr_san:
+        effective_sans = csr_sans
+        if cert_type != 'intermediate_ca':
+            # RFC 5280 §4.1.2.6: the subject's emailAddress is also an rfc822Name
+            missing = [n for n in subject_email_names(subject) if n not in csr_sans]
+            if san_template is not None and missing:
+                from services.template_service import allowed_san_types, san_type_of
+                allowed = allowed_san_types(san_template)
+                missing = [n for n in missing if allowed is None or san_type_of(n) in allowed]
+            if missing:
+                effective_sans = list(csr_sans) + missing
+                san_rebuilt = True
+    else:
+        effective_sans = _synthesize_san_from_subject(subject, cert_type)
+        cn_notice = cn_without_name_notice(subject, cert_type)
+        if cn_notice and notices is not None:
+            notices.append(cn_notice)
+    if extra_san:
+        effective_sans = list(effective_sans) + [
+            n for n in extra_san if n not in effective_sans]
+    if san_template is not None:
+        from services.template_service import allowed_san_types, check_san_types, san_type_of
+        # The names that land: the override when given, else the CSR's own SAN
+        requested = override_san if override_san is not None else list(csr_sans or [])
+        check_san_types(san_template, list(requested) + list(extra_san or []))
+        allowed = allowed_san_types(san_template)
+        if allowed is not None and override_san is None and not has_csr_san:
+            effective_sans = [n for n in effective_sans if san_type_of(n) in allowed]
+    # Subject bounds and the syntax of the names that land; an override subject is the caller's
+    refuse_malformed_request(subject if override_subject is None else None,
+                             effective_sans, renewal_of)
+    return CertificateNames(subject, effective_sans, san_rebuilt, has_csr_san, override_san)
+
+
+def _verified_related_certificate(csr, cert_type):
+    """Certificate A a CSR's relatedCertRequest names, once verified (RFC 9763 §3.2); None without one."""
+    from utils import related_cert
+    from services.cert.related_pair import RelatedCertificateRefused, check_request_key, verify_request
+    try:
+        req = related_cert.request_from_csr_der(csr.public_bytes(serialization.Encoding.DER))
+    except related_cert.RelatedCertError as e:
+        raise RelatedCertificateRefused(str(e)) from e
+    if req is None:
+        return None
+    if cert_type == 'intermediate_ca':
+        raise RelatedCertificateRefused('Only an end-entity certificate may name a related certificate')
+    cert_a = verify_request(req)[1]
+    check_request_key(req, cert_a, csr.public_bytes(serialization.Encoding.DER))
+    return cert_a
 
 
 class CSROperationsMixin:
@@ -479,17 +607,23 @@ class CSROperationsMixin:
     @staticmethod
     def generate_csr(
         subject: x509.Name,
-        key_type: str = '2048',
-        digest: str = 'sha256',
+        key_type: Optional[str] = None,
+        digest: Optional[str] = None,
         san_dns: Optional[List[str]] = None,
         san_ip: Optional[List[str]] = None,
         san_email: Optional[List[str]] = None,
         san_uri: Optional[List[str]] = None,
         san_upn: Optional[List[str]] = None,
+        related_certificate: Optional[x509.Certificate] = None,
+        related_private_key=None,
     ) -> Tuple[bytes, bytes]:
-        """Generate a Certificate Signing Request."""
+        """Generate a Certificate Signing Request. With *related_certificate* (A) and
+        its *related_private_key*, the request carries an RFC 9763 relatedCertRequest."""
         # Generate private key
-        private_key = KeyOperationsMixin.generate_private_key(key_type)
+        # No database here: callers that know a CA, template or policy pass the resolved key
+        from utils import issuance_defaults, key_algorithms
+        private_key = KeyOperationsMixin.generate_private_key(
+            key_type or key_algorithms.get(issuance_defaults.BASELINE_ISSUE_KEY).trust_store_id)
 
         # Build CSR
         builder = x509.CertificateSigningRequestBuilder()
@@ -520,8 +654,14 @@ class CSROperationsMixin:
             )
 
         # Sign CSR
-        hash_algo = hash_algorithm(digest)
+        hash_algo = signing_hash_for(private_key, hash_algorithm(digest))
         csr = builder.sign(private_key, hash_algo, default_backend())
+        if related_certificate is not None:
+            from utils import related_cert
+            request = related_cert.build_request(
+                related_certificate, related_private_key,
+                related_cert.data_url_for([related_certificate]))
+            csr = related_cert.csr_with_request(csr, private_key, request)
 
         # Serialize
         csr_pem = csr.public_bytes(serialization.Encoding.PEM)
@@ -533,7 +673,7 @@ class CSROperationsMixin:
     def generate_ca_csr(
         subject: x509.Name,
         private_key,
-        digest: str = 'sha256',
+        digest: Optional[str] = None,
         path_length: Optional[int] = None,
         key_usage: Optional[List[str]] = None,
     ) -> bytes:
@@ -545,7 +685,8 @@ class CSROperationsMixin:
         from the public key, exactly as UCM's own sign_csr does. The key is
         passed in rather than generated here: HSM-backed keys
         (HsmRSAPrivateKey/HsmECPrivateKey are virtual rsa/ec subclasses) sign
-        the CSR like any local key.
+        the CSR like any local key. A key that takes no digest (ML-DSA)
+        ignores *digest*.
         """
         from utils.ca_profile import (
             DEFAULT_INTERMEDIATE_KEY_USAGE, build_key_usage_extension,
@@ -576,7 +717,7 @@ class CSROperationsMixin:
         ca_cert: x509.Certificate,
         ca_private_key,
         validity_days: int = 397,
-        digest: str = 'sha256',
+        digest: Optional[str] = None,
         cert_type: str = 'server_cert',
         cdp_url: str = None,
         cdp_urls: Optional[List[str]] = None,
@@ -600,9 +741,18 @@ class CSROperationsMixin:
         policy_scope: Optional[dict] = None,
         san_template=None,
         qualification_template=None,
+        notices: Optional[list] = None,
+        custom_extensions: Optional[list] = None,
+        not_before: Optional[datetime] = None,
+        not_after: Optional[datetime] = None,
+        before_publication=None,
+        validity_seconds: Optional[int] = None,
     ) -> bytes:
-        """Sign a CSR with a CA. ``renewal_of``: existing certificate this
-        signing renews — its names are graced by NameConstraints validation.
+        """Sign a CSR with a CA. ``validity_seconds``: the exact duration (#477), which wins
+        over ``validity_days``. ``before_publication``: called with the signed leaf before
+        anything leaves the server (the CT pre-certificate), to refuse it first. ``renewal_of``: existing certificate this
+        signing renews — its names are graced by NameConstraints validation,
+        and stand for the SAN of a CSR that carries none.
         ``allow_sensitive_ekus``: keep OCSPSigning/timeStamping from the CSR —
         reserved for the admin Sign-CSR path (an operator explicitly signing a
         delegated responder/TSA CSR); protocol enrollees never get them.
@@ -624,8 +774,8 @@ class CSROperationsMixin:
         CSR's own (empty) one — applying it later would let a CA's
         NameConstraints be silently bypassed by whatever subject was
         derived server-side.
-        ``override_san``: replaces the auto-synthesized SAN outright when
-        given, instead of deriving it from ``override_subject``'s CN via
+        ``override_san``: replaces the CSR's SAN or the auto-synthesized one
+        outright when given, instead of deriving it from ``override_subject``'s CN via
         ``_synthesize_san_from_subject``. Needed for AD-derived user
         subjects: a user's directory-path CN (e.g. "Roy Hagland") isn't a
         DNS name or email address, so synthesis would build a nonsensical
@@ -634,93 +784,53 @@ class CSROperationsMixin:
         passes here directly.
         ``requester_sid``: the authenticated requester's AD SID (
         ``"S-1-5-21-..."`` string form), embedded as the SID security
-        extension (KB5014754 strong certificate mapping) — only WSTEP's
-        Kerberos binding passes this, independent of ``override_subject``
-        (applies to naked and normal CSRs alike, since it identifies who
-        authenticated, not what subject was requested).
+        extension (KB5014754 strong certificate mapping). WSTEP passes it at
+        Kerberos issuance, WSTEP and EST at renewal (the renewed certificate's
+        own SID, never the CSR's), independent of ``override_subject``: it
+        identifies who authenticated, not what subject was requested.
         ``extra_san``: names the operator adds to the request's own (admin
         Sign CSR only); with a request that names none, they join those its
         CN implies, a CN that is not a hostname giving no DNS name.
-        ``policy_scope``: ``{ca_id, template_id, digest_explicit}`` of the
-        issuance; the policies in that scope bind the key type and the digest
+        ``policy_scope``: ``{ca_id, template_id, digest_explicit, subject_dns}`` of
+        the issuance; the policies in that scope bind the key type and the digest
         (an implicit one yields to them). Every production caller passes it.
+        ``subject_dns``: DNS names the subject requests (ACME CN, RFC 8555 §7.4),
+        counted with the SAN's.
         ``san_template``: template whose SAN types bind the request's names;
         names implied by the subject alone are dropped instead of refused.
         ``qualification_template``: template whose qcStatements and policy OIDs
-        land on a leaf (EST, WSTEP and mTLS pass none)."""
+        land on a leaf (WSTEP passes its matched template; EST and mTLS pass none).
+        ``notices``: list that receives what was granted otherwise than asked.
+        ``custom_extensions``: validated ``{oid, critical, value}`` entries
+        (utils.custom_extensions) added verbatim."""
         from utils.eku_validation import normalize_extra_ekus, to_object_identifiers, merge_eku_lists
 
         # Load CSR
         csr = x509.load_pem_x509_csr(csr_pem, default_backend())
         csr_exts = csr_extensions(csr)
-        if require_pop and not csr.is_signature_valid:
-            raise ValueError("CSR has invalid signature")
 
         # Key-strength floor. Enforced here rather than at each caller so every
         # issuance path (admin sign-CSR, ACME finalize, EST/SCEP, renewal)
         # inherits it from the one place that actually applies a CA signature.
-        from utils.key_type import validate_enrollment_public_key
-        key_err = validate_enrollment_public_key(csr.public_key())
+        # Before the signature check: a key pyca cannot load cannot be verified either.
+        from utils.key_type import validate_enrollment_csr
+        key_err = validate_enrollment_csr(csr)
         if key_err:
-            raise ValueError(f"CSR public key rejected: {key_err}")
+            raise RequestRejected(f"CSR public key rejected: {key_err}")
+        # A CA in CA/Browser Forum mode reads the key as the CSR encodes it (an RSA-PSS key, BR 7.1.3.1)
+        check_request = getattr(ca_private_key, 'cabf_check_request', None)
+        if check_request is not None:
+            check_request(csr)
+        if require_pop and not csr.is_signature_valid:
+            from utils.csr_diagnostics import weak_csr_hash_error
+            raise RequestRejected(weak_csr_hash_error(csr) or "CSR has invalid signature")
+        related_a = _verified_related_certificate(csr, cert_type)
 
-        # Effective subject: an override (if any) wins outright; otherwise
-        # fall back to populating CN from the CSR's own first SAN DNS name
-        # or IP address if the CSR's subject is empty.
-        subject = override_subject if override_subject is not None else csr.subject
-        if not list(subject):
-            try:
-                san_ext = csr_exts.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-                for name in san_ext.value:
-                    if isinstance(name, x509.DNSName):
-                        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name.value)])
-                        break
-                    elif isinstance(name, x509.IPAddress):
-                        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, str(name.value))])
-                        break
-            except x509.ExtensionNotFound:
-                pass
-
-        # Effective SAN for constraint-checking: the CSR's own SAN extension
-        # if it has one, else whatever will be auto-synthesized from the
-        # (possibly overridden) subject below -- NameConstraints must see
-        # the name that will actually land on the certificate, not an empty
-        # list just because the CSR itself omitted SAN.
-        try:
-            san_ext = csr_exts.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-            csr_sans = list(san_ext.value)
-            has_csr_san = True
-        except x509.ExtensionNotFound:
-            csr_sans = None
-            has_csr_san = False
-
-        if override_san is not None:
-            effective_sans = override_san
-        elif has_csr_san:
-            effective_sans = csr_sans
-        elif extra_san:
-            # The names the CN implies stay, but not a "DNS name" made of a
-            # person's name, which is what an S/MIME request's CN holds (#389)
-            effective_sans = [
-                n for n in _synthesize_san_from_subject(subject)
-                if not isinstance(n, x509.DNSName) or cn_looks_like_hostname(n.value)]
-        else:
-            effective_sans = _synthesize_san_from_subject(subject)
-        if extra_san:
-            effective_sans = list(effective_sans) + [
-                n for n in extra_san if n not in effective_sans]
-        if san_template is not None:
-            from services.template_service import allowed_san_types, check_san_types, san_type_of
-            # The names that land: the CSR's own SAN when it has one, else the override
-            requested = list(csr_sans or []) if has_csr_san or override_san is None else override_san
-            check_san_types(san_template, list(requested) + list(extra_san or []))
-            allowed = allowed_san_types(san_template)
-            if allowed is not None and override_san is None and not has_csr_san:
-                effective_sans = [n for n in effective_sans if san_type_of(n) in allowed]
-
-        ConstraintsMixin._validate_name_constraints(
-            ca_cert, subject, effective_sans if effective_sans else None, renewal_of=renewal_of
-        )
+        names = certificate_names(csr, cert_type, csr_exts=csr_exts, override_subject=override_subject,
+                                  override_san=override_san, renewal_of=renewal_of, extra_san=extra_san,
+                                  san_template=san_template, notices=notices)
+        subject, effective_sans, san_rebuilt = names.subject, names.sans, names.rebuilt
+        has_csr_san, override_san = names.has_csr_san, names.override_san
 
         # The CA can only vouch inside its own validity window, and the leaf
         # never outlives it (RFC 5280 §6.1) -- checked here for every caller
@@ -728,9 +838,10 @@ class CSROperationsMixin:
         check_issuer_window(ca_cert)
 
         # Issuance policies: key type and signature hash (#397)
-        from services.policy_service import (PolicyEvaluationService, PolicyViolation,
-                                             key_label_for_public_key)
+        from services.policy_service import (DnsNameCountRefused, PolicyEvaluationService, PolicyViolation,
+                                             RequestedValidityRefused, key_label_for_public_key)
         policies = []
+        window_refused = count_refused = False
         if policy_scope is not None:
             cn_attrs = subject.get_attributes_for_oid(NameOID.COMMON_NAME)
             policies = PolicyEvaluationService.applicable_policies(
@@ -743,20 +854,48 @@ class CSROperationsMixin:
         sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
             policies, ca_private_key, digest,
             explicit=bool((policy_scope or {}).get('digest_explicit', policy_scope is None)),
-            key_type=key_label_for_public_key(csr.public_key()), context=policy_context)
+            key_type=key_label_for_public_key(csr.public_key()), context=policy_context,
+            pq_hybrid=related_a is not None)
+        duration = (int(validity_seconds) if validity_seconds is not None
+                    else int(validity_days) * SECONDS_PER_DAY)
+        if not_after is not None:
+            # A requested notAfter is issued as asked: its duration is what the policies judge,
+            # less the skew UCM's own certificates carry beyond their duration
+            duration = max(1, math.ceil(
+                (not_after - (not_before or utc_now()) - CERT_NOT_BEFORE_SKEW).total_seconds()))
         if policy_scope is not None:
             # Name count, validity ceiling and key horizons, for the protocols as for the form
-            dns_count = sum(isinstance(n, x509.DNSName) for n in (effective_sans or []))
+            # Every SAN dNSName, plus each requested subject name the SAN does not already carry
+            san_dns = [n.value for n in (effective_sans or []) if isinstance(n, x509.DNSName)]
+            landed = {d.lower().rstrip('.') for d in san_dns}
+            dns_count = len(san_dns) + len({d.lower().rstrip('.') for d in policy_scope.get('subject_dns') or ()}
+                                           - landed)
             limit_violations, capped, capped_by = PolicyEvaluationService.enforce_rules(
                 policies, key_type=key_label_for_public_key(csr.public_key()),
-                dns_name_count=dns_count, validity_days=validity_days,
-                context=policy_context)
+                dns_name_count=dns_count, validity_seconds=duration,
+                # Key horizons judge the notAfter actually issued, requested dates included
+                not_after=not_after.date() if not_after is not None else None,
+                not_before=not_before,
+                context=policy_context, pq_hybrid=related_a is not None)
             violations = list(dict.fromkeys(list(violations) + limit_violations))
-            if capped_by:
-                logger.info(f"Validity capped to {capped} days by policy '{capped_by}'")
-                validity_days = capped
+            count_refused = bool(PolicyEvaluationService.dns_name_count_violations(policies, dns_count))
+            if capped_by and not_after is not None:
+                window_refused = True
+                violations.append(f"The requested validity exceeds the {_duration_words(capped)} "
+                                  f"allowed by policy '{capped_by}'")
+            elif capped_by:
+                logger.info(f"Validity capped to {_duration_words(capped)} by policy '{capped_by}'")
+                duration = capped
         if violations:
-            raise PolicyViolation('; '.join(violations))
+            if count_refused and not window_refused:
+                raise DnsNameCountRefused('; '.join(violations), policies)
+            raise (RequestedValidityRefused if window_refused else PolicyViolation)('; '.join(violations))
+        from services.cabf import profile as cabf_profile
+        cabf_leaf = cabf_profile.in_mode(ca_private_key) and cert_type != 'intermediate_ca'
+        if cabf_leaf and not_after is None:
+            duration = cabf_profile.configured_duration(
+                ca_private_key, duration, int(CERT_NOT_BEFORE_SKEW.total_seconds()) if not_before is None else 0,
+                notices)
 
         # Build certificate from CSR
         builder = x509.CertificateBuilder()
@@ -764,10 +903,12 @@ class CSROperationsMixin:
         builder = builder.issuer_name(ca_cert.subject)
         builder = builder.public_key(csr.public_key())
         builder = builder.serial_number(x509.random_serial_number())
-        builder = builder.not_valid_before(cert_not_before())
-        builder = builder.not_valid_after(
-            clamp_not_after(utc_now() + timedelta(days=validity_days), ca_cert)
-        )
+        start = not_before or cert_not_before()
+        if not_after is not None and clamp_not_after(not_after, ca_cert) != not_after:
+            raise ValueError('The requested notAfter is later than the issuing CA certificate expires')
+        builder = builder.not_valid_before(start)
+        builder = builder.not_valid_after(not_after if not_after is not None else granted_not_after(
+            (not_before or utc_now()), duration, ca_cert))
 
         # Copy only extensions appropriate for the requested certificate role.
         # CA-only constraints from an enrollee CSR must never reach a leaf.
@@ -784,7 +925,7 @@ class CSROperationsMixin:
             and csr_basic_constraints is not None
             and not csr_basic_constraints.value.ca
         ):
-            raise ValueError(
+            raise RequestRejected(
                 "Intermediate CA CSR BasicConstraints must set ca=True"
             )
 
@@ -800,6 +941,12 @@ class CSROperationsMixin:
             ExtensionOID.SUBJECT_KEY_IDENTIFIER,
             ExtensionOID.AUTHORITY_KEY_IDENTIFIER,
         }
+        # The operator's custom extensions win over the CSR's (sub-CA copy)
+        skip_from_csr |= {x509.ObjectIdentifier(e['oid']) for e in custom_extensions or ()}
+        # RFC 9608 section 2: noRevAvail MUST NOT be present in a CA certificate
+        if issuing_ca:
+            from utils.ca_pointer_extensions import NO_REV_AVAIL_OID
+            skip_from_csr.add(NO_REV_AVAIL_OID)
         for extension in csr_exts:
             if extension.oid in skip_from_csr:
                 continue
@@ -867,10 +1014,12 @@ class CSROperationsMixin:
                 builder = builder.add_extension(x509.TLSFeature(features), critical=False)
                 continue
             if extension.oid == ExtensionOID.SUBJECT_ALTERNATIVE_NAME:
+                if override_san is not None:
+                    continue  # replaced by the override, added below
                 # RFC 5280 §4.2.1.6: SAN MUST be critical when the subject
                 # is empty -- the CSR's flag cannot override that.
                 san_value = (x509.SubjectAlternativeName(effective_sans)
-                             if extra_san else extension.value)
+                             if san_rebuilt else extension.value)
                 builder = builder.add_extension(
                     san_value, extension.critical or len(subject) == 0
                 )
@@ -881,7 +1030,7 @@ class CSROperationsMixin:
         # effective_sans, already computed above for NameConstraints, so
         # what got constraint-checked and what actually lands on the
         # certificate can't drift apart.
-        if not has_csr_san and effective_sans:
+        if (not has_csr_san or override_san is not None) and effective_sans:
             builder = builder.add_extension(
                 x509.SubjectAlternativeName(effective_sans),
                 critical=len(subject) == 0,
@@ -939,13 +1088,22 @@ class CSROperationsMixin:
                 # `openssl req -new` shape) got this TLS pair. The profile
                 # split must not silently drop the extension — a leaf with no
                 # KeyUsage is unrestricted (RFC 5280 §4.2.1.3).
+                # A CA in CA/Browser Forum mode gives RSA digitalSignature alone
                 builder = builder.add_extension(
                     x509.KeyUsage(
-                        digital_signature=True, key_encipherment=True,
+                        digital_signature=True, key_encipherment=not cabf_leaf,
                         content_commitment=False, data_encipherment=False,
                         key_agreement=False, key_cert_sign=False, crl_sign=False,
                         encipher_only=False, decipher_only=False,
                     ),
+                    critical=True,
+                )
+            elif cert_type in _PROFILE_FOR_CERT_TYPE:
+                # A client, code-signing or S/MIME leaf gets its type's usage too,
+                # as from the issue form; the key's algorithm trims it below
+                from utils.cert_profiles import profile_for
+                builder = builder.add_extension(
+                    x509.KeyUsage(**profile_for(_PROFILE_FOR_CERT_TYPE[cert_type])['ku']),
                     critical=True,
                 )
 
@@ -968,14 +1126,16 @@ class CSROperationsMixin:
             # on top, as on the issue form. Renewal at par does not apply:
             # the template is the policy, prior EKUs outside it are not
             # resurrected. A template whose every EKU was refused imposes
-            # the cert_type default profile, never the CSR's request.
-            if not tpl_ekus:
+            # the cert_type default profile, never the CSR's request, unless
+            # extra_ekus already give the leaf its purposes.
+            if not tpl_ekus and not extra_oids:
                 logger.warning(
                     "sign_csr: every template EKU was refused for certificate "
                     "type %r; issuing its default profile instead", cert_type,
                 )
             merged = merge_eku_lists(
-                tpl_ekus or _default_ekus_for_cert_type(cert_type), extra_oids
+                tpl_ekus or ([] if extra_oids else _default_ekus_for_cert_type(cert_type)),
+                extra_oids,
             )
             if merged:
                 builder = builder.add_extension(
@@ -1035,13 +1195,24 @@ class CSROperationsMixin:
             new_builder = add_ocsp_nocheck_if_responder(new_builder, merged)
             builder = new_builder
 
-        if not issuing_ca:
-            # RFC 5480 §3: a non-RSA key cannot honour keyEncipherment /
-            # dataEncipherment, whether the CSR asked for them or the
-            # cert_type default above did (#327). Applied once the EKU is
-            # settled, because an S/MIME leaf on an EC key keeps its
-            # encryption intent as keyAgreement instead of losing it.
-            builder = constrain_builder_key_usage(builder)
+        # Checked once the EKUs are settled: they decide whether the CN may name a host
+        issued_ekus = next((e.value for e in builder._extensions
+                            if e.oid == ExtensionOID.EXTENDED_KEY_USAGE), None)
+        ConstraintsMixin._validate_name_constraints(
+            ca_cert, subject, effective_sans if effective_sans else None, renewal_of=renewal_of,
+            cn_may_name_host=cn_may_name_host(cert_type, list(issued_ekus or ())),
+        )
+
+        # Drops the bits the key cannot honour (#327, RFC 3279 §2.3.1), on a leaf or a
+        # sub-CA. Applied once the EKU is settled: an S/MIME leaf on an EC key keeps
+        # its encipherment intent as keyAgreement.
+        asked_ku = builder_key_usage(builder)
+        builder = constrain_builder_key_usage(builder)
+        # A bit the template or CSR asked for is dropped out loud; the default's silently
+        if notices is not None and has_key_usage and asked_ku is not None:
+            notice = key_usage_notice(builder._public_key, asked_ku, builder_key_usage(builder))
+            if notice:
+                notices.append(notice)
 
         def _sub_ca_csr_supplied(oid) -> bool:
             # A leaf never gets these from its CSR (dropped by the allow-list
@@ -1095,24 +1266,30 @@ class CSROperationsMixin:
                     critical=False
                 )
 
-        # Certificate Policies: the CA's CPS policy, then the template's OIDs
-        # (leaves only); qcStatements come from the same template
+        # Certificate Policies: a reserved CA/B Forum OID first, then the CA's CPS
+        # policy and the template's OIDs (leaves only); qcStatements from the same template
         qc_tpl_ext = {}
         if not issuing_ca:
             from services.template_service import template_extensions
             qc_tpl_ext = template_extensions(qualification_template) \
                 if qualification_template is not None else {}
-        if cps_uri or template_policy_oids(qc_tpl_ext):
+        policy_oids = template_policy_oids(qc_tpl_ext)
+        if cabf_leaf:  # the reserved policy of the CA's type, with or without a CPS URI
+            policy_oids = cabf_profile.subscriber_policy_oids(
+                getattr(ca_private_key, 'cabf_validation_type', None), policy_oids)
+        if cps_uri or policy_oids:
             if not _sub_ca_csr_supplied(ExtensionOID.CERTIFICATE_POLICIES):
-                builder = add_certificate_policies(
-                    builder, cps_uri, cps_oid, template_policy_oids(qc_tpl_ext))
+                builder = add_certificate_policies(builder, cps_uri, cps_oid, policy_oids)
         builder = add_qc_statements(builder, qc_tpl_ext)
+        builder = add_custom_extensions(builder, custom_extensions)
 
-        # SubjectKeyIdentifier — always from the CSR subject public key
-        builder = builder.add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(csr.public_key()),
-            critical=False
-        )
+        # SubjectKeyIdentifier from the CSR subject public key; none on a subscriber certificate
+        # of a CA in CA/Browser Forum mode (BR 7.1.2.7.6: NOT RECOMMENDED)
+        if not cabf_leaf:
+            builder = builder.add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(csr.public_key()),
+                critical=False
+            )
 
         # AuthorityKeyIdentifier — always from the issuing CA's SKI
         builder = builder.add_extension(
@@ -1130,6 +1307,11 @@ class CSROperationsMixin:
                 critical=False,
             )
 
+        # RFC 9763 §4.1: B asserts nothing A does not carry, and names A by its hash
+        if related_a is not None:
+            from services.cert.related_pair import linked_builder
+            builder = linked_builder(builder, related_a)
+
         # Microsoft Certificate Template extension (szOID_CERTIFICATE_TEMPLATE,
         # 1.3.6.1.4.1.311.21.7) — only WSTEP passes this. Real Windows clients
         # read this back off the issued cert to confirm it matches the policy
@@ -1146,8 +1328,8 @@ class CSROperationsMixin:
 
         # Microsoft SID security extension (szOID_NTDS_CA_SECURITY_EXT,
         # 1.3.6.1.4.1.311.25.2) for KB5014754 strong certificate mapping —
-        # only WSTEP's Kerberos binding passes this, with the requester's
-        # own AD SID once resolved via the AD Connector. Non-critical,
+        # WSTEP passes it at Kerberos issuance (SID resolved by the AD Connector),
+        # WSTEP and EST at renewal (the renewed certificate's SID). Non-critical,
         # matching real ADCS's own issuance (confirmed against a captured
         # real cert — see _ad_security_extension's docstring).
         if requester_sid:
@@ -1165,13 +1347,22 @@ class CSROperationsMixin:
             if tsa_violations:
                 raise PolicyViolation('; '.join(tsa_violations))
 
-        # Sign
-        certificate = builder.sign(
-            private_key=ca_private_key,
-            algorithm=sign_hash,
-            backend=default_backend(),
-            rsa_padding=rsa_padding_for(ca_private_key, sign_hash),
-        )
+        # RFC 9608 on the window actually signed; a sub-CA never carries it (skipped from its CSR above)
+        if not issuing_ca:
+            from models import CA, db
+            from utils.ca_pointer_extensions import apply_short_lived
+            scope_ca_id = (policy_scope or {}).get('ca_id')
+            builder = apply_short_lived(builder, db.session.get(CA, scope_ca_id) if scope_ca_id else None)
+
+        # Sign; a CA in CA/Browser Forum mode adds its SHOULD-level findings to the notices
+        from services.cabf import collect_notices
+        with collect_notices(notices):
+            certificate = builder.sign(
+                private_key=ca_private_key,
+                algorithm=sign_hash,
+                backend=default_backend(),
+                rsa_padding=rsa_padding_for(ca_private_key, sign_hash),
+            )
 
         # Apply the Certificate Transparency policy (embed SCTs, enforce
         # ct_required) for leaf certs. This is the shared issuance path for
@@ -1179,6 +1370,8 @@ class CSROperationsMixin:
         # the web create-certificate path honored CT, so ct_required silently
         # did nothing for ACME. Never applied to intermediate CAs.
         if not issuing_ca:
+            if before_publication is not None:
+                before_publication(certificate)
             from utils.ct_client import apply_ct_policy
             certificate, _ = apply_ct_policy(certificate, ca_cert, ca_private_key)
 

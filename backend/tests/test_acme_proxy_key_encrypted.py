@@ -7,23 +7,9 @@ as the ACME client). Keys live on ``acme_client_accounts.account_key``, not
 legacy ``system_config`` proxy keys.
 """
 from __future__ import annotations
-
-import inspect
+from tests.seeded_rows import delete_client_accounts
 
 import pytest
-
-def test_load_or_create_account_key_delegates_to_client_service():
-    """Proxy key load must go through AcmeClientService on the linked account."""
-    from services.acme.acme_client_service import AcmeClientService
-    from services.acme.acme_proxy_service import AcmeProxyService
-
-    src = inspect.getsource(AcmeProxyService._load_or_create_account_key)
-    assert "AcmeClientService" in src
-    assert "_get_account_key" in src
-
-    client_src = inspect.getsource(AcmeClientService._get_account_key)
-    assert "encrypt_text(" in client_src
-    assert "decrypt_text(" in client_src
 
 
 
@@ -41,9 +27,9 @@ def _remove_the_accounts_these_tests_encrypt(app):
     from models import db, AcmeClientAccount
 
     with app.app_context():
-        AcmeClientAccount.query.filter(
+        delete_client_accounts(AcmeClientAccount.query.filter(
             AcmeClientAccount.directory_url.like('%-test.example/directory')
-        ).delete(synchronize_session=False)
+        ), synchronize_session=False)
         db.session.commit()
 
 
@@ -56,7 +42,7 @@ def test_proxy_account_key_encrypted_at_rest(app, encryption_enabled):
     from services.acme.acme_proxy_service import AcmeProxyService
 
     with app.app_context():
-        AcmeClientAccount.query.delete()
+        delete_client_accounts(AcmeClientAccount.query)
         SystemConfig.query.filter_by(key=PROXY_ACCOUNT_ID_KEY).delete()
         db.session.commit()
 
@@ -172,9 +158,9 @@ def test_proxy_account_key_legacy_plaintext_still_loads(app, encryption_enabled)
     from services.acme.acme_proxy_service import AcmeProxyService
 
     with app.app_context():
-        AcmeClientAccount.query.filter_by(
+        delete_client_accounts(AcmeClientAccount.query.filter_by(
             directory_url='https://proxy-plaintext-test.example/directory'
-        ).delete()
+        ))
         SystemConfig.query.filter_by(key=PROXY_ACCOUNT_ID_KEY).delete()
         db.session.commit()
 

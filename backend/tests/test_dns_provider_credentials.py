@@ -8,6 +8,7 @@ plaintext rows written before the fix).
 from __future__ import annotations
 
 import json
+import uuid
 
 from models import db
 from models.acme_models import DnsProvider
@@ -15,7 +16,7 @@ from models.acme_models import DnsProvider
 
 def _make(app, creds):
     with app.app_context():
-        dp = DnsProvider(name='cf', provider_type='cloudflare')
+        dp = DnsProvider(name=f'cf-{uuid.uuid4().hex[:8]}', provider_type='cloudflare')
         dp.credentials = json.dumps(creds)
         db.session.add(dp)
         db.session.commit()
@@ -44,7 +45,7 @@ class TestCredentialEncryption:
         # Simulate a pre-fix row: raw plaintext JSON written straight to the column
         creds = {'api_key': 'legacy-plain'}
         with app.app_context():
-            dp = DnsProvider(name='legacy', provider_type='route53')
+            dp = DnsProvider(name=f'legacy-{uuid.uuid4().hex[:8]}', provider_type='route53')
             dp._credentials = json.dumps(creds)  # bypass the encrypting setter
             db.session.add(dp)
             db.session.commit()
@@ -59,7 +60,7 @@ class TestCredentialEncryption:
         secret = 'ctor-kwarg-secret'
         with app.app_context():
             dp = DnsProvider(
-                name='ctor', provider_type='cloudflare',
+                name=f'ctor-{uuid.uuid4().hex[:8]}', provider_type='cloudflare',
                 credentials=json.dumps({'api_token': secret}),
             )
             db.session.add(dp)
@@ -73,7 +74,7 @@ class TestCredentialEncryption:
 
     def test_none_credentials(self, app):
         with app.app_context():
-            dp = DnsProvider(name='empty', provider_type='manual')
+            dp = DnsProvider(name=f'empty-{uuid.uuid4().hex[:8]}', provider_type='manual')
             dp.credentials = None
             db.session.add(dp)
             db.session.commit()
@@ -89,45 +90,3 @@ class TestCredentialEncryption:
             d = dp.to_dict(include_credentials=True)
             assert set(d['credential_keys']) == {'api_token', 'zone_id'}
             assert 'secret' not in json.dumps(d)
-
-
-class TestMigration052:
-    @staticmethod
-    def _load_migration():
-        import importlib.util
-        import os
-        mig_path = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            'migrations', '052_encrypt_dns_provider_credentials.py',
-        )
-        spec = importlib.util.spec_from_file_location('mig052', mig_path)
-        mig = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mig)
-        return mig
-
-    def test_encrypts_existing_plaintext_row(self, app):
-        import sqlite3
-        mig = self._load_migration()
-        conn = sqlite3.connect(':memory:')
-        conn.execute(
-            "CREATE TABLE dns_providers (id INTEGER PRIMARY KEY, credentials TEXT)"
-        )
-        plain = json.dumps({'api_token': 'migrate-me'})
-        conn.execute("INSERT INTO dns_providers (id, credentials) VALUES (1, ?)", (plain,))
-        conn.commit()
-
-        with app.app_context():  # encryption key resolution
-            mig._upgrade_sqlite(conn)
-
-        stored = conn.execute("SELECT credentials FROM dns_providers WHERE id=1").fetchone()[0]
-        assert stored.startswith('gAAAAA')
-        assert stored != plain
-        from utils.encryption import decrypt_if_needed
-        assert json.loads(decrypt_if_needed(stored)) == {'api_token': 'migrate-me'}
-
-        # Idempotent: a second run must not double-encrypt.
-        with app.app_context():
-            mig._upgrade_sqlite(conn)
-        stored2 = conn.execute("SELECT credentials FROM dns_providers WHERE id=1").fetchone()[0]
-        assert stored2 == stored
-        conn.close()

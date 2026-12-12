@@ -55,6 +55,33 @@ class CAcrudMixin:
         if blocker:
             raise ValueError(blocker.message)
 
+        staged = CAcrudMixin.stage_ca_deletion(ca, username)
+
+        try:
+            db.session.commit()
+        except Exception as _commit_err:
+            db.session.rollback()
+            logger.error(f"Commit failed deleting CA {staged.id}: {_commit_err}", exc_info=True)
+            # Recording the failure is safe here because the rollback has
+            # emptied the session, so this commit carries nothing but the entry.
+            AuditService.log_action(
+                action='ca_deleted',
+                resource_type='ca',
+                resource_id=staged.id,
+                resource_name=staged.name,
+                details='Failed to delete CA; nothing on disk was touched',
+                success=False,
+            )
+            raise
+
+        CAcrudMixin.finish_ca_deletion(staged, username)
+        return True
+
+    @staticmethod
+    def stage_ca_deletion(ca: CA, username: str, enrolments=None) -> SimpleNamespace:
+        """Stage in the session everything deleting ``ca`` writes, without committing; returns
+        what ``finish_ca_deletion`` needs once the caller's commit went through. ``enrolments``:
+        the mTLS enrolments ``ca`` signed when the caller already looked them up, else looked up."""
         # Snapshot for the webhook payload before the row is gone
         _ca_snapshot = ca.to_dict()
         # And for the audit entry, which is written once the row actually is
@@ -68,12 +95,36 @@ class CAcrudMixin:
         _ca_descr = ca.descr
         _ca_name = _ca_descr or getattr(ca, 'subject', None) or f'CA #{_ca_id}'
 
+        # A record that signs for its key may have published any revocation of that key (#450)
+        from services.cert.local_revocation import publish_before_deletion
+        publish_before_deletion(ca)
+
         # Rows that must not outlive the authority. This used to sit in the
         # unit route, which is why the bulk route -- the other caller of this
         # service -- orphaned every one of them.
         purged = purge_ca_dependents(ca)
         if purged:
             logger.info(f"{purged} for CA {_ca_name}")
+        # Its scope rows go too: a limited permission covers the CAs left, never every CA
+        from services import rbac_scope
+        scope_holders = rbac_scope.drop_ca(ca.id)
+        # Its pending requests could only be issued by a CA given its number or reference later
+        from services.approval_gate import close_requests_of_deleted_ca, request_snapshots
+        from services.cert.mixins.lifecycle import _request_user_id
+        closed = close_requests_of_deleted_ca(ca, username, _request_user_id(username))
+        closed_snapshots = request_snapshots(closed)
+
+        # The mTLS enrolments of what it signed: their status could no longer be read (#490)
+        from services import mtls_enrollment
+        if enrolments is None:
+            enrolments = mtls_enrollment.enrolments_issued_by([ca])
+        enrolments = [SimpleNamespace(id=e.id, user_id=e.user_id, name=e.name, cert_serial=e.cert_serial,
+                                      cert_subject=e.cert_subject)
+                      for e in enrolments]
+        if enrolments:
+            from models.auth_certificate import AuthCertificate
+            AuthCertificate.query.filter(AuthCertificate.id.in_([e.id for e in enrolments])).delete(
+                synchronize_session='fetch')
 
         # The files go after the commit: a refused delete (a foreign key the
         # blockers did not know) must leave the authority whole. The row is
@@ -82,29 +133,19 @@ class CAcrudMixin:
             **{column.key: getattr(ca, column.key) for column in CA.__table__.columns}
         )
 
-        # Delete from database
         db.session.delete(ca)
-        try:
-            db.session.commit()
-        except Exception as _commit_err:
-            db.session.rollback()
-            logger.error(f"Commit failed deleting CA {_ca_id}: {_commit_err}", exc_info=True)
-            # Recording the failure is safe here because the rollback has
-            # emptied the session, so this commit carries nothing but the entry.
-            AuditService.log_action(
-                action='ca_deleted',
-                resource_type='ca',
-                resource_id=_ca_id,
-                resource_name=_ca_name,
-                details='Failed to delete CA; nothing on disk was touched',
-                success=False,
-            )
-            raise
+        return SimpleNamespace(id=_ca_id, descr=_ca_descr, name=_ca_name, snapshot=_ca_snapshot,
+                               files=_ca_files, scope_holders=scope_holders, closed=closed,
+                               closed_snapshots=closed_snapshots, enrolments=enrolments)
 
+    @staticmethod
+    def finish_ca_deletion(staged: SimpleNamespace, username: str) -> None:
+        """After the commit of ``stage_ca_deletion``: files, audit, webhook and notices."""
+        _ca_id, _ca_name = staged.id, staged.name
         # Nothing after the commit may contradict it: a file that will not go
         # is logged, not reported as a failed deletion
         try:
-            delete_ca_files(_ca_files)
+            delete_ca_files(staged.files)
         except Exception as e:
             logger.warning(f"CA {_ca_name} deleted, its files could not be removed: {e}")
 
@@ -121,10 +162,30 @@ class CAcrudMixin:
             resource_type='ca',
             resource_id=_ca_id,
             resource_name=_ca_name,
-            details=f'Deleted CA: {_ca_descr}',
+            details=f'Deleted CA: {staged.descr}',
         )
 
-        from services.webhook_service import emit_ca_deleted
-        emit_ca_deleted(_ca_snapshot, actor=username)
+        for enrolment in staged.enrolments:
+            AuditService.log_action(
+                action='mtls_cert_delete', resource_type='certificate', resource_id=str(enrolment.id),
+                resource_name=enrolment.name or enrolment.cert_subject,
+                details=f'mTLS enrolment {enrolment.name or enrolment.cert_subject} (serial '
+                        f'{enrolment.cert_serial}) of user #{enrolment.user_id} removed: its CA '
+                        f'{_ca_name} was deleted')
+        if staged.enrolments:
+            from auth.certificate_sessions import close_certificate_sessions
+            close_certificate_sessions(staged.enrolments, f'the CA {_ca_name} was deleted', username=username)
 
-        return True
+        for resource_type, holder_id, holder_name in staged.scope_holders:
+            AuditService.log_action(
+                action='update', resource_type=resource_type, resource_id=holder_id,
+                resource_name=holder_name,
+                details=f'CA {_ca_name} (#{_ca_id}) removed from the CA scope: the CA was deleted')
+
+        from services.webhook_service import emit_ca_deleted
+        from services.approval_gate import notify_rejected
+        emit_ca_deleted(staged.snapshot, actor=username)
+        notify_rejected(staged.closed_snapshots, reason='CA deleted', actor=username)
+        from services import protocol_approval
+        protocol_approval.propagate_closed(
+            [a for a in staged.closed if protocol_approval.is_protocol_request(a)])

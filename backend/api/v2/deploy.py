@@ -12,9 +12,11 @@ import logging
 from sqlalchemy.exc import IntegrityError
 
 from auth.unified import require_auth
-from utils.response import success_response, error_response, created_response
+from utils.response import (success_response, error_response, created_response, test_passed_response,
+                            test_verdict_response, connection_failure_reason)
 from utils.pagination import parse_request_limit
 from utils.db_transaction import safe_commit
+from utils.kept_keys import KEY_KEPT, KeyKeptError, key_kept
 from models import (
     db, CA, Certificate, DeployTarget, DeployBinding, CRLDeployBinding,
     DeployDelivery,
@@ -22,6 +24,7 @@ from models import (
 from services.deploy import DeployService
 from fips_mode import FipsRestricted
 from services.deploy.ssh import DeploySSHError, HostKeyMismatch
+from services.deploy.http import DeployHTTPError
 from services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
@@ -76,7 +79,9 @@ def create_target():
     AuditService.log_action(
         action='deploy_target_create', resource_type='deploy_target',
         resource_id=str(target.id), resource_name=target.name,
-        details=f"Created deploy target {target.name} ({target.username}@{target.host}:{target.port})",
+        details=(f"Created deploy target {target.name} ("
+                 + (f"{target.http_method} {target.url}" if target.is_http
+                    else f"{target.username}@{target.host}:{target.port}") + ')'),
         success=True)
     return created_response(data=result, message='Deploy target created')
 
@@ -171,13 +176,13 @@ def test_target(target_id):
         result = DeployService.test_target(target)
     except HostKeyMismatch as e:
         db.session.rollback()
-        return error_response(str(e), 409)
+        return test_verdict_response(str(e), reason='host_key_mismatch')
     except FipsRestricted:
         db.session.rollback()
         raise  # the app handler answers 400 with the FIPS problem type
-    except DeploySSHError as e:
+    except (DeploySSHError, DeployHTTPError) as e:
         db.session.rollback()
-        return error_response(str(e), 502)
+        return test_verdict_response(str(e), reason=connection_failure_reason(e))
     except Exception as e:
         db.session.rollback()
         logger.error(f'Deploy target test failed unexpectedly: {e}', exc_info=True)
@@ -193,7 +198,9 @@ def test_target(target_id):
         action='deploy_target_test', resource_type='deploy_target',
         resource_id=str(target.id), resource_name=target.name,
         details=f"Connection test succeeded for {target.name}", success=True)
-    return success_response(data=result, message='Connection and SFTP OK')
+    message = (f"API reachable (HTTP {result.get('status_code')})" if target.is_http
+               else 'Connection and SFTP OK')
+    return test_passed_response(message, data=result)
 
 
 # ================================================================= bindings
@@ -238,15 +245,24 @@ def create_binding():
 
     try:
         fields = DeployService.validate_binding_paths(data)
-        DeployService.ensure_distinct_paths(
-            fields.get('cert_path'), fields.get('key_path'), fields.get('fullchain_path'))
+        DeployService.check_chain_variant(certificate, fields.get('chain_variant', 'auto'))
+        if target.is_http:
+            DeployService.validate_http_binding(target, certificate, fields)
+        else:
+            DeployService.ensure_distinct_paths(
+                fields.get('cert_path'), fields.get('key_path'), fields.get('fullchain_path'))
+    except KeyKeptError as e:
+        return error_response(str(e), 403)
     except ValueError as e:
         return error_response(str(e), 400)
-    if not any(fields.get(f) for f in ('cert_path', 'key_path', 'fullchain_path')):
-        return error_response('At least one destination path is required', 400)
-    if fields.get('key_path') and not certificate.prv:
-        return error_response(
-            'This certificate has no private key in UCM: remove the key path', 400)
+    if not target.is_http:
+        if not any(fields.get(f) for f in ('cert_path', 'key_path', 'fullchain_path')):
+            return error_response('At least one destination path is required', 400)
+        if fields.get('key_path') and not certificate.prv:
+            return error_response(
+                'This certificate has no private key in UCM: remove the key path', 400)
+        if fields.get('key_path') and key_kept(certificate):
+            return error_response(KEY_KEPT, 403)
 
     if DeployBinding.query.filter_by(
             target_id=target.id, certificate_id=certificate.id).first():
@@ -304,29 +320,40 @@ def update_binding(binding_id):
     if not binding:
         return error_response('Deploy binding not found', 404)
     data = request.get_json() or {}
+    http_target = bool(binding.target and binding.target.is_http)
     try:
         fields = DeployService.validate_binding_paths(data, partial=True)
+        if 'chain_variant' in fields:
+            DeployService.check_chain_variant(binding.certificate, fields['chain_variant'])
+        if http_target:
+            DeployService.validate_http_binding(binding.target, binding.certificate, fields)
+    except KeyKeptError as e:
+        return error_response(str(e), 403)
     except ValueError as e:
         return error_response(str(e), 400)
     changed_fields = [key for key, value in fields.items()
                       if getattr(binding, key) != value]
     for key, value in fields.items():
         setattr(binding, key, value)
-    if not any((binding.cert_path, binding.key_path, binding.fullchain_path)):
-        db.session.rollback()
-        return error_response('At least one destination path is required', 400)
-    try:
-        # Collision check on the FINAL state (a partial PATCH can collide
-        # with a path that was already stored)
-        DeployService.ensure_distinct_paths(
-            binding.cert_path, binding.key_path, binding.fullchain_path)
-    except ValueError as e:
-        db.session.rollback()
-        return error_response(str(e), 400)
-    if binding.key_path and binding.certificate and not binding.certificate.prv:
-        db.session.rollback()
-        return error_response(
-            'This certificate has no private key in UCM: remove the key path', 400)
+    if not http_target:
+        if not any((binding.cert_path, binding.key_path, binding.fullchain_path)):
+            db.session.rollback()
+            return error_response('At least one destination path is required', 400)
+        try:
+            # Collision check on the FINAL state (a partial PATCH can collide
+            # with a path that was already stored)
+            DeployService.ensure_distinct_paths(
+                binding.cert_path, binding.key_path, binding.fullchain_path)
+        except ValueError as e:
+            db.session.rollback()
+            return error_response(str(e), 400)
+        if binding.key_path and binding.certificate and not binding.certificate.prv:
+            db.session.rollback()
+            return error_response(
+                'This certificate has no private key in UCM: remove the key path', 400)
+        if binding.key_path and key_kept(binding.certificate):
+            db.session.rollback()
+            return error_response(KEY_KEPT, 403)
 
     delivery = DeployService.deploy_binding_update_now(
         binding, DeployDelivery.BINDING_CERTIFICATE, actor=_actor())
@@ -348,6 +375,49 @@ def update_binding(binding_id):
         message = 'Deploy binding updated; immediate deployment failed, retry queued'
     else:
         message = 'Deploy binding updated; deployment failed'
+    return success_response(data=binding.to_dict(), message=message)
+
+
+@bp.route('/api/v2/deploy/bindings/<int:binding_id>/reattach', methods=['POST'])
+@require_auth(['write:deploy'])
+def reattach_binding(binding_id):
+    """Move a binding a renewal left behind onto the renewed certificate and deploy it."""
+    from services.binding_attention import can_reattach, clear
+    binding = db.session.get(DeployBinding, binding_id)
+    if not binding:
+        return error_response('Deploy binding not found', 404)
+    if not binding.attention_reason:
+        return error_response('This binding is not waiting for a renewed certificate', 409)
+    successor = binding.attention_successor
+    if successor is None:
+        return error_response('The renewed certificate no longer exists', 409)
+    if successor.archived:
+        return error_response('The renewed certificate was itself superseded', 409)
+    if not can_reattach(binding):
+        if DeployBinding.query.filter_by(target_id=binding.target_id,
+                                         certificate_id=successor.id).count():
+            return error_response('The renewed certificate is already bound to this target', 409)
+        return error_response(
+            'The renewed certificate has no private key in UCM and this binding sends the key: '
+            'import the key of the renewed certificate, or stop sending the key', 409)
+    previous_id = binding.certificate_id
+    binding.certificate_id = successor.id
+    clear(binding)
+    delivery = DeployService.deploy_binding_update_now(
+        binding, DeployDelivery.BINDING_CERTIFICATE, actor=_actor())
+    ok, err = safe_commit(logger, 'Failed to reattach deploy binding')
+    if not ok:
+        return err
+    AuditService.log_action(
+        action='deploy_binding_update', resource_type='deploy_target',
+        resource_id=str(binding.target_id),
+        resource_name=binding.target.name if binding.target else '?',
+        details=(f"Reattached deploy binding {binding.id} from certificate {previous_id} "
+                 f"to the renewed certificate {successor.id}"),
+        success=True)
+    message = ('Deploy binding reattached and deployed'
+               if delivery and delivery.status == DeployDelivery.STATUS_DELIVERED
+               else 'Deploy binding reattached')
     return success_response(data=binding.to_dict(), message=message)
 
 
@@ -439,6 +509,8 @@ def create_crl_binding():
     target = db.session.get(DeployTarget, data.get('target_id') or 0)
     if not target:
         return error_response('Deploy target not found', 404)
+    if target.is_http:
+        return error_response('CRL deployment requires an SSH target', 400)
     ca = db.session.get(CA, data.get('ca_id') or 0)
     if not ca:
         return error_response('CA not found', 404)

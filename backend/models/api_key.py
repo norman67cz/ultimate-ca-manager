@@ -44,7 +44,17 @@ class APIKey(db.Model if db else object):
     
     # Active flag
     is_active = db.Column(db.Boolean, default=True)
-    
+
+    # JSON list of canonical networks the key is used from (upgrade step 178); NULL admits any
+    allowed_networks = db.Column(db.Text, nullable=True)
+
+    # Hash of the key that created or regenerated it (upgrade step 185); NULL: made by a session.
+    # The key works only while every ancestor is present, active and unexpired.
+    parent_key_hash = db.Column(db.String(255), nullable=True, index=True)
+
+    # Ancestors read at each request; a longer chain is refused
+    MAX_LINEAGE_DEPTH = 16
+
     # Relationship to User
     user = db.relationship('User', backref='api_keys')
 
@@ -53,6 +63,36 @@ class APIKey(db.Model if db else object):
         """Expiry is derived live from expires_at, never persisted - same
         approach as certificate expiry (see Certificate.valid_to)."""
         return bool(self.expires_at and self.expires_at < utc_now())
+
+    @property
+    def networks(self) -> list:
+        """The source networks; an unreadable list admits nobody rather than everybody."""
+        if not self.allowed_networks:
+            return []
+        try:
+            value = json.loads(self.allowed_networks)
+        except (TypeError, ValueError):
+            return ['invalid']
+        return value if isinstance(value, list) else ['invalid']
+
+    def ancestors(self):
+        """Its ancestors, nearest first; None when one is missing, the chain loops or is too long."""
+        chain, seen, parent = [], {self.key_hash}, self.parent_key_hash
+        while parent:
+            if parent in seen or len(chain) >= self.MAX_LINEAGE_DEPTH:
+                return None
+            row = APIKey.query.filter_by(key_hash=parent).first()
+            if row is None:
+                return None
+            chain.append(row)
+            seen.add(parent)
+            parent = row.parent_key_hash
+        return chain
+
+    def lineage_alive(self):
+        """Every ancestor present, active and unexpired: a key stops with the key it came from."""
+        chain = self.ancestors()
+        return chain is not None and all(a.is_active and not a.is_expired for a in chain)
 
     def to_dict(self):
         """
@@ -68,7 +108,8 @@ class APIKey(db.Model if db else object):
             'expires_at': utc_isoformat(self.expires_at),
             'last_used_at': utc_isoformat(self.last_used_at),
             'is_active': self.is_active,
-            'is_expired': self.is_expired
+            'is_expired': self.is_expired,
+            'allowed_networks': self.networks,
         }
     
     def __repr__(self):

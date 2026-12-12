@@ -2,15 +2,23 @@
 import logging
 from datetime import datetime, timedelta
 from flask import request, g
+from sqlalchemy import func
+from auth.ca_scope import RELATED_OUT_OF_SCOPE, certificate_for, covers_certificate, with_readable_related
 from auth.unified import require_auth
 from utils.datetime_utils import to_naive_utc, utc_now
+from utils.serial_format import serial_to_hex
 from utils.response import success_response, error_response, no_content_response
 from models import Certificate, CA, db
-from utils.revocation_reasons import normalize_revocation_reason, invalid_reason_message
+from utils.revocation_reasons import normalize_revocation_reason, invalid_reason_message, revocable, HOLD_REASONS
 from services.cert_service import CertificateService
-from services.approval_gate import approval_payload, queue_revocation
+from services.approval_gate import (PairApprovalConflict, approval_payload, queue_revocation,
+                                    revocation_policy_for)
+from services.cert.related_pair import revocation_partner, unhold_partner
+from utils.export_options import json_boolean
 from services.deletion_blockers import certificate_deletion_blockers, first_blocker
 from services.ocsp_service import OCSPService
+from services.acme.upstream_revocation import (
+    REVOKED_MESSAGE, propagate_acme_revocation, revocation_answer, with_related_answer)
 from services.audit_service import AuditService
 from services.notification_service import NotificationService
 from websocket.emitters import on_certificate_revoked, on_certificate_deleted
@@ -20,13 +28,11 @@ logger = logging.getLogger(__name__)
 
 
 @bp.route('/api/v2/certificates/<int:cert_id>', methods=['DELETE'])
-@require_auth(['delete:certificates'])
+@require_auth(['delete:certificates'], ca_scoped=True)
 def delete_certificate(cert_id):
     """Delete certificate"""
 
-    cert = db.session.get(Certificate, cert_id)
-    if not cert:
-        return error_response('Certificate not found', 404)
+    cert = certificate_for(cert_id, 'delete:certificates')
 
     cert_name = cert.descr or f'Certificate #{cert_id}'
 
@@ -49,11 +55,13 @@ def delete_certificate(cert_id):
 
 
 @bp.route('/api/v2/certificates/<int:cert_id>/revoke', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def revoke_certificate(cert_id):
     """Revoke certificate"""
 
     data = request.json
+    if not isinstance(data, dict):
+        return error_response('Request body must be a JSON object', 400)
     reason = data.get('reason', 'unspecified') if data else 'unspecified'
     # RFC 5280 reason names only, stored in canonical spelling (#334)
     canonical = normalize_revocation_reason(reason)
@@ -76,19 +84,37 @@ def revoke_certificate(cert_id):
         if invalidity_at > utc_now() + timedelta(minutes=5):
             return error_response('invalidity_date cannot be in the future', 400)
 
-    cert = db.session.get(Certificate, cert_id)
-    if not cert:
-        return error_response('Certificate not found', 404)
+    cert = certificate_for(cert_id, 'write:certificates')
 
-    if cert.revoked:
+    if not revocable(cert, reason):
         return error_response('Certificate already revoked', 400)
+    # Before a policy queues it: the issuing CA's CA/Browser Forum mode refuses it (BR 7.2.2)
+    from services.cabf.revocation import refuse_reason
+    refuse_reason(CA.query.filter_by(refid=cert.caref).first() if cert.caref else None, reason)
 
-    # A policy that requires approval for revocations queues the request
-    # (administrators bypass); fail closed on any evaluation error
+    # The other member of a related pair falls with it unless the request says otherwise
+    try:
+        revoke_related = json_boolean(data or {}, 'revoke_related', True)
+    except ValueError as e:
+        return error_response(str(e), 400)
+    partner = revocation_partner(cert)
+    partner_id = partner.id if partner is not None and revocable(partner, reason) else None
+    refusal = _related_choice_refusal(cert, partner_id, revoke_related)
+    if refusal:
+        return error_response(*refusal)
+    # A pair across two CAs falls only when the caller may revoke both
+    if revoke_related and partner_id and not covers_certificate(partner, 'write:certificates'):
+        return error_response(RELATED_OUT_OF_SCOPE, 403)
+
+    # A policy that requires approval for revoking either member queues the
+    # request (administrators bypass); fail closed on any evaluation error
     try:
         policy, approval = queue_revocation(
             g.current_user, cert, reason=reason, invalidity_at=invalidity_at,
-            comment=(data or {}).get('approval_comment'))
+            comment=(data or {}).get('approval_comment'),
+            partner=partner if revoke_related and partner_id else None)
+    except PairApprovalConflict as e:
+        return error_response(str(e), 409)
     except Exception as e:
         logger.error(f"Policy evaluation failed for revocation of {cert_id}: {e}", exc_info=True)
         return error_response('Policy evaluation failed; the certificate was not revoked', 500)
@@ -101,11 +127,14 @@ def revoke_certificate(cert_id):
 
         # Revoke using service — the service emits a single lifecycle event
         # that the bus fans out to webhook + email + WebSocket subscribers.
+        related_acme = []
         cert = CertificateService.revoke_certificate(
             cert_id=cert_id,
             reason=reason,
             username=username,
             invalidity_at=invalidity_at,
+            revoke_related=revoke_related,
+            related_acme=related_acme,
         )
 
         # A cert issued through a Microsoft CA connection: try to propagate the
@@ -115,16 +144,55 @@ def revoke_certificate(cert_id):
         if cert.source == 'msca':
             return _revoke_msca_on_ca(cert, reason)
 
-        return success_response(
-            data=cert.to_dict(),
-            message='Certificate revoked successfully'
-        )
+        # Obtained over ACME: only the issuing CA's answer reaches relying parties
+        acme_outcome, acme_detail = propagate_acme_revocation(cert, reason)
+        cert_dict = with_readable_related(cert, cert.to_dict())
+        partner = db.session.get(Certificate, partner_id) if revoke_related and partner_id else None
+        message = REVOKED_MESSAGE
+        if cert.no_rev_avail:
+            from services.cert.local_revocation import responder_answers
+            message = NO_REV_AVAIL_ANSWERED if responder_answers(cert) else NO_REV_AVAIL_REVOKED
+        if partner is not None and not revocable(partner, reason):
+            cert_dict['related_revoked'] = partner_id
+        elif partner is not None:
+            # This one stays revoked; the other member's failure is said, not hidden
+            cert_dict['related_not_revoked'] = partner_id
+            message = (f'Certificate revoked; its related certificate #{partner_id} was not '
+                       'revoked, revoke it separately')
+        answer = revocation_answer(acme_outcome, acme_detail, message)
+        return success_response(data=cert_dict, **with_related_answer(answer, related_acme))
     except ValueError as e:
         logger.error(f"Certificate revocation validation error: {e}")
         return error_response('Validation failed', 400)
     except Exception as e:
         logger.error(f"Failed to revoke certificate: {e}")
         return error_response('Failed to revoke certificate', 500)
+
+
+# RFC 9608 §2: what a revocation of a noRevAvail certificate reaches (#477)
+NO_REV_AVAIL_REVOKED = ('Certificate revoked in UCM only: it carries noRevAvail (RFC 9608), so no CRL lists '
+                        'this revocation and it is not published')
+# Under a CA UCM signs for, its responder still answers for the serial
+NO_REV_AVAIL_ANSWERED = ('Certificate revoked: it carries noRevAvail (RFC 9608), so no CRL lists this revocation '
+                         'and no OCSP pointer is published; the OCSP responder answers revoked if asked')
+
+
+def _related_choice_refusal(cert, partner_id, revoke_related):
+    """``(message, status)`` when keeping the other member cannot be honoured: an
+    approved revocation takes the pair with it, so such a request is refused, not queued."""
+    if revoke_related or not partner_id:
+        return None
+    if getattr(getattr(g, 'current_user', None), 'role', None) == 'admin':
+        return None
+    try:
+        policy = revocation_policy_for(cert)
+    except Exception as e:
+        logger.error(f"Policy evaluation failed for revocation of {cert.id}: {e}", exc_info=True)
+        return 'Policy evaluation failed; the certificate was not revoked', 500
+    if policy is None:
+        return None
+    return (f'Policy "{policy.name}" requires approval, which revokes both certificates of a '
+            'related pair; request it with revoke_related left on', 400)
 
 
 def _revoke_msca_on_ca(cert, reason):
@@ -140,7 +208,7 @@ def _revoke_msca_on_ca(cert, reason):
 
     # Snapshotted before the propagation audits: that call commits the
     # session, which expires this instance (the bus/audit rule).
-    cert_dict = cert.to_dict()
+    cert_dict = with_readable_related(cert, cert.to_dict())
     outcome, detail = propagate_revocation(cert, reason)
 
     if outcome == CHANNEL_FAILED:
@@ -171,102 +239,205 @@ def _revoke_msca_on_ca(cert, reason):
     )
 
 
+LIFTABLE_ROW_REASONS = HOLD_REASONS + ('removeFromCRL',)
+
+
+def _liftable_row(cert_id):
+    """The row of ``cert_id`` while an unhold may write it: unrevoked, held or mid-lift."""
+    from sqlalchemy import or_
+    return Certificate.query.filter(
+        Certificate.id == cert_id,
+        or_(Certificate.revoked.is_(False), Certificate.revoked.is_(None),
+            Certificate.revoke_reason.in_(LIFTABLE_ROW_REASONS)))
+
+
+def _lift_holds(members, cas, serials):
+    """Clear the members' holds and delete their hold records, or the 409 to answer (no commit).
+    Records are locked before the rows, as the hourly pass and a revocation take them; a row is
+    written only if still held or unrevoked, and a final record found under lock refuses."""
+    from services.cert.issued_lookup import lock_serial_records, revocation_order
+    from utils.cert_issuer import same_key_refids
+    from utils.serial_format import canonical_serial
+    from models import RevokedSerial
+
+    targets = {m.id: (cas[m.id], serials[m.id]) for m in members
+               if cas[m.id] is not None and serials[m.id] is not None}
+    keys = {i: (set(same_key_refids(ca)), canonical_serial(serial)) for i, (ca, serial) in targets.items()}
+
+    def records_of(member, locked):
+        if member.id not in keys:
+            return []
+        refids, column = keys[member.id]
+        return sorted((r for r in locked if r.caref in refids and r.serial_number == column),
+                      key=revocation_order)
+    lock_serial_records(targets.values())
+    for member in members:
+        if not _liftable_row(member.id).update(
+                {'revoked': False, 'revoked_at': None, 'revoke_reason': None, 'invalidity_at': None},
+                synchronize_session='fetch'):
+            db.session.rollback()
+            return _revoked_for_good(member, db.session.get(Certificate, member.id).revoke_reason)
+    # Read again under the row's write lock: SQLite takes it only at the UPDATE above
+    locked = lock_serial_records(targets.values())
+    for member in members:
+        records = records_of(member, locked)
+        final = [r for r in records if r.revoke_reason not in HOLD_REASONS]
+        if final:
+            return _revoked_for_good(member, final[0].revoke_reason)
+        if records:
+            RevokedSerial.query.filter(RevokedSerial.id.in_([r.id for r in records])) \
+                .delete(synchronize_session=False)
+    return None
+
+
+def _revoked_for_good(cert, reason):
+    return error_response(
+        f'Certificate "{cert.descr or cert.refid}" is revoked for good '
+        f'({reason or "unspecified"}): its hold cannot be lifted', 409)
+
+
 @bp.route('/api/v2/certificates/<int:cert_id>/unhold', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def unhold_certificate(cert_id):
     """Remove certificate hold (temporary revocation) and restore to valid status"""
 
-    cert = db.session.get(Certificate, cert_id)
-    if not cert:
-        return error_response('Certificate not found', 404)
+    cert = certificate_for(cert_id, 'write:certificates')
 
-    if not cert.revoked:
+    # A hold its record alone carries (row not yet aligned) lifts too, as OCSP and the CRL say it
+    from services.cert.issued_lookup import effective_revocation
+    if not cert.revoked and effective_revocation(cert) is None:
         return error_response('Certificate is not revoked', 400)
 
-    # Only certificateHold can be unheld
-    hold_reasons = ('certificate_hold', 'certificateHold')
-    if cert.revoke_reason not in hold_reasons:
-        return error_response(
-            'Only certificates with reason "certificateHold" can be unheld', 400
-        )
+    # Only a suspension lifts: a final reason, on the row or on a record, is one 409 refusal
+    if cert.revoked and cert.revoke_reason == 'removeFromCRL':
+        from services.cert.issued_lookup import interrupted_lift
+        if not interrupted_lift(cert):
+            return error_response(
+                f'Certificate "{cert.descr or cert.refid}" is revoked as removeFromCRL, '
+                'not on hold: there is no hold to lift', 409)
+    elif cert.revoked and cert.revoke_reason not in HOLD_REASONS:
+        return _revoked_for_good(cert, cert.revoke_reason)
+
+    # A body that is present is read strictly (400/415): an unreadable refusal must not lift the pair
+    present = bool(request.get_data(cache=True))
+    body = request.get_json() if present else None
+    if present and not isinstance(body, dict):
+        return error_response('Request body must be a JSON object', 400)
+    try:
+        unhold_related = json_boolean(body or {}, 'unhold_related', True)
+    except ValueError as e:
+        return error_response(str(e), 400)
 
     try:
         username = g.current_user.username if hasattr(g, 'current_user') else 'system'
 
-        ca = None
-        if cert.caref:
-            ca = CA.query.filter_by(refid=cert.caref).first()
+        # The other member of a related pair comes off hold with it unless the request says otherwise
+        partner = unhold_partner(cert) if unhold_related else None
+        if partner is not None and not covers_certificate(partner, 'write:certificates'):
+            return error_response(RELATED_OUT_OF_SCOPE, 403)
+        members = [cert] + ([partner] if partner is not None else [])
+        cas = {m.id: (CA.query.filter_by(refid=m.caref).first() if m.caref else None)
+               for m in members}
+        # Only a suspension lifts: a final revocation recorded for the serial stays
+        from services.cert.issued_lookup import persisted_revocation
+        from services.cert.serial_resolution import resolve_record_serial
+        serials = {m.id: resolve_record_serial(m) for m in members}
+        for member in members:
+            ca, serial = cas[member.id], serials[member.id]
+            record = persisted_revocation(ca, serial) if ca is not None and serial is not None else None
+            if record is not None and record.revoke_reason not in HOLD_REASONS:
+                return _revoked_for_good(member, record.revoke_reason)
 
-        # The hold as it stands, before the removeFromCRL staging below
-        held = {field: getattr(cert, field)
-                for field in ('revoked', 'revoked_at', 'revoke_reason', 'invalidity_at')}
-        serial, caref = cert.serial_number, cert.caref
+        # Each hold as it stands, before the removeFromCRL staging below
+        helds = {m.id: ({field: getattr(m, field)
+                         for field in ('revoked', 'revoked_at', 'revoke_reason', 'invalidity_at')},
+                        m.serial_number, m.caref) for m in members}
 
-        # RFC 5280 §5.3.1 — when delta CRLs are enabled, emit removeFromCRL on
-        # a delta before clearing the hold so relying parties drop the entry.
-        if ca and ca.delta_crl_enabled and ca.cdp_enabled:
-            cert.revoke_reason = 'removeFromCRL'
-            cert.revoked_at = utc_now()
+        # RFC 5280 §5.3.1: stage removeFromCRL on every member, commit once, then
+        # emit one delta per distinct CA so relying parties drop the entries.
+        staged_cas = {}
+        try:
+            for member in members:
+                member_ca = cas[member.id]
+                if not (member_ca and member_ca.delta_crl_enabled and member_ca.cdp_enabled):
+                    continue
+                # A hold its record alone carries is listed from the row while the delta says
+                # removeFromCRL; staged only over a hold, a final revocation made since stays.
+                # The hold's own date is kept: OCSP and a full CRL answer it until the lift.
+                if not _liftable_row(member.id).update(
+                        {'revoked': True, 'revoke_reason': 'removeFromCRL',
+                         'revoked_at': func.coalesce(Certificate.revoked_at, utc_now())},
+                        synchronize_session='fetch'):
+                    db.session.rollback()
+                    return _revoked_for_good(member, db.session.get(Certificate, member.id).revoke_reason)
+                staged_cas[member_ca.id] = member_ca
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to stage removeFromCRL before unhold: {e}")
+            return error_response('Failed to remove certificate hold', 500)
+        if staged_cas:
             try:
                 db.session.commit()
             except Exception as e:
                 db.session.rollback()
                 logger.error(f"Failed to stage removeFromCRL before unhold: {e}")
+                _restore_holds(helds)
                 return error_response('Failed to remove certificate hold', 500)
-            try:
-                from services.crl_service import CRLService
-                CRLService.generate_delta_crl(ca.id, username=username)
-            except Exception as e:
-                # Delta emission failed — continue with the unhold anyway; the
-                # full CRL regenerated below no longer lists the certificate.
-                logger.warning(f"Failed to emit removeFromCRL delta before unhold: {e}")
-                cert = db.session.get(Certificate, cert_id)
+            from services.crl_service import CRLService
+            for staged_ca in staged_cas.values():
+                try:
+                    CRLService.generate_delta_crl(staged_ca.id, username=username)
+                except Exception as e:
+                    # The full CRL regenerated below no longer lists the certificates
+                    logger.warning(f"Failed to emit removeFromCRL delta before unhold: {e}")
+            members = [db.session.get(Certificate, m.id) for m in members]
+            cert = members[0]
 
-        cert.revoked = False
-        cert.revoked_at = None
-        cert.revoke_reason = None
-        cert.invalidity_at = None
-
-        # The lifted hold and its revocation record go together or not at all
+        # The lifted holds and their revocation records go together or not at all
         try:
-            if caref and serial:
-                from models import RevokedSerial
-                RevokedSerial.query.filter_by(caref=caref, serial_number=serial).delete(
-                    synchronize_session='fetch')
+            refused = _lift_holds(members, cas, serials)
+            if refused is not None:
+                db.session.rollback()
+                _restore_holds(helds)
+                _regenerate_crls(staged_cas.values(), username, 'a refused unhold')
+                return refused
             db.session.commit()
         except Exception as e:
             db.session.rollback()
             logger.error(f"Failed to remove hold on certificate {cert_id}: {e}", exc_info=True)
-            _restore_hold(cert_id, held)
+            _restore_holds(helds)
+            _regenerate_crls(staged_cas.values(), username, 'a failed unhold')
             return error_response('Failed to remove certificate hold', 500)
 
         # Audit log
-        AuditService.log_action(
-            action='certificate_unheld',
-            resource_type='certificate',
-            resource_id=str(cert.id),
-            resource_name=cert.descr or cert.refid,
-            details='Certificate hold removed, restored to valid status',
-            success=True
-        )
+        for member in members:
+            AuditService.log_action(
+                action='certificate_unheld',
+                resource_type='certificate',
+                resource_id=str(member.id),
+                resource_name=member.descr or member.refid,
+                details='Certificate hold removed, restored to valid status',
+                success=True
+            )
 
-        # Regenerate CRL for the issuing CA
-        try:
-            if ca:
-                from services.crl_service import CRLService
-                CRLService.generate_crl(ca.id, username=username)
-                logger.info(f"Regenerated CRL for CA {ca.id} after unhold")
-        except Exception as e:
-            logger.warning(f"Failed to regenerate CRL after unhold: {e}")
+        _regenerate_crls({c.id: c for c in cas.values() if c}.values(), username, 'unhold')
 
         # Invalidate all per-algorithm OCSP cache entries (RFC 6960 §2.2).
-        if cert.serial_number:
-            OCSPService.invalidate_cached_responses(
-                cert.serial_number, ca_id=ca.id if ca else None)
-        # A delegated responder coming off hold signs again: the answers the
-        # CA signed meanwhile carry the wrong identity (#347 review)
-        for responder_ca_id in OCSPService.responder_cas_for_certificate(cert_id):
-            OCSPService.invalidate_ca_cache(responder_ca_id)
+        for member in members:
+            member_ca = cas[member.id]
+            if member.serial_number:
+                OCSPService.invalidate_cached_responses(
+                    member.serial_number, ca_id=member_ca.id if member_ca else None)
+            # A delegated responder coming off hold signs again: the answers the
+            # CA signed meanwhile carry the wrong identity (#347 review)
+            for responder_ca_id in OCSPService.responder_cas_for_certificate(member.id):
+                OCSPService.invalidate_ca_cache(responder_ca_id)
+
+        # Snapshots first, the bus after the commit
+        from services.webhook_service import emit_cert_unheld
+        snapshots = [(m.to_dict(), m.caref) for m in members]
+        for snapshot, caref in snapshots:
+            emit_cert_unheld(snapshot, ca_refid=caref, actor=username)
 
         # Propagate the unhold to the Windows CA if this cert came from an MS CA
         # with an admin channel (certutil unrevoke only lifts a certificateHold).
@@ -276,7 +447,7 @@ def unhold_certificate(cert_id):
             msca = find_msca_for_cert(cert)
             if msca and MicrosoftCAService.admin_channel_available(msca):
                 try:
-                    MicrosoftCAService.unrevoke_on_ca(msca, cert.serial_number)
+                    MicrosoftCAService.unrevoke_on_ca(msca, serial_to_hex(cert.serial_number))  # certutil reads hex
                     AuditService.log_action(
                         action='msca.unrevoke_on_ca',
                         resource_type='certificate',
@@ -286,14 +457,14 @@ def unhold_certificate(cert_id):
                         success=True,
                     )
                     return success_response(
-                        data=cert.to_dict(),
+                        data=_unhold_data(cert, partner),
                         message='Certificate hold removed in UCM and on the Microsoft CA',
                         meta={'msca_ca_unrevoked': True}
                     )
                 except MSCAAdminChannelError as e:
                     logger.error(f"MS CA admin-channel unrevoke failed for cert {cert.id}: {e}")
                     return success_response(
-                        data=cert.to_dict(),
+                        data=_unhold_data(cert, partner),
                         message=(
                             'Certificate hold removed in UCM, but lifting it on the '
                             f'Windows CA failed: {e}. Unrevoke it on the CA manually.'
@@ -302,7 +473,7 @@ def unhold_certificate(cert_id):
                     )
 
         return success_response(
-            data=cert.to_dict(),
+            data=_unhold_data(cert, partner),
             message='Certificate hold removed successfully'
         )
     except Exception as e:
@@ -310,16 +481,83 @@ def unhold_certificate(cert_id):
         return error_response('Failed to remove certificate hold', 500)
 
 
-def _restore_hold(cert_id, held):
-    """Put the hold back as it was before a failed unhold (the delta staging
-    may have committed removeFromCRL)."""
+@bp.route('/api/v2/certificates/<int:cert_id>/lift-local-revocation', methods=['POST'])
+@require_auth(['admin:system'])
+def lift_local_revocation(cert_id):
+    """Lift a revocation no CRL or OCSP answer ever carried (issue #450): every copy of the
+    certificate valid again, its serial's records deleted. Administrators only, confirmed."""
+    from services.cert.local_revocation import LiftRefused, lift_local_revocation as lift
+
+    cert = db.session.get(Certificate, cert_id)
+    if not cert:
+        return error_response('Certificate not found', 404)
+    body = request.get_json(silent=True) if request.get_data(cache=True) else {}
+    if not isinstance(body, dict):
+        return error_response('Request body must be a JSON object', 400)
     try:
-        cert = db.session.get(Certificate, cert_id)
-        if cert is None:
-            return
-        for field, value in held.items():
-            setattr(cert, field, value)
+        confirmed = json_boolean(body, 'confirm', False)
+        acknowledged = json_boolean(body, 'acknowledge_unknown_publication', False)
+    except ValueError as e:
+        return error_response(str(e), 400)
+    if not confirmed:
+        return error_response('Lifting a local revocation must be confirmed (confirm: true)', 400)
+
+    try:
+        rows = lift(cert, acknowledge_unknown=acknowledged)
+        lifted = [(row.id, row.descr or row.refid) for row in rows]
         db.session.commit()
+    except LiftRefused as e:
+        db.session.rollback()
+        return error_response(e.message, e.status)
     except Exception as e:
         db.session.rollback()
-        logger.error(f"Certificate {cert_id}: hold not restored after a failed unhold: {e}")
+        logger.error(f"Failed to lift the local revocation of certificate {cert_id}: {e}", exc_info=True)
+        return error_response('Failed to lift the local revocation', 500)
+
+    for row_id, name in lifted:
+        AuditService.log_action(
+            action='certificate_local_revocation_lifted',
+            resource_type='certificate',
+            resource_id=str(row_id),
+            resource_name=name,
+            details=('Local revocation lifted (its CA publishes no CRL or OCSP answer in UCM); '
+                     + ('publication unknown, risk acknowledged' if acknowledged else 'never published')),
+            success=True,
+        )
+    from .cert_get import certificate_detail
+    return success_response(data=certificate_detail(db.session.get(Certificate, cert_id)),
+                            message='Local revocation lifted')
+
+
+def _unhold_data(cert, partner):
+    data = with_readable_related(cert, cert.to_dict())
+    if partner is not None:
+        data['related_unheld'] = partner.id
+    return data
+
+
+def _regenerate_crls(cas, username, after):
+    """A fresh CRL (and delta) for each of ``cas``: after a refused or failed unhold, one that
+    lists again the holds whose removeFromCRL delta was already published."""
+    from services.crl_service import CRLService
+    for member_ca in cas:
+        try:
+            CRLService.generate_crl(member_ca.id, username=username)
+            logger.info(f"Regenerated CRL for CA {member_ca.id} after {after}")
+        except Exception as e:
+            logger.warning(f"Failed to regenerate CRL of CA {member_ca.id} after {after}: {e}")
+
+
+def _restore_holds(helds):
+    """Put the holds back as they were before a failed unhold (the delta staging
+    may have committed removeFromCRL)."""
+    for cert_id, (held, _serial, _caref) in helds.items():
+        try:
+            # Only over this unhold's own staging: a revocation made since stays
+            Certificate.query.filter(Certificate.id == cert_id,
+                                     Certificate.revoke_reason == 'removeFromCRL').update(
+                held, synchronize_session=False)
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Certificate {cert_id}: hold not restored after a failed unhold: {e}")

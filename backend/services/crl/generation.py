@@ -10,11 +10,14 @@ from cryptography.hazmat.backends import default_backend
 
 from models import db, CA, Certificate
 from models.crl import CRLMetadata
+from utils import notices
 from utils.datetime_utils import utc_now
 from services.cert.serial_resolution import resolve_record_serial
 from utils.x509_aki import authority_key_identifier_from_issuer
 from ._constants import REASON_MAP
-from .query import CRLQueryMixin, _dedupe_live_records, _not_expired
+from .numbering import allocate_crl_number
+from .query import CRLQueryMixin
+from services.cabf import revocation as cabf_revocation
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,22 @@ def _refuse_offline_ca(ca) -> None:
         raise ValueError(
             f"CA {ca.descr} is offline - its CRL is signed externally and uploaded"
         )
+
+
+class CRLSigningKeyMismatch(ValueError):
+    """The CA's signing key is not the key of its certificate: nobody could verify the CRL."""
+
+
+def _signing_key_for(ca, ca_cert):
+    """The CA's signing key, read once, refused when it is not its certificate's key."""
+    from services.hsm.ca_key_loader import get_ca_signing_key
+    from utils.cert_issuer import private_key_matches
+    key = get_ca_signing_key(ca, allow_revoked=True)
+    if not private_key_matches(key, ca_cert):
+        message = f"CA {ca.descr}: its key is not the key of its certificate - no CRL signed"
+        logger.error(message)
+        raise CRLSigningKeyMismatch(message)
+    return key
 
 
 def _authority_key_identifier_for_crl(ca_cert: x509.Certificate) -> x509.AuthorityKeyIdentifier:
@@ -91,9 +110,17 @@ def _apply_revoke_reason(
     return revoked_builder.add_extension(x509.CRLReason(reason), critical=False)
 
 
+def _entry_reason(entry: x509.RevokedCertificate) -> Optional[x509.ReasonFlags]:
+    try:
+        return entry.extensions.get_extension_for_class(x509.CRLReason).value.reason
+    except x509.ExtensionNotFound:
+        return None
+
+
 def _add_freshest_crl(builder: x509.CertificateRevocationListBuilder, ca: CA):
-    """RFC 5280 §5.2.6 — non-critical pointer to the delta CRL (complete CRLs only)."""
-    if not ca.delta_crl_enabled:
+    """RFC 5280 §5.2.6 — non-critical pointer to the delta CRL (complete CRLs only).
+    A CA in CA/Browser Forum mode publishes no delta (#483)."""
+    if not ca.delta_crl_enabled or cabf_revocation.in_mode(ca):
         return builder
 
     primary_cdp = ca.get_primary_cdp_url()
@@ -169,9 +196,15 @@ CRL_DIGESTS = {
 }
 
 
-def _crl_signature_hash(ca: CA) -> hashes.HashAlgorithm:
-    """Signature digest for this CA's CRLs (#207): the configured one, else its key's registry default."""
-    name = ca.effective_crl_digest().lower().strip()
+def _crl_signature_hash(ca: CA) -> Optional[hashes.HashAlgorithm]:
+    """Signature digest for this CA's CRLs (#207): the configured one, else its key's registry
+    default; None when the CA key signs without a separate digest, a configured one being ignored."""
+    name = ca.effective_crl_digest()
+    if name is None:
+        if ca.crl_digest:
+            logger.debug(f"CRL: CA {ca.id}: {notices.digest_ignored(ca.crl_digest, ca.key_type)}")
+        return None
+    name = name.lower().strip()
     if name not in CRL_DIGESTS:
         # The API only stores allowed digests: an older row must not stop CRL publication
         logger.warning(f"CRL: CA {ca.id} has unsupported crl_digest {name!r}, signing with SHA-256")
@@ -194,6 +227,7 @@ class CRLGenerationMixin:
 
         if validity_days is None:
             validity_days = ca.crl_validity_days or CRLGenerationMixin.DEFAULT_VALIDITY_DAYS
+        validity_days = cabf_revocation.crl_validity_days(ca, validity_days)
 
         if not ca.has_private_key:
             raise ValueError(f"CA {ca.descr} does not have a private key - cannot sign CRL")
@@ -206,75 +240,73 @@ class CRLGenerationMixin:
         ca_cert_pem = base64.b64decode(ca.crt).decode('utf-8')
         ca_cert = x509.load_pem_x509_certificate(ca_cert_pem.encode(), default_backend())
 
-        from services.hsm.ca_key_loader import get_ca_signing_key
-        ca_private_key = get_ca_signing_key(ca, allow_revoked=True)
+        ca_private_key = _signing_key_for(ca, ca_cert)
 
         _run_housekeeping(ca_id)
-        revoked_certs = CRLQueryMixin.get_revoked_certificates(ca_id)
 
-        last_crl = CRLMetadata.query.filter_by(ca_id=ca_id).order_by(
-            CRLMetadata.crl_number.desc()
-        ).first()
-        crl_number = 1 if not last_crl else last_crl.crl_number + 1
-
-        now = utc_now()
-        builder = x509.CertificateRevocationListBuilder()
-        builder = builder.issuer_name(ca_cert.subject)
-        builder = builder.last_update(now)
-        builder = builder.next_update(now + timedelta(days=validity_days))
-
-        entries = 0
-        for cert in revoked_certs:
-            serial_int = _parse_revoked_serial(cert, context='CRL')
-            if serial_int is None:
-                continue
-
-            revoked_builder = x509.RevokedCertificateBuilder()
-            revoked_builder = revoked_builder.serial_number(serial_int)
-            revoked_builder = revoked_builder.revocation_date(cert.revoked_at or now)
-            revoked_builder = _apply_revoke_reason(
-                revoked_builder, cert.revoke_reason, is_delta=False
-            )
-            revoked_builder = _apply_invalidity_date(revoked_builder, cert)
-            builder = builder.add_revoked_certificate(revoked_builder.build())
-            entries += 1
-
-        builder = builder.add_extension(x509.CRLNumber(crl_number), critical=False)
-        builder = builder.add_extension(
-            _authority_key_identifier_for_crl(ca_cert), critical=False
-        )
-        # RFC 5280 §5.2.4: base and delta MUST both omit IDP or carry identical IDP.
-        # UCM issues unpartitioned CRLs — omit IDP on both full and delta.
-        builder = _add_freshest_crl(builder, ca)
-
-        crl_hash = signing_hash_for(ca_private_key, _crl_signature_hash(ca))
-        crl = builder.sign(ca_private_key, crl_hash, default_backend(),
-                           rsa_padding=rsa_padding_for(ca_private_key, crl_hash))
-
-        crl_pem = crl.public_bytes(serialization.Encoding.PEM).decode('utf-8')
-        crl_der = crl.public_bytes(serialization.Encoding.DER)
-
-        crl_metadata = CRLMetadata(
-            ca_id=ca_id,
-            crl_number=crl_number,
-            this_update=now,
-            next_update=now + timedelta(days=validity_days),
-            crl_pem=crl_pem,
-            crl_der=crl_der,
-            revoked_count=entries,
-            generated_by=username,
-            is_delta=False,
-            base_crl_number=None
-        )
-
-        db.session.add(crl_metadata)
-
+        # Number and list under the lock, committed before signing: a higher number
+        # lists what a lower one did (RFC 5280 §5.2.3) and a slow HSM holds no lock.
         try:
+            crl_number = allocate_crl_number(ca, ca_cert)
+            revoked_certs = CRLQueryMixin.get_revoked_certificates(ca_id)
+
+            now = utc_now()
+            builder = x509.CertificateRevocationListBuilder()
+            builder = builder.issuer_name(ca_cert.subject)
+            builder = builder.last_update(now)
+            builder = builder.next_update(now + timedelta(days=validity_days))
+
+            entries = 0
+            with cabf_revocation.serials_read_once():  # one read of the CA serials per CRL
+                for cert in revoked_certs:
+                    serial_int = _parse_revoked_serial(cert, context='CRL')
+                    if serial_int is None:
+                        continue
+
+                    revoked_at, reason, invalidity_at = cabf_revocation.published_entry(
+                        ca, cert.revoked_at or now, cert.revoke_reason, getattr(cert, 'invalidity_at', None),
+                        serial=serial_int)
+                    revoked_builder = x509.RevokedCertificateBuilder()
+                    revoked_builder = revoked_builder.serial_number(serial_int)
+                    revoked_builder = revoked_builder.revocation_date(revoked_at)
+                    revoked_builder = _apply_revoke_reason(
+                        revoked_builder, reason, is_delta=False
+                    )
+                    if invalidity_at is not None:
+                        revoked_builder = _apply_invalidity_date(revoked_builder, cert)
+                    builder = builder.add_revoked_certificate(revoked_builder.build())
+                    entries += 1
+
+            builder = builder.add_extension(x509.CRLNumber(crl_number), critical=False)
+            builder = builder.add_extension(
+                _authority_key_identifier_for_crl(ca_cert), critical=False
+            )
+            # RFC 5280 §5.2.4: base and delta MUST both omit IDP or carry identical IDP.
+            # UCM issues unpartitioned CRLs — omit IDP on both full and delta.
+            builder = _add_freshest_crl(builder, ca)
+            crl_hash = signing_hash_for(ca_private_key, _crl_signature_hash(ca))
+            db.session.commit()  # a failed signature leaves a gap, as §5.2.3 allows
+            crl = builder.sign(ca_private_key, crl_hash, default_backend(),
+                               rsa_padding=rsa_padding_for(ca_private_key, crl_hash))
+
+            crl_metadata = CRLMetadata(
+                ca_id=ca_id,
+                crl_number=crl_number,
+                this_update=now,
+                next_update=now + timedelta(days=validity_days),
+                crl_pem=crl.public_bytes(serialization.Encoding.PEM).decode('utf-8'),
+                crl_der=crl.public_bytes(serialization.Encoding.DER),
+                revoked_count=entries,
+                generated_by=username,
+                is_delta=False,
+                base_crl_number=None
+            )
+            db.session.add(crl_metadata)
             db.session.commit()
         except Exception as _commit_err:
             db.session.rollback()
             logger.error(
-                f"Commit failed in services/crl/generation.py: {_commit_err}",
+                f"CRL generation failed for CA {ca_id}: {_commit_err}",
                 exc_info=True,
             )
             raise
@@ -309,6 +341,15 @@ class CRLGenerationMixin:
             meta={'actor': username},
         )
 
+        # A delta on the new base right away: the one served must never be older than it
+        if ca.delta_crl_enabled and ca.cdp_enabled and not cabf_revocation.in_mode(ca):
+            try:
+                CRLGenerationMixin.generate_delta_crl(
+                    ca_id, validity_hours=min(720, (ca.delta_crl_interval or 4) * 2),
+                    username=username)
+            except Exception as e:
+                logger.warning(f"Delta CRL of CA {ca_id} not regenerated after its base: {e}")
+
         return crl_metadata
 
     @staticmethod
@@ -328,15 +369,11 @@ class CRLGenerationMixin:
             raise ValueError("CDP is not enabled for this CA")
         if not ca.delta_crl_enabled:
             raise ValueError("Delta CRL is not enabled for this CA")
+        if cabf_revocation.in_mode(ca):
+            from services.cabf import CabfRefused
+            raise CabfRefused(cabf_revocation.crl_setting_violations(ca, None, None, True))
         if validity_hours < 1 or validity_hours > 720:
             raise ValueError("validity_hours must be between 1 and 720")
-
-        base_crl = CRLMetadata.query.filter_by(
-            ca_id=ca_id, is_delta=False
-        ).order_by(CRLMetadata.crl_number.desc()).first()
-
-        if not base_crl:
-            raise ValueError(f"No base CRL exists for CA {ca.descr}: generate a full CRL first")
 
         if not ca.crt:
             raise ValueError(f"CA {ca.descr} is awaiting its certificate - cannot generate CRL")
@@ -344,88 +381,74 @@ class CRLGenerationMixin:
         ca_cert_pem = base64.b64decode(ca.crt).decode('utf-8')
         ca_cert = x509.load_pem_x509_certificate(ca_cert_pem.encode(), default_backend())
 
-        from services.hsm.ca_key_loader import get_ca_signing_key
-        ca_private_key = get_ca_signing_key(ca, allow_revoked=True)
+        ca_private_key = _signing_key_for(ca, ca_cert)
 
-        now = utc_now()  # one instant for the filters below and the CRL dates
-        revoked_certs = Certificate.query.filter(
-            Certificate.caref == ca.refid,
-            Certificate.revoked == True,
-            _not_expired(Certificate.valid_to, now),
-            Certificate.revoked_at > base_crl.this_update).all()
-        # A revoked child CA, from its row, as the full CRL lists it
-        revoked_certs = revoked_certs + CA.query.filter(
-            CA.caref == ca.refid,
-            CA.revoked == True,
-            CA.revoked_at > base_crl.this_update,
-            _not_expired(CA.valid_to, now),
-        ).all()
-        # Persistent records revoked since the base: deleted or renewed serials
-        from models.revoked_serial import RevokedSerial
-        persisted = RevokedSerial.query.filter(
-            RevokedSerial.caref == ca.refid,
-            RevokedSerial.revoked_at > base_crl.this_update,
-            RevokedSerial.valid_to > now,
-        ).order_by(RevokedSerial.revoked_at, RevokedSerial.id).all()
-        revoked_certs = _dedupe_live_records(
-            sorted(revoked_certs, key=lambda r: (isinstance(r, CA), r.id)))
-        revoked_certs = revoked_certs + CRLQueryMixin._filter_orphan_serials(
-            persisted, revoked_certs)
-
-        last_crl = CRLMetadata.query.filter_by(ca_id=ca_id).order_by(
-            CRLMetadata.crl_number.desc()
-        ).first()
-        crl_number = 1 if not last_crl else last_crl.crl_number + 1
-
-        builder = x509.CertificateRevocationListBuilder()
-        builder = builder.issuer_name(ca_cert.subject)
-        builder = builder.last_update(now)
-        builder = builder.next_update(now + timedelta(hours=validity_hours))
-
-        entries = 0
-        for cert in revoked_certs:
-            serial_int = _parse_revoked_serial(cert, context='Delta CRL')
-            if serial_int is None:
-                continue
-
-            revoked_builder = x509.RevokedCertificateBuilder()
-            revoked_builder = revoked_builder.serial_number(serial_int)
-            revoked_builder = revoked_builder.revocation_date(cert.revoked_at or now)
-            revoked_builder = _apply_revoke_reason(
-                revoked_builder, cert.revoke_reason, is_delta=True
-            )
-            revoked_builder = _apply_invalidity_date(revoked_builder, cert)
-            builder = builder.add_revoked_certificate(revoked_builder.build())
-            entries += 1
-
-        builder = builder.add_extension(x509.CRLNumber(crl_number), critical=False)
-        builder = builder.add_extension(
-            x509.DeltaCRLIndicator(base_crl.crl_number), critical=True
-        )
-        # No IssuingDistributionPoint — must match the base CRL (both omit).
-        builder = builder.add_extension(
-            _authority_key_identifier_for_crl(ca_cert), critical=False
-        )
-
-        crl_hash = signing_hash_for(ca_private_key, _crl_signature_hash(ca))
-        crl = builder.sign(ca_private_key, crl_hash, default_backend(),
-                           rsa_padding=rsa_padding_for(ca_private_key, crl_hash))
-
-        crl_pem = crl.public_bytes(serialization.Encoding.PEM).decode('utf-8')
-        crl_der = crl.public_bytes(serialization.Encoding.DER)
-
+        # Number, base and list under one lock, released before signing as in generate_crl
         try:
+            crl_number = allocate_crl_number(ca, ca_cert)
+            base_crl = CRLMetadata.query.filter_by(
+                ca_id=ca_id, is_delta=False
+            ).order_by(CRLMetadata.crl_number.desc()).first()
+            if not base_crl:
+                raise ValueError(
+                    f"No base CRL exists for CA {ca.descr}: generate a full CRL first")
+
+            now = utc_now()
+            # RFC 5280 §5.2.4: what changed since the base, read from the base itself,
+            # so a revocation dated before it but committed after it is not lost
+            on_base = {entry.serial_number: _entry_reason(entry)
+                       for entry in x509.load_der_x509_crl(base_crl.crl_der)}
+            revoked_certs = CRLQueryMixin.get_revoked_certificates(ca_id, delta=True)
+
+            builder = x509.CertificateRevocationListBuilder()
+            builder = builder.issuer_name(ca_cert.subject)
+            builder = builder.last_update(now)
+            builder = builder.next_update(now + timedelta(hours=validity_hours))
+
+            entries = 0
+            for cert in revoked_certs:
+                serial_int = _parse_revoked_serial(cert, context='Delta CRL')
+                if serial_int is None:
+                    continue
+
+                revoked_builder = x509.RevokedCertificateBuilder()
+                revoked_builder = revoked_builder.serial_number(serial_int)
+                revoked_builder = revoked_builder.revocation_date(cert.revoked_at or now)
+                revoked_builder = _apply_revoke_reason(
+                    revoked_builder, cert.revoke_reason, is_delta=True
+                )
+                revoked_builder = _apply_invalidity_date(revoked_builder, cert)
+                entry = revoked_builder.build()
+                if serial_int in on_base and on_base[serial_int] == _entry_reason(entry):
+                    continue
+                builder = builder.add_revoked_certificate(entry)
+                entries += 1
+
+            builder = builder.add_extension(x509.CRLNumber(crl_number), critical=False)
+            builder = builder.add_extension(
+                x509.DeltaCRLIndicator(base_crl.crl_number), critical=True
+            )
+            # No IssuingDistributionPoint — must match the base CRL (both omit).
+            builder = builder.add_extension(
+                _authority_key_identifier_for_crl(ca_cert), critical=False
+            )
+            crl_hash = signing_hash_for(ca_private_key, _crl_signature_hash(ca))
+            base_number = base_crl.crl_number
+            db.session.commit()
+            crl = builder.sign(ca_private_key, crl_hash, default_backend(),
+                               rsa_padding=rsa_padding_for(ca_private_key, crl_hash))
+
             crl_metadata = CRLMetadata(
                 ca_id=ca_id,
                 crl_number=crl_number,
                 this_update=now,
                 next_update=now + timedelta(hours=validity_hours),
-                crl_pem=crl_pem,
-                crl_der=crl_der,
+                crl_pem=crl.public_bytes(serialization.Encoding.PEM).decode('utf-8'),
+                crl_der=crl.public_bytes(serialization.Encoding.DER),
                 revoked_count=entries,
                 generated_by=username,
                 is_delta=True,
-                base_crl_number=base_crl.crl_number
+                base_crl_number=base_number
             )
 
             db.session.add(crl_metadata)
@@ -438,14 +461,14 @@ class CRLGenerationMixin:
         from services.audit_service import AuditService
         AuditService.log_ca(
             'generate_delta_crl', ca,
-            f"Generated delta CRL #{crl_number} (base #{base_crl.crl_number}) "
+            f"Generated delta CRL #{crl_number} (base #{base_number}) "
             f"with {entries} new revocations",
             username=username,
         )
 
         logger.info(
             f"Generated delta CRL #{crl_number} for CA {ca.descr} "
-            f"(base #{base_crl.crl_number}, {entries} entries)"
+            f"(base #{base_number}, {entries} entries)"
         )
 
         return crl_metadata

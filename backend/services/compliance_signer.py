@@ -9,8 +9,8 @@ STORAGES = ('software', 'softhsm', 'hsm')
 
 
 def scheme_for(public_key, signature_scheme=None):
-    """``rsa_pkcs1v15`` / ``rsa_pss`` / ``ecdsa`` / ``eddsa`` for a key and the
-    scheme ('pkcs1v15' or 'pss') its CA signs RSA with; None when unknown."""
+    """``rsa_pkcs1v15`` / ``rsa_pss`` / ``ecdsa`` / ``eddsa`` / ``ml_dsa`` for a key and
+    the scheme ('pkcs1v15' or 'pss') its CA signs RSA with; None when unknown."""
     family = key_algorithms.family_for_public_key(public_key)
     if family == 'RSA':
         return 'rsa_pss' if signature_scheme == 'pss' else 'rsa_pkcs1v15'
@@ -18,16 +18,42 @@ def scheme_for(public_key, signature_scheme=None):
         return 'ecdsa'
     if family in ('ED25519', 'ED448'):
         return 'eddsa'
+    if family == 'ML-DSA':
+        return 'ml_dsa'
     return None
+
+
+def softhsm_config(provider_type, config, name=''):
+    """Whether a PKCS#11 configuration names SoftHSM, by module path or name."""
+    if provider_type != 'pkcs11':
+        return False
+    module = str((config or {}).get('module_path') or '')
+    return 'softhsm' in module.lower() or 'softhsm' in (name or '').lower()
 
 
 def softhsm_provider(provider):
     """Whether an HSM provider row is SoftHSM: a PKCS#11 provider whose module
     path or name says softhsm."""
+    if provider is None:
+        return False
+    return softhsm_config(provider.type, provider.get_config(), provider.name)
+
+
+# PKCS#11 modules of a smart card reader attached to one host, matched in the module file name, and
+# the name the HA refusal gives each (utils.ha); any other PKCS#11 module is assumed reachable from every node
+LOCAL_READER_MODULES = {
+    'opensc': 'OpenSC',
+    'ykcs11': 'YubiKey PIV',
+}
+
+
+def local_reader_provider(provider):
+    """Whether an HSM provider row opens a smart card reader attached to one host (LOCAL_READER_MODULES)."""
     if provider is None or provider.type != 'pkcs11':
         return False
     module = str((provider.get_config() or {}).get('module_path') or '')
-    return 'softhsm' in module.lower() or 'softhsm' in (provider.name or '').lower()
+    name = module.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    return any(marker in name for marker in LOCAL_READER_MODULES)
 
 
 # Providers whose keys are all in hardware; a cloud key says so key by key

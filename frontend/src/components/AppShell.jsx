@@ -1,75 +1,83 @@
 /**
- * AppShell Component - Main application layout with mobile support
+ * The console's frame, the mockup's render(): masthead, session banner and notification panel,
+ * the stage (the page and its banners; a zone draws its own dock), the status bar. The shell's own parts are
+ * drawn under .atl (atl-island: no box of its own); the page slot is not, a page brings its own.
  */
-import { useState, useEffect, useMemo } from 'react'
+import { Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Outlet, useLocation, Link, useNavigate } from 'react-router-dom'
-import { persistPreference } from '../stores/userPreferencesStore'
-import { 
-  List, X, MagnifyingGlass,
-  House, Certificate, ShieldCheck, FileText, List as ListIcon, User, Key, Gear,
-  Lightning, ClockCounterClockwise, Robot, FileX, Vault, Shield, Lock, Wrench,
-  UserCircle, Palette, Question, SignOut, Globe, Check, CaretRight,
-  Gavel, Stamp, ChartBar, Broadcast
-} from '@phosphor-icons/react'
-import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { Sidebar, navGroups, resolveActivePageId } from './Sidebar'
+import { Outlet, useLocation } from 'react-router'
+import { LoadingSpinner } from './LoadingSpinner'
+import { TopBar } from './shell/TopBar'
+import { StatusBar } from './shell/StatusBar'
+import { StateBanners } from './shell/StateBanners'
+import { NodesDialog } from './shell/NodesDialog'
+import { haState, useHealth, useWriteGuard } from './shell/health'
+import { useCentralWriteGuard } from './shell/writeGuard'
+import { moduleById } from '../navigation/registry'
+import { prefetchMenuAtIdle } from '../navigation/prefetch'
+import { usePins } from './shell/pins'
+import { resolveActivePageId } from './shell/activePage'
 import { CommandPalette, useKeyboardShortcuts } from './CommandPalette'
-import { WebSocketIndicator } from './WebSocketIndicator'
-import { FloatingHelpPanel } from './ui/FloatingHelpPanel'
+import { HelpDialog } from './shell/HelpDialog'
+import { guideHref } from '../navigation/guide'
 import { UpdatePopup } from './UpdatePopup'
 import { KofiSupportCard } from './KofiSupportCard'
-import { StatusFooter } from './ui/StatusFooter'
-import { TooltipComponent } from './Tooltip'
-import { cn } from '../lib/utils'
-import { Logo } from './Logo'
-import { useTheme } from '../contexts/ThemeContext'
-import { useNotification } from '../contexts/NotificationContext'
-import { useAuth } from '../contexts/AuthContext'
 import { usePermission } from '../hooks'
-import { certificatesService } from '../services'
-import { languages } from '../i18n'
+import { useNotification } from '../contexts/NotificationContext'
+import { useThemeColor } from '../lib/themeColor'
+import { BANNER_SLOT } from '../lib/sessionBannerSlot'
+import { NOTIF_SLOT } from './shell/NotificationBell'
+import { ShellBannersContext } from './shell/bannersSlot'
+import { DetachedProvider } from './detached/DetachedContext'
+import { DetachedLayer } from './detached/DetachedLayer'
+import { usePanel, openedPanel } from './shell/openPanel'
 
-// Mobile nav: Dashboard (direct) + grouped items from Sidebar navGroups
-// Also build flat lookup for page title derivation
-const mobileNavDashboard = { id: '', icon: House, labelKey: 'common.dashboard', shortKey: 'common.dashboardShort', path: '/' }
-
-// Short label keys for mobile grid (keep compact)
-const mobileShortKeys = {
-  certificates: 'common.certificatesShort', cas: 'common.casShort', csrs: 'common.csrsShort',
-  templates: 'common.templatesShort', acme: 'common.acmeShort', scep: 'common.scepShort',
-  est: 'common.estShort', 'crl-ocsp': 'common.crlOcspShort', truststore: 'common.trustStoreShort',
-  operations: 'common.operationsShort', tools: 'common.toolsShort', policies: 'common.policiesShort',
-  approvals: 'common.approvalsShort', reports: 'common.reportsShort', users: 'common.usersShort',
-  rbac: 'common.rbacShort', hsm: 'common.hsmShort', audit: 'common.auditShort', settings: 'common.settingsShort'
+// Mounts only once the page in the Suspense boundary has been drawn: the signal to prefetch the menu
+function PageReady({ onReady }) {
+  useEffect(() => onReady(), [onReady])
+  return null
 }
 
-// Flat lookup of all nav items for page title
-const allNavItemsFlat = [
-  mobileNavDashboard,
-  ...navGroups.flatMap(g => g.children),
-  { id: 'settings', icon: Gear, labelKey: 'common.settings', path: '/settings', adminOnly: true },
-  { id: 'account', icon: UserCircle, labelKey: 'common.account', path: '/account' }
-]
-
 export function AppShell() {
-  const { t, i18n } = useTranslation()
+  const { t } = useTranslation()
   const location = useLocation()
-  const navigate = useNavigate()
-  const { themeFamily, setThemeFamily, mode, setMode, themes } = useTheme()
-  const { user, logout } = useAuth()
-  const { isAdmin, hasPermission } = usePermission()
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false)
-  const [helpModalOpen, setHelpModalOpen] = useState(false)
-  const [isMobile, setIsMobile] = useState(false)
-  const [isLargeScreen, setIsLargeScreen] = useState(false)
-  const [isDesktopFrame, setIsDesktopFrame] = useState(false)
-  const { showWarning } = useNotification()
-  
+  const { isAdmin, hasPermission, canAny } = usePermission()
+  const can = { isAdmin, hasPermission, canAny }
+  const { pins, toggle: togglePin } = usePins(can)
+  // Stable, reading the latest rights: a render must not restart the idle prefetch
+  const canRef = useRef(can)
+  canRef.current = can
+  const prefetchMenu = useCallback(() => prefetchMenuAtIdle({
+    isAdmin: () => canRef.current.isAdmin(),
+    hasPermission: (p) => canRef.current.hasPermission(p),
+    canAny: (p) => canRef.current.canAny(p),
+  }), [])
+  // The shell's own messages (refused pin, network back), in the app's message area
+  const messages = useNotification()
+  const notice = (text) => messages?.showInfo?.(text)
+  // The palette and the help are panels of the shell: opening one closes the bar's menu or panel open
+  const [commandPaletteOpen, setCommandPaletteOpen] = usePanel('palette')
+  // The help asked: { key } requested by the shell itself (navigation help, else the page's), { returnTo } the
+  // id that takes the focus back
+  const [helpOpen, setHelpOpen] = usePanel('help')
+  const [helpAsk, setHelpAsk] = useState({})
+  const help = helpOpen ? helpAsk : null
+  const setHelp = useCallback((ask) => { if (ask) setHelpAsk(ask); setHelpOpen(!!ask) }, [setHelpOpen])
+  // Cluster nodes, read from the service status (read:settings), from the bar or the HA banner
+  const [nodesOpen, setNodesOpen] = useState(false)
+  const ha = haState(useHealth())
+  const showNodes = hasPermission('read:settings') ? () => setNodesOpen(true) : undefined
+  // Offline or in maintenance, every write control of every page waits, pointing to the banner
+  useCentralWriteGuard(useWriteGuard())
+  // A zone drawn from the mockup shows the banners in its page content and claims them
+  const [claims, setClaims] = useState(0)
+  const claim = useCallback(() => { setClaims(c => c + 1); return () => setClaims(c => c - 1) }, [])
+  const bannerNode = <StateBanners onShowNodes={showNodes} onNotice={notice} />
+  const banners = { claim, node: bannerNode }
+
   // Derive the active nav item from the URL (see resolveActivePageId)
   const activePage = resolveActivePageId(location.pathname)
+  const onOverview = activePage === '' || activePage === 'dashboard'
   
   // Map URL paths to helpContent keys
   // Use full path for nested routes (e.g. /ssh/cas → sshCas)
@@ -80,8 +88,10 @@ export function AppShell() {
     'crl-ocsp': 'crlocsp',
     'users': 'usersGroups',
     'tools': 'certTools',
+    'logs': 'systemLogs',
     'ssh/cas': 'sshCas',
-    'ssh/certificates': 'sshCertificates'
+    'ssh/certificates': 'sshCertificates',
+    'ssh/hosts': 'sshHosts'
   }
   const helpPageKey = helpPageKeyMap[fullPath] || helpPageKeyMap[activePage] || activePage
   
@@ -92,72 +102,34 @@ export function AppShell() {
     'acme', 'scep', 'est', 'tsa', 'settings', 'truststore', 'crl-ocsp',
     'tools', 'audit', 'account', 'operations', 'user-certificates',
     // Pro pages
-    'rbac', 'hsm',
+    'rbac', 'hsm', 'logs',
     // SSH pages
-    'ssh-cas', 'ssh-certificates',
+    'ssh-cas', 'ssh-certificates', 'ssh-hosts',
     // Governance pages
     'keyRecovery', 'policies', 'approvals', 'reports', 'discovery'
   ]
   const hasHelp = pagesWithHelp.includes(activePage) || activePage === ''
 
-  // Check for mobile viewport
-  useEffect(() => {
-    const checkViewport = () => {
-      setIsMobile(window.innerWidth < 768)
-      setIsLargeScreen(window.innerWidth >= 1280)
-      setIsDesktopFrame(window.innerWidth >= 900)
-    }
-    checkViewport()
-    window.addEventListener('resize', checkViewport)
-    return () => window.removeEventListener('resize', checkViewport)
-  }, [])
-  
-  // Check for expiring certificates on mount (once per session)
-  useEffect(() => {
-    // Cancelling the timer was not enough: once the 2s delay had elapsed the
-    // request was already in flight, and its continuation raised the expiry
-    // warning after the shell had unmounted — i.e. a toast landing on the
-    // login screen, for a session that had just ended.
-    let cancelled = false
-    const checkExpiringCerts = async () => {
-      // Check if we already showed the alert this session
-      const alreadyShown = sessionStorage.getItem('ucm-expiring-alert-shown')
-      if (alreadyShown) return
+  // No arrival notice on expiries: the state counters and the bell already say them
 
-      try {
-        const stats = await certificatesService.getStats()
-        if (cancelled) return
-        const expiring = stats?.data?.expiring || 0
-        const expired = stats?.data?.expired || 0
-
-        if (expiring > 0 || expired > 0) {
-          sessionStorage.setItem('ucm-expiring-alert-shown', 'true')
-          
-          if (expired > 0 && expiring > 0) {
-            showWarning(t('notifications.certificatesExpiredAndExpiring', { expired, expiring }))
-          } else if (expired > 0) {
-            showWarning(t('notifications.certificatesExpired', { count: expired }))
-          } else {
-            showWarning(t('notifications.certificatesExpiringSoon', { count: expiring }))
-          }
-        }
-      } catch {
-        // Ignore errors
-      }
-    }
-    
-    // Delay check to let the app settle
-    const timer = setTimeout(checkExpiringCerts, 2000)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [showWarning, t])
-
-  // Close mobile menu on navigation
+  // The tab names the page; the browser chrome takes the theme's background
+  const pageModule = moduleById(activePage === '' ? 'dashboard' : activePage)
+  const pageName = pageModule ? t(pageModule.barKey || pageModule.labelKey) : ''
   useEffect(() => {
-    setMobileMenuOpen(false)
-  }, [location.pathname])
+    document.title = pageName ? `${pageName} · UCM` : 'UCM'
+  }, [pageName])
+  useThemeColor()
+
+  // Closing the palette gives the focus back to the search button when nothing else took it
+  const setPalette = (open) => {
+    setCommandPaletteOpen(open)
+    if (!open) {
+      setTimeout(() => {
+        const active = document.activeElement
+        if (!active || active === document.body) document.getElementById('shell-search')?.focus()
+      }, 0)
+    }
+  }
 
   // Keyboard shortcuts
   useKeyboardShortcuts({
@@ -169,389 +141,83 @@ export function AppShell() {
     const handleHelpKey = (e) => {
       if (e.key === '?' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) && !e.target.isContentEditable) {
         e.preventDefault()
-        setHelpModalOpen(prev => !prev)
+        setHelp(openedPanel() === 'help' ? null : {})
       }
     }
     window.addEventListener('keydown', handleHelpKey)
     return () => window.removeEventListener('keydown', handleHelpKey)
-  }, [])
+  }, [setHelp])
 
-  // Mobile nav groups filtered by permissions
-  const filteredMobileGroups = useMemo(() => navGroups.map(group => ({
-    ...group,
-    children: group.children.filter(item => {
-      if (item.adminOnly && !isAdmin()) return false
-      if (item.permission && !isAdmin() && !hasPermission(item.permission)) return false
-      return true
-    })
-  })).filter(g => g.children.length > 0), [isAdmin, hasPermission])
+  const openHelp = (key, returnTo) => setHelp({ key: typeof key === 'string' ? key : null, returnTo })
 
-  // Settings item for mobile (admin/operator only)
-  const showSettings = isAdmin() || hasPermission('read:settings')
+  const skipToPage = (e) => {
+    e.preventDefault()
+    ;(document.getElementById('main') || document.getElementById('shell-page'))?.focus()
+  }
 
   return (
-    <div className={cn(
-      "flex h-full w-full overflow-hidden justify-center items-center",
-      isDesktopFrame ? "bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900" : "bg-bg-primary"
-    )}>
-      {/* App container - frame effect on desktop (>= 900px) */}
-      <div className={cn(
-        "flex flex-col w-full overflow-hidden bg-bg-primary relative",
-        isDesktopFrame
-          ? "max-w-[min(calc(100%-48px),1900px)] h-[calc(100%-24px)] rounded-xl shadow-2xl border border-white/10"
-          : "h-full"
-      )}>
-        
-      {/* Mobile Header - OUTSIDE the row flex, in a column layout */}
-      {isMobile && (
-        <div className="shrink-0 h-10 bg-bg-secondary border-b border-border-op50 flex items-center px-2 z-40 navbar-mobile-accent">
-          {/* Logo - LEFT */}
-          <div className="shrink-0 opacity-80 scale-[0.7] origin-left">
-            <Logo variant="compact" size="sm" />
+    <ShellBannersContext.Provider value={banners}>
+    <DetachedProvider>
+    <div className="shell-app">
+      <div className="atl atl-island">
+        <a className="skip" href="#main" onClick={skipToPage}>{t('shell.skipToContent')}</a>
+        <TopBar
+          can={can}
+          pins={pins}
+          onTogglePin={togglePin}
+          activeId={activePage}
+          onOpenSearch={() => setCommandPaletteOpen(true)}
+          onOpenHelp={openHelp}
+          hasHelp={hasHelp}
+          onNotice={notice}
+        />
+        {/* The session expiry banner and the notification panel follow the bar, in the tab order too */}
+        <div id={BANNER_SLOT} style={{ display: 'contents' }} />
+        <div id={NOTIF_SLOT} style={{ display: 'contents' }} />
+      </div>
+
+      <div className="shell-main">
+        <div className="shell-content">
+          {claims === 0 && <div className="atl atl-island"><div className="stage shell-banners">{bannerNode}</div></div>}
+          <div className="shell-page" id="shell-page" tabIndex={-1}>
+            {/* A page whose code is still loading waits here, the bars on screen. One boundary per page:
+                a navigation (a transition) then shows the wait and the link asked for at once */}
+            <Suspense key={activePage} fallback={<div className="shell-page-wait" role="status" aria-label={t('common.loading')}><LoadingSpinner size="lg" /></div>}>
+              <Outlet />
+              <PageReady onReady={prefetchMenu} />
+            </Suspense>
           </div>
-          
-          {/* Spacer */}
-          <div className="flex-1" />
-          
-          {/* Page title - use nav item labels for consistency */}
-          <span className="text-xs font-medium text-text-primary truncate max-w-[140px]">
-            {(() => {
-              const navItem = allNavItemsFlat.find(item => item.id === activePage)
-              return navItem ? t(navItem.labelKey) : activePage.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase())
-            })()}
-          </span>
-          
-          {/* Help button - only if page has help */}
-          {hasHelp && (
-            <TooltipComponent content={<span className="flex items-center gap-1.5">{t('common.help')} <kbd className="kbd-shortcut">?</kbd></span>} side="bottom">
-              <button
-                type="button"
-                onClick={() => setHelpModalOpen(true)}
-                aria-label={t('common.help')}
-                className="w-7 h-7 flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-tertiary"
-              >
-                <Question size={16} />
-              </button>
-            </TooltipComponent>
-          )}
-          
-          {/* Search button (global) */}
-          <TooltipComponent content={<span className="flex items-center gap-1.5">{t('common.search')} <kbd className="kbd-shortcut">⌘K</kbd></span>} side="bottom">
-            <button
-              type="button"
-              onClick={() => setCommandPaletteOpen(true)}
-              aria-label={t('common.search')}
-              className="w-7 h-7 flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-tertiary"
-            >
-              <MagnifyingGlass size={16} />
-            </button>
-          </TooltipComponent>
-          
-          {/* Theme button */}
-          <TooltipComponent content={t('common.theme')} side="bottom">
-            <button
-              type="button"
-              onClick={() => setThemeMenuOpen(!themeMenuOpen)}
-              aria-label={t('common.theme')}
-              className="w-7 h-7 flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-tertiary"
-            >
-              <Palette size={16} />
-            </button>
-          </TooltipComponent>
-          
-          {/* WebSocket indicator */}
-          <WebSocketIndicator className="ml-0.5 scale-90" />
-          
-          {/* User dropdown menu */}
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button type="button" aria-label={t('common.account')} className="w-7 h-7 flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-tertiary">
-                <UserCircle size={16} />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content 
-                className="min-w-[180px] bg-bg-secondary border border-border rounded-lg shadow-lg p-1 z-[60]"
-                sideOffset={5}
-                align="end"
-                collisionPadding={8}
-              >
-                {user?.username && (
-                  <DropdownMenu.Label className="px-2.5 py-1.5 text-xs text-text-tertiary border-b border-border mb-0.5">
-                    {user.username}
-                  </DropdownMenu.Label>
-                )}
-                <DropdownMenu.Item
-                  onClick={() => { setMobileMenuOpen(false); navigate('/account') }}
-                  className="flex items-center gap-2.5 px-2.5 py-1.5 text-sm rounded-md cursor-pointer outline-none hover:bg-bg-tertiary text-text-primary"
-                >
-                  <UserCircle size={15} />
-                  <span>{t('common.account')}</span>
-                </DropdownMenu.Item>
-                {isAdmin() && (
-                <DropdownMenu.Item
-                  onClick={() => { setMobileMenuOpen(false); navigate('/settings') }}
-                  className="flex items-center gap-2.5 px-2.5 py-1.5 text-sm rounded-md cursor-pointer outline-none hover:bg-bg-tertiary text-text-primary"
-                >
-                  <Gear size={15} />
-                  <span>{t('common.settings')}</span>
-                </DropdownMenu.Item>
-                )}
-
-                <DropdownMenu.Separator className="h-px bg-border my-0.5" />
-
-                {/* Language sub-menu */}
-                <DropdownMenu.Sub>
-                  <DropdownMenu.SubTrigger className="flex items-center gap-2.5 px-2.5 py-1.5 text-sm rounded-md cursor-pointer outline-none hover:bg-bg-tertiary text-text-primary data-[state=open]:bg-bg-tertiary">
-                    <Globe size={15} />
-                    <span className="flex-1">{languages.find(l => l.code === (i18n.language?.split('-')[0] || 'en'))?.flag} {languages.find(l => l.code === (i18n.language?.split('-')[0] || 'en'))?.name || 'English'}</span>
-                    <CaretRight size={12} className="text-text-tertiary" />
-                  </DropdownMenu.SubTrigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.SubContent 
-                      className="min-w-[160px] max-h-[50vh] overflow-auto bg-bg-secondary border border-border rounded-lg shadow-lg p-1 z-[60]"
-                      sideOffset={4}
-                      collisionPadding={8}
-                    >
-                      {languages.map(lang => (
-                        <DropdownMenu.Item
-                          key={lang.code}
-                          onClick={() => {
-                            i18n.changeLanguage(lang.code)
-                            try { localStorage.setItem('i18nextLng', lang.code) } catch {}
-                            persistPreference('language', lang.code)
-                          }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 text-sm rounded-md cursor-pointer outline-none hover:bg-bg-tertiary text-text-primary"
-                        >
-                          <span>{lang.flag}</span>
-                          <span className="flex-1">{lang.name}</span>
-                          {(i18n.language?.split('-')[0] || 'en') === lang.code && (
-                            <Check size={14} weight="bold" className="text-accent-primary" />
-                          )}
-                        </DropdownMenu.Item>
-                      ))}
-                    </DropdownMenu.SubContent>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Sub>
-
-                <DropdownMenu.Separator className="h-px bg-border my-0.5" />
-
-                <DropdownMenu.Item
-                  onClick={() => { setMobileMenuOpen(false); logout() }}
-                  className="flex items-center gap-2.5 px-2.5 py-1.5 text-sm rounded-md cursor-pointer outline-none hover:bg-status-danger-op10 text-status-danger"
-                >
-                  <SignOut size={15} />
-                  <span>{t('auth.logout')}</span>
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-          
-          {/* Hamburger menu */}
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            aria-label={t('common.menu')}
-            className="w-8 h-8 flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-tertiary shrink-0"
-          >
-            {mobileMenuOpen ? <X size={18} /> : <List size={18} />}
-          </button>
-        </div>
-      )}
-
-      {/* Theme selector popup (mobile) */}
-      {isMobile && themeMenuOpen && (
-        <>
-          <div 
-            className="fixed inset-0 z-40"
-            onClick={() => setThemeMenuOpen(false)}
-          />
-          <div className="fixed top-10 right-2 z-50 bg-bg-secondary border border-border rounded-lg shadow-xl p-1.5 min-w-[160px] max-h-[60vh] overflow-auto">
-            {/* Color Themes */}
-            <div className="px-2 py-0.5 text-3xs text-text-tertiary uppercase tracking-wider">{t('settings.color')}</div>
-            {themes.map((theme) => (
-              <button
-                type="button"
-                key={theme.id}
-                onClick={() => { setThemeFamily(theme.id); setThemeMenuOpen(false) }}
-                className={cn(
-                  "w-full px-2 py-1.5 text-left text-xs rounded flex items-center gap-2",
-                  "hover:bg-bg-tertiary transition-colors",
-                  themeFamily === theme.id && "text-accent-primary bg-accent-primary-op10"
-                )}
-              >
-                <div 
-                  className="w-2.5 h-2.5 rounded-full border border-border"
-                  style={{ background: theme.accent }}
-                />
-                {theme.name}
-              </button>
-            ))}
-            
-            {/* Separator */}
-            <div className="h-px bg-border my-1.5" />
-            
-            {/* Mode */}
-            <div className="px-2 py-0.5 text-3xs text-text-tertiary uppercase tracking-wider">{t('settings.tabs.appearance')}</div>
-            {[
-              { id: 'system', labelKey: 'settings.followSystem' },
-              { id: 'dark', labelKey: 'settings.dark' },
-              { id: 'light', labelKey: 'settings.light' }
-            ].map(opt => (
-              <button
-                type="button"
-                key={opt.id}
-                onClick={() => { setMode(opt.id); setThemeMenuOpen(false) }}
-                className={cn(
-                  "w-full px-2 py-1.5 text-left text-xs rounded",
-                  "hover:bg-bg-tertiary transition-colors",
-                  mode === opt.id && "text-accent-primary bg-accent-primary-op10"
-                )}
-              >
-                {t(opt.labelKey)}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-
-      {/* Mobile Grid Menu Overlay */}
-      {isMobile && mobileMenuOpen && (
-        <>
-          {/* Backdrop */}
-          <div 
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm z-40"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-          
-          {/* Grid Menu Panel */}
-          <div className="fixed top-10 right-0 left-0 z-50 p-2 animate-in slide-in-from-top-2 duration-200">
-            <div className="bg-bg-secondary border border-border rounded-xl shadow-2xl p-2 max-h-[60vh] overflow-auto">
-              {/* Dashboard row */}
-              <div className="grid grid-cols-5 gap-1 mb-1">
-                {(() => {
-                  const DashIcon = mobileNavDashboard.icon
-                  const isActive = activePage === ''
-                  return (
-                    <Link
-                      to="/"
-                      className={cn(
-                        "flex flex-col items-center justify-center gap-0.5 p-1.5 rounded-lg transition-all",
-                        "hover:bg-bg-tertiary active:scale-95",
-                        isActive ? "bg-accent-primary-op15 text-accent-primary" : "text-text-secondary hover:text-text-primary"
-                      )}
-                    >
-                      <DashIcon size={18} weight={isActive ? "fill" : "regular"} />
-                      <span className="text-3xs font-medium text-center leading-tight">{t('common.dashboardShort')}</span>
-                    </Link>
-                  )
-                })()}
-              </div>
-
-              {/* Grouped sections */}
-              {filteredMobileGroups.map((group) => (
-                <div key={group.id} className="mb-1">
-                  <div className="px-1 py-0.5 text-3xs font-semibold text-text-tertiary uppercase tracking-wider">
-                    {t(group.labelKey)}
-                  </div>
-                  <div className="grid grid-cols-5 gap-1">
-                    {group.children.map((item) => {
-                      const Icon = item.icon
-                      const isActive = activePage === item.id
-                      const shortKey = mobileShortKeys[item.id] || item.labelKey
-                      return (
-                        <Link
-                          key={item.id}
-                          to={item.path}
-                          className={cn(
-                            "flex flex-col items-center justify-center gap-0.5 p-1.5 rounded-lg transition-all",
-                            "hover:bg-bg-tertiary active:scale-95",
-                            isActive ? "bg-accent-primary-op15 text-accent-primary" : "text-text-secondary hover:text-text-primary"
-                          )}
-                        >
-                          <Icon size={18} weight={isActive ? "fill" : "regular"} />
-                          <span className="text-3xs font-medium text-center leading-tight">{t(shortKey)}</span>
-                        </Link>
-                      )
-                    })}
-                  </div>
-                </div>
-              ))}
-
-              {/* Settings (if permitted) */}
-              {showSettings && (
-                <div className="mb-1">
-                  <div className="grid grid-cols-5 gap-1">
-                    <Link
-                      to="/settings"
-                      className={cn(
-                        "flex flex-col items-center justify-center gap-0.5 p-1.5 rounded-lg transition-all",
-                        "hover:bg-bg-tertiary active:scale-95",
-                        activePage === 'settings' ? "bg-accent-primary-op15 text-accent-primary" : "text-text-secondary hover:text-text-primary"
-                      )}
-                    >
-                      <Gear size={18} weight={activePage === 'settings' ? "fill" : "regular"} />
-                      <span className="text-3xs font-medium text-center leading-tight">{t('common.settingsShort')}</span>
-                    </Link>
-                  </div>
-                </div>
-              )}
-              
-              {/* Footer: Logout only (language is in user dropdown) */}
-              <div className="mt-2 pt-2 border-t border-border flex items-center justify-end">
-                <button
-                  type="button"
-                  onClick={() => { setMobileMenuOpen(false); logout(); }}
-                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-status-danger hover:bg-status-danger-op10 transition-colors"
-                >
-                  <SignOut size={16} />
-                  <span className="text-xs font-medium">{t('auth.logout')}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </>
-      )}
-
-      {/* Content area: Sidebar + Main (flex row) */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Desktop Sidebar - Hidden on mobile */}
-        {!isMobile && (
-          <div className="flex-shrink-0">
-            <Sidebar activePage={activePage} />
-          </div>
-        )}
-
-        {/* Main Content + Footer (flex column) */}
-        <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
-          <div className="flex-1 flex min-h-0 min-w-0 overflow-auto">
-            <Outlet />
-          </div>
-
-          {/* Status Footer — desktop only, not on dashboard */}
-          {!isMobile && activePage !== '' && activePage !== 'dashboard' && <StatusFooter />}
         </div>
       </div>
 
-      {/* Command Palette */}
-      <CommandPalette 
-        open={commandPaletteOpen} 
-        onOpenChange={setCommandPaletteOpen}
+      <div className="atl atl-island"><StatusBar onShowNodes={showNodes} can={can} /></div>
+      {showNodes && <NodesDialog open={nodesOpen} onClose={() => setNodesOpen(false)} ha={ha} />}
+      {/* The detached windows, over the pages and kept across them */}
+      <DetachedLayer />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onOpenChange={setPalette}
+        can={can}
+        onOpenHelp={hasHelp ? () => openHelp(null, 'shell-search') : undefined}
+        guideHref={guideHref(helpPageKey)}
       />
-      
-      {/* Help Panel (floating desktop / bottom sheet mobile) */}
-      <FloatingHelpPanel
-        isOpen={helpModalOpen}
-        onClose={() => setHelpModalOpen(false)}
-        pageKey={helpPageKey}
+
+      {/* The help of the page, the mockup's help dialog */}
+      <HelpDialog
+        open={!!help}
+        onClose={() => setHelp(null)}
+        pageKey={help?.key || helpPageKey}
+        returnTo={help?.returnTo}
       />
 
       {/* Optional what's-new window after an update (#308) */}
       <UpdatePopup />
 
-      {/* Ko-fi support card, once per version for admins */}
-      <KofiSupportCard />
+      {/* Ko-fi support card, once per version for admins; the overview shows it in its own flow */}
+      {!onOverview && <KofiSupportCard />}
     </div>
-    </div>
+    </DetachedProvider>
+    </ShellBannersContext.Provider>
   )
 }

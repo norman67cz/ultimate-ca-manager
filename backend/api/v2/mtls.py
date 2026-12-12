@@ -15,10 +15,12 @@ from cryptography import x509 as cx509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
-from utils.pkcs12_export import legacy_flag, pkcs12_encryption
+from utils.pkcs12_export import pkcs12_encryption
+from utils.algorithm_refusal import refuse_unexportable_key
+from utils.issuance_defaults import browser_key_type
 
+from auth.session_reverify import confirm_account_holder
 from auth.unified import require_auth, has_permission
-from config.settings import is_docker, restart_ucm_service
 from models import User, Certificate, CA, SystemConfig, db
 from models.auth_certificate import AuthCertificate
 from services.audit_service import AuditService
@@ -26,33 +28,24 @@ from services.cert_service import CertificateService
 from services.certificate_parser import CertificateParser
 from utils import trusted_proxy
 from utils.key_codec import load_pem_bytes
-from utils.validity import MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS
+from utils.kept_keys import not_kept, refuse_kept_key
+from utils.certificate_readability import UnreadableCertificate, require_readable_extensions
+from utils.signing_ca import issuer_refusal
+from utils.validity import MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS, requested_seconds
+from utils import notices as notices_mod
 from services.mtls_enrollment import (
-    certificate_row_for, issuing_ca_for, normalized_fingerprint, parse_validity_days,
-    remove_enrolment,
+    certificate_row_for, enrolments_of, issuing_ca_for, made_for_account, normalized_fingerprint,
+    enrolment_revoked, parse_validity_days, remove_enrolment, signs_in_under,
 )
 from utils.response import success_response, error_response, created_response
 from utils.export_password import validate_export_password
 from utils.db_transaction import safe_commit
-from utils.sanitize import sanitize_filename
-from utils.export_options import json_boolean, query_boolean
+from utils.sanitize import content_disposition
+from utils.export_options import BOOL, FORMAT, PASSWORD, read_export_options
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint('mtls', __name__, url_prefix='/api/v2/mtls')
-
-
-def _serial_forms(raw) -> set:
-    """Every stored form of a serial (decimal, hex): one certificate is one
-    enrolment whatever route recorded it."""
-    from utils.serial_format import serial_variants
-    forms = {str(raw)}
-    for base in (10, 16):
-        try:
-            forms |= serial_variants(int(str(raw), base))
-        except (TypeError, ValueError):
-            continue
-    return forms
 
 
 def _get_mtls_config(key, default=None):
@@ -99,7 +92,7 @@ def get_mtls_settings():
 @bp.route('/settings', methods=['PUT'])
 @require_auth(['admin:system'])
 def update_mtls_settings():
-    """Update mTLS configuration. Requires UCM restart to take effect."""
+    """Update mTLS configuration. The TLS listener reloads to apply it (HA: a rolling restart)."""
     data = request.get_json()
     if not data:
         return error_response('No data provided', 400)
@@ -114,21 +107,24 @@ def update_mtls_settings():
         if not ca:
             return error_response('Trusted CA not found', 404)
 
-    # Safety: if requiring mTLS, check at least one admin has an enrolled cert
-    if required and enabled:
-        admin_users = User.query.filter_by(role='admin', active=True).all()
-        admin_ids = [u.id for u in admin_users]
-        admin_certs = AuthCertificate.query.filter(
-            AuthCertificate.user_id.in_(admin_ids),
-            AuthCertificate.enabled == True  # noqa: E712 — SQLAlchemy requires ==
-        ).count() if admin_ids else 0
-        if admin_certs == 0:
+    # Required closes the listener to anyone without a certificate: the admin asking must hold
+    # one the handshake takes (enabled, valid, unrevoked, issued under the mTLS CA), or is locked
+    # out. Judged on the state the request leaves, whichever field it changes
+    final_enabled = enabled if enabled is not None else _get_mtls_config('mtls_enabled', 'false') == 'true'
+    final_required = required if required is not None else _get_mtls_config('mtls_required', 'false') == 'true'
+    if final_required and final_enabled:
+        anchor_ref = ca_id if ca_id is not None else _get_mtls_config('mtls_trusted_ca_id')
+        anchor = CA.query.filter_by(refid=anchor_ref).first() if anchor_ref else None
+        own = AuthCertificate.query.filter_by(user_id=g.current_user.id).all()
+        if not any(signs_in_under(cert, anchor) for cert in own):
             return error_response(
-                'Cannot require mTLS: no admin user has an enrolled certificate. '
-                'Enroll at least one admin certificate first.',
+                'Cannot require mTLS: your account has no valid client certificate issued under the '
+                'mTLS CA, by it or by a CA below it (enrolled, enabled, not revoked, not expired, '
+                'no CA of its chain revoked or expired). Enroll one first.',
                 400
             )
 
+    was_enabled = _get_mtls_config('mtls_enabled', 'false') == 'true'
     changes = []
     if enabled is not None:
         _set_mtls_config('mtls_enabled', 'true' if enabled else 'false')
@@ -139,6 +135,14 @@ def update_mtls_settings():
     if ca_id is not None:
         _set_mtls_config('mtls_trusted_ca_id', ca_id)
         changes.append(f"trusted_ca_id={ca_id}")
+
+    # SSL context needs reload; HA: the restart is queued with the settings, or neither is saved
+    from utils.ha import ha_enabled
+    needs_restart = enabled is not None or required is not None or ca_id is not None
+    rolling = needs_restart and ha_enabled()
+    if rolling:
+        from services.cluster_commands import RESTART, emit
+        emit(RESTART)
 
     ok, _err = safe_commit(logger, "Failed to update mTLS settings")
     if not ok:
@@ -151,16 +155,24 @@ def update_mtls_settings():
         details=f'Updated mTLS settings: {", ".join(changes)}',
         success=True
     )
+    # Off means off: the sessions a certificate opened or unlocked end, the caller's included
+    if was_enabled and enabled is False:
+        from auth.certificate_sessions import close_all_certificate_sessions
+        close_all_certificate_sessions('mTLS turned off', username=g.current_user.username)
 
-    # Trigger restart if mTLS config changed (SSL context needs reload)
-    needs_restart = enabled is not None or required is not None or ca_id is not None
-    restart_message = None
-    if needs_restart:
-        if is_docker():
-            restart_message = 'Restart the container to apply mTLS changes.'
-        else:
-            success, msg = restart_ucm_service()
-            restart_message = msg if not success else 'Service restart initiated to apply mTLS changes.'
+    restart_message = listener_reload = None
+    if rolling:
+        from services.cluster_commands import ROLLING_RESTART_MESSAGE
+        from utils.listener_tls import ROLLING
+        restart_message, listener_reload = ROLLING_RESTART_MESSAGE, ROLLING
+    elif needs_restart:
+        # The trust and the client certificate request are read by the listener at its (re)load
+        from utils.listener_tls import RELOADING, RESTARTING, reload_or_restart
+        listener_reload, msg = reload_or_restart()
+        restart_message = {
+            RELOADING: 'The TLS listener reloads to apply mTLS changes.',
+            RESTARTING: 'Service restart initiated to apply mTLS changes.',
+        }.get(listener_reload, f'The TLS listener was not reloaded: {msg}')
 
     return success_response(
         data={
@@ -169,13 +181,14 @@ def update_mtls_settings():
             'trusted_ca_id': _get_mtls_config('mtls_trusted_ca_id'),
             'needs_restart': needs_restart,
             'restart_message': restart_message,
+            'listener_reload': listener_reload,
         },
         message='mTLS settings updated'
     )
 
 
 @bp.route('/certificates', methods=['GET'])
-@require_auth()
+@require_auth(session_only=True)
 def list_mtls_certificates():
     """List user's mTLS certificates (enrolled in auth_certificates)"""
     user = g.current_user
@@ -184,7 +197,7 @@ def list_mtls_certificates():
         AuthCertificate.created_at.desc()
     ).all()
 
-    return success_response(data=[c.to_dict() for c in certs])
+    return success_response(data=[dict(c.to_dict(), revoked=enrolment_revoked(c)) for c in certs])
 
 
 @bp.route('/certificates', methods=['POST'])
@@ -238,6 +251,9 @@ def create_mtls_certificate():
     validity_days = parse_validity_days(data.get('validity_days'))
     if validity_days is None:
         return error_response(f'validity_days must be an integer between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}', 400)
+    validity_seconds, validity_err = requested_seconds(data, validity_days)
+    if validity_err:
+        return error_response(validity_err, 400)
     cert_name = data.get('name', f'{user.username} mTLS')
 
     # Sanitize organization field
@@ -245,6 +261,13 @@ def create_mtls_certificate():
     if not re.match(r'^[a-zA-Z0-9\s\-\.]{1,64}$', org):
         return error_response('Invalid organization name', 400)
 
+    # A certificate enrolled here signs in alone: the session proves the account holder.
+    # Last before issuing: an authenticator code is spent by the check.
+    refused = confirm_account_holder(user, data)
+    if refused:
+        return refused
+
+    issue_notices = []
     try:
         cert_obj = CertificateService.create_certificate(
             descr=cert_name,
@@ -255,9 +278,11 @@ def create_mtls_certificate():
                 'OU': 'mTLS Clients',
             },
             cert_type='usr_cert',
-            key_type='2048',
-            validity_days=validity_days,
+            key_type=browser_key_type(ca, f'{user.username}@mtls'),
+            validity_seconds=validity_seconds,
+            subject_holder=f'user:{user.id}',
             username=user.username,
+            notices=issue_notices,
         )
     except ValueError as e:
         # A refusal by the issuance service (CA offline, expired, without a
@@ -316,7 +341,7 @@ def create_mtls_certificate():
             'created_at': utc_isoformat(cert_obj.valid_from) or '',
             'expires_at': utc_isoformat(cert_obj.valid_to) or '',
             'status': 'valid',
-        }, message='mTLS certificate created')
+        }, message='mTLS certificate created', meta=notices_mod.meta_with_notices(issue_notices))
 
     except Exception as e:
         logger.error(f'mTLS cert creation error: {e}', exc_info=True)
@@ -338,10 +363,10 @@ def delete_mtls_certificate(cert_id):
 
     serial = auth_cert.cert_serial
     cert_name = auth_cert.name or serial
-    removed, failure = remove_enrolment(
+    removed, answer = remove_enrolment(
         auth_cert, username=getattr(user, 'username', 'system'), actor=user)
     if not removed:
-        return failure
+        return answer
 
     AuditService.log_action(
         action='mtls_cert_delete',
@@ -352,7 +377,14 @@ def delete_mtls_certificate(cert_id):
         success=True,
     )
 
-    return success_response(message='Certificate deleted')
+    return success_response(**(answer or {'message': 'Certificate deleted'}))
+
+
+DOWNLOAD_FORMATS = ('pem', 'pkcs12', 'p12', 'pfx')
+DOWNLOAD_OPTIONS = {
+    'format': FORMAT, 'password': PASSWORD, 'include_chain': BOOL, 'include_root': BOOL,
+    'legacy': BOOL,
+}
 
 
 @bp.route('/certificates/<int:cert_id>/download', methods=['GET', 'POST'])
@@ -361,37 +393,20 @@ def download_mtls_certificate(cert_id):
     """Download mTLS certificate as PEM or PKCS12"""
 
     user = g.current_user
-    if request.method == 'POST' and request.is_json:
-        data = request.get_json() or {}
-        fmt = str(data.get('format', 'pem')).lower()
-        password = data.get('password', '')
-        try:
-            include_chain = json_boolean(data, 'include_chain', True)
-            include_root = json_boolean(data, 'include_root', False)
-            legacy_value = json_boolean(data, 'legacy', False)
-        except ValueError as exc:
-            return error_response(str(exc), 400)
-        legacy = legacy_flag(legacy_value)  # 3DES/SHA-1 profile (#331)
-    else:
-        fmt = request.args.get('format', 'pem')
-        password = request.args.get('password', '')
-        legacy = False
-        try:
-            include_chain = query_boolean(request.args, 'include_chain', True)
-            include_root = query_boolean(request.args, 'include_root', False)
-        except ValueError as exc:
-            return error_response(str(exc), 400)
-        # SECURITY: never accept PKCS12 passwords via query string (proxy logs).
-        if password or fmt in ('p12', 'pkcs12'):
-            if password:
-                logger.warning(
-                    'Rejected mTLS PKCS12 download with password in query string (cert_id=%s)',
-                    cert_id,
-                )
-            return error_response(
-                'PKCS12 export requires POST with JSON body (format, password)',
-                400,
-            )
+    opts, refused = read_export_options(DOWNLOAD_OPTIONS, DOWNLOAD_FORMATS, 'mTLS certificate')
+    if refused:
+        return refused
+    fmt = opts.get('format', 'pem')
+    if fmt in ('p12', 'pfx'):
+        fmt = 'pkcs12'
+    password = opts.get('password', '')
+    include_chain = opts.get('include_chain', True)
+    include_root = opts.get('include_root', False)
+    legacy = opts.get('legacy', False)  # 3DES/SHA-1 profile (#331)
+    chain_sent = 'include_chain' in opts or 'include_root' in opts
+    # A PKCS#12 needs the password only a JSON body carries
+    if request.method != 'POST' and fmt == 'pkcs12':
+        return error_response('PKCS12 export requires POST with JSON body (format, password)', 400)
 
     # Authorize via auth_certificates ownership (not string match on subject)
     auth_cert = AuthCertificate.query.filter_by(id=cert_id, user_id=user.id).first()
@@ -416,6 +431,9 @@ def download_mtls_certificate(cert_id):
             return error_response(pw_err, 400)
         if not cert.prv:
             return error_response('Private key not available for PKCS12 export', 400)
+        kept = refuse_kept_key(cert)
+        if kept:
+            return kept
 
         try:
             key_pem = load_pem_bytes(cert.prv, context=f"mTLS certificate {cert.id} for user {user.id}")
@@ -423,6 +441,7 @@ def download_mtls_certificate(cert_id):
         except ValueError as e:
             logger.error(f"PKCS12 export: unusable private key for mTLS certificate {cert.id}: {e}")
             return error_response('Stored private key is unusable for PKCS12 export', 500)
+        refuse_unexportable_key(private_key, 'pkcs12', hint=None)  # PEM serves the certificate only
         x509_cert = cx509.load_pem_x509_certificate(cert_pem, default_backend())
 
         from api.v2.certificates.export import _build_ca_chain
@@ -451,10 +470,20 @@ def download_mtls_certificate(cert_id):
         return Response(
             p12_bytes,
             mimetype='application/x-pkcs12',
-            headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(user.username)}-mtls.p12"'},
+            headers={'Content-Disposition': content_disposition(user.username, '-mtls.p12', fallback=f'user-{user.id}')},
         )
 
-    # Default: PEM
+    # Default: PEM. The leaf alone (a stored import may carry its chain), plus the issuers only when asked
+    from api.v2.certificates.export import _build_ca_chain, _split_pem_certs
+    issuers = (_build_ca_chain(cert, cert_pem, include_root=include_root)
+               if chain_sent and include_chain else [])
+    stored = _split_pem_certs(cert_pem)
+    if stored:
+        cert_pem = stored[0].public_bytes(serialization.Encoding.PEM)
+    if issuers:
+        cert_pem = cert_pem.rstrip(b'\n') + b'\n' + b''.join(
+            c.public_bytes(serialization.Encoding.PEM) for c in issuers)
+
     AuditService.log_action(
         action='mtls_cert_download',
         resource_type='certificate',
@@ -467,7 +496,7 @@ def download_mtls_certificate(cert_id):
     return Response(
         cert_pem,
         mimetype='application/x-pem-file',
-        headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(user.username)}-mtls.pem"'},
+        headers={'Content-Disposition': content_disposition(user.username, '-mtls.pem', fallback=f'user-{user.id}')},
     )
 
 
@@ -526,12 +555,38 @@ def enroll_presented_certificate():
         if hasattr(valid_from, 'timestamp') and valid_from > datetime.now(timezone.utc):
             return error_response('Cannot enroll certificate that is not yet valid', 400)
 
+    # A revoked certificate is refused here as by /enroll-import: it could never log in
+    if cert_info.get('cert_pem'):
+        from services.cert.issued_lookup import REVOKED, issued_certificate_status
+        from services.mtls_enrollment import issuing_ca_for
+        presented = cx509.load_pem_x509_certificate(cert_info['cert_pem'].encode())
+        issuer = issuing_ca_for(presented)
+        refusal = issuer_refusal(issuer, 'This certificate') if issuer is not None else None
+        if refusal:  # RFC 5280 §6.1.3: the whole path
+            return error_response(refusal, 400)
+        if issuer is not None and issued_certificate_status(issuer, presented)[1] == REVOKED:
+            return error_response('This certificate has been revoked', 400)
+
     # Check if already enrolled
-    existing = AuthCertificate.query.filter(
-        AuthCertificate.cert_serial.in_(_serial_forms(cert_info['serial']))
-    ).first()
-    if existing:
+    from services.mtls_enrollment import dn_attributes, presented_identity
+    presented_serial, presented_issuer = presented_identity(cert_info)
+    if presented_serial is None:
+        return error_response('The client certificate serial number cannot be read', 400)
+    # A serial is unique per issuer only (RFC 5280 §4.1.2.2): an enrolment needs both
+    if not str(presented_issuer or '').strip():
+        return error_response('The client certificate issuer is missing: the proxy must '
+                              'forward X-SSL-Client-I-DN or X-SSL-Client-Cert', 400)
+    if dn_attributes(presented_issuer) is None:
+        return error_response('The client certificate issuer cannot be read: forward '
+                              'X-SSL-Client-I-DN in RFC 4514 or legacy form, or forward X-SSL-Client-Cert', 400)
+    if enrolments_of(presented_serial, presented_issuer):
         return error_response('This certificate is already enrolled', 409)
+
+    # A certificate enrolled here signs in alone: the session proves the account holder.
+    # Last before writing: an authenticator code is spent by the check.
+    refused = confirm_account_holder(user, request.get_json(silent=True))
+    if refused:
+        return refused
 
     data = request.get_json() or {}
     auth_cert = AuthCertificate(
@@ -577,17 +632,30 @@ def enroll_import_certificate():
         return error_response('PEM certificate data is required', 400)
 
     try:
-        if not pem_text.startswith('-----BEGIN'):
+        if pem_text.startswith('BASE64:'):
+            # A binary .cer/.crt, as the account page sends it: the DER bytes in base64
+            raw = base64.b64decode(pem_text[len('BASE64:'):], validate=True)
             try:
-                pem_text = base64.b64decode(pem_text).decode('utf-8')
-            except Exception:
-                return error_response('Invalid certificate format. Expected PEM data.', 400)
-
-        pem_bytes = pem_text.encode('utf-8')
-        cert_obj = cx509.load_pem_x509_certificate(pem_bytes, default_backend())
+                cert_obj = cx509.load_der_x509_certificate(raw, default_backend())
+                pem_bytes = cert_obj.public_bytes(serialization.Encoding.PEM)
+            except ValueError:
+                pem_bytes = raw
+                cert_obj = cx509.load_pem_x509_certificate(raw, default_backend())
+        else:
+            if not pem_text.startswith('-----BEGIN'):
+                try:
+                    pem_text = base64.b64decode(pem_text).decode('utf-8')
+                except Exception:
+                    return error_response('Invalid certificate format. Expected PEM data.', 400)
+            pem_bytes = pem_text.encode('utf-8')
+            cert_obj = cx509.load_pem_x509_certificate(pem_bytes, default_backend())
     except Exception as e:
-        logger.error(f"Failed to parse imported PEM: {e}")
+        logger.error(f"Failed to parse imported certificate: {e}")
         return error_response('Invalid PEM certificate data', 400)
+    try:
+        require_readable_extensions(cert_obj)
+    except UnreadableCertificate as e:
+        return error_response(str(e), 400)
 
     issuing_ca = issuing_ca_for(cert_obj)
     if issuing_ca is None:
@@ -595,6 +663,9 @@ def enroll_import_certificate():
             'Certificate was not issued by a CA of this server and cannot be enrolled',
             400,
         )
+    refusal = issuer_refusal(issuing_ca, 'This certificate')
+    if refusal:  # RFC 5280 §6.1.3(a)(3): the whole path, as /enroll
+        return error_response(refusal, 400)
 
     serial = str(cert_obj.serial_number)
     subject_dn = cert_obj.subject.rfc4514_string()
@@ -616,10 +687,7 @@ def enroll_import_certificate():
     )
     # The serial may be stored decimal (this route, assign) or hexadecimal
     # (/enroll from a proxy): the same certificate is one enrolment
-    from utils.serial_format import serial_variants
-    existing_auth = AuthCertificate.query.filter(
-        AuthCertificate.cert_serial.in_(serial_variants(cert_obj.serial_number))
-    ).first()
+    existing_auth = next(iter(enrolments_of(cert_obj.serial_number, cert_obj.issuer)), None)
     if existing_auth:
         if existing_auth.user_id == user.id:
             return error_response('This certificate is already enrolled to your account', 409)
@@ -643,7 +711,7 @@ def enroll_import_certificate():
                 'This certificate is not recorded on this server; ask an administrator to enroll it',
                 403,
             )
-        if existing_cert.created_by != user.username or existing_cert.cert_type != 'usr_cert':
+        if not made_for_account(existing_cert, user) or existing_cert.cert_type != 'usr_cert':
             return error_response(
                 'This certificate belongs to another record; ask an administrator to assign it',
                 403,
@@ -666,8 +734,15 @@ def enroll_import_certificate():
             enroll_user_id = target.id
             enroll_username = target.username
 
+    # A certificate enrolled here signs in alone: the session proves the account holder.
+    # Last before writing: an authenticator code is spent by the check.
+    refused = confirm_account_holder(user, request.get_json(silent=True))
+    if refused:
+        return refused
+
     # Create Certificate record if not exists
-    if not existing_cert:
+    created = existing_cert is None
+    if created:
         # The CA resolved by signature above (never a namesake by DN)
         ca_ref = issuing_ca.refid
 
@@ -713,6 +788,9 @@ def enroll_import_certificate():
         details=f'Imported PEM certificate for user: {enroll_username}',
         success=True,
     )
+    if created:
+        from services.webhook_service import emit_cert_imported
+        emit_cert_imported(existing_cert.to_dict(), ca_refid=existing_cert.caref, actor=user.username)
 
     resp = auth_cert.to_dict()
     resp['cert_id'] = existing_cert.id
@@ -720,29 +798,32 @@ def enroll_import_certificate():
 
 
 @bp.route('/available-certificates', methods=['GET'])
-@require_auth()
+@require_auth(session_only=True)
 def list_available_certificates():
     """List usr_cert certificates not yet assigned to any user via auth_certificates.
     Regular users see only their own certs; admins see all."""
 
     user = g.current_user
 
-    # Get all enrolled serials
-    enrolled_serials = {s[0] for s in db.session.query(AuthCertificate.cert_serial).all()}
-
-    # Query unassigned usr_cert
+    # Unassigned usr_cert: no enrolment may be of that (issuer, serial), by the rule of the other routes
+    from utils.serial_format import serial_to_int
+    pool = {}
+    for enrolment in AuthCertificate.query.all():
+        pool.setdefault(enrolment.cert_serial, []).append(enrolment)
     query = Certificate.query.filter(
         Certificate.cert_type == 'usr_cert',
         Certificate.revoked == False,
+        not_kept(),
     )
-    if enrolled_serials:
-        query = query.filter(~Certificate.serial_number.in_(enrolled_serials))
 
     # Non-admin: only own certs (the rule `assign` enforces)
     if user.role != 'admin':
         query = query.filter(Certificate.created_by == user.username)
 
-    certs = query.order_by(Certificate.id.desc()).all()
+    certs = [c for c in query.order_by(Certificate.id.desc()).all()
+             if (user.role == 'admin' or made_for_account(c, user))
+             and (serial_to_int(c.serial_number) is None
+                  or not enrolments_of(serial_to_int(c.serial_number), c.issuer, pool=pool))]
 
     results = []
     for c in certs:
@@ -782,7 +863,11 @@ def assign_certificate():
 
     if certificate.cert_type != 'usr_cert':
         return error_response('Only user certificates can be assigned for mTLS', 400)
-    if certificate.revoked:
+    kept = refuse_kept_key(certificate)  # the PKCS#12 download of an enrolment carries its key
+    if kept:
+        return kept
+    from services.cert.issued_lookup import row_revoked
+    if row_revoked(certificate):  # by its row or by the record of its serial
         return error_response('This certificate has been revoked', 400)
 
     # Security: non-admin can only assign their own certs
@@ -795,14 +880,18 @@ def assign_certificate():
         enroll_user_id = target.id
         enroll_username = target.username
     elif user.role != 'admin':
-        if certificate.created_by != user.username:
+        if not made_for_account(certificate, user):
             return error_response('Not authorized to assign this certificate', 403)
 
     # Check duplicate enrollment
     serial = certificate.serial_number
-    existing = AuthCertificate.query.filter(
-        AuthCertificate.cert_serial.in_(_serial_forms(serial))
-    ).first()
+    from utils.serial_format import serial_to_int
+    try:
+        held = cx509.load_pem_x509_certificate(base64.b64decode(certificate.crt), default_backend())
+        number, issuer = held.serial_number, held.issuer
+    except Exception:
+        number, issuer = serial_to_int(serial), certificate.issuer
+    existing = next(iter(enrolments_of(number, issuer)), None) if number is not None else None
     if existing:
         if existing.user_id == enroll_user_id:
             return error_response('This certificate is already assigned to this account', 409)
@@ -820,6 +909,12 @@ def assign_certificate():
     except Exception as e:
         logger.error(f"Failed to parse certificate {cert_id}: {e}")
         return error_response('Failed to parse certificate', 500)
+
+    # A certificate enrolled here signs in alone: the session proves the account holder.
+    # Last before writing: an authenticator code is spent by the check.
+    refused = confirm_account_holder(user, request.get_json(silent=True))
+    if refused:
+        return refused
 
     auth_cert = AuthCertificate(
         user_id=enroll_user_id,

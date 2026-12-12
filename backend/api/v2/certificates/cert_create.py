@@ -7,15 +7,19 @@ import json
 from datetime import timedelta
 from ipaddress import ip_address
 from flask import request, g
+from auth.ca_scope import ca_for
 from auth.unified import require_auth
 from fips_mode import FipsRestricted
+from utils.encryption import SecretUnreadable
 from utils.response import success_response, error_response, created_response
 from utils import notices as notices_mod
 from utils.dn_validation import validate_dn_field
 from utils.eku_validation import normalize_extra_ekus, to_object_identifiers, merge_eku_lists
 from utils.eku_validation import add_ocsp_nocheck_if_responder
 from utils.cert_profiles import profile_for
-from utils.leaf_key_usage import key_usage_for_key
+from utils.leaf_key_usage import (key_usage_for_key, key_usage_notice, requested_key_usage,
+                                  requested_key_usage_names, template_key_usage_flags)
+from utils.signing_ca import chain_refusal
 from utils.signing_hash import rsa_padding_for
 from models import Certificate, CertificateTemplate, CA, db
 from services.trust_store.constraints_mixin import validate_name_constraints
@@ -29,9 +33,14 @@ from services.notification_service import NotificationService
 from websocket.emitters import on_certificate_issued
 from utils.datetime_utils import utc_now, utc_isoformat, cert_not_before
 from security.encryption import encrypt_private_key
+from utils.ca_serial_counter import next_ca_serial
+from services.cert.unique_subject import (
+    SubjectTaken, audit_override, lineage, override_requested, refuse_taken_subject, taken_response)
 from utils.db_transaction import safe_commit
 from . import bp
 from utils.qc_statements import add_certificate_policies, add_qc_statements, template_policy_oids
+from utils.custom_extensions import (TemplateConfigError, add_custom_extensions, merge_custom_extensions,
+                                     template_custom_extensions, validate_custom_extensions)
 from utils import key_algorithms
 from utils.key_codec import private_key_to_pem
 from utils.x509_aki import authority_key_identifier_from_issuer
@@ -39,8 +48,24 @@ from utils.x509_aki import authority_key_identifier_from_issuer
 logger = logging.getLogger(__name__)
 
 
+def _hybrid_labels(hybrid):
+    """``((classical label, post-quantum label), error)`` of a ``hybrid`` request member."""
+    if not isinstance(hybrid, dict):
+        return None, 'hybrid must be an object {classical, pq}'
+    labels = []
+    for role, post_quantum in (('classical', False), ('pq', True)):
+        alg = key_algorithms.get(hybrid.get(role)) if isinstance(hybrid.get(role), str) else None
+        if alg is None:
+            return None, f'hybrid.{role} names no key type this instance can generate'
+        if key_algorithms.is_post_quantum(alg.label) != post_quantum:
+            kind = 'a post-quantum' if post_quantum else 'a classical'
+            return None, f'hybrid.{role} must name {kind} key type, not {alg.label}'
+        labels.append(alg.label)
+    return tuple(labels), None
+
+
 @bp.route('/api/v2/certificates', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def create_certificate():
     """Create certificate - Real implementation"""
 
@@ -51,6 +76,7 @@ def create_certificate():
 
     if not data.get('ca_id'):
         return error_response('CA ID is required', 400)
+    override = override_requested(data)
 
     # SECURITY: Validate DN fields
     dn_validations = [
@@ -66,7 +92,7 @@ def create_certificate():
         if not is_valid:
             return error_response(error, 400)
 
-    from utils.san_parse import parse_cert_san_payload
+    from utils.san_parse import cn_dns_name_error, parse_cert_san_payload
 
     san_buckets, san_err = parse_cert_san_payload(data)
     if san_err:
@@ -75,14 +101,21 @@ def create_certificate():
         if values:
             data[key] = values
 
+    # RFC 9763 pair: A with the classical key, B with the post-quantum one naming A
+    pair = None
+    if data.get('hybrid') is not None:
+        pair, pair_err = _hybrid_labels(data['hybrid'])
+        if pair_err:
+            return error_response(pair_err, 400)
+
     # Get the CA
     ca_ref = data['ca_id']
     ca = (db.session.get(CA, int(ca_ref)) if isinstance(ca_ref, int) or str(ca_ref).isdecimal()
           else CA.query.filter_by(refid=str(ca_ref)).first())
-    if not ca:
-        return error_response('CA not found', 404)
-    # The stored request (approval workflow) replays the numeric id
-    data['ca_id'] = ca.id
+    # A CA outside the caller's scope is not found, or refused when it can read it
+    ca = ca_for(ca, 'write:certificates')
+    # The stored request (approval workflow) replays the numeric id, checked by the refid
+    data['ca_id'], data['ca_refid'] = ca.id, ca.refid
 
     # Resolve template: its digest is honored at signing and the link is
     # persisted on the issued row (usage counting, "template used" display)
@@ -97,6 +130,35 @@ def create_certificate():
         san_refusal = bucket_san_refusal(template, data)
         if san_refusal:
             return error_response(san_refusal, 400)
+    cn_err = cn_dns_name_error(data.get('cn'), data.get('cert_type', 'server'), san_buckets, template)
+    if cn_err:
+        return error_response(cn_err, 400)
+
+    # The request's own extensions win over the template's for the same OID;
+    # the approval workflow stores the request's alone
+    requested_ext, ext_err = validate_custom_extensions(data.get('custom_extensions'))
+    if ext_err:
+        return error_response(ext_err, 400)
+    data['custom_extensions'] = requested_ext
+    try:
+        custom_ext = merge_custom_extensions(template_custom_extensions(template), requested_ext)
+    except TemplateConfigError as e:
+        return error_response(str(e), 400)
+    # The exact duration (#477) is refused before an approval is queued, and stored checked
+    from utils.validity import coerce_validity_days, requested_seconds
+    if data.get('validity_seconds') not in (None, ''):
+        early_days = coerce_validity_days(data.get('validity_days'))
+        if early_days is not None or data.get('validity_days') in (None, ''):  # else refused below
+            early_seconds, early_err = requested_seconds(data, early_days)
+            if early_err:
+                return error_response(early_err, 400)
+            data['validity_seconds'] = early_seconds
+    # Refused before an approval is queued; stored by its canonical names for the replay
+    try:
+        requested_ku = requested_key_usage(data.get('key_usage'))
+    except ValueError as e:
+        return error_response(str(e), 400)
+    data['key_usage'] = requested_key_usage_names(requested_ku) if requested_ku else None
 
     if not ca.has_private_key:
         return error_response('CA private key not available', 400)
@@ -107,8 +169,9 @@ def create_certificate():
     if ca.offline:
         return error_response('CA is offline; restore it before issuing', 400)
 
-    if ca.revoked_in_chain:
-        return error_response('CA is revoked and can no longer issue certificates', 400)
+    refusal = chain_refusal(ca, 'CA is revoked and can no longer issue certificates')
+    if refusal:
+        return error_response(refusal, 400)
     # The CA must be inside its own validity window, refused here with the
     # other state checks rather than after the approval workflow queued a
     # request no CA can honour
@@ -146,6 +209,11 @@ def create_certificate():
                 cn=data.get('cn'),
                 san_list=san_list
             )
+            if policy and pair:
+                # The approval replay issues one certificate: refused before anything is queued
+                return error_response(
+                    f'Policy "{policy.name}" requires approval, and a hybrid pair cannot be '
+                    'issued through the approval workflow yet', 400)
             if policy:
                 user_id = g.current_user.id if hasattr(g, 'current_user') else None
                 if not user_id:
@@ -178,20 +246,28 @@ def create_certificate():
         ca_key = get_ca_signing_key(ca)
 
         from utils.key_type import parse_issue_key_type, fill_key_params_from_template
+        from utils.issuance_defaults import complete_issue_key
 
         key_type_in = data.get('key_type') or data.get('keyType')
         key_size_in = data.get('key_size') or data.get('keySize')
-        # Template key params ("RSA-2048", "EC-P384") are the default when the
+        # Template key params ("EC-P384", "RSA-3072") are the default when the
         # request leaves them unset, for API parity with the UI prefill (issue
         # #226 follow-up); key_size only inherits when the algorithm still
         # matches (#318).
-        if template:
-            key_type_in, key_size_in = fill_key_params_from_template(
-                key_type_in, key_size_in, template.key_type)
-        key_type_in = key_type_in or 'rsa'
-        key_size_in = key_size_in or '2048'
+        from services.policy_service import PolicyViolation
+        template_id = template.id if template else None
         try:
-            normalized_key = parse_issue_key_type(
+            if template and not pair:
+                key_type_in, key_size_in = fill_key_params_from_template(
+                    key_type_in, key_size_in, template.key_type)
+            if not pair:
+                key_type_in, key_size_in = complete_issue_key(
+                    key_type_in, key_size_in, ca.id, template_id, curve=data.get('curve'))
+        except PolicyViolation as exc:
+            return error_response(str(exc), 400)
+        try:
+            # A pair names its two keys; key_type and key_size do not apply to it
+            normalized_key = pair[0] if pair else parse_issue_key_type(
                 key_type_in,
                 key_size_in,
                 curve=data.get('curve'),
@@ -200,6 +276,7 @@ def create_certificate():
             return error_response(str(exc), 400)
 
         new_key = key_algorithms.generate(normalized_key)
+        pq_key = key_algorithms.generate(pair[1]) if pair else None
 
         # Build subject
         subject_attrs = [x509.NameAttribute(NameOID.COMMON_NAME, data['cn'])]
@@ -220,7 +297,7 @@ def create_certificate():
 
         # Validity: the shared bound, rejecting 0/negative/non-int
         from utils.validity import (MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS,
-                                    coerce_validity_days)
+                                    coerce_validity_days, stored_validity)
         # Template validity is the default when the request doesn't set one
         # (same rationale as key_type above); an explicit value still wins.
         raw_validity = data.get('validity_days')
@@ -236,6 +313,11 @@ def create_certificate():
             return error_response(
                 f"validity_days must be between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}",
                 400)
+        # In seconds from here (#477): the template's exact duration when nothing is asked
+        validity_seconds, validity_err = requested_seconds(
+            data, validity_days, stored_validity(template) if template else None)
+        if validity_err:
+            return error_response(validity_err, 400)
 
         # Policy Rules (#335): allowed key types, DNS SAN cap and validity cap,
         # for every role. What administrators bypass above is the approval
@@ -250,41 +332,44 @@ def create_certificate():
         )).get('san_dns') or []
         policies = PolicyEvaluationService.applicable_policies(
             ca.id, data.get('template_id'), data.get('cn'), requested_dns)
-        requested_validity = validity_days
+        requested_validity = validity_seconds
         rule_context = {'operation': 'issuance', 'subject': data.get('cn'), 'ca_id': ca.id}
         advisories = []
-        violations, validity_days, capped_by = PolicyEvaluationService.enforce_rules(
+        violations, validity_seconds, capped_by = PolicyEvaluationService.enforce_rules(
             policies, key_type=normalized_key,
             dns_name_count=len(set(requested_dns) | set(implicit_dns)),
-            validity_days=validity_days, context=rule_context, notices=advisories,
+            validity_seconds=validity_seconds, context=rule_context, notices=advisories,
         )
-        # The template's digest is a choice, checked; without one the default yields
-        template_digest = template.digest if template and template.digest else None
+        if pair:
+            # B is the post-quantum half of a pair: pq_standalone does not refuse it
+            pq_violations, validity_seconds, pq_capped_by = PolicyEvaluationService.enforce_rules(
+                policies, key_type=pair[1],
+                dns_name_count=len(set(requested_dns) | set(implicit_dns)),
+                validity_seconds=validity_seconds, context=rule_context, notices=advisories,
+                pq_hybrid=True,
+            )
+            violations = list(dict.fromkeys(list(violations) + list(pq_violations)))
+            capped_by = pq_capped_by or capped_by
+        # The template's digest, floored at the CA key's, yields to the policies
+        from utils.issuance_defaults import digest_replaced_notice, template_digest
+        preferred_digest = template_digest(template, ca_key)
         sign_hash, digest_violations = PolicyEvaluationService.checked_signing_hash(
-            policies, ca_key, template_digest, explicit=template_digest is not None,
+            policies, ca_key, preferred_digest, explicit=False,
             context=rule_context, notices=advisories)
         violations += digest_violations
         if violations:
             return error_response('Policy violation: ' + '; '.join(violations), 400)
         notices = []
-        if capped_by and validity_days < requested_validity:
-            notices.append(notices_mod.validity_shortened(
-                requested_validity, validity_days,
-                notices_mod.policy_validity_reason(capped_by, validity_days)))
+        if capped_by and validity_seconds < requested_validity:
+            notices.append(notices_mod.duration_shortened(
+                requested_validity, validity_seconds,
+                notices_mod.policy_duration_reason(capped_by, validity_seconds)))
+        notices += notices_mod.collect(digest_replaced_notice(policies, preferred_digest, sign_hash))
         notices += advisories
 
-        # Record which inherited values the request explicitly diverged from
-        # (#258): the template link is kept and the divergence flagged. The
-        # digest is not compared here — this path always signs with the
-        # template's digest (or SHA-256 by default), it cannot be overridden.
-        template_overrides = compute_template_overrides(
-            template,
-            key_type=normalized_key,
-            validity_days=validity_days,
-        )
         now = utc_now()
         not_before = cert_not_before()
-        not_after = now + timedelta(days=validity_days)
+        not_after = now + timedelta(seconds=validity_seconds)
 
         # Cert validity must not exceed CA cert validity
         ca_not_after = ca_cert.not_valid_after_utc.replace(tzinfo=None)
@@ -312,9 +397,8 @@ def create_certificate():
 
         profile = profile_for(cert_type)
 
-        # When issuing from a template, its extensions_template overrides the
-        # cert_type profile for KU/EKU (issue #226) — the template is the
-        # source of truth; extra_ekus are still merged on top.
+        # A template's extensions_template overrides the cert_type profile for
+        # KU/EKU (#226); a requested key_usage overrides both, extra_ekus are merged on top.
         tpl_ext = {}
         if template and template.extensions_template:
             try:
@@ -328,27 +412,9 @@ def create_certificate():
             except (ValueError, TypeError):
                 tpl_ext = {}
 
-        ku_flags = profile['ku']
-        tpl_ku = tpl_ext.get('key_usage')
-        if isinstance(tpl_ku, list) and tpl_ku:
-            ku_name_to_flag = {
-                'digitalsignature': 'digital_signature',
-                'keyencipherment': 'key_encipherment',
-                'contentcommitment': 'content_commitment',
-                'nonrepudiation': 'content_commitment',
-                'dataencipherment': 'data_encipherment',
-                'keyagreement': 'key_agreement',
-                # keyCertSign / cRLSign are CA bits: never taken from a
-                # template onto a leaf (the CSR trunk and SCEP never did)
-            }
-            ku_flags = dict.fromkeys(profile['ku'], False)
-            for name in tpl_ku:
-                flag = ku_name_to_flag.get(str(name).lower())
-                if flag:
-                    ku_flags[flag] = True
-            if not any(ku_flags.values()):
-                ku_flags = profile['ku']
-
+        # Requested bits win over the template's, which win over the type's (#474)
+        inherited_ku = template_key_usage_flags(profile['ku'], tpl_ext)
+        ku_flags = requested_ku or inherited_ku
         base_ekus = profile['eku']
         tpl_eku = tpl_ext.get('extended_key_usage')
         if isinstance(tpl_eku, list) and tpl_eku:
@@ -366,15 +432,33 @@ def create_certificate():
         if x509.ExtendedKeyUsageOID.TIME_STAMPING in eku_oids:
             tsa_violations = PolicyEvaluationService.tsa_signer_violations(
                 ca.id, new_key.public_key())
+            if pq_key is not None:
+                tsa_violations += PolicyEvaluationService.tsa_signer_violations(
+                    ca.id, pq_key.public_key())
             if tsa_violations:
                 return error_response('Policy violation: ' + '; '.join(tsa_violations), 400)
         # The profile / template KU is written for RSA; bits the generated
         # key cannot honour (keyEncipherment on EC) are cleared (#327). Added
         # after the EKU is known because an S/MIME EC leaf keeps keyAgreement.
-        builder = builder.add_extension(
-            key_usage_for_key(new_key.public_key(), x509.KeyUsage(**ku_flags), eku_oids),
-            critical=True,
+        asked_ku = x509.KeyUsage(**ku_flags)
+        granted_ku = key_usage_for_key(new_key.public_key(), asked_ku, eku_oids)
+        builder = builder.add_extension(granted_ku, critical=True)
+        # Record which inherited values the request explicitly diverged from
+        # (#258): the template link is kept and the divergence flagged. The
+        # digest is not compared here: the request cannot choose one (the
+        # template's or the CA key's, as the policies allow).
+        template_overrides = compute_template_overrides(
+            template,
+            key_type=normalized_key,
+            validity_seconds=validity_seconds,
+            key_usage=requested_ku, inherited_key_usage=inherited_ku,
+            public_key=new_key.public_key(), ekus=eku_oids,
         )
+        # The template asked for these bits: dropping one is said, the profile's is not
+        ku_notice = (key_usage_notice(new_key.public_key(), asked_ku, granted_ku)
+                     if ku_flags is not profile['ku'] else None)
+        if ku_notice:
+            notices.append(ku_notice)
         # EKU is SEQUENCE SIZE (1..MAX) — omit the extension entirely when empty
         if eku_oids:
             builder = builder.add_extension(x509.ExtendedKeyUsage(eku_oids), critical=False)
@@ -445,7 +529,9 @@ def create_certificate():
         final_san_upn = extract_upns_from_san_list(san_list)
 
         try:
-            validate_name_constraints(ca_cert, subject, san_list or None)
+            from utils.request_names import cn_may_name_host
+            validate_name_constraints(ca_cert, subject, san_list or None,
+                                      cn_may_name_host=cn_may_name_host(cert_type, eku_oids))
         except ValueError as exc:
             logger.info(f"Certificate rejected by CA NameConstraints: {exc}")
             return error_response(str(exc), 400)
@@ -515,6 +601,7 @@ def create_certificate():
             builder, ca.cps_uri if ca.cps_enabled else None, ca.cps_oid,
             template_policy_oids(tpl_ext))
         builder = add_qc_statements(builder, tpl_ext)
+        builder = add_custom_extensions(builder, custom_ext)
 
         # OCSP Must-Staple / TLS Feature (RFC 6066)
         if data.get('ocsp_must_staple'):
@@ -523,85 +610,137 @@ def create_certificate():
                 critical=False,
             )
 
-        # Sign with the digest resolved against the policies above
-        new_cert = builder.sign(ca_key, sign_hash, default_backend(),
-                                rsa_padding=rsa_padding_for(ca_key, sign_hash))
-        # The CT policy (embed SCTs, ct_required) applies to this builder as
-        # it does to the CSR trunk and the lifecycle service
-        from utils.ct_client import apply_ct_policy
+        # RFC 9608 on the window actually signed (#477)
+        from utils.ca_pointer_extensions import ShortLivedMustStaple, apply_short_lived
         try:
-            new_cert, _ = apply_ct_policy(new_cert, ca_cert, ca_key)
-        except ValueError as e:
+            builder = apply_short_lived(builder, ca)
+        except ShortLivedMustStaple as e:
             return error_response(str(e), 400)
 
-        # Serialize
-        cert_pem = new_cert.public_bytes(serialization.Encoding.PEM).decode('utf-8')
-        key_pem = private_key_to_pem(new_key).decode('utf-8')
+        # Keys UCM generated: a CA in CA/Browser Forum mode refuses them for TLS (BR 6.1.1.3)
+        from services.cabf import ucm_generated_keys
+        with ucm_generated_keys(new_key.public_key(), pq_key.public_key() if pq_key else None):
+            # Sign with the digest resolved against the policies above
+            new_cert = builder.sign(ca_key, sign_hash, default_backend(),
+                                    rsa_padding=rsa_padding_for(ca_key, sign_hash))
+            # The CT policy (embed SCTs, ct_required) applies to this builder as
+            # it does to the CSR trunk and the lifecycle service
+            from utils.ct_client import apply_ct_policy
+            if not override:  # refused before the CT logs see a pre-certificate, again under the lock
+                refuse_taken_subject(ca, new_cert, source='manual', locked=False, requester=(
+                    g.current_user.username if hasattr(g, 'current_user') else None))
+            try:
+                new_cert, _ = apply_ct_policy(new_cert, ca_cert, ca_key)
+            except ValueError as e:
+                return error_response(str(e), 400)
 
-        # Save to database
-        # Extract SKI/AKI from issued cert
-        cert_ski = None
-        cert_aki = None
-        try:
-            ext = new_cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_KEY_IDENTIFIER)
-            cert_ski = ext.value.key_identifier.hex(':').upper()
-        except Exception:
-            pass
-        try:
-            ext = new_cert.extensions.get_extension_for_oid(ExtensionOID.AUTHORITY_KEY_IDENTIFIER)
-            if ext.value.key_identifier:
-                cert_aki = ext.value.key_identifier.hex(':').upper()
-        except Exception:
-            pass
+            # B is built from A once A exists: its extension holds A's hash
+            pq_cert = None
+            if pair:
+                from services.cert.related_pair import RelatedCertificateRefused, pq_builder_from
+                try:
+                    pq_builder = pq_builder_from(new_cert, pq_key.public_key())
+                except RelatedCertificateRefused as e:
+                    return error_response(str(e), 400)
+                pq_cert = pq_builder.sign(ca_key, sign_hash, default_backend(),
+                                          rsa_padding=rsa_padding_for(ca_key, sign_hash))
+                try:
+                    pq_cert, _ = apply_ct_policy(pq_cert, ca_cert, ca_key)
+                except ValueError as e:
+                    return error_response(str(e), 400)
 
-        db_cert = Certificate(
-            refid=str(uuid.uuid4())[:8],
-            descr=data.get('description') or data['cn'] or (final_san_dns[0] if final_san_dns else ''),
-            caref=ca.refid,
-            crt=base64.b64encode(cert_pem.encode()).decode(),
-            prv=encrypt_private_key(base64.b64encode(key_pem.encode()).decode()),
-            cert_type=cert_type,
-            subject=new_cert.subject.rfc4514_string(),
-            issuer=new_cert.issuer.rfc4514_string(),
-            serial_number=format(new_cert.serial_number, 'x'),
-            aki=cert_aki,
-            ski=cert_ski,
-            valid_from=not_before,
-            valid_to=not_after,
-            san_dns=json.dumps(final_san_dns),
-            san_ip=json.dumps(final_san_ip),
-            san_email=json.dumps(final_san_email),
-            san_uri=json.dumps(final_san_uri),
-            san_upn=json.dumps(final_san_upn) if final_san_upn else None,
-            ocsp_must_staple=bool(data.get('ocsp_must_staple')),
-            template_id=template.id if template else None,
-            template_overrides=template_overrides,
-            created_by=g.current_user.username if hasattr(g, 'current_user') else None
-        )
+        def _row(issued, private_key, descr, overrides):
+            cert_pem = issued.public_bytes(serialization.Encoding.PEM).decode('utf-8')
+            key_pem = private_key_to_pem(private_key).decode('utf-8')
+            # Extract SKI/AKI from issued cert
+            cert_ski = None
+            cert_aki = None
+            try:
+                ext = issued.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_KEY_IDENTIFIER)
+                cert_ski = ext.value.key_identifier.hex(':').upper()
+            except Exception:
+                pass
+            try:
+                ext = issued.extensions.get_extension_for_oid(ExtensionOID.AUTHORITY_KEY_IDENTIFIER)
+                if ext.value.key_identifier:
+                    cert_aki = ext.value.key_identifier.hex(':').upper()
+            except Exception:
+                pass
+            return Certificate(
+                refid=str(uuid.uuid4())[:8],
+                descr=descr,
+                caref=ca.refid,
+                crt=base64.b64encode(cert_pem.encode()).decode(),
+                prv=encrypt_private_key(base64.b64encode(key_pem.encode()).decode()),
+                cert_type=cert_type,
+                subject=issued.subject.rfc4514_string(),
+                issuer=issued.issuer.rfc4514_string(),
+                serial_number=issued.serial_number,
+                aki=cert_aki,
+                ski=cert_ski,
+                valid_from=not_before,
+                valid_to=not_after,
+                san_dns=json.dumps(final_san_dns),
+                san_ip=json.dumps(final_san_ip),
+                san_email=json.dumps(final_san_email),
+                san_uri=json.dumps(final_san_uri),
+                san_upn=json.dumps(final_san_upn) if final_san_upn else None,
+                ocsp_must_staple=bool(data.get('ocsp_must_staple')),
+                template_id=template.id if template else None,
+                template_overrides=overrides,
+                created_by=g.current_user.username if hasattr(g, 'current_user') else None
+            )
 
+        descr = data.get('description') or data['cn'] or (final_san_dns[0] if final_san_dns else '')
+        db_cert = _row(new_cert, new_key, descr, template_overrides)
         db.session.add(db_cert)
+        db_pq = None
+        if pair:
+            # A takes its id first: B names it, then A names B back, in one commit
+            db.session.flush()
+            db_pq = _row(pq_cert, pq_key, f'{descr} ({pair[1]})', compute_template_overrides(
+                template, key_type=pair[1], validity_seconds=validity_seconds,
+                key_usage=requested_ku, inherited_key_usage=inherited_ku,
+                public_key=pq_key.public_key(), ekus=eku_oids))
+            db_pq.related_certificate_id, db_pq.hybrid_role = db_cert.id, 'pq'
+            db_pq.subject_holder = lineage(db_cert)  # one entity: B is issued with A
+            db.session.add(db_pq)
+            db.session.flush()
+            db_cert.related_certificate_id, db_cert.hybrid_role = db_pq.id, 'classical'
+        # One count per certificate issued, committed with the certificates
+        for _issued in filter(None, (db_cert, db_pq)):
+            next_ca_serial(ca)
+        overridden = refuse_taken_subject(
+            ca, new_cert, own=[db_cert, db_pq], override=override, source='manual',
+            requester=g.current_user.username if hasattr(g, 'current_user') else None)
         ok, err = safe_commit(logger, "Failed to create certificate")
         if not ok:
             return err
+        if overridden is not None:
+            audit_override(ca, db_cert, overridden,
+                           g.current_user.username if hasattr(g, 'current_user') else 'system')
 
         # Audit log
-        try:
-            AuditService.log_action(
-                action='certificate_created',
-                resource_type='certificate',
-                resource_id=str(db_cert.id),
-                resource_name=data['cn'],
-                details=f"CA: {ca.id}, CN: {data['cn']}",
-                user_id=g.current_user.id if hasattr(g, 'current_user') else None
-            )
-        except Exception:
-            pass
+        for row in [db_cert] + ([db_pq] if db_pq is not None else []):
+            try:
+                AuditService.log_action(
+                    action='certificate_created',
+                    resource_type='certificate',
+                    resource_id=str(row.id),
+                    resource_name=data['cn'],
+                    details=f"CA: {ca.id}, CN: {data['cn']}"
+                            + (f", hybrid pair ({row.hybrid_role})" if row.hybrid_role else ''),
+                    user_id=g.current_user.id if hasattr(g, 'current_user') else None
+                )
+            except Exception:
+                pass
 
         # Serialize once, before emitting. The bus fans out to webhook (async),
         # email and WebSocket subscribers, some of which commit the session and
         # thus expire ORM instances — re-reading db_cert afterwards could raise
         # ObjectDeletedError. Reuse this snapshot for the response.
         cert_dict = db_cert.to_dict()
+        pq_dict = db_pq.to_dict() if db_pq is not None else None
         ca_refid = ca.refid
 
         # Single lifecycle event — the bus fans out to webhook (async),
@@ -609,6 +748,13 @@ def create_certificate():
         username = g.current_user.username if hasattr(g, 'current_user') else 'system'
         from services.webhook_service import emit_cert_issued
         emit_cert_issued(cert_dict, ca_refid=ca_refid, actor=username)
+        if pq_dict is not None:
+            emit_cert_issued(pq_dict, ca_refid=ca_refid, actor=username)
+            return created_response(
+                data={'certificate': cert_dict, 'related': pq_dict},
+                message='Hybrid certificate pair created successfully',
+                meta=notices_mod.meta_with_notices(notices),
+            )
 
         return created_response(
             data=cert_dict,
@@ -616,9 +762,16 @@ def create_certificate():
             meta=notices_mod.meta_with_notices(notices),
         )
 
+    except SubjectTaken as e:
+        return taken_response(e)
     except FipsRestricted:
         db.session.rollback()
         raise  # the app handler answers 400 with the FIPS problem type
+    except SecretUnreadable as e:
+        # The message names the secret, never its value: the operator knows what to restore
+        db.session.rollback()
+        logger.error(f"Failed to create certificate: {e}")
+        return error_response(str(e), 500)
     except Exception as e:
         db.session.rollback()
         logger.error(f"Failed to create certificate: {e}")

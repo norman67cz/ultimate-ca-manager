@@ -10,13 +10,14 @@ from datetime import datetime
 from models import db, CertificateTemplate, CA, CATemplatePin
 from utils.datetime_utils import utc_now
 from utils import key_algorithms
+from utils.issuance_defaults import BASELINE_ISSUE_KEY, default_issue_key_type
+from utils.validity import SECONDS_PER_DAY, stored_validity
 import logging
 
 logger = logging.getLogger(__name__)
 
-# Key types a template may ask for: X.509 issuance cannot generate an Edwards key.
-TEMPLATE_KEY_TYPES = tuple(
-    a.label for a in key_algorithms.algorithms() if a.family in ('RSA', 'EC'))
+# Key types a template may ask for: those issuance generates (TrustStore id), no Edwards key.
+TEMPLATE_KEY_TYPES = tuple(a.label for a in key_algorithms.algorithms() if a.trust_store_id)
 
 
 def template_key_type_label(value) -> Optional[str]:
@@ -42,7 +43,7 @@ class TemplateService:
             "name": "Web Server (TLS/SSL)",
             "description": "SSL/TLS certificate for web servers (HTTPS). Compatible with Apache, Nginx, IIS. Validity: 397 days (Apple/Chrome limit).",
             "template_type": "web_server",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 397,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -67,7 +68,7 @@ class TemplateService:
             "name": "Email Certificate (S/MIME)",
             "description": "S/MIME certificate for email encryption and digital signatures. Compatible with Outlook, Thunderbird, Apple Mail.",
             "template_type": "email",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 397,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -92,7 +93,7 @@ class TemplateService:
             "name": "VPN Server",
             "description": "VPN server certificate for OpenVPN, IPsec, WireGuard. Includes serverAuth and ipsecEndSystem extended key usage.",
             "template_type": "vpn_server",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 825,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -117,7 +118,7 @@ class TemplateService:
             "name": "VPN Client",
             "description": "VPN client certificate for user authentication. Compatible with OpenVPN, IPsec clients.",
             "template_type": "vpn_client",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 397,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -142,7 +143,7 @@ class TemplateService:
             "name": "Code Signing",
             "description": "Code signing certificate for software developers. Sign executables, scripts, packages. Validity: 3 years max.",
             "template_type": "code_signing",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 1095,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -167,7 +168,7 @@ class TemplateService:
             "name": "OCSP Signing",
             "description": "Delegated OCSP responder signing certificate (RFC 6960). Short validity recommended; issue from the CA whose responses it signs.",
             "template_type": "ocsp_signing",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 90,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -192,7 +193,7 @@ class TemplateService:
             "name": "Client Authentication",
             "description": "Client authentication certificate for user/device authentication. Compatible with 802.1X, RADIUS, mTLS.",
             "template_type": "client_auth",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 397,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -217,7 +218,7 @@ class TemplateService:
             "name": "Smartcard Logon",
             "description": "Windows smartcard / PKINIT logon certificate for Active Directory. Pairs clientAuth with the Microsoft Smartcard Logon EKU and carries the user's UPN as an otherName SAN.",
             "template_type": "smartcard_logon",
-            "key_type": "RSA-2048",
+            "key_type": BASELINE_ISSUE_KEY,
             "validity_days": 397,
             "digest": "sha256",
             "dn_template": json.dumps({
@@ -298,7 +299,7 @@ class TemplateService:
             name=data['name'],
             description=data.get('description', ''),
             template_type=data.get('template_type', 'custom'),
-            key_type=_required_template_key_type(data.get('key_type') or 'RSA-2048'),
+            key_type=_required_template_key_type(data.get('key_type') or default_issue_key_type()),
             validity_days=data.get('validity_days', 397),
             digest=data.get('digest', 'sha256'),
             dn_template=json.dumps(data.get('dn_template', {})),
@@ -455,6 +456,7 @@ class TemplateService:
             "template_type": template.template_type,
             "key_type": template.key_type,
             "validity_days": template.validity_days,
+            "validity_seconds": stored_validity(template),
             "digest": template.digest,
             "dn": rendered_dn,
             "extensions": extensions
@@ -485,6 +487,9 @@ class TemplateService:
         template = db.session.get(CertificateTemplate, template_id)
         if not template:
             raise ValueError(f"Template with id {template_id} not found")
+        # A disabled pin offers nothing, and as the CA's only pin narrows it to nothing
+        if not template.is_active:
+            raise ValueError(f"Template '{template.name}' is disabled")
         
         # Check if already pinned
         existing = CATemplatePin.query.filter_by(ca_id=ca_id, template_id=template_id).first()
@@ -629,9 +634,9 @@ class TemplateService:
 
 # Fields a request is allowed to override while keeping the template link;
 # the link is kept and the divergences are recorded instead (option 2 of
-# #258: "keep the link, flag it"). KU/EKU never appear here by design — a
-# template's extensions are imposed, not overridable (issue #226).
-_TEMPLATE_OVERRIDABLE_FIELDS = ('key_type', 'validity_days', 'digest')
+# #258: "keep the link, flag it"). A requested key usage is one (#474); EKUs
+# stay the template's (#226).
+_TEMPLATE_OVERRIDABLE_FIELDS = ('key_type', 'validity_days', 'digest', 'key_usage')
 
 
 def disabled_template_error(template_id):
@@ -754,7 +759,8 @@ def _normalize_key_type_label(value):
     if by_curve:
         return by_curve
     alias = key_algorithms.get(v)
-    if alias is not None and alias.family == 'EC' and alias.param.startswith('BP'):
+    if alias is not None and (alias.family == 'ML-DSA'
+                              or (alias.family == 'EC' and alias.param.startswith('BP'))):
         return alias.label
     uppered = v.upper()
     # Any RSA-/EC- spelling passes through so an unregistered size still compares.
@@ -771,7 +777,8 @@ def _normalize_key_type_label(value):
 
 
 def compute_template_overrides(template, key_type=None, validity_days=None,
-                               digest=None):
+                               digest=None, key_usage=None, inherited_key_usage=None,
+                               public_key=None, ekus=None, validity_seconds=None):
     """Compare effective issuance values against a template's declared defaults.
 
     Only the parameters actually provided are compared — pass None for any
@@ -794,15 +801,33 @@ def compute_template_overrides(template, key_type=None, validity_days=None,
     if eff_key and tpl_key and eff_key != tpl_key:
         divergent.append('key_type')
 
-    if validity_days is not None and template.validity_days is not None:
-        try:
-            if int(validity_days) != int(template.validity_days):
-                divergent.append('validity_days')
-        except (TypeError, ValueError):
-            pass
+    # The effective durations in seconds (#477); the field keeps its name
+    try:
+        effective = (int(validity_seconds) if validity_seconds is not None
+                     else None if validity_days is None else int(validity_days) * SECONDS_PER_DAY)
+        declared = stored_validity(template)
+    except (TypeError, ValueError):
+        effective = declared = None
+    if effective is not None and declared is not None and effective != declared:
+        divergent.append('validity_days')
 
     if digest is not None and template.digest:
         if str(digest).lower() != str(template.digest).lower():
             divergent.append('digest')
+
+    # A requested KeyUsage (flags) against the one the template would have given,
+    # both fitted to *public_key* when known: only bits the certificate would carry count
+    if key_usage is not None and inherited_key_usage is not None:
+        if public_key is not None:
+            from cryptography import x509
+            from utils.leaf_key_usage import key_usage_for_key, no_key_usage_bits
+
+            def _fitted(flags):
+                usage = x509.KeyUsage(**{**no_key_usage_bits(), **{k: bool(v) for k, v in flags.items()}})
+                return key_usage_for_key(public_key, usage, ekus)
+            if _fitted(key_usage) != _fitted(inherited_key_usage):
+                divergent.append('key_usage')
+        elif {k for k, v in key_usage.items() if v} != {k for k, v in inherited_key_usage.items() if v}:
+            divergent.append('key_usage')
 
     return json.dumps(divergent) if divergent else None

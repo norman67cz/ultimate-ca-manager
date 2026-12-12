@@ -1,18 +1,18 @@
 import { useTranslation } from 'react-i18next'
-import { ShieldCheck } from '@phosphor-icons/react'
-import { CompactSection, CompactGrid, CompactField } from '../../components'
+import { Section, Facts } from '../../components/atelier'
 
-// The 2FA state the login applies, as the users API reports it.
-export default function UserSecuritySection({ user }) {
+// The 2FA state the login applies, as the users API reports it: a factor off is neutral, an exemption warns.
+export default function UserSecuritySection({ user, children }) {
   const { t } = useTranslation()
-  const yesNo = (value) => (value ? t('common.yes') : t('common.no'))
+  const onOff = (on) => (on ? ['good', t('common.enabled')] : ['muted', t('common.disabled')])
   return (
-    <CompactSection title={t('common.security')} icon={ShieldCheck} iconClass="icon-bg-purple">
-      <CompactGrid columns={1}>
-        <CompactField autoIcon="enable2FA" label={t('common.twoFactorAuth')} value={yesNo(user.two_factor_enabled)} />
-        <CompactField autoIcon="totp" label={t('common.totp', 'TOTP')} value={yesNo(user.totp_enabled)} />
-        <CompactField autoIcon="totp" label={t('users.exempt2faLabel')} value={yesNo(user.totp_exempt)} />
-      </CompactGrid>
-    </CompactSection>
+    <Section title={t('common.security')}>
+      <Facts items={[
+        { label: t('common.twoFactorAuth'), state: onOff(user.two_factor_enabled) },
+        { label: t('common.totp', 'TOTP'), state: onOff(user.totp_enabled) },
+        { label: t('users.exempt2faLabel'), state: user.totp_exempt ? ['warn', t('common.yes')] : ['muted', t('common.no')] },
+      ]} />
+      {children}
+    </Section>
   )
 }

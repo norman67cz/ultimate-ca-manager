@@ -45,12 +45,14 @@ def _certificates(doc):
     now = utc_now()
     # Live certificates only: a superseded copy kept for the record and a row
     # holding only a signing request are neither of them a served certificate
-    certs = issued_certificates(include_archived=False)
+    from auth.ca_scope import ALL
+    certs = issued_certificates(include_archived=False, scope=ALL)
     total = certs.count()
     revoked = certs.filter(revoked_condition()).count()
     expired = certs.filter(expired_condition(now)).count()
     # Lifecycle state: the expiry windows below overlap the valid ones on
-    # purpose, they answer "what needs renewing", not "what state is it in"
+    # purpose, they answer "what needs renewing", not "what state is it in";
+    # a certificate of 7 days or less needs it in its last third only (#477)
     valid = certs.filter(valid_condition(now, exclude_expiring=False)).count()
     exp30 = certs.filter(expiring_condition(now, days=30)).count()
     exp7 = certs.filter(expiring_condition(now, days=7)).count()
@@ -58,8 +60,12 @@ def _certificates(doc):
     doc.metric('ucm_certificates', valid, help_text=h, status='valid')
     doc.metric('ucm_certificates', revoked, status='revoked')
     doc.metric('ucm_certificates', expired, status='expired')
-    doc.metric('ucm_certificates_expiring', exp30, help_text="Active certs expiring within a window", days='30')
+    doc.metric('ucm_certificates_expiring', exp30, help_text="Active certs expiring within a window, short-lived ones in their last third", days='30')
     doc.metric('ucm_certificates_expiring', exp7, days='7')
+    # Neither revoked nor expired, under a revoked CA: path validation fails (#479)
+    from services.cert.chain_revocation import chain_revoked_bucket
+    doc.metric('ucm_certificates_chain_revoked', certs.filter(chain_revoked_bucket(now)).count(),
+               help_text="Certificates neither revoked nor expired under a revoked CA")
 
 
 def _cas(doc):
@@ -75,10 +81,14 @@ def _cas(doc):
 
 def _scheduler(doc):
     from services.scheduler_service import get_scheduler
-    statuses = get_scheduler().get_all_tasks_status()
+    scheduler = get_scheduler()
+    statuses = scheduler.get_all_tasks_status()
+    doc.metric('ucm_scheduler_state_stale', 1 if scheduler.state_is_stale() else 0,
+               help_text="1 if the scheduler process stopped reporting, else 0")
     doc_help_runs = "Total executions of a scheduler task"
     doc_help_dur = "Last execution duration of a scheduler task (ms)"
     doc_help_fail = "1 if the task's last run errored, else 0"
+    doc_help_warn = "1 if the task's last run ended with a warning, else 0"
     for name, st in statuses.items():
         doc.metric('ucm_scheduler_task_runs_total', st.get('run_count', 0),
                    mtype='counter', help_text=doc_help_runs, task=name)
@@ -86,6 +96,8 @@ def _scheduler(doc):
                    help_text=doc_help_dur, task=name)
         doc.metric('ucm_scheduler_task_failed', 1 if st.get('last_error') else 0,
                    help_text=doc_help_fail, task=name)
+        doc.metric('ucm_scheduler_task_warning', 1 if st.get('last_status') == 'warning' else 0,
+                   help_text=doc_help_warn, task=name)
 
 
 def _webhooks(doc):

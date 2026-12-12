@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -16,7 +16,7 @@ vi.mock('react-i18next', () => ({
 }))
 
 let mockIsMobile = false
-const openWindow = vi.fn()
+const openEntity = vi.fn()
 
 vi.mock('../../contexts', () => ({
   useNotification: () => ({
@@ -28,8 +28,8 @@ vi.mock('../../contexts', () => ({
     isLargeScreen: !mockIsMobile, screenWidth: mockIsMobile ? 375 : 1440,
     sidebarOpen: true, setSidebarOpen: vi.fn(),
   }),
-  useWindowManager: () => ({
-    openWindow, closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity, closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -50,10 +50,10 @@ vi.mock('../../services', () => ({
   usersService: { getAll: vi.fn().mockResolvedValue({ data: [] }) },
 }))
 
+// Smart import opens in its dialog from the import frame
 vi.mock('../../components/SmartImport', () => ({
-  SmartImportWidget: ({ onImportComplete }) => (
-    <button onClick={() => onImportComplete(window.__importResult)}>do-import</button>
-  ),
+  SmartImportModal: ({ isOpen, onImportComplete }) => (isOpen
+    ? <button onClick={() => onImportComplete(window.__importResult)}>do-import</button> : null),
 }))
 
 import OperationsPage from '../OperationsPage'
@@ -65,30 +65,33 @@ const renderPage = () => render(
 describe('OperationsPage — Smart Import opens the sole created entity (#368)', () => {
   beforeEach(() => {
     mockIsMobile = false
-    openWindow.mockReset()
+    openEntity.mockReset()
   })
 
   it('opens the CA when exactly one was imported', async () => {
     window.__importResult = { imported_ids: { cas: [501] } }
     renderPage()
+    fireEvent.click(await screen.findByText('operations.openSmartImport'))
     fireEvent.click(await screen.findByText('do-import'))
-    await waitFor(() => expect(openWindow).toHaveBeenCalledWith('ca', 501))
+    await waitFor(() => expect(openEntity).toHaveBeenCalledWith('ca', 501))
   })
 
   it('opens nothing when exactly one CSR was imported (no detail window)', async () => {
     window.__importResult = { imported_ids: { csrs: [502] } }
     renderPage()
+    fireEvent.click(await screen.findByText('operations.openSmartImport'))
     fireEvent.click(await screen.findByText('do-import'))
     // Give any (wrong) async open a chance to fire before asserting it didn't
     await new Promise((r) => setTimeout(r, 0))
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 
   it('opens nothing when two objects were imported', async () => {
     window.__importResult = { imported_ids: { cas: [503], certificates: [504] } }
     renderPage()
+    fireEvent.click(await screen.findByText('operations.openSmartImport'))
     fireEvent.click(await screen.findByText('do-import'))
     await new Promise((r) => setTimeout(r, 0))
-    expect(openWindow).not.toHaveBeenCalled()
+    expect(openEntity).not.toHaveBeenCalled()
   })
 })

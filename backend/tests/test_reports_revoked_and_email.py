@@ -16,6 +16,8 @@ from services import report_service
 from services.email_service import EmailService
 from utils.datetime_utils import utc_now
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 def _post(c, url, body):
     return c.post(url, data=json.dumps(body), content_type='application/json')
@@ -103,6 +105,7 @@ def schedules(app):
     with app.app_context():
         for key in keys:
             SystemConfig.query.filter_by(key=f'report_schedule_{key}').delete()
+            SystemConfig.query.filter_by(key=f'report_last_sent_{key}').delete()
         db.session.commit()
 
 
@@ -162,7 +165,10 @@ def test_test_send_reports_a_failed_delivery(auth_client, monkeypatch):
                         staticmethod(lambda **kw: (False, 'SMTP is not configured or disabled')))
     r = _post(auth_client, '/api/v2/reports/send-test',
               {'report_type': 'ca_hierarchy', 'recipient': 'ops@example.test'})
-    assert r.status_code == 502
+    assert r.status_code == 400, r.data
+    body = r.get_json()
+    assert body['type'] == 'urn:ucm:problem:connection-test-failed'
+    assert body['data']['success'] is False
 
 
 def test_email_carries_the_attachment(app, monkeypatch):

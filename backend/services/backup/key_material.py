@@ -3,9 +3,11 @@
 The exporters used to fall back to the value stored in the database when
 decryption failed, which archives the at-rest ciphertext in the field that a
 restore treats as a PEM: the backup succeeds, and the restored key is
-unusable. Decryption failures abort the backup here instead.
+unusable. Decryption failures abort the backup here instead, but for an HSM
+field already unreadable here: see `decrypt_stored_fields`.
 """
 import base64
+import json
 
 import logging
 
@@ -130,6 +132,30 @@ def decrypt_stored_secret(stored, *, label: str):
     return value
 
 
+def decrypt_stored_fields(stored, *, label: str):
+    """A JSON object whose sensitive values are encrypted one by one, in cleartext: as a whole it
+    looks unencrypted, and the archive would carry ciphertext only this installation can open.
+    A value this key cannot open stays as it is: it does not stop the backup of everything else."""
+    from models.hsm import _is_sensitive_key
+    from utils.encryption import decrypt_value, is_encrypted
+
+    opened = decrypt_stored_secret(stored, label=label)
+    try:
+        fields = json.loads(opened) if opened else None
+    except (json.JSONDecodeError, TypeError):
+        return opened
+    if not isinstance(fields, dict):
+        return opened
+    for name, value in fields.items():
+        if _is_sensitive_key(name) and isinstance(value, str) and value and is_encrypted(value):
+            cleartext = decrypt_value(value)
+            if cleartext:
+                fields[name] = cleartext
+            else:
+                logger.warning("%s: field %s is encrypted under another key, enter it again", label, name)
+    return json.dumps(fields)
+
+
 def key_matches_certificate(pem_key: str, certificate_der_or_pem, *, label: str) -> bool:
     """Whether a stored key is the key of the certificate stored beside it.
 
@@ -159,7 +185,9 @@ def key_matches_certificate(pem_key: str, certificate_der_or_pem, *, label: str)
             data = data.encode()
         certificate = (x509.load_pem_x509_certificate(data)
                        if b'-----BEGIN' in data else x509.load_der_x509_certificate(data))
-        key = serialization.load_pem_private_key(pem_key.encode(), password=None)
+        # Only the public key is compared: OpenSSL's RSA consistency check cost most of a backup
+        key = serialization.load_pem_private_key(pem_key.encode(), password=None,
+                                                 unsafe_skip_rsa_key_validation=True)
     except Exception:
         return True
 

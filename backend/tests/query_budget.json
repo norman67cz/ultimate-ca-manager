@@ -1,0 +1,218 @@
+{
+ "sqlite": {
+  "admin": {
+   "/api/v2/health": [
+    0,
+    1
+   ],
+   "/api/v2/auth/verify": [
+    0,
+    7
+   ],
+   "/api/v2/webhooks": [
+    0,
+    4
+   ],
+   "/api/v2/dashboard/stats": [
+    0,
+    9
+   ],
+   "/api/v2/dashboard/queue?limit=100": [
+    0,
+    10
+   ],
+   "/api/v2/cas": [
+    0,
+    9
+   ],
+   "/api/v2/certificates/stats": [
+    0,
+    6
+   ],
+   "/api/v2/settings/general": [
+    0,
+    4
+   ],
+   "/api/v2/reports/schedule": [
+    0,
+    4
+   ],
+   "/assets/vendor-AbC123.js": [
+    0,
+    1
+   ]
+  },
+  "viewer": {
+   "/api/v2/health": [
+    0,
+    1
+   ],
+   "/api/v2/auth/verify": [
+    0,
+    8
+   ],
+   "/api/v2/webhooks": [
+    0,
+    4
+   ],
+   "/api/v2/dashboard/stats": [
+    0,
+    10
+   ],
+   "/api/v2/dashboard/queue?limit=100": [
+    0,
+    11
+   ],
+   "/api/v2/cas": [
+    0,
+    10
+   ],
+   "/api/v2/certificates/stats": [
+    0,
+    7
+   ],
+   "/api/v2/settings/general": [
+    0,
+    4
+   ],
+   "/api/v2/reports/schedule": [
+    0,
+    4
+   ],
+   "/assets/vendor-AbC123.js": [
+    0,
+    1
+   ]
+  }
+ },
+ "postgresql": {
+  "admin": {
+   "/api/v2/health": [
+    0,
+    1
+   ],
+   "/api/v2/auth/verify": [
+    0,
+    7
+   ],
+   "/api/v2/webhooks": [
+    0,
+    4
+   ],
+   "/api/v2/dashboard/stats": [
+    0,
+    9
+   ],
+   "/api/v2/dashboard/queue?limit=100": [
+    0,
+    10
+   ],
+   "/api/v2/cas": [
+    0,
+    9
+   ],
+   "/api/v2/certificates/stats": [
+    0,
+    6
+   ],
+   "/api/v2/settings/general": [
+    0,
+    4
+   ],
+   "/api/v2/reports/schedule": [
+    0,
+    4
+   ],
+   "/assets/vendor-AbC123.js": [
+    0,
+    1
+   ]
+  },
+  "viewer": {
+   "/api/v2/health": [
+    0,
+    1
+   ],
+   "/api/v2/auth/verify": [
+    0,
+    8
+   ],
+   "/api/v2/webhooks": [
+    0,
+    4
+   ],
+   "/api/v2/dashboard/stats": [
+    0,
+    10
+   ],
+   "/api/v2/dashboard/queue?limit=100": [
+    0,
+    11
+   ],
+   "/api/v2/cas": [
+    0,
+    10
+   ],
+   "/api/v2/certificates/stats": [
+    0,
+    7
+   ],
+   "/api/v2/settings/general": [
+    0,
+    4
+   ],
+   "/api/v2/reports/schedule": [
+    0,
+    4
+   ],
+   "/assets/vendor-AbC123.js": [
+    0,
+    1
+   ]
+  }
+ },
+ "postgresql+sql-sessions": {
+  "admin": {
+   "/api/v2/health": [
+    3,
+    1
+   ],
+   "/api/v2/auth/verify": [
+    3,
+    7
+   ],
+   "/api/v2/webhooks": [
+    3,
+    4
+   ],
+   "/api/v2/dashboard/stats": [
+    3,
+    9
+   ],
+   "/api/v2/dashboard/queue?limit=100": [
+    3,
+    10
+   ],
+   "/api/v2/cas": [
+    3,
+    9
+   ],
+   "/api/v2/certificates/stats": [
+    3,
+    6
+   ],
+   "/api/v2/settings/general": [
+    3,
+    4
+   ],
+   "/api/v2/reports/schedule": [
+    3,
+    4
+   ],
+   "/assets/vendor-AbC123.js": [
+    0,
+    1
+   ]
+  }
+ }
+}

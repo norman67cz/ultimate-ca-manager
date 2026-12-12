@@ -79,6 +79,9 @@ def _score_key_strength(cert_dict):
     if not key_algo and key_type:
         key_algo = key_type
 
+    pq = _post_quantum(cert_dict, ('key_algorithm', 'key_algo', 'key_type'))
+    if pq:
+        return {'score': _pq_key_points(pq), 'max': max_points, 'reason': pq.label}
     if 'EC' in key_algo or 'ECDSA' in key_algo or 'P-' in key_algo or 'PRIME' in key_type:
         score, reason = _score_ec_key(cert_dict, key_size)
     elif 'ED25519' in key_algo or 'ED448' in key_algo:
@@ -101,6 +104,23 @@ def _score_key_strength(cert_dict):
     return {'score': score, 'max': max_points, 'reason': reason}
 
 
+def _post_quantum(cert_dict, fields):
+    for field in fields:
+        pq = key_algorithms.post_quantum_info(cert_dict.get(field))
+        if pq:
+            return pq
+    return None
+
+
+# ML-DSA scores like the NIST curve of its category: 44 as P-256, 65 as P-384, 87 as P-521
+_ML_DSA_POINTS = {2: 25, 3: 30, 5: 30}
+
+
+def _pq_key_points(pq):
+    """SLH-DSA (hash-based) scores full; ML-DSA as the classical curve of its category."""
+    return 30 if pq.family == 'SLH-DSA' else _ML_DSA_POINTS.get(pq.security_level, 25)
+
+
 # Brainpool scores like the NIST curve of the same size (BSI TR-02102-1)
 _EC_POINTS = {'EC-P256': (25, 'ECDSA P-256'), 'EC-P384': (30, 'ECDSA P-384'),
               'EC-P521': (30, 'ECDSA P-521'), 'EC-BP256': (25, 'ECDSA brainpoolP256r1'),
@@ -113,7 +133,15 @@ def key_algo_sort_points():
     and 1024, scored by ``_score_key_strength`` itself for the SQL sort."""
     spellings = [(a.legacy_key_algo, a.key_size) for a in key_algorithms.ALGORITHMS]
     spellings += [('RSA 8192', 8192), ('RSA 1024', 1024)]
+    spellings += [(n.label, None) for n in key_algorithms.slh_dsa_names()]
     return [(s, _score_key_strength({'key_algo': s, 'key_size': n})['score']) for s, n in spellings]
+
+
+def key_algo_sort_levels():
+    """``(key_algo spelling, NIST category)`` of every post-quantum key, which
+    breaks ties between equal key strength points in the SQL sort."""
+    levels = [(a.legacy_key_algo, a.security_level) for a in key_algorithms.ALGORITHMS if a.security_level]
+    return levels + [(n.label, n.security_level) for n in key_algorithms.slh_dsa_names()]
 
 
 def _score_ec_key(cert_dict, key_size):
@@ -146,6 +174,10 @@ def _score_signature(cert_dict):
     if not sig_algo:
         return {'score': 10, 'max': max_points, 'reason': 'Unknown'}
 
+    pq = _post_quantum(cert_dict, ('signature_algorithm',))
+    if pq:  # the scheme fixes its own hash (SHAKE256 or SHA-2 inside it)
+        return {'score': max_points, 'max': max_points, 'reason': pq.label}
+
     if 'SHA512' in sig_algo or 'SHA-512' in sig_algo:
         score, reason = max_points, 'SHA-512'
     elif 'SHA384' in sig_algo or 'SHA-384' in sig_algo:
@@ -164,6 +196,18 @@ def _score_signature(cert_dict):
     return {'score': score, 'max': max_points, 'reason': reason}
 
 
+def _short_lived(cert_dict):
+    """Whether the dict's valid_from to valid_to, inclusive, is 7 days or less."""
+    from datetime import datetime
+    from utils.validity import SHORT_LIVED_MAX_SECONDS
+    try:
+        start, end = (datetime.fromisoformat(str(cert_dict.get(k)).replace('Z', '+00:00'))
+                      for k in ('valid_from', 'valid_to'))
+    except (TypeError, ValueError):
+        return False
+    return (end - start).total_seconds() < SHORT_LIVED_MAX_SECONDS - 0.5
+
+
 def _score_validity(cert_dict):
     """Score validity status (max 25 points)."""
     max_points = 25
@@ -175,6 +219,10 @@ def _score_validity(cert_dict):
 
     if status == 'expired':
         return {'score': 0, 'max': max_points, 'reason': 'expired'}
+
+    # A short-lived (#477) certificate is not penalised for the little time it has
+    if days_remaining is not None and days_remaining > 0 and _short_lived(cert_dict):
+        return {'score': max_points, 'max': max_points, 'reason': 'valid'}
 
     if days_remaining is not None:
         if days_remaining <= 0:

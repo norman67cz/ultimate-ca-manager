@@ -3,14 +3,28 @@
  */
 import { apiClient, buildQueryString } from './apiClient'
 import { runInBatches } from '../lib/bulkChunks'
+import { peekRead } from '../lib/sharedRequest'
 
 export const certificatesService = {
   async getAll(filters = {}) {
     return apiClient.get(`/certificates${buildQueryString(filters)}`)
   },
 
+  peekAll(filters = {}) {
+    return peekRead(`/certificates${buildQueryString(filters)}`)
+  },
+
   async getStats() {
     return apiClient.get('/certificates/stats')
+  },
+
+  peekStats() {
+    return peekRead('/certificates/stats')
+  },
+
+  // One PEM certificate read in the detail shape, for the issue form (#474); nothing is stored
+  async prefill(pem) {
+    return apiClient.post('/certificates/prefill', { pem })
   },
 
   async getById(id) {
@@ -25,12 +39,29 @@ export const certificatesService = {
     return apiClient.patch(`/certificates/${id}`, { descr })
   },
 
-  async revoke(id, reason) {
-    return apiClient.post(`/certificates/${id}/revoke`, { reason })
+  // An empty comment removes it (#454)
+  async updateComment(id, comment) {
+    return apiClient.patch(`/certificates/${id}`, { comment })
+  },
+
+  // revokeRelated: also revoke the other member of a hybrid pair (server default: true)
+  async revoke(id, reason, { revokeRelated } = {}) {
+    return apiClient.post(`/certificates/${id}/revoke`, {
+      reason,
+      ...(revokeRelated !== undefined && { revoke_related: !!revokeRelated }),
+    })
   },
 
   async unhold(id) {
     return apiClient.post(`/certificates/${id}/unhold`)
+  },
+
+  // A revocation no CRL or OCSP answer carried (#450); acknowledgeUnknown for one older than the record of it
+  async liftLocalRevocation(id, { acknowledgeUnknown = false } = {}) {
+    return apiClient.post(`/certificates/${id}/lift-local-revocation`, {
+      confirm: true,
+      ...(acknowledgeUnknown && { acknowledge_unknown_publication: true }),
+    })
   },
 
   async renew(id, body = {}) {
@@ -45,6 +76,7 @@ export const certificatesService = {
       include_root: options.includeRoot ?? false,
       password: options.password,
       legacy: options.legacy ?? false,
+      ...(options.chainVariant ? { chain_variant: options.chainVariant } : {}),
     }, { responseType: 'blob' })
   },
 
@@ -72,14 +104,19 @@ export const certificatesService = {
     })
   },
 
-  // Bulk operations, split at the server's cap of 100 ids per request
-  async bulkRevoke(ids, reason = 'unspecified') {
+  // Bulk operations, split at the server's cap of 100 ids per request; relatedOf(id)
+  // names the other member of a hybrid pair so both land in the same request
+  async bulkRevoke(ids, reason = 'unspecified', { revokeRelated, relatedOf } = {}) {
     return runInBatches(ids, (batch) =>
-      apiClient.post('/certificates/bulk/revoke', { ids: batch, reason }))
+      apiClient.post('/certificates/bulk/revoke', {
+        ids: batch,
+        reason,
+        ...(revokeRelated !== undefined && { revoke_related: !!revokeRelated }),
+      }), { relatedOf })
   },
-  async bulkRenew(ids) {
+  async bulkRenew(ids, { relatedOf } = {}) {
     return runInBatches(ids, (batch) =>
-      apiClient.post('/certificates/bulk/renew', { ids: batch }))
+      apiClient.post('/certificates/bulk/renew', { ids: batch }), { relatedOf })
   },
   async bulkDelete(ids) {
     return runInBatches(ids, (batch) =>

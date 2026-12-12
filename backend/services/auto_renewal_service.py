@@ -14,13 +14,18 @@ import logging
 from sqlalchemy.orm.exc import ObjectDeletedError
 
 from models import db, Certificate, CA, SystemConfig
-from services.cert.renewal import RenewalError, SERIAL_UNSET, renew_certificate_in_place
+from services.cert.renewal import (RenewalError, SERIAL_UNSET, check_renewable,
+                                  renew_certificate_in_place)
 from utils.datetime_utils import to_naive_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
 # Actor of scheduled renewals: audit entries, approval requests, CRLs
 AUTO_RENEWAL_ACTOR = 'auto-renewal'
+# The pass runs every 12 hours: a certificate meets one in its last third only when that third
+# lasts a pass or more, so shorter lifetimes are left to their protocol (#477)
+PASS_INTERVAL = datetime.timedelta(hours=12)
+MIN_RENEWABLE_LIFETIME = 3 * PASS_INTERVAL
 
 # Settings stored as 'true' / 'false'
 _FLAG_KEYS = ('enabled', 'notify_on_renewal', 'notify_on_failure')
@@ -57,18 +62,23 @@ class AutoRenewalService:
             'notify_on_failure': True,
         }
 
-        enabled = SystemConfig.query.filter_by(key='auto_renewal_enabled').first()
+        # One query for the five settings: the dashboard queue reads them on every request
+        stored = {row.key: row for row in SystemConfig.query.filter(SystemConfig.key.in_((
+            'auto_renewal_enabled', 'auto_renewal_days', 'auto_renewal_sources',
+            'auto_renewal_notify_on_renewal', 'auto_renewal_notify_on_failure')))}
+
+        enabled = stored.get('auto_renewal_enabled')
         if enabled:
             config['enabled'] = enabled.value == 'true'
 
-        days = SystemConfig.query.filter_by(key='auto_renewal_days').first()
+        days = stored.get('auto_renewal_days')
         if days:
             try:
                 config['days_before_expiry'] = int(days.value)
             except (TypeError, ValueError):
                 logger.warning("Setting auto_renewal_days is not an integer; ignored")
 
-        sources = SystemConfig.query.filter_by(key='auto_renewal_sources').first()
+        sources = stored.get('auto_renewal_sources')
         if sources:
             parsed = _json_list('auto_renewal_sources', sources.value)
             if parsed is not None and all(isinstance(v, str) for v in parsed):
@@ -77,7 +87,7 @@ class AutoRenewalService:
                 logger.warning("Setting auto_renewal_sources holds non-string values; ignored")
 
         for flag in ('notify_on_renewal', 'notify_on_failure'):
-            row = SystemConfig.query.filter_by(key=f'auto_renewal_{flag}').first()
+            row = stored.get(f'auto_renewal_{flag}')
             if row:
                 config[flag] = row.value == 'true'
         return config
@@ -132,10 +142,13 @@ class AutoRenewalService:
             # the scheduler; the device renews through its protocol
             Certificate.prv.isnot(None),
             Certificate.prv != '',
-            Certificate.source.in_(config['renewal_sources'])
+            Certificate.source.in_(config['renewal_sources']),
+            # A certificate of a Windows enrollment profile renews through Windows only
+            Certificate.windows_profile_id.is_(None),
         ).all()
 
-        return [c for c in certs if AutoRenewalService._in_renewal_window(c, config['days_before_expiry'])]
+        return [c for c in certs if not AutoRenewalService._too_short(c)
+                and AutoRenewalService._in_renewal_window(c, config['days_before_expiry'])]
 
     @staticmethod
     def waiting_certificates(config) -> dict:
@@ -152,15 +165,24 @@ class AutoRenewalService:
             Certificate.valid_to <= now + datetime.timedelta(days=config['days_before_expiry']),
             Certificate.valid_to >= now,
         ).all()
-        waiting = {'not_yet_due': 0, 'no_private_key': 0, 'source_excluded': 0}
+        waiting = {'not_yet_due': 0, 'no_private_key': 0, 'source_excluded': 0, 'too_short': 0}
         for cert in rows:
             if not cert.prv:
                 waiting['no_private_key'] += 1
             elif cert.source not in config['renewal_sources']:
                 waiting['source_excluded'] += 1
+            elif AutoRenewalService._too_short(cert):
+                waiting['too_short'] += 1
             elif not AutoRenewalService._in_renewal_window(cert, config['days_before_expiry']):
                 waiting['not_yet_due'] += 1
         return waiting
+
+    @staticmethod
+    def _too_short(cert) -> bool:
+        """Whether the lifetime is under MIN_RENEWABLE_LIFETIME, which the pass does not renew."""
+        if cert.valid_from is None:
+            return False
+        return to_naive_utc(cert.valid_to) - to_naive_utc(cert.valid_from) < MIN_RENEWABLE_LIFETIME
 
     @staticmethod
     def _in_renewal_window(cert: Certificate, days_before_expiry: int) -> bool:
@@ -177,7 +199,8 @@ class AutoRenewalService:
     @staticmethod
     def renew_certificate(cert: Certificate, regenerate_crl: bool = True, known_serial=SERIAL_UNSET) -> tuple:
         """Renew one certificate in place for the scheduler: ``(True, id)``,
-        ``(None, message)`` when the row is gone, else ``(False, message)``."""
+        ``(None, message)`` when the row is gone or another request overtook the renewal,
+        else ``(False, message)``."""
         # Read before the call: a rollback expires the instance
         try:
             cert_id, common_name = cert.id, cert.common_name
@@ -186,12 +209,13 @@ class AutoRenewalService:
             return None, 'Certificate no longer exists'
 
         try:
-            renew_certificate_in_place(
+            outcome = renew_certificate_in_place(
                 cert, username=AUTO_RENEWAL_ACTOR, actor_user_id=None, rekey=False,
                 regenerate_crl=regenerate_crl, trigger='auto', known_serial=known_serial)
         except RenewalError as e:
             db.session.rollback()
-            if not AutoRenewalService._row_exists(cert_id):
+            # Gone, or overtaken by another request: the next pass reads the row anew
+            if e.overtaken or not AutoRenewalService._row_exists(cert_id):
                 logger.info(f"Auto-renewal skipped cert {cert_id}: {e.message}")
                 return None, e.message
             logger.warning(f"Auto-renewal of cert {cert_id} refused: {e.message}")
@@ -204,6 +228,8 @@ class AutoRenewalService:
             return False, 'Renewal failed'
 
         logger.info(f"Auto-renewed cert {cert_id} ({common_name})")
+        for notice in outcome.get('notices') or []:
+            logger.info(f"Auto-renewed cert {cert_id}: {notice}")
         return True, cert_id
 
     @staticmethod
@@ -242,6 +268,7 @@ class AutoRenewalService:
         very certificate (same serial): a decision, kept until it changes."""
         import json as _json
         from models.policy import ApprovalRequest
+        from utils.serial_format import names_certificate
         rows = ApprovalRequest.query.filter_by(status='rejected', request_type='renewal').filter(
             ApprovalRequest.request_data.like(f'%"certificate_id": {int(cert.id)},%')).all()
         for row in rows:
@@ -250,26 +277,26 @@ class AutoRenewalService:
             except ValueError:
                 continue
             if (data.get('trigger') == 'auto' and data.get('certificate_id') == cert.id
-                    and data.get('serial_number') == cert.serial_number):
+                    and names_certificate(data.get('serial_number'), cert, row.created_at)):
                 return True
         return False
 
     @staticmethod
     def _held_for_approval(cert, *, already_queued: bool):
-        """Why a renewal policy holds ``cert``: 'queued' (a request is
-        queued now or already waits), 'declined' (its renewal was rejected),
-        or None when no policy requires approval."""
-        from services.approval_gate import certificate_scope, queue_renewal
-        from services.policy_service import PolicyEvaluationService
-        declined = not already_queued and AutoRenewalService._declined(cert)
+        """Why a renewal policy holds ``cert`` (or the partner renewed with it):
+        'queued' (a request is queued now or already waits), 'declined' (its
+        renewal was rejected), or None when no policy requires approval."""
+        from services.approval_gate import pair_policy, queue_renewal, renewal_policy_for
+        from services.cert.renewal import renewal_partner
+        partner = renewal_partner(cert)
+        members = [cert] + ([partner] if partner is not None else [])
+        declined = not already_queued and any(AutoRenewalService._declined(m) for m in members)
         if already_queued or declined:
-            ca_id, template_id, cn, dns = certificate_scope(cert)
-            if PolicyEvaluationService.check_approval_required(
-                    ca_id=ca_id, template_id=template_id, cn=cn, san_list=dns,
-                    operation='renewal') is None:
+            if pair_policy(renewal_policy_for(cert, 'renewal'),
+                           renewal_policy_for(partner, 'renewal') if partner is not None else None) is None:
                 return None
             return 'declined' if declined else 'queued'
-        _policy, approval = queue_renewal(None, cert, scheduled_by=AUTO_RENEWAL_ACTOR)
+        _policy, approval = queue_renewal(None, cert, scheduled_by=AUTO_RENEWAL_ACTOR, partner=partner)
         if approval is None:
             return None
         logger.info(f"Auto-renewal of cert {cert.id} queued for approval (request #{approval.id})")
@@ -297,18 +324,25 @@ class AutoRenewalService:
         # otherwise come back as not yet due
         stats = {'renewed': 0, 'failed': 0, 'skipped': 0, 'queued': 0, 'errors': [],
                  'waiting': AutoRenewalService.waiting_certificates(config)}
-        # CAs whose CRL is published once, after the batch
-        renewed_carefs = set()
+        # Renewed rows: the CRL of the CA each names by then is published once, after the batch
+        renewed_ids = []
 
         # A renewal an operator queued for approval is a human decision the
         # scheduler does not pre-empt, as long as that decision (or the
         # request's expiry) comes before the certificate expires; the
         # certificate is picked up again once the request is resolved
-        from services.approval_gate import expire_stale_requests, pending_target_ids
+        from services.approval_gate import (PairApprovalConflict, expire_stale_requests,
+                                            pending_target_ids)
+        from services.cert.renewal import renewal_partner
         expire_stale_requests()
         awaiting_approval = pending_target_ids('renewal', 'certificate_id')
+        # Members of a related pair already renewed or queued with the other one: stats key
+        done_with_pair = {}
 
         for cert_id, listed_serial in listed:
+            if cert_id in done_with_pair:
+                stats[done_with_pair[cert_id]] += 1
+                continue
             # Read again from the database, not from the identity map: the
             # first row of the batch is not expired yet, and a row deleted
             # meanwhile would otherwise be found as listed
@@ -320,18 +354,49 @@ class AutoRenewalService:
             if cert.archived:
                 stats['skipped'] += 1
                 continue
+            # Revoked by its CA's record: marked so once, not refused on every pass
+            from services.cert.issued_lookup import apply_persisted_revocation
+            from utils.db_transaction import commit_or_rollback
+            if apply_persisted_revocation(cert):
+                if commit_or_rollback(logger, f"Auto-renewal: revocation of cert {cert_id} not marked"):
+                    logger.info(f"Auto-renewal skipped cert {cert_id}: revoked by its CA's record")
+                stats['skipped'] += 1
+                continue
             common_name = cert.common_name
-            deadline = awaiting_approval.get(str(cert.id))
+            try:
+                partner = renewal_partner(cert)
+            except RenewalError:  # an unreadable member: the renewal below refuses and records it
+                partner = None
+            except Exception:  # the renewal itself then reports what is wrong with the row
+                logger.warning(f"Auto-renewal: related certificate of {cert_id} not read", exc_info=True)
+                partner = None
+            pair_ids = [str(cert.id)] + ([str(partner.id)] if partner is not None else [])
+            deadlines = [awaiting_approval[i] for i in pair_ids if i in awaiting_approval]
             valid_to = to_naive_utc(cert.valid_to)
-            if deadline is not None and valid_to is not None and deadline < valid_to:
+            if valid_to is not None and any(d < valid_to for d in deadlines):
                 logger.info(f"Auto-renewal skipped cert {cert.id}: renewal awaiting approval")
                 stats['skipped'] += 1
                 continue
             # A policy that requires approval for renewals holds the scheduler
-            # too: the renewal is queued once, and performed on approval only
+            # too: the renewal is queued once, and performed on approval only.
+            # As on the routes, a renewal no approval could honour is refused before the gate
             try:
+                check_renewable(cert, 'auto')
                 held = AutoRenewalService._held_for_approval(
-                    cert, already_queued=str(cert.id) in awaiting_approval)
+                    cert, already_queued=bool(deadlines))
+            except (PairApprovalConflict, RenewalError) as e:  # RenewalError: refused, or the pair not read
+                db.session.rollback()
+                # Gone, or overtaken by another request: the next pass reads the row anew
+                if isinstance(e, RenewalError) and (
+                        e.overtaken or not AutoRenewalService._row_exists(cert_id)):
+                    logger.info(f"Auto-renewal skipped cert {cert_id}: {e.message}")
+                    stats['skipped'] += 1
+                    continue
+                logger.warning(f"Auto-renewal of cert {cert_id} refused: {e}")
+                AutoRenewalService._log_failure(cert_id, common_name, str(e))
+                stats['failed'] += 1
+                stats['errors'].append({'cert_id': cert_id, 'common_name': common_name, 'error': str(e)})
+                continue
             except Exception as e:
                 db.session.rollback()
                 logger.error(f"Auto-renewal policy evaluation failed for cert {cert_id}: {e}",
@@ -347,17 +412,18 @@ class AutoRenewalService:
                 continue
             if held:
                 stats['queued'] += 1
+                if partner is not None:
+                    done_with_pair[partner.id] = 'queued'
                 continue
 
+            partner_id = partner.id if partner is not None else None
             success, result = AutoRenewalService.renew_certificate(cert, regenerate_crl=False, known_serial=listed_serial)
 
             if success:
                 stats['renewed'] += 1
-                # The renewal links the row to the CA that really signed it
-                # (resolved by signature when the row named none): that CA's
-                # CRL is the one carrying the superseded serial
-                if cert.caref:
-                    renewed_carefs.add(cert.caref)
+                renewed_ids += [cert_id] + ([partner_id] if partner_id else [])
+                if partner_id is not None:
+                    done_with_pair[partner_id] = 'renewed'
             elif success is None:
                 stats['skipped'] += 1
             else:
@@ -368,7 +434,11 @@ class AutoRenewalService:
                     'error': result
                 })
 
-        AutoRenewalService._publish_crls(carefs=renewed_carefs)
+        # The renewal links a row to the CA that really signed it, and that record may have
+        # been merged into another one since: the CRL to publish is the one the row names now
+        from services.cert.renewal import current_issuer
+        issuers = [current_issuer(row_id) for row_id in renewed_ids]
+        AutoRenewalService._publish_crls(carefs={issuer[1] for issuer in issuers if issuer})
         logger.info(f"Auto-renewal complete: {stats['renewed']} renewed, {stats['failed']} failed")
 
         # Send notifications if configured
@@ -452,4 +522,5 @@ class AutoRenewalService:
 # Scheduler task function
 def run_auto_renewal_task():
     """Scheduled task for auto-renewal"""
+    # Leader-only; each certificate is also claimed FOR UPDATE by renewal._reread (409 to a second renewer)
     return AutoRenewalService.run_auto_renewal()

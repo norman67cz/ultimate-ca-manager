@@ -2,6 +2,7 @@
  * System Service
  */
 import { apiClient, buildQueryString } from './apiClient'
+import { OPENING_REUSE_MS, sharedRequest } from '../lib/sharedRequest'
 
 export const systemService = {
   // Version/Updates
@@ -46,12 +47,13 @@ export const systemService = {
     return apiClient.delete(`/system/backup/${encodeURIComponent(filename)}`)
   },
 
-  async restore(file, password) {
+  // The archive travels as multipart form data, never read into memory or encoded.
+  async restore(file, password, { onProgress } = {}) {
     const formData = new FormData()
     formData.append('file', file)
     formData.append('password', password)
     
-    return apiClient.upload('/system/restore', formData)
+    return apiClient.upload('/system/restore', formData, { onProgress })
   },
 
   // Database Management
@@ -96,12 +98,14 @@ export const systemService = {
 
   // Logs
   async getLogs(limit = 100) {
-    return apiClient.get(`/system/logs?limit=${limit}`)
+    return apiClient.get(`/system/logs?lines=${limit}`)
   },
 
   // Service Management
-  async getServiceStatus() {
-    return apiClient.get('/system/service/status')
+  // `reuse`: a screen opening may take the answer another one just got (Settings sections)
+  async getServiceStatus({ reuse = false } = {}) {
+    return sharedRequest('system/service/status', () => apiClient.get('/system/service/status'),
+      { reuseMs: reuse ? OPENING_REUSE_MS : 0 })
   },
 
   async getFipsPreflight() {

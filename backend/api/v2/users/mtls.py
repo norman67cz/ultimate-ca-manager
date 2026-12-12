@@ -14,12 +14,16 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 from auth.unified import refuse_api_key_on_own_account, require_auth
+from auth.session_reverify import confirm_account_holder
 from utils.response import success_response, error_response, created_response, no_content_response
 from utils.db_transaction import safe_commit
 from models import db, User, Certificate, CA
 from services.audit_service import AuditService
 from utils.key_codec import load_pem_bytes
-from utils.validity import MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS
+from utils.certificate_readability import UnreadableCertificate, require_readable_extensions
+from utils.issuance_defaults import browser_key_type
+from utils.validity import MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS, requested_seconds
+from utils import notices as notices_mod
 from services.mtls_enrollment import parse_validity_days, remove_enrolment
 
 logger = logging.getLogger(__name__)
@@ -55,6 +59,12 @@ def create_user_mtls_certificate(user_id):
         return error_response('User not found', 404)
 
     data = request.get_json() or {}
+
+    def holder_refused():
+        # A certificate for yourself signs you in alone: prove the holder, as /api/v2/mtls
+        # does, last before writing (an authenticator code is spent by the check)
+        return confirm_account_holder(g.current_user, data) if user_id == g.current_user.id else None
+
     mode = data.get('mode', 'generate')  # 'generate' or 'import'
 
     if mode == 'import':
@@ -73,6 +83,10 @@ def create_user_mtls_certificate(user_id):
             cert_obj = cx509.load_pem_x509_certificate(pem_bytes, default_backend())
         except Exception as e:
             return error_response('Invalid PEM certificate data', 400)
+        try:
+            require_readable_extensions(cert_obj)
+        except UnreadableCertificate as e:
+            return error_response(str(e), 400)
 
         serial = str(cert_obj.serial_number)
         subject_dn = cert_obj.subject.rfc4514_string()
@@ -81,8 +95,8 @@ def create_user_mtls_certificate(user_id):
         valid_from = cert_obj.not_valid_before_utc if hasattr(cert_obj, 'not_valid_before_utc') else cert_obj.not_valid_before
         valid_until = cert_obj.not_valid_after_utc if hasattr(cert_obj, 'not_valid_after_utc') else cert_obj.not_valid_after
 
-        existing = AuthCertificate.query.filter_by(cert_serial=serial).first()
-        if existing:
+        from services.mtls_enrollment import enrolments_of
+        if enrolments_of(cert_obj.serial_number, cert_obj.issuer):
             return error_response('This certificate is already enrolled', 409)
 
         cn = ''
@@ -98,8 +112,19 @@ def create_user_mtls_certificate(user_id):
         existing_cert = find_existing_cert_by_identity(
             Certificate, serial, issuer_dn, pem_text
         )
-        if not existing_cert:
-            issuer_ca = CA.query.filter(CA.subject == issuer_dn).first()
+        # Linked only to the CA whose key signed it, never to a namesake
+        from services.mtls_enrollment import issuing_ca_for
+        issuer_ca = issuing_ca_for(cert_obj)
+        # Refused as the self-service route refuses it: by its row or by its CA's record
+        from services.cert.issued_lookup import persisted_revocation
+        if (existing_cert is not None and existing_cert.revoked) or (
+                issuer_ca is not None and persisted_revocation(issuer_ca, cert_obj.serial_number) is not None):
+            return error_response('This certificate has been revoked', 400)
+        refused = holder_refused()
+        if refused:
+            return refused
+        created = existing_cert is None
+        if created:
             existing_cert = Certificate(
                 refid=str(uuid.uuid4()),
                 descr=cert_name,
@@ -114,6 +139,8 @@ def create_user_mtls_certificate(user_id):
                 valid_to=valid_until,
                 created_by=target_user.username,
             )
+            from services.cert.issued_lookup import apply_persisted_revocation
+            apply_persisted_revocation(existing_cert)
             db.session.add(existing_cert)
             db.session.flush()
 
@@ -141,6 +168,10 @@ def create_user_mtls_certificate(user_id):
             details=f'Admin imported mTLS cert for user {target_user.username}',
             success=True,
         )
+        if created:
+            from services.webhook_service import emit_cert_imported
+            emit_cert_imported(existing_cert.to_dict(), ca_refid=existing_cert.caref,
+                               actor=g.current_user.username)
         return created_response(data=auth_cert.to_dict(), message='Certificate imported')
 
     else:
@@ -152,6 +183,9 @@ def create_user_mtls_certificate(user_id):
         validity_days = parse_validity_days(validity_days)
         if validity_days is None:
             return error_response(f'validity_days must be an integer between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}', 400)
+        validity_seconds, validity_err = requested_seconds(data, validity_days)
+        if validity_err:
+            return error_response(validity_err, 400)
 
         # Find CA: a numeric id or a refid, never compared against the
         # wrong column type (PostgreSQL refuses a string against an integer)
@@ -167,16 +201,22 @@ def create_user_mtls_certificate(user_id):
                 ca = CA.query.filter_by(refid=config.value).first()
         if not ca:
             return error_response('No CA available for mTLS certificate generation', 400)
+        refused = holder_refused()
+        if refused:
+            return refused
 
+        issue_notices = []
         try:
             result = CertificateService.create_certificate(
                 descr=f"mTLS certificate for {target_user.username}",
                 caref=ca.refid,
-                dn={'commonName': name},
+                dn={'CN': name},
                 cert_type='usr_cert',
-                key_type='2048',
-                validity_days=validity_days,
+                key_type=browser_key_type(ca, name),
+                validity_seconds=validity_seconds,
+                subject_holder=f'user:{target_user.id}',
                 username=target_user.username,
+                notices=issue_notices,
             )
         except ValueError as e:
             logger.warning(f"mTLS cert generation refused for user {user_id}: {e}")
@@ -226,7 +266,8 @@ def create_user_mtls_certificate(user_id):
             resp['certificate'] = cert_pem.decode('utf-8')
             resp['private_key'] = key_pem
             resp['cert_id'] = result.id
-            return created_response(data=resp, message='Certificate generated')
+            return created_response(data=resp, message='Certificate generated',
+                                    meta=notices_mod.meta_with_notices(issue_notices))
 
         except Exception as e:
             logger.error(f"Failed to generate mTLS cert for user {user_id}: {e}")
@@ -251,11 +292,11 @@ def delete_user_mtls_certificate(user_id, cert_id):
         return error_response('Certificate not found', 404)
 
     cert_name = auth_cert.name or f'Certificate #{cert_id}'
-    removed, failure = remove_enrolment(
+    removed, answer = remove_enrolment(
         auth_cert, username=getattr(g.current_user, 'username', 'system'),
         actor=g.current_user)
     if not removed:
-        return failure
+        return answer
 
     AuditService.log_action(
         action='admin_mtls_delete',
@@ -266,4 +307,4 @@ def delete_user_mtls_certificate(user_id, cert_id):
         success=True,
     )
 
-    return no_content_response()
+    return success_response(**answer) if answer else no_content_response()

@@ -24,17 +24,21 @@ The Kerberos binding (``ADPolicyProvider_CEP_Kerberos``, Phase 3) is the
 opposite: it's pure HTTP-transport auth (``Authorization: Negotiate``, RFC
 4559 — see ``services/kerberos/negotiate_auth.py``), so it's rejected
 *before* the SOAP body is ever parsed, unlike UsernamePassword above.
+The Certificate binding (``ADPolicyProvider_CEP_Certificate``) authenticates
+by the TLS client certificate (MS-WSTEP 3.1.1.1.2), also before the body.
 """
 import hmac
 import logging
 
 from flask import Blueprint, Response, request
 
-from models import CA, CertificateTemplate, SystemConfig
+from models import CertificateTemplate, SystemConfig
 from services.kerberos import negotiate_auth
 from services.wstep import CES_CERTIFICATE_PATH, CES_KERBEROS_PATH, CES_USERNAME_PASSWORD_PATH
 from services.wstep.soap_envelope import build_soap_fault, extract_username_token
+from services.xcep import CEP_CERTIFICATE_PATH
 from services.xcep.request_parser import GetPoliciesParseError, parse_get_policies
+from utils.trusted_proxy import client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +80,11 @@ def _read_xcep_body():
 def _check_credentials(username, password):
     if not username or not password:
         return False
-    xcep_username = SystemConfig.query.filter_by(key='xcep_username').first()
-    xcep_password = SystemConfig.query.filter_by(key='xcep_password').first()
-    if not (xcep_username and xcep_password and xcep_username.value and xcep_password.value):
+    from services.windows_profiles import serving_profile
+    profile = serving_profile()
+    xcep_username = profile.xcep_username if profile is not None else None
+    xcep_password = profile.xcep_password if profile is not None else None
+    if not (xcep_username and xcep_password):
         return False
 
     # hmac.compare_digest on two `str` operands requires both to be
@@ -86,12 +92,12 @@ def _check_credentials(username, password):
     # username/password would 500 instead of the SOAP auth-failed fault
     # every other bad-credential case gets. bytes operands have no such
     # restriction, so encode first.
-    username_match = hmac.compare_digest(username.encode('utf-8'), xcep_username.value.encode('utf-8'))
+    username_match = hmac.compare_digest(username.encode('utf-8'), xcep_username.encode('utf-8'))
     from utils.password_hash import HASH_PREFIXES, verify_password
-    if xcep_password.value.startswith(HASH_PREFIXES):
-        password_match = verify_password(xcep_password.value, password)
+    if xcep_password.startswith(HASH_PREFIXES):
+        password_match = verify_password(xcep_password, password)
     else:
-        password_match = hmac.compare_digest(password.encode('utf-8'), xcep_password.value.encode('utf-8'))
+        password_match = hmac.compare_digest(password.encode('utf-8'), xcep_password.encode('utf-8'))
     return username_match and password_match
 
 
@@ -110,29 +116,47 @@ def _authenticate_xcep_client(security_header):
     return False, None
 
 
-def _resolve_xcep_ca():
-    """Return (ca, error_response) for the single configured XCEP CA."""
-    ca_refid = SystemConfig.query.filter_by(key='xcep_ca_refid').first()
-    if not ca_refid or not ca_refid.value:
+def _resolve_xcep_ca(profile):
+    """Return (ca, error_response) for the policy CA of *profile*."""
+    from services.windows_profiles import policy_ca
+    if profile is None or not profile.policy_refid:
         logger.warning("XCEP request refused: XCEP not configured")
         return None, build_soap_fault('XCEP not configured')
-    ca = CA.query.filter_by(refid=ca_refid.value).first()
+    ca = policy_ca(profile)
     if not ca:
-        logger.warning("XCEP request refused: configured CA %r not found", ca_refid.value)
+        logger.warning("XCEP request refused: configured CA %r not found", profile.policy_refid)
         return None, build_soap_fault('XCEP not configured')
     return ca, None
 
 
-def _handle_get_policies(parsed):
+def _fault_response(reason, status, relates_to=None):
+    # SOAP 1.2 HTTP binding: env:Sender (the request is at fault) goes as 400, env:Receiver as 500
+    code = 's:Sender' if status < 500 else 's:Receiver'
+    return Response(build_soap_fault(reason, code=code, relates_to=relates_to),
+                    status=status, content_type=f'{SOAP_XML_MIME}; charset=utf-8')
+
+
+def _handle_get_policies(parsed, binding, profile, audit_refusal=None):
     """Shared GetPoliciesResponse construction for every CEP binding, once
     that binding's own auth check has already succeeded. Not itself
     binding-specific: the CAURI collection it builds advertises every
     configured WSTEP CES endpoint regardless of which CEP endpoint a client
-    happened to poll, exactly like real ADCS.
+    happened to poll, exactly like real ADCS. ``binding``: what authenticated
+    the client (``policy_builder.BINDING_*``), see ``announced_subject_name_flags``.
+    ``profile``: the Windows enrollment profile served, its CA and templates.
+    ``audit_refusal(reason)``: records a refusal under the binding's requester.
     """
-    ca, ca_error = _resolve_xcep_ca()
+    ca, ca_error = _resolve_xcep_ca(profile)
     if ca_error:
         return Response(ca_error, status=503, content_type=f'{SOAP_XML_MIME}; charset=utf-8')
+    # The decision of the Certificate binding too (certificate_holder): no policy under a revoked CA
+    from services.windows_profiles import revoked_issuing_ca_refusal
+    revoked = revoked_issuing_ca_refusal(profile)
+    if revoked is not None:
+        logger.warning("XCEP GetPolicies refused: %s", revoked)
+        if audit_refusal is not None:
+            audit_refusal(revoked)
+        return _fault_response(revoked, status=503, relates_to=parsed.message_id)
 
     try:
         templates = CertificateTemplate.query.filter_by(is_active=True).all()
@@ -158,18 +182,23 @@ def _handle_get_policies(parsed):
             (AUTH_USERNAME_PASSWORD, f'{base}{CES_USERNAME_PASSWORD_PATH}', False),
             (AUTH_CLIENT_CERTIFICATE, f'{base}{CES_CERTIFICATE_PATH}', True),
         ]
-        if negotiate_auth.is_library_available() and negotiate_auth.is_configured():
+        if kerberos_binding_offered(profile):
             enrollment_uris.append((AUTH_KERBEROS, f'{base}{CES_KERBEROS_PATH}', False))
         xml_body = build_get_policies_response(
             ca, templates, enrollment_uris=enrollment_uris, message_id=parsed.message_id,
+            binding=binding, profile=profile,
         )
         return Response(xml_body, status=200, content_type=f'{SOAP_XML_MIME}; charset=utf-8')
     except Exception as e:
         logger.error(f"XCEP GetPolicies failed: {e}")
-        return Response(
-            build_soap_fault('Internal server error', relates_to=parsed.message_id),
-            status=500, content_type=f'{SOAP_XML_MIME}; charset=utf-8',
-        )
+        return _fault_response('Internal server error', status=500, relates_to=parsed.message_id)
+
+
+def kerberos_binding_offered(profile):
+    """Whether the CEP answer lists the Kerberos binding: only where it would serve *profile*."""
+    from services.windows_profiles import kerberos_refusal
+    return bool(negotiate_auth.is_library_available() and negotiate_auth.is_configured()
+                and negotiate_auth.fips_refusal() is None and kerberos_refusal(profile) is None)
 
 
 @bp.route('/ADPolicyProvider_CEP_UsernamePassword/service.svc', methods=['GET', 'POST', 'HEAD'])
@@ -199,19 +228,18 @@ def get_policies():
     try:
         parsed = parse_get_policies(body)
     except GetPoliciesParseError as e:
-        return Response(
-            build_soap_fault(f'Malformed request: {e}'),
-            status=400, content_type=f'{SOAP_XML_MIME}; charset=utf-8',
-        )
+        return _fault_response(f'Malformed request: {e}', status=400)
 
-    authenticated, _username = _authenticate_xcep_client(parsed.security_header)
+    authenticated, username = _authenticate_xcep_client(parsed.security_header)
     if not authenticated:
-        return Response(
-            build_soap_fault('Authentication failed', relates_to=parsed.message_id),
-            status=400, content_type=f'{SOAP_XML_MIME}; charset=utf-8',
-        )
+        return _fault_response('Authentication failed', status=400, relates_to=parsed.message_id)
 
-    return _handle_get_policies(parsed)
+    # A2: the shared account serves the default profile alone
+    from services.windows_profiles import audit_account_refusal, serving_profile
+    from services.xcep.policy_builder import BINDING_ACCOUNT
+    profile = serving_profile()
+    return _handle_get_policies(parsed, binding=BINDING_ACCOUNT, profile=profile,
+                                audit_refusal=lambda reason: audit_account_refusal('CEP', username, profile, reason))
 
 
 @bp.route('/ADPolicyProvider_CEP_Kerberos/service.svc', methods=['GET', 'POST', 'HEAD'])
@@ -232,6 +260,10 @@ def get_policies_kerberos():
             "isn't installed (pip install pyspnego[kerberos])"
         )
         return Response('Kerberos binding not configured', status=503)
+    refusal = negotiate_auth.fips_refusal()
+    if refusal:
+        logger.warning("Kerberos/SPNEGO CEP request rejected: %s", refusal)
+        return Response(negotiate_auth.FIPS_REFUSED_BODY, status=503)
     if not negotiate_auth.is_configured():
         logger.warning("Kerberos/SPNEGO CEP request rejected: Kerberos not enabled/configured")
         return Response('Kerberos binding not configured', status=503)
@@ -240,7 +272,7 @@ def get_policies_kerberos():
     if cl is not None and cl > XCEP_MAX_BODY_BYTES:
         return Response('Request body too large', status=413)
 
-    connection_key = request.environ.get('REMOTE_ADDR')
+    connection_key = client_ip()
     result = negotiate_auth.authenticate_negotiate(request.headers.get('Authorization'), connection_key)
     if result.status in ('challenge', 'continue'):
         # 'continue': an intermediate SPNEGO leg (e.g. a request-mic round) --
@@ -261,12 +293,81 @@ def get_policies_kerberos():
     try:
         parsed = parse_get_policies(body)
     except GetPoliciesParseError as e:
-        return Response(
-            build_soap_fault(f'Malformed request: {e}'),
-            status=400, content_type=f'{SOAP_XML_MIME}; charset=utf-8',
-        )
+        return _fault_response(f'Malformed request: {e}', status=400)
 
-    response = _handle_get_policies(parsed)
+    from services.windows_profiles import serve_kerberos
+    from services.wstep.wstep_service import REALM_NOT_SERVED
+    profile = serve_kerberos(result.client_principal, 'CEP')
+    if profile is None:
+        # Authenticated (RFC 4559): a refused realm is the request's fault, never a new challenge
+        response = _fault_response(REALM_NOT_SERVED, status=400, relates_to=parsed.message_id)
+    else:
+        from services.windows_profiles import audit_kerberos_refusal
+        from services.xcep.policy_builder import BINDING_KERBEROS
+        principal = result.client_principal
+        response = _handle_get_policies(
+            parsed, binding=BINDING_KERBEROS, profile=profile,
+            audit_refusal=lambda reason: audit_kerberos_refusal('CEP', principal, profile.realm, profile, reason))
+        # Past the revoked-CA guard: a refused policy is never logged as served
+        if response.status_code == 200:
+            logger.info("XCEP: policy of profile %s served to %s", profile.name, principal)
     if result.response_token_b64:
         response.headers['WWW-Authenticate'] = f'Negotiate {result.response_token_b64}'
+    return response
+
+
+TLS_POLICY_REFUSED = ('Policy discovery over TLS is served only for a certificate issued under the mTLS '
+                      'trusted CA, or by a former CA its profile lists')
+
+
+@bp.route(CEP_CERTIFICATE_PATH, methods=['GET', 'POST', 'HEAD'])
+def get_policies_certificate():
+    """MS-XCEP GetPolicies over the Certificate-authenticated CEP endpoint (#465): the holder of a
+    valid certificate issued through Windows enrollment gets the policy of the profile recorded on
+    it, under the rules of renewal on the CES Certificate binding, a former CA it lists included.
+    """
+    if request.method in ('GET', 'HEAD'):
+        return Response('', status=200, content_type='text/html; charset=utf-8')
+
+    cl = request.content_length
+    if cl is not None and cl > XCEP_MAX_BODY_BYTES:
+        return Response('Request body too large', status=413)
+
+    from cryptography import x509
+    from services.wstep import wstep_service
+    from utils.client_cert import native_client_cert, trusted_client_cert
+    # Transport authentication: an anonymous request has no XML parsed
+    cert_pem = trusted_client_cert(logger, 'XCEP', former_ca=True)
+    try:
+        cert = x509.load_pem_x509_certificate(cert_pem.encode() if isinstance(cert_pem, str) else cert_pem) \
+            if cert_pem else None
+    except Exception:
+        cert = None
+    if cert is None:
+        logger.warning("XCEP certificate request rejected: no readable TLS client certificate")
+        return _fault_response('Authentication failed', status=400)
+
+    profile, _ca, _issuer, error, status, served = wstep_service.certificate_holder(
+        cert, native=native_client_cert(), renewable=True, tls_refusal=TLS_POLICY_REFUSED)
+    if error is not None:
+        logger.warning("XCEP certificate request of serial %s rejected (%s): %s",
+                       cert.serial_number, served or 'not stored', error)
+        # Audited for a certificate stored here only: an anonymous refusal would fill the log
+        if served:
+            from services.windows_profiles import audit_certificate_policy_refusal
+            audit_certificate_policy_refusal(cert.serial_number, profile, served, error)
+        return _fault_response(error, status=status or 400)
+
+    body, err = _read_xcep_body()
+    if err is not None:
+        return err
+    try:
+        parsed = parse_get_policies(body)
+    except GetPoliciesParseError as e:
+        return _fault_response(f'Malformed request: {e}', status=400)
+
+    from services.xcep.policy_builder import BINDING_CERTIFICATE
+    response = _handle_get_policies(parsed, binding=BINDING_CERTIFICATE, profile=profile)
+    if response.status_code == 200:
+        logger.info("XCEP: policy of profile %s served to certificate serial %s", profile.name, cert.serial_number)
     return response

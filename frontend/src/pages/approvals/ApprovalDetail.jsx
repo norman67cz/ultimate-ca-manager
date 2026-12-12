@@ -1,0 +1,170 @@
+/**
+ * An approval request in the module's dock: the mockup's moduleInspector() for approvals, its
+ * one open tab, the heading with Approuver… and Refuser… while it waits, then requestPanel()
+ * (Demande, CSR or Objet, Décision) and requestLog() (Journal). What the product knows more of a
+ * request (policy, votes, protocol, identity, revocation reason, the CSR itself) are further rows.
+ */
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Btn, Dock, DockBody, Facts, Icon, Pill, RecordList, RecordRow, Section } from '../../components/atelier'
+import { usePermission } from '../../hooks'
+import { useOpenEntity } from '../../hooks/useOpenEntity'
+import { formatDate } from '../../lib/utils'
+import { subDayWords } from '../../lib/duration'
+import { serialHex } from '../../lib/certificateDetail'
+import { requestDeadline, stateOf, requesterOf, lastVote, typeLabel, subjectOf, loadCaIndex, sanLine, requestTitle, isLapsed } from './approvalModel'
+import { decidesOn, refusalOf } from '../../lib/caScope'
+
+const when = (d) => formatDate(d, { time: true })
+
+// Name and level of an authority ("Services CA G2 · niveau 2"), for a reader of the CAs; null until known
+function useCaLabel(id) {
+  const { canRead, canOnCa } = usePermission()
+  const [label, setLabel] = useState(null)
+  const allowed = !!id && (canOnCa ? canOnCa('read:cas', id) : canRead('cas'))
+  useEffect(() => {
+    if (!allowed) return undefined
+    let live = true
+    loadCaIndex().then((index) => { if (live) setLabel(index.get(String(id)) || null) })
+    return () => { live = false }
+  }, [id, allowed])
+  return allowed ? label : null
+}
+
+export function ApprovalRequestPanel({ req }) {
+  const { t } = useTranslation()
+  const openEntity = useOpenEntity()
+  const s = req.request_summary || {}
+  const pending = req.status === 'pending' && !isLapsed(req)
+  const vote = lastVote(req)
+  const caId = s.ca_id || s.target_ca_id
+  const ca = useCaLabel(caId)
+  const state = stateOf(req, t)
+  const target = s.certificate_id || req.certificate_id
+  const signing = s.csr || req.request_type === 'csr'
+  // A subject goes under its term in a narrow panel only when it is a long one
+  const subjectText = req.request_type === 'csr' ? `CN=${s.cn}` : s.cn
+  // The authority reads as the mockup's text, and still opens the CA
+  const caText = ca?.name ? <>{ca.name} <span className="muted">· {t('cas.tree.level', { level: ca.level })}</span></> : `#${caId}`
+  return (
+    <div className="module-detail">
+      <Section title={t('approvals.work.detail.request')}>
+        <Facts items={[
+          [t('approvals.work.detail.id'), <span className="mono">#{req.id}</span>],
+          [t('common.type'), typeLabel(req, t)],
+          [t('approvals.requester'), requesterOf(req, t)],
+          [t('approvals.work.detail.submitted'), when(req.created_at)],
+          pending && [t('approvals.work.detail.due'), when(requestDeadline(req))],
+          { label: t('approvals.work.detail.state'), state: [state.tone, state.label] },
+          req.requester_comment && { label: t('approvals.work.detail.reason'), value: req.requester_comment, long: true },
+          req.policy_name && [t('approvals.policy'), req.policy_name],
+          (req.required_approvals || 1) > 1 && [t('approvals.work.detail.votes'),
+            t('approvals.work.votes', { count: (req.approvals || []).filter((v) => v.action === 'approve').length, need: req.required_approvals })],
+        ]} />
+      </Section>
+      <Section title={signing ? t('approvals.work.detail.csr') : t('approvals.work.detail.object')}>
+        <Facts items={[
+          s.cn && { label: t('approvals.work.detail.subject'), value: subjectText, long: subjectText.length > 24 },
+          caId && [t('approvals.work.detail.ca'), <button type="button" className="text-link" onClick={() => openEntity('ca', caId)}>{caText}</button>],
+          // The exact seconds of a request below or between whole days (#477)
+          s.validity_days && [t('approvals.work.detail.validity'), subDayWords(s.validity_seconds, t) || t('approvals.work.detail.days', { count: s.validity_days })],
+          s.extra_san?.length > 0 && [t('approvals.work.detail.extraSan'),
+            <>{s.extra_san.map((v, i) => <span key={i}>{i > 0 && <br />}{sanLine(v, t)}</span>)}</>],
+          s.csr_id && [t('approvals.work.detail.csrId'), `#${s.csr_id}`],
+          target && [t('approvals.certificateId'), <button type="button" className="text-link" onClick={() => openEntity('certificate', target)}>#{target}</button>],
+          // Written as the certificate's inspector writes it, so the two read alike
+          s.serial_number && { label: t('approvals.summarySerial'), value: serialHex(s.serial_number), kind: 'hex', long: serialHex(s.serial_number).length > 23 },
+          s.reason && [t('revocation.reasonLabel'), t(`revocation.reasons.${s.reason}`, s.reason)],
+          s.invalidity_at && [t('approvals.summaryInvalidity'), formatDate(s.invalidity_at)],
+          s.trigger === 'auto' && [t('approvals.summaryTrigger'), t('approvals.triggerScheduler')],
+          s.protocol && [t('approvals.summaryProtocol'), `${s.protocol.toUpperCase()}${s.operation ? ` (${s.operation})` : ''}`],
+          s.protocol && (s.identity
+            ? { label: t('approvals.summaryIdentity'), value: <span className="mono">{s.identity}</span>, long: true }
+            : { label: t('approvals.summaryIdentity'), absent: '—' }),
+          s.key_usage?.length > 0 && { label: t('approvals.summaryKeyUsage'), value: <span className="mono">{s.key_usage.join(', ')}</span>, long: true },
+          s.extra_ekus?.length > 0 && { label: t('approvals.summaryExtraEkus'), value: <span className="mono">{s.extra_ekus.join(', ')}</span>, long: true },
+        ]} />
+        {s.reason_only === true && (
+          <p className="notice" data-testid="approval-reason-only"><Icon name="help" /><span>{t('approvals.work.detail.reasonOnly')}</span></p>
+        )}
+      </Section>
+      {s.csr && <Section title={t('approvals.summaryCsr')}><pre className="code-preview">{s.csr}</pre></Section>}
+      {!pending && (
+        <Section title={t('approvals.work.detail.decision')}>
+          <Facts items={[
+            { label: t('approvals.work.detail.decision'), state: [state.tone, state.label] },
+            vote && [t('approvals.work.detail.by'), vote.username],
+            req.resolved_at && [t('approvals.work.detail.on'), when(req.resolved_at)],
+            vote?.comment
+              ? { label: t('approvals.work.dialog.reason'), value: vote.comment, long: true }
+              : { label: t('approvals.work.dialog.reason'), absent: t('approvals.work.detail.noReason') },
+          ]} />
+        </Section>
+      )}
+    </div>
+  )
+}
+
+/** The mockup's journal(): what happened, its detail under it, who and when on the right. */
+export function ApprovalLog({ req }) {
+  const { t } = useTranslation()
+  const entries = [
+    { at: req.created_at, label: t('approvals.work.log.submitted'), meta: t('approvals.work.log.what', { what: typeLabel(req, t), subject: subjectOf(req) }), actor: requesterOf(req, t) },
+    ...(req.approvals || []).map((v) => ({
+      at: v.timestamp,
+      label: t(v.action === 'approve' ? 'approvals.work.log.approved' : 'approvals.work.log.rejected'),
+      meta: v.comment || t('approvals.work.log.noReason'),
+      actor: v.username,
+    })),
+    ['expired', 'cancelled'].includes(req.status) && req.resolved_at
+      && { at: req.resolved_at, label: t(`approvals.work.log.${req.status}`), meta: '' },
+  ].filter(Boolean).sort((a, b) => new Date(b.at) - new Date(a.at))
+  return (
+    <RecordList empty={t('approvals.work.log.none')}>
+      {entries.map((e, i) => (
+        <RecordRow key={i} title={e.label} meta={e.meta || undefined}
+          badge={<span className="rl-meta">{[e.actor, when(e.at)].filter(Boolean).join(' · ')}</span>} />
+      ))}
+    </RecordList>
+  )
+}
+
+/**
+ * The two decision buttons of the mockup (decisionButtons()), named after the request when given.
+ * `refused` holds the server's refusal of each decision for this user (decision_rights): that button goes, its reason shows.
+ */
+export function DecisionButtons({ onDecide, disabled, name, refused }) {
+  const { t } = useTranslation()
+  const reason = refused?.approve || refused?.reject
+  return (
+    <>
+      {!refused?.approve && <Btn icon="check" write disabled={disabled || undefined} data-decision="approve" onClick={() => onDecide('approve')}
+        aria-label={name ? t('approvals.work.approveNamed', { name }) : undefined}>{t('approvals.work.approveAsk')}</Btn>}
+      {!refused?.reject && <Btn tone="quiet" icon="block" write disabled={disabled || undefined} data-decision="refuse" onClick={() => onDecide('reject')}
+        aria-label={name ? t('approvals.work.rejectNamed', { name }) : undefined}>{t('approvals.work.rejectAsk')}</Btn>}
+      {reason && <span className="small muted" data-refusal={reason}>{t(`approvals.work.cannot.${reason}`)}</span>}
+    </>
+  )
+}
+
+/** The dock of the open request; onDecide(kind) asks for a decision on it. */
+export function ApprovalDock({ req, section, onSection, onClose, onDecide }) {
+  const { t } = useTranslation()
+  const { canWrite, canOnCa, canAny } = usePermission()
+  const title = requestTitle(req, t)
+  const state = stateOf(req, t)
+  // Decided on the request's own CA when write:approvals holds on some CAs only (#464)
+  const mayDecide = canOnCa ? decidesOn(req, { canAny, canOnCa }) : canWrite('approvals')
+  const decidable = req.status === 'pending' && !isLapsed(req) && (mayDecide || !!refusalOf(req))
+  return (
+    <Dock label={t('atelier.detailOf', { name: t('common.approvals') })} tabsLabel={t('atelier.openItem')} activeKey={req.id}
+      tabs={[{ key: req.id, title, icon: 'approve' }]} onClose={onClose}>
+      <DockBody icon="approve" title={title} badge={<Pill label={state.label} tone={state.tone} />}
+        actions={decidable && <DecisionButtons onDecide={onDecide} name={title} refused={req.decision_rights} />}
+        sections={[['request', t('approvals.work.sections.request')], ['log', t('approvals.work.sections.log')]]}
+        section={section} onSection={onSection} sectionsLabel={t('atelier.sectionsOf', { name: title })}>
+        {section === 'log' ? <ApprovalLog req={req} /> : <ApprovalRequestPanel req={req} />}
+      </DockBody>
+    </Dock>
+  )
+}

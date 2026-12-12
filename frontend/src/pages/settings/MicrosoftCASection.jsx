@@ -1,127 +1,109 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
-import { WindowsLogo, Plus, TestTube, ArrowsClockwise, ClockClockwise, Broadcast, Database, Pulse, Power, PencilSimple, Trash } from '@phosphor-icons/react'
-import { Button, Badge, HelpCard, DetailHeader, DetailContent, ExperimentalBadge } from '../../components'
+import { Btn, ListView, Toolbar, SearchField, EmptyBlock, NoMatch, Pill, useClientList, useSortParam } from '../../components/atelier'
+import { Notice } from '../../components/atelier/Form'
 import { formatDate } from '../../lib/utils'
+
+// The help's paragraphs run inline in the notice; its list keeps its items
+const NOTICE_MARKDOWN = { p: ({ children }) => <>{children} </> }
+// A connection's authentication method in the words of its form
+const AUTH_WORDS = { certificate: 'msca.authCertificate', kerberos: 'msca.authKerberos', basic: 'msca.authBasic' }
+// The connections by name, the sort in the address under this list's scope (the settings stack their sections)
+const BY_NAME = { key: 'name', asc: true }
+const SORT_KEYS = ['name', 'server', 'template', 'auth', 'test', 'state']
 
 export default function MicrosoftCASection({ mscaConnections, mscaLoading, mscaTesting, handleMscaCreate, handleMscaEdit, handleMscaToggle, handleMscaTest, handleMscaSyncCrl, handleMscaPublishCrl, handleMscaInventorySync, handleMscaCaControl, setMscaConfirmDelete, hasPermission }) {
   const { t } = useTranslation()
+  const [search, setSearch] = useState('')
+  // The outcome of a test or a sync in words, not a check mark
+  const outcome = (ok) => t(ok ? 'common.success' : 'common.failed')
+  // Test, enable and edit write the connection (write:settings), deleting it is delete:settings
+  const canWrite = hasPermission('write:settings')
+  const canDelete = hasPermission('delete:settings')
+  const admin = hasPermission('admin:system')
+  const sep = t('work.sep')
+  const auth = (row) => (AUTH_WORDS[row.auth_method] ? t(AUTH_WORDS[row.auth_method]) : row.auth_method)
+
+  // The search reads the name, the server, the CA's name and the template
+  const needle = search.trim().toLowerCase()
+  const shown = needle
+    ? mscaConnections.filter((c) => [c.name, c.server, c.ca_name, c.default_template].some((v) => (v || '').toLowerCase().includes(needle)))
+    : mscaConnections
+  const sortParam = useSortParam(BY_NAME, SORT_KEYS, { scope: 'msca' })
+  const list = useClientList(shown, {
+    sortParam,
+    resetKey: needle,
+    sorts: {
+      name: (r) => r.name, server: (r) => r.server, template: (r) => r.default_template || null, auth: auth,
+      test: (r) => (r.last_test_at ? Date.parse(r.last_test_at) : null), state: (r) => (r.enabled ? 0 : 1),
+    },
+  })
+
+  const lastTest = (row) => (row.last_test_at
+    ? `${outcome(row.last_test_result === 'success')}, ${formatDate(row.last_test_at)}` : '—')
+  // The syncs and the admin channel a connection runs, each on its line
+  const runs = (row) => {
+    const lines = [
+      row.crl_sync_enabled && row.last_crl_sync_at
+        && `${t('msca.lastCrlSync')}${sep}${outcome(row.last_crl_sync_result?.startsWith('success'))}, ${formatDate(row.last_crl_sync_at)}`,
+      row.inventory_sync_enabled && row.last_inventory_sync_at
+        && `${t('msca.lastInventorySync')}${sep}${outcome(row.last_inventory_sync_result?.startsWith('success'))}, ${formatDate(row.last_inventory_sync_at)}`,
+      row.winrm_enabled && `${t('msca.adminChannel')}${sep}WinRM ${row.winrm_transport} · ${row.winrm_host || row.server}:${row.winrm_port}`,
+    ].filter(Boolean)
+    return lines.length ? lines.map((line) => <span key={line} className="rl-meta">{line}</span>) : '—'
+  }
+  const rowActions = (row) => [
+    ...(canWrite ? [{ icon: 'send', label: t('msca.testConnection'), disabled: mscaTesting, onClick: () => handleMscaTest(row) }] : []),
+    ...(row.winrm_enabled && admin ? [{ icon: 'activity', label: t('msca.caControl'), disabled: !row.enabled, onClick: () => handleMscaCaControl(row) }] : []),
+    ...(row.crl_sync_enabled && hasPermission('write:certificates')
+      ? [{ icon: 'refresh', label: t('msca.syncCrlNow'), write: true, disabled: mscaTesting || !row.enabled, onClick: () => handleMscaSyncCrl(row) }] : []),
+    ...(row.winrm_enabled && admin
+      ? [{ icon: 'crl', label: t('msca.publishCrl'), write: true, disabled: mscaTesting || !row.enabled, onClick: () => handleMscaPublishCrl(row) }] : []),
+    ...(row.inventory_sync_enabled && admin
+      ? [{ icon: 'download', label: t('msca.inventorySyncNow'), write: true, disabled: mscaTesting || !row.enabled, onClick: () => handleMscaInventorySync(row) }] : []),
+    ...(canWrite ? [
+      { icon: row.enabled ? 'block' : 'check', label: row.enabled ? t('common.disable') : t('common.enable'), write: true, onClick: () => handleMscaToggle(row) },
+      { icon: 'settings', label: t('common.edit'), onClick: () => handleMscaEdit(row) },
+    ] : []),
+    ...(canDelete ? [{ icon: 'close', label: t('common.delete'), write: true, onClick: () => setMscaConfirmDelete(row) }] : []),
+  ]
+
+  // The module list of the Active Directory section, under the help
   return (
-    <DetailContent>
-      <DetailHeader
-        icon={WindowsLogo}
-        title={t('msca.title')}
-        subtitle={t('msca.subtitle')}
-        badge={<ExperimentalBadge />}
-      />
-
-      <HelpCard variant="info" title={t('msca.helpTitle')} className="mb-4">
-        <div className="prose prose-sm dark:prose-invert max-w-none [&>p]:my-1 [&>ul]:my-1 [&>ul]:pl-4">
-          <ReactMarkdown>{t('msca.helpDescription')}</ReactMarkdown>
-        </div>
-      </HelpCard>
-
-      {mscaLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <div className="w-6 h-6 border-2 border-accent-primary-op30 border-t-accent-primary rounded-full animate-spin" />
-        </div>
-      ) : mscaConnections.length === 0 ? (
-        <div className="text-center py-12">
-          <WindowsLogo size={48} className="mx-auto text-text-tertiary mb-3" />
-          <p className="text-text-secondary mb-1">{t('msca.noConnections')}</p>
-          <p className="text-xs text-text-tertiary mb-4">{t('msca.noConnectionsDesc')}</p>
-          {hasPermission('admin:system') && (
-            <Button type="button" onClick={handleMscaCreate}>
-              <Plus size={14} /> {t('msca.addConnection')}
-            </Button>
-          )}
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {hasPermission('admin:system') && (
-            <div className="flex justify-end mb-2">
-              <Button type="button" size="sm" onClick={handleMscaCreate}>
-                <Plus size={14} /> {t('msca.addConnection')}
-              </Button>
-            </div>
-          )}
-          {mscaConnections.map(conn => (
-            <div key={conn.id} className="flex items-center justify-between p-4 bg-tertiary-50 border border-border rounded-lg">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg flex items-center justify-center icon-bg-indigo">
-                  <WindowsLogo size={20} weight="bold" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium text-text-primary">{conn.name}</span>
-                    <Badge variant={conn.enabled ? 'success' : 'secondary'} size="sm">
-                      {conn.enabled ? t('common.enabled') : t('common.disabled')}
-                    </Badge>
-                    <Badge variant="outline" size="sm">{conn.auth_method}</Badge>
-                  </div>
-                  <p className="text-xs text-text-secondary">
-                    {conn.server} {conn.ca_name ? `· ${conn.ca_name}` : ''} · {t('msca.defaultTemplate')}: {conn.default_template}
-                  </p>
-                  {conn.last_test_at && (
-                    <p className="text-xs text-text-tertiary">
-                      {t('msca.testConnection')}: {conn.last_test_result === 'success' ? '✓' : '✗'} {formatDate(conn.last_test_at)}
-                    </p>
-                  )}
-                  {conn.crl_sync_enabled && conn.last_crl_sync_at && (
-                    <p className="text-xs text-text-tertiary">
-                      {t('msca.lastCrlSync')}: {conn.last_crl_sync_result?.startsWith('success') ? '✓' : '✗'} {formatDate(conn.last_crl_sync_at)}
-                    </p>
-                  )}
-                  {conn.winrm_enabled && (
-                    <p className="text-xs text-text-tertiary">
-                      {t('msca.adminChannel')}: WinRM {conn.winrm_transport} · {conn.winrm_host || conn.server}:{conn.winrm_port}
-                    </p>
-                  )}
-                  {conn.inventory_sync_enabled && conn.last_inventory_sync_at && (
-                    <p className="text-xs text-text-tertiary">
-                      {t('msca.lastInventorySync')}: {conn.last_inventory_sync_result?.startsWith('success') ? '✓' : '✗'} {formatDate(conn.last_inventory_sync_at)}
-                    </p>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaTest(conn)} disabled={mscaTesting} title={t('msca.testConnection')}>
-                  {mscaTesting ? <ArrowsClockwise size={14} className="animate-spin" /> : <TestTube size={14} />}
-                </Button>
-                {conn.winrm_enabled && hasPermission('admin:system') && (
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaCaControl(conn)} disabled={!conn.enabled} title={t('msca.caControl')}>
-                    <Pulse size={14} />
-                  </Button>
-                )}
-                {conn.crl_sync_enabled && (
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaSyncCrl(conn)} disabled={mscaTesting || !conn.enabled} title={t('msca.syncCrlNow')}>
-                    <ClockClockwise size={14} />
-                  </Button>
-                )}
-                {conn.winrm_enabled && hasPermission('admin:system') && (
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaPublishCrl(conn)} disabled={mscaTesting || !conn.enabled} title={t('msca.publishCrl')}>
-                    <Broadcast size={14} />
-                  </Button>
-                )}
-                {conn.inventory_sync_enabled && hasPermission('admin:system') && (
-                  <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaInventorySync(conn)} disabled={mscaTesting || !conn.enabled} title={t('msca.inventorySyncNow')}>
-                    <Database size={14} />
-                  </Button>
-                )}
-                <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaToggle(conn)} title={conn.enabled ? t('common.disable') : t('common.enable')}>
-                  <Power size={14} />
-                </Button>
-                <Button type="button" size="sm" variant="secondary" onClick={() => handleMscaEdit(conn)} title={t('common.edit')}>
-                  <PencilSimple size={14} />
-                </Button>
-                <Button type="button" size="sm" variant="danger" onClick={() => setMscaConfirmDelete(conn)} title={t('common.delete')}>
-                  <Trash size={14} />
-                </Button>
-              </div>
-            </div>
-          ))}
+    <>
+      <Notice><strong>{t('msca.helpTitle')}</strong>{' '}<ReactMarkdown components={NOTICE_MARKDOWN}>{t('msca.helpDescription')}</ReactMarkdown></Notice>
+      <ListView label={t('settings.tabs.microsoftCA')} icon="plug" list={list} nameSort="name" loading={mscaLoading} scrollId="msca-scroll" cardActions
+        title={(row) => row.name}
+        status={(row) => <Pill tone={row.enabled ? 'good' : 'muted'} label={row.enabled ? t('common.enabled') : t('common.disabled')} />}
+        onOpen={canWrite ? handleMscaEdit : undefined}
+        toolbar={(
+          <Toolbar>
+            <SearchField id="msca-search" label={t('common.search')} placeholder={t('msca.searchPlaceholder')} value={search} onChange={setSearch} />
+          </Toolbar>
+        )}
+        columns={[
+          { id: 'server', label: t('msca.serverColumn'), cell: (row) => <span className="mono">{row.server}{row.ca_name ? ` · ${row.ca_name}` : ''}</span>,
+            title: (row) => row.server, kind: 'text', priority: 2, grow: true, sort: 'server' },
+          { id: 'template', label: t('msca.templateColumn'), cell: (row) => row.default_template || '—', kind: 'text', priority: 3, sort: 'template' },
+          { id: 'auth', label: t('msca.authColumn'), cell: (row) => <Pill icon="key" label={auth(row)} />, kind: 'fit', priority: 3, sort: 'auth' },
+          { id: 'test', label: t('msca.lastTestColumn'), cell: lastTest, kind: 'fit', priority: 3, labelled: true, sort: 'test' },
+          { id: 'runs', label: t('msca.runsColumn'), cell: runs, kind: 'text', priority: 4 },
+          { status: true, sort: 'state' },
+        ]}
+        rowActions={rowActions}
+        empty={mscaConnections.length ? (
+          <NoMatch title={t('common.noResults')} resetLabel={t('common.clear')} onReset={() => setSearch('')} />
+        ) : (
+          <EmptyBlock id="msca" icon="plug" title={t('msca.noConnections')} text={t('msca.noConnectionsDesc')}
+            action={admin ? { label: t('msca.addConnection'), icon: 'plus', onClick: handleMscaCreate, primary: true } : undefined} />
+        )}
+        footer={list.paged ? { range: t('table.range', { start: list.start, end: list.end, total: list.total }) } : undefined} />
+      {admin && mscaConnections.length > 0 && (
+        <div className="settings-actions">
+          <Btn tone="primary" icon="plus" onClick={handleMscaCreate}>{t('msca.addConnection')}</Btn>
         </div>
       )}
-    </DetailContent>
+    </>
   )
 }

@@ -9,6 +9,7 @@ from typing import Dict
 
 from utils.datetime_utils import utc_isoformat
 from utils.foreign_algorithms import describe_public_key
+from utils.key_facts import key_facts
 from utils.signature_label import signature_algorithm_label
 from utils.qc_statements import QC_STATEMENTS_OID, describe_qc_extension
 
@@ -63,7 +64,12 @@ class ParsingMixin:
         # Parse public key info
         foreign = describe_public_key(cert)
         public_key = None if foreign else cert.public_key()
-        if foreign:
+        facts = key_facts(cert)
+        if facts['post_quantum']:
+            details['public_key'] = {'algorithm': facts['key_algorithm'], 'key_size': None}
+            if foreign:
+                details['public_key']['oid'] = foreign['oid']
+        elif foreign:
             details['public_key'] = {
                 'algorithm': foreign['label'],
                 'oid': foreign['oid'],
@@ -80,6 +86,10 @@ class ParsingMixin:
                 'algorithm': 'EC',
                 'curve': public_key.curve.name
             }
+
+        if details['public_key']:
+            details['public_key'].update(security_level=facts['security_level'],
+                                         post_quantum=facts['post_quantum'])
 
         # Parse extensions
         for ext in cert.extensions:
@@ -182,6 +192,12 @@ class ParsingMixin:
 
                     if ext.oid == QC_STATEMENTS_OID and describe_qc_extension(ext) is not None:
                         details['extensions']['qcStatements'] = describe_qc_extension(ext)
+                    elif oid == '2.5.29.56':  # RFC 9608, NULL: its presence is all it says
+                        details['extensions']['noRevAvail'] = {
+                            'critical': ext.critical,
+                            'oid': oid,
+                            'display_name': 'No revocation available'
+                        }
                     elif oid == '2.16.840.1.113730.1.13':  # Netscape Comment
                         if ext_data[0] == 0x16:
                             length = ext_data[1]

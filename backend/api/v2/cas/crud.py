@@ -3,42 +3,55 @@ CAs CRUD Operations
 """
 
 from . import bp
-from flask import g, request
+from flask import g, jsonify, request
 import base64
 import ipaddress
 import re
 import logging
 from datetime import datetime, timezone
 
-from auth.unified import require_auth, has_permission
+from auth import ca_scope
+from auth.unified import hsm_binding_refusal, require_auth, has_permission
 from utils.pagination import parse_request_pagination
 from utils.response import success_response, error_response, created_response, no_content_response
 from utils.pagination import paginate
 from utils.dn_validation import validate_dn_field, validate_dn
+from services.hsm.base_provider import HsmKeyExistsError
+from services.hsm.key_binding import HsmKeyBound
+from utils.process_lock import LockBusyError
 from utils.protocol_url import get_protocol_base_url
 from utils.decorators import require_json_body
+from utils.signing_ca import chain_refusal
 from utils.validity import coerce_validity_days
 from utils.db_transaction import safe_commit
+import fips_mode
 from fips_mode import FipsRestricted
+from utils.ha import HaRestricted
 from services.ca_service import CAService
+from services.ca import labels as ca_labels
 from services.audit_service import AuditService
+from services.smart_import.parser import PasswordNotTried, inspected_key
 import compliance_profiles
 from services.ca.signature_scheme import ca_pss_refusal, normalize_signature_scheme, pss_refusal
 from services.deletion_blockers import ca_deletion_blockers, first_blocker
 from services.notification_service import NotificationService
 from utils.ca_profile import (
+    default_digest_for_key_type,
     resolve_digest,
     validate_ca_key_usage,
     normalize_ca_eku,
     default_key_usage_for_ca,
 )
 from models import Certificate, CA, db
+from models.ca_parent_lock import ParentGone
+from utils.ca_serial_counter import IssuerGone
 from models.hsm import HsmKey, HsmProvider
 from services.hsm import HsmService
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric import dsa
-from utils import key_algorithms
+from utils import key_algorithms, notices as notices_mod
+from utils.issuance_defaults import default_issue_key_id, digest_for_key, stronger_digest
 from websocket.emitters import on_ca_created, on_ca_updated, on_ca_deleted
 
 logger = logging.getLogger(__name__)
@@ -57,16 +70,18 @@ def _needs_protocol_url(current_url):
 # every issued certificate, so we cap length, charset and list size). ----
 _MAX_URL_LEN = 2048
 _MAX_URLS_PER_FIELD = 8
-_MAX_DESCR_LEN = 255
 _MAX_DESCRIPTION_LEN = 1024
 # Same ceiling as validityYears (50 years)
 _MAX_CA_VALIDITY_DAYS = 50 * 365
-# HSM key algorithm -> the key_type resolve_digest picks 'auto' from
-_HSM_ALGORITHM_KEY_TYPE = {
-    'RSA-2048': '2048', 'RSA-3072': '3072', 'RSA-4096': '4096',
-    'EC-P256': 'prime256v1', 'EC-P384': 'secp384r1', 'EC-P521': 'secp521r1',
-    'EC-BP256': 'brainpoolP256r1', 'EC-BP384': 'brainpoolP384r1', 'EC-BP512': 'brainpoolP512r1',
-}
+
+
+def _hsm_digest_key_type(hsm_algorithm, key_type):
+    """The key_type resolve_digest picks 'auto' from for an HSM key algorithm: the
+    registry's, so an ML-DSA key takes no digest; *key_type* when unregistered."""
+    alg = key_algorithms.get(hsm_algorithm) if hsm_algorithm else None
+    return alg.trust_store_id if alg is not None and alg.trust_store_id else key_type
+
+
 _MAX_OID_LEN = 100
 _MAX_NAME_CONSTRAINTS = 32
 _MAX_NAME_CONSTRAINT_LEN = 255
@@ -75,59 +90,74 @@ _MAX_PATH_LENGTH = 32
 _OID_RE = re.compile(r'^[0-2](\.\d+)+$')
 
 
-_CA_KEY_FAMILIES = {'rsa': 'RSA', 'ecdsa': 'EC', 'ec': 'EC'}
+_CA_KEY_FAMILIES = {'rsa': ('RSA',), 'ecdsa': ('EC',), 'ec': ('EC',), 'ml-dsa': ('ML-DSA',),
+                    'mldsa': ('ML-DSA',), 'eddsa': ('ED25519', 'ED448')}
+_CA_KEY_NAMES = 'RSA, ECDSA (EC), EdDSA or ML-DSA'
+
+
+def _size_names(alg, size) -> bool:
+    """Whether keySize *size* (bits, curve or level, int or text) names *alg*."""
+    if isinstance(size, bool):
+        return False
+    text = str(size).strip()
+    return (key_algorithms.get(text) is alg or text == alg.param
+            or (alg.key_size is not None and text == str(alg.key_size)))
 
 
 def _blank(value):
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _resolve_local_key_type(data):
+def _resolve_local_key_type(data, compliance_profile=None):
     """(TrustStore key type, error) for a locally generated CA key.
 
     keyType is accepted as an alias of keyAlgo; a value that names no usable
-    key is an error, only a request without any key field gets RSA-2048.
+    key is an error, only a request without any key field gets the default key.
     """
     algo, alias, size = data.get('keyAlgo'), data.get('keyType'), data.get('keySize')
     if _blank(algo) and _blank(alias):
         if _blank(size):
-            return '2048', None
-        return None, 'keySize requires keyAlgo (RSA or ECDSA)'
+            parent_id = data.get('parentCAId') if data.get('type') == 'intermediate' else None
+            try:
+                parent_id = int(parent_id) if parent_id else None
+            except (TypeError, ValueError):
+                parent_id = None
+            return default_issue_key_id(parent_id, compliance_profile), None
+        return None, f'keySize requires keyAlgo ({_CA_KEY_NAMES})'
     names = [v for v in (algo, alias) if not _blank(v)]
     if not all(isinstance(v, str) for v in names):
-        return None, 'keyAlgo must be a string (RSA or ECDSA)'
-    # A full label ('RSA-4096', 'EC-P384', '2048') names size and curve at once
+        return None, f'keyAlgo must be a string ({_CA_KEY_NAMES})'
+    # A full label ('RSA-4096', 'EC-P384', 'Ed25519') names size and curve at once
     labels = {key_algorithms.get(v) for v in names}
     if len(labels) == 1 and None not in labels:
         alg = labels.pop()
-        if alg.family in ('RSA', 'EC') and alg.trust_store_id:
-            if not _blank(size) and key_algorithms.get(str(size).strip()) is not alg \
-                    and str(size).strip() != str(alg.key_size):
+        if alg.ca_key_type:
+            if not _blank(size) and not _size_names(alg, size):
                 return None, 'keyAlgo and keySize name different keys'
-            return alg.trust_store_id, None
+            return alg.ca_key_type, None
     families = {_CA_KEY_FAMILIES.get(v.strip().lower()) for v in names}
     if None in families:
-        return None, f'Unsupported keyAlgo {names[0]!r}: a CA key is RSA or ECDSA (EC)'
+        return None, f'Unsupported keyAlgo {names[0]!r}: a CA key is {_CA_KEY_NAMES}'
     if len(families) > 1:
         return None, 'keyAlgo and keyType name different algorithms'
     family = families.pop()
-    choices = [a for a in key_algorithms.algorithms(family) if a.trust_store_id]
-    if _blank(size):
-        return choices[0].trust_store_id, None
+    choices = [a for f in family for a in key_algorithms.algorithms(f) if a.ca_key_type]
+    if not choices:
+        return None, f'{family[0]} keys are not available on this build: they need OpenSSL 3.5 or later'
+    if _blank(size) and family != ('ML-DSA',):
+        return choices[0].ca_key_type, None
     alg = None
-    if isinstance(size, int) and not isinstance(size, bool):
-        alg = next((a for a in choices if a.key_size == size), None)
-    elif isinstance(size, str):
-        text = size.strip()
-        if text.isdigit():
-            alg = next((a for a in choices if a.key_size == int(text)), None)
-        else:
-            alg = key_algorithms.get(text)
-    if alg is None or alg not in choices:
-        if family == 'RSA':
+    if isinstance(size, (int, str)) and not _blank(size):
+        alg = next((a for a in choices if _size_names(a, size)), None)
+    if alg is None:
+        if family == ('RSA',):
             return None, f'RSA key size must be one of {[a.key_size for a in choices]}'
-        return None, f'ECDSA curve must be one of {[a.trust_store_id for a in choices]}'
-    return alg.trust_store_id, None
+        if family == ('ML-DSA',):
+            return None, f'ML-DSA key size must be one of {[int(a.param) for a in choices]}'
+        if family == ('EC',):
+            return None, f'ECDSA curve must be one of {[a.trust_store_id for a in choices]}'
+        return None, f'EdDSA keySize must be one of {[a.display for a in choices]}'
+    return alg.ca_key_type, None
 
 
 def _public_key_summary(public_key):
@@ -135,8 +165,8 @@ def _public_key_summary(public_key):
     family = key_algorithms.family_for_public_key(public_key)
     if family in ('RSA', 'EC'):
         return family, public_key.key_size
-    if family:
-        alg = key_algorithms.algorithms(family)[0]
+    alg = key_algorithms.get(key_algorithms.label_for_public_key(public_key))
+    if alg is not None:
         return alg.display, alg.key_size
     if isinstance(public_key, dsa.DSAPublicKey):
         return 'DSA', public_key.key_size
@@ -274,31 +304,55 @@ def _normalize_name_constraints(value, field):
             if not ok:
                 return None, (
                     f'{field} entry "{cval}" is not a valid {ctype} name constraint'
-                    + (' (e.g. example.com or .example.com)' if ctype == 'dns'
+                    + (' (e.g. example.com, which covers its subdomains)' if ctype == 'dns'
                        else ' (e.g. user@example.com, example.com, or .example.com)')
                 )
         cleaned.append({'type': ctype, 'value': cval})
     return cleaned, None
 
 
+# What a CA picker shows of a CA its caller may not read (#464): naming, state, validity, place
+_PICKER_FIELDS = ('id', 'refid', 'descr', 'name', 'common_name', 'caref', 'parent_id', 'is_root', 'type',
+                  'status', 'revoked', 'revoked_in_chain', 'on_hold', 'on_hold_in_chain', 'pending', 'offline',
+                  'has_private_key', 'uses_hsm', 'issuance_hidden', 'valid_from', 'valid_to', 'issued', 'expires', 'expiry')
+
+
+def _is_permission(name) -> bool:
+    """Only a permission a role may limit to CAs names a set of CAs; any other is global."""
+    from auth.permissions import CA_SCOPABLE_PERMISSIONS
+    return name in CA_SCOPABLE_PERMISSIONS
+
+
 @bp.route('/api/v2/cas', methods=['GET'])
-@require_auth(['read:cas'])
+@require_auth(ca_scoped=True)
 def list_cas():
     """
     List CAs for current user
-    Query: ?page=1&per_page=20&search=xxx&type=xxx
+    Query: ?page=1&per_page=20&search=xxx&type=xxx&for=<permission>
+    Without ``for`` the caller needs read:cas; with it, any caller gets the CAs it holds that
+    permission on, those it may not read reduced to the fields of a picker (#464).
     """
     page, per_page = parse_request_pagination(default_per_page=20)
     paginated = 'page' in request.args or 'per_page' in request.args
     search = request.args.get('search', '')
     ca_type = request.args.get('type', '')
+    wanted = request.args.get('for')
+    if wanted is not None and not _is_permission(wanted):
+        return error_response('for must be a permission limitable to CAs, such as write:certificates', 400)
+    readable = ca_scope.scope_of('read:cas')
+    if wanted is None and not readable:
+        # The refusal require_auth gives a caller without the permission
+        return jsonify({'error': 'Forbidden', 'message': 'Insufficient permissions'}), 403
 
     # Get all CAs
     all_cas = CAService.list_cas()
 
-    # Filter
+    # The CAs the caller reads, or with ?for= those it holds that permission on (#464)
+    shown = ca_scope.scope_of(wanted) if wanted else readable
     filtered_cas = []
     for ca in all_cas:
+        if not ca_scope.covers(shown, ca.id):
+            continue
         if search and search.lower() not in ca.descr.lower():
             continue
 
@@ -324,20 +378,27 @@ def list_cas():
         # pagination controls) doesn't silently truncate the list. See issue #89.
         paginated_cas = filtered_cas
 
-    # Add certificate count for each CA
+    # Grouped queries for the whole page: the cost does not grow with the CA count
+    from services.ca import list_prefetch
+    prefetched = list_prefetch.build(paginated_cas)
+    list_prefetch.prime_chains(paginated_cas, all_cas)
+    by_issuer = None
+    certificates = ca_scope.scope_of('read:certificates')
     result = []
     for ca in paginated_cas:
-        ca_dict = ca.to_dict()
+        ca_dict = ca.to_dict(prefetched=prefetched)
         # Count certificates by refid first, then by issuer CN
-        cert_count = Certificate.query.filter_by(caref=ca.refid).count()
-        if cert_count == 0 and ca_dict.get('common_name'):
-            cn = ca_dict.get('common_name')
-            cert_count = Certificate.query.filter(
-                Certificate.issuer.ilike(f'CN={cn},%') |
-                Certificate.issuer.ilike(f'%,CN={cn},%') |
-                Certificate.issuer.ilike(f'%,CN={cn}')
-            ).count()
+        cert_count = ca_dict['certs']
+        if certificates is not ca_scope.ALL:
+            # Only what the caller reads: the issuer CN fallback counts rows of no CA of its scope
+            cert_count = cert_count if ca_scope.covers(certificates, ca.id) else 0
+        elif cert_count == 0 and ca_dict.get('common_name'):
+            if by_issuer is None:
+                by_issuer = list_prefetch.issuer_counts()
+            cert_count = list_prefetch.count_by_issuer_cn(by_issuer, ca_dict['common_name'])
         ca_dict['certs'] = cert_count
+        if not ca_scope.covers(readable, ca.id):
+            ca_dict = {name: ca_dict[name] for name in _PICKER_FIELDS if name in ca_dict}
         result.append(ca_dict)
 
     return success_response(
@@ -379,8 +440,30 @@ def create_ca():
         if not is_valid:
             return error_response(error, 400)
 
+        # Absent means the instance default; an explicit null or '' means no profile
+        if 'complianceProfile' in data or 'compliance_profile' in data:
+            compliance_profile, profile_err = compliance_profiles.normalize(
+                data.get('complianceProfile', data.get('compliance_profile')))
+            if profile_err:
+                return error_response(profile_err, 400)
+        else:
+            compliance_profile = compliance_profiles.default_profile()
+
+        # CA/Browser Forum mode (#483): absent follows the parent (services.cabf.activation)
+        cabf_mode = data.get('cabfMode', data.get('cabf_mode'))
+        if cabf_mode is not None and not isinstance(cabf_mode, bool):
+            return error_response('cabfMode must be true or false', 400)
+        from services.cabf.activation import normalize_validation_type
+        cabf_validation_type, cabf_type_err = normalize_validation_type(
+            data.get('cabfValidationType', data.get('cabf_validation_type')))
+        if cabf_type_err:
+            return error_response(cabf_type_err, 400)
+        if cabf_mode and data.get('type') == 'external':
+            return error_response('cabfMode: a CA awaiting its certificate from another CA is turned on '
+                                  'once it has it', 400)
+
         # Registry sizes and curves only: no huge RSA keys, no unknown curves
-        key_type, key_err = _resolve_local_key_type(data)
+        key_type, key_err = _resolve_local_key_type(data, compliance_profile)
         if key_err:
             return error_response(key_err, 400)
 
@@ -389,6 +472,10 @@ def create_ca():
         hsm_key_id = data.get('hsm_key_id') or data.get('hsmKeyId')
         hsm_key_label = data.get('hsm_key_label') or data.get('hsmKeyLabel')
         hsm_key_algorithm = data.get('hsm_key_algorithm') or data.get('hsmKeyAlgorithm')
+        if hsm_key_id or hsm_provider_id or hsm_key_label or hsm_key_algorithm:
+            refusal = hsm_binding_refusal('an X.509 CA')
+            if refusal:
+                return refusal
 
         # Mutually exclusive: local vs existing-HSM-key vs new-HSM-key
         modes = []
@@ -408,6 +495,14 @@ def create_ca():
                 'hsm_provider_id+hsm_key_label+hsm_key_algorithm (new), not both',
                 400,
             )
+        # A locally generated key FIPS mode excludes is refused as such, as on the issue path
+        local_alg = None if modes else key_algorithms.get(key_type)
+        if local_alg is not None and not local_alg.fips_approved:
+            fips_mode.refuse(f'{local_alg.display} keys')
+
+        # An intermediate without a parent would be created as a self-signed root
+        if data.get('type') == 'intermediate' and not data.get('parentCAId'):
+            return error_response('parentCAId is required for an intermediate CA', 400)
 
         # Resolve parent CA for intermediate CAs
         caref = None
@@ -419,8 +514,9 @@ def create_ca():
                 return error_response('Parent CA has no private key', 400)
             if not parent_ca.crt:
                 return error_response('Parent CA is awaiting its certificate', 400)
-            if parent_ca.revoked_in_chain:
-                return error_response('Parent CA is revoked and can no longer sign', 400)
+            refusal = chain_refusal(parent_ca, 'Parent CA is revoked and can no longer sign')
+            if refusal:
+                return error_response(refusal, 400)
             # The parent must be inside its own validity window
             parent_cert = x509.load_pem_x509_certificate(
                 base64.b64decode(parent_ca.crt), default_backend()
@@ -540,20 +636,47 @@ def create_ca():
             hsm_key_algorithm_for_digest = hsm_key.algorithm if hsm_key else None
         else:
             hsm_key_algorithm_for_digest = hsm_key_algorithm
-        digest_key_type = _HSM_ALGORITHM_KEY_TYPE.get(hsm_key_algorithm_for_digest, key_type)
+        digest_key_type = _hsm_digest_key_type(hsm_key_algorithm_for_digest, key_type)
         if hsm_key_id or hsm_provider_id:
             if hsm_key_id:
                 chosen_provider = hsm_key.provider if hsm_key else None
             else:
                 chosen_provider = (db.session.get(HsmProvider, int(hsm_provider_id))
                                    if str(hsm_provider_id).isdigit() else None)
-            brainpool_refusal = (HsmService.brainpool_refusal(chosen_provider.type, hsm_key_algorithm_for_digest)
+            algorithm_refusal = (HsmService.algorithm_refusal(chosen_provider.type, hsm_key_algorithm_for_digest)
                                  if chosen_provider else None)
-            if brainpool_refusal:
-                return error_response(brainpool_refusal, 400)
-        digest, digest_err = resolve_digest(raw_digest, digest_key_type)
+            if algorithm_refusal:
+                return error_response(algorithm_refusal, 400)
+        # The parent signs an intermediate: its key decides whether a digest applies,
+        # and 'auto' follows the child key only when both keys take one.
+        signer_key_type = digest_key_type
+        signer_default = None
+        if caref and data.get('type') != 'external':
+            parent_pub = parent_cert.public_key()
+            if (not key_algorithms.needs_digest(parent_pub)
+                    or default_digest_for_key_type(digest_key_type) is None):
+                parent_alg = key_algorithms.get(key_algorithms.label_for_public_key(parent_pub))
+                if parent_alg is not None:
+                    signer_key_type = parent_alg.trust_store_id or parent_alg.label
+                else:
+                    # Outside the registry (RSA-8192, DSA): takes a digest, its own by default
+                    signer_key_type = None
+                    signer_default = key_algorithms.default_digest_for_key(parent_pub)
+        if signer_key_type is None and str(raw_digest or 'auto').strip().lower() == 'auto':
+            digest, digest_err = signer_default, None
+        else:
+            digest, digest_err = resolve_digest(raw_digest, signer_key_type)
         if digest_err:
             return error_response(digest_err, 400)
+        digest_explicit = digest is not None and str(raw_digest or 'auto').strip().lower() != 'auto'
+        # 'auto' never signs an intermediate below the parent key's own hash
+        if (caref and data.get('type') != 'external' and digest is not None
+                and not digest_explicit and key_algorithms.needs_digest(parent_cert.public_key())):
+            digest = stronger_digest(digest, digest_for_key(parent_cert.public_key()))
+        notices = []
+        if digest is None and str(raw_digest or 'auto').strip().lower() != 'auto':
+            notices.append(notices_mod.digest_ignored(
+                raw_digest, key_algorithms.normalize_label(signer_key_type) or signer_key_type))
 
         signature_scheme, scheme_err = normalize_signature_scheme(data.get('signatureScheme'))
         if scheme_err:
@@ -569,20 +692,11 @@ def create_ca():
             if refusal:
                 return error_response(refusal, 400)
 
-        # Absent means the instance default; an explicit null or '' means no profile
-        if 'complianceProfile' in data or 'compliance_profile' in data:
-            compliance_profile, profile_err = compliance_profiles.normalize(
-                data.get('complianceProfile', data.get('compliance_profile')))
-            if profile_err:
-                return error_response(profile_err, 400)
-        else:
-            compliance_profile = compliance_profiles.default_profile()
-
         raw_ku = data.get('keyUsage')
         if raw_ku is None and data.get('key_usage') is not None:
             raw_ku = data.get('key_usage')
         if raw_ku is None:
-            key_usage = default_key_usage_for_ca(is_root)
+            key_usage = default_key_usage_for_ca(is_root, digest_key_type)
         else:
             ku_err = validate_ca_key_usage(raw_ku)
             if ku_err:
@@ -615,7 +729,8 @@ def create_ca():
             emit_ca_created(ca_dict, actor=username)
             return created_response(
                 data=ca_dict,
-                message='CA created, awaiting certificate from external CA'
+                message='CA created, awaiting certificate from external CA',
+                meta=notices_mod.meta_with_notices(notices),
             )
 
         raw_eku = data.get('extendedKeyUsage')
@@ -651,9 +766,11 @@ def create_ca():
             hsm_key_algorithm=hsm_key_algorithm,
             named_urls=bool(data.get('namedUrls')),
             # 'auto' (or nothing) is no choice: it yields to the policies
-            digest_explicit=str(raw_digest or 'auto').strip().lower() != 'auto',
+            digest_explicit=digest_explicit,
             signature_scheme=signature_scheme,
             compliance_profile=compliance_profile,
+            cabf_mode=cabf_mode,
+            cabf_validation_type=cabf_validation_type,
         )
 
         # Single lifecycle event — bus fans out to webhook + email + WebSocket.
@@ -664,61 +781,37 @@ def create_ca():
 
         return created_response(
             data=ca_dict,
-            message='CA created successfully'
+            message='CA created successfully',
+            meta=notices_mod.meta_with_notices(notices),
         )
-    except FipsRestricted:
+    except (FipsRestricted, HaRestricted):
         raise
+    except HsmKeyBound as e:
+        return error_response(str(e), 409)
     except ValueError as e:
         # Validation errors (HSM key conflicts, missing fields, etc.) -- surface to user
         logger.info(f"CA creation validation error: {e}")
         return error_response(str(e), 400)
+    except (HsmKeyExistsError, LockBusyError) as e:
+        return error_response(str(e), 409)
+    except (ParentGone, IssuerGone):
+        # The parent's tree was deleted between the request's read and the sub-CA's write
+        db.session.rollback()
+        return error_response('The parent CA was deleted meanwhile', 409)
     except Exception as e:
         logger.error(f"Failed to create CA: {e}")
         return error_response("Failed to create CA", 500)
 
 
-@bp.route('/api/v2/cas/<int:ca_id>', methods=['GET'])
-@require_auth(['read:cas'])
-def get_ca(ca_id):
-    """Get CA details"""
-    ca = CAService.get_ca(ca_id)
-    if not ca:
-        return error_response('CA not found', 404)
-
-    # Get basic model data
-    ca_data = ca.to_dict()
-
-    # Add certificate count
-    cert_count = Certificate.query.filter_by(caref=ca.refid).count()
-    if cert_count == 0 and ca_data.get('common_name'):
-        cn = ca_data.get('common_name')
-        cert_count = Certificate.query.filter(
-            Certificate.issuer.ilike(f'CN={cn},%') |
-            Certificate.issuer.ilike(f'%,CN={cn},%') |
-            Certificate.issuer.ilike(f'%,CN={cn}')
-        ).count()
-    ca_data['certs'] = cert_count
-
-    # Get CRL status
-    crl_status = 'Not Generated'
-    next_crl_update = 'N/A'
+def ca_certificate_fields(ca, crl_status, next_crl_update):
+    """The detail's fields read from *ca*'s certificate (a row or an unsaved one), with its CRL state."""
+    out = {}
     try:
-        from services.crl_service import CRLService
-        crl_info = CRLService.get_crl_info(ca_id)
-        if crl_info and crl_info.get('exists'):
-            crl_status = 'Active'
-            next_crl_update = crl_info.get('next_update', 'N/A')
-    except Exception:
-        pass
-
-    # Get parsed certificate details
-    try:
-        details = CAService.get_ca_details(ca_id)
+        details = CAService.ca_details_of(ca)
         fingerprints = details.get('fingerprints', {})
         key_algo, key_size = _public_key_summary(x509.load_pem_x509_certificate(
             base64.b64decode(ca.crt), default_backend()).public_key())
-        # Merge details into response
-        ca_data.update({
+        out.update({
             'commonName': details.get('subject', {}).get('CN', ca.descr),
             'org': details.get('subject', {}).get('O', ''),
             'country': details.get('subject', {}).get('C', ''),
@@ -734,7 +827,7 @@ def get_ca(ca_id):
         from utils.serial_format import format_serial_colon
         serial_raw = details.get('serial_number')
         if serial_raw:
-            ca_data['serial_number'] = format_serial_colon(serial_raw)
+            out['serial_number'] = format_serial_colon(serial_raw)
     except Exception:
         # Fallback if parsing fails
         pass
@@ -742,10 +835,47 @@ def get_ca(ca_id):
     # Parse X.509 extensions from CA certificate
     try:
         from utils.cert_extensions import parse_certificate_extensions
-        ca_data['extensions'] = parse_certificate_extensions(ca.crt)
+        out['extensions'] = parse_certificate_extensions(ca.crt)
+    except Exception:
+        pass
+    return out
+
+
+@bp.route('/api/v2/cas/<int:ca_id>', methods=['GET'])
+@require_auth(['read:cas'], ca_scoped=True)
+def get_ca(ca_id):
+    """Get CA details"""
+    ca = ca_scope.usable_ca(ca_id, 'read:cas')
+
+    # Get basic model data
+    ca_data = ca.to_dict()
+
+    # Add certificate count
+    certificates = ca_scope.scope_of('read:certificates')
+    cert_count = (Certificate.query.filter_by(caref=ca.refid).count()
+                  if ca_scope.covers(certificates, ca.id) else 0)
+    if certificates is ca_scope.ALL and cert_count == 0 and ca_data.get('common_name'):
+        # The listing's match: the CN escaped as stored, on both backends
+        from services.ca import list_prefetch
+        cert_count = list_prefetch.count_by_issuer_cn(
+            list_prefetch.issuer_counts(), ca_data['common_name'])
+    ca_data['certs'] = cert_count
+    # Certificates replaced by a same-key reissue (RFC 5280 §4.1.2.2), kept for export
+    ca_data['previous_certificates'] = [row.to_dict() for row in ca.previous_certificates]
+
+    # Get CRL status
+    crl_status = 'Not Generated'
+    next_crl_update = 'N/A'
+    try:
+        from services.crl_service import CRLService
+        crl_info = CRLService.get_crl_info(ca_id)
+        if crl_info and crl_info.get('exists'):
+            crl_status = 'Active'
+            next_crl_update = crl_info.get('next_update', 'N/A')
     except Exception:
         pass
 
+    ca_data.update(ca_certificate_fields(ca, crl_status, next_crl_update))
     return success_response(data=ca_data)
 
 
@@ -756,11 +886,17 @@ def update_ca(ca_id):
     Update CA settings (OCSP, CDP, etc.)
 
     Body (all optional):
-        name: Display name
+        name: Display name (trimmed, 1 to 255 characters); the certificate is unchanged
+        description: Free text (at most 1000 characters, line feed and tab kept); '' or null clears it
         ocsp_enabled: bool - Enable OCSP responder
         ocsp_url: string - OCSP responder URL
         cdp_enabled: bool - Enable CRL Distribution Point
         cdp_url: string - CRL Distribution Point URL
+        shortLivedRevocation (short_lived_revocation): bool - leaves of 7 days or less keep
+            CDP and OCSP instead of carrying noRevAvail (RFC 9608)
+        cabfMode (cabf_mode): bool - CA/Browser Forum mode (#483); turning it on runs the
+            preflight of GET /cabf-preflight, a blocker answers 409 with its findings
+        cabfValidationType (cabf_validation_type): dv, ov, iv or ev; null clears it
     """
 
     ca = db.session.get(CA, ca_id)
@@ -801,19 +937,68 @@ def update_ca(ca_id):
             return error_response(profile_err, 400)
         profile_changed = True
 
+    new_hidden = None
+    if 'issuanceHidden' in data or 'issuance_hidden' in data:
+        new_hidden = data.get('issuanceHidden', data.get('issuance_hidden'))
+        if not isinstance(new_hidden, bool):
+            return error_response('issuanceHidden must be true or false', 400)
+
+    new_unique = None
+    if 'enforceUniqueSubject' in data or 'enforce_unique_subject' in data:
+        new_unique = data.get('enforceUniqueSubject', data.get('enforce_unique_subject'))
+        if not isinstance(new_unique, bool):
+            return error_response('enforceUniqueSubject must be true or false', 400)
+
+    new_short_lived = None
+    if 'shortLivedRevocation' in data or 'short_lived_revocation' in data:
+        new_short_lived = data.get('shortLivedRevocation', data.get('short_lived_revocation'))
+        if not isinstance(new_short_lived, bool):
+            return error_response('shortLivedRevocation must be true or false', 400)
+
+    # CA/Browser Forum mode (#483): turned on after its preflight, kept on a TLS subordinate of a CA in it
+    from services.cabf import activation as cabf_activation, preflight as cabf_preflight
+    from services.cabf.revocation import cdp_off_refusal
+    new_cabf = None
+    if 'cabfMode' in data or 'cabf_mode' in data:
+        new_cabf = data.get('cabfMode', data.get('cabf_mode'))
+        if not isinstance(new_cabf, bool):
+            return error_response('cabfMode must be true or false', 400)
+    cabf_type_given = 'cabfValidationType' in data or 'cabf_validation_type' in data
+    new_cabf_type = None
+    if cabf_type_given:
+        new_cabf_type, cabf_type_err = cabf_activation.normalize_validation_type(
+            data.get('cabfValidationType', data.get('cabf_validation_type')))
+        if cabf_type_err:
+            return error_response(cabf_type_err, 400)
+    if new_cabf is False and ca.cabf_mode:
+        refusal = cabf_preflight.deactivation_refusal(ca)
+        if refusal:
+            return error_response(refusal, 409)
+    if 'cdp_enabled' in data:
+        refusal = cdp_off_refusal(ca, bool(data['cdp_enabled']),
+                                  bool(ca.cabf_mode) if new_cabf is None else new_cabf)
+        if refusal:
+            return error_response(refusal, 409)
+
+    label_error = ('name' in data and ca_labels.name_error(data['name'])) or \
+        ('description' in data and ca_labels.description_error(data['description']))
+    if label_error:
+        return error_response(label_error, 400)
+
     # Track which fields actually changed for the audit log
     changed = []
 
-    # Update allowed fields
+    # The display name and the description are the operator's: both values go to the audit log
     if 'name' in data:
-        new_name = data['name']
-        if new_name is not None and not isinstance(new_name, str):
-            return error_response('name must be a string', 400)
-        if new_name and len(new_name) > _MAX_DESCR_LEN:
-            return error_response(f'name too long (max {_MAX_DESCR_LEN} chars)', 400)
+        new_name = data['name'].strip()
         if new_name != ca.descr:
+            changed.append(f'name "{ca.descr}" -> "{new_name}"')
             ca.descr = new_name
-            changed.append('name')
+    if 'description' in data:
+        new_description = ca_labels.stored_description(data['description'])
+        if new_description != ca.description:
+            changed.append(f'description "{ca.description or ""}" -> "{new_description or ""}"')
+            ca.description = new_description
     if 'namedUrls' in data:
         want = bool(data['namedUrls'])
         if not want and ca.url_slug:
@@ -929,6 +1114,40 @@ def update_ca(ca_id):
         changed.append(f'compliance_profile {ca.compliance_profile or "none"} -> '
                        f'{new_profile or "none"}')
         ca.compliance_profile = new_profile
+    if new_hidden is not None and new_hidden != bool(ca.issuance_hidden):
+        ca.issuance_hidden = new_hidden
+        changed.append('hidden from issuance pickers' if new_hidden else 'listed in issuance pickers')
+    unique_turned_on = new_unique is True and not ca.enforce_unique_subject
+    if new_unique is not None and new_unique != bool(ca.enforce_unique_subject):
+        ca.enforce_unique_subject = new_unique
+        changed.append('unique subject enforced' if new_unique else 'unique subject no longer enforced')
+    # Leaves signed from now on: a short-lived one keeps CDP and OCSP instead of noRevAvail (RFC 9608)
+    if new_short_lived is not None and new_short_lived != bool(ca.short_lived_revocation):
+        ca.short_lived_revocation = new_short_lived
+        changed.append('revocation published for short-lived certificates' if new_short_lived
+                       else 'short-lived certificates issued with noRevAvail')
+    if new_cabf is True and not ca.cabf_mode:
+        # Judged on the CA as this request leaves it; a blocker leaves it as it was
+        findings = cabf_preflight.activation_findings(ca)
+        if cabf_preflight.blockers(findings):
+            db.session.rollback()
+            return _activation_refused(findings)
+        from utils.datetime_utils import utc_now
+        ca.cabf_mode = True
+        ca.cabf_enabled_at = utc_now()
+        changed.append('cabf_mode off -> on')
+    elif new_cabf is False and ca.cabf_mode:
+        ca.cabf_mode = False
+        ca.cabf_enabled_at = None
+        changed.append('cabf_mode on -> off')
+    # A CA in the mode always has a type: cleared, it falls back to the default, audited as stored
+    final_type = new_cabf_type if cabf_type_given else ca.cabf_validation_type
+    if ca.cabf_mode and not final_type:
+        final_type = cabf_activation.default_validation_type(None)
+    if final_type != ca.cabf_validation_type:
+        if cabf_type_given:
+            changed.append(f'cabf_validation_type {ca.cabf_validation_type or "none"} -> {final_type or "none"}')
+        ca.cabf_validation_type = final_type
     for forbidden in ('offline', 'offline_reason', 'offline_mode'):
         if forbidden in data:
             logger.warning(
@@ -937,12 +1156,34 @@ def update_ca(ca_id):
                 forbidden, ca_id
             )
 
+    turned_on = 'cabf_mode off -> on' in changed
+    if turned_on or ('cdp_enabled' in data and not data['cdp_enabled']):
+        # Written, then judged again on the row as other requests left it: a concurrent change
+        # of the mode or of CRL regeneration waits for this write or is seen here (BR 4.9.7)
+        try:
+            db.session.flush()
+        except Exception as e:  # noqa: BLE001 - the same answer as a failed commit
+            db.session.rollback()
+            logger.error(f"Failed to update CA: {e}")
+            return error_response('Failed to update CA', 500)
+        db.session.refresh(ca)
+        refusal = cdp_off_refusal(ca, ca.cdp_enabled) if 'cdp_enabled' in data else None
+        findings = cabf_preflight.activation_findings(ca) if turned_on and not refusal else []
+        if refusal or cabf_preflight.blockers(findings):
+            db.session.rollback()
+            return error_response(refusal, 409) if refusal else _activation_refused(findings)
+    if turned_on:
+        from models.generated_key import record_older_node_keys
+        record_older_node_keys()  # no older node runs (preflight): what one generated is recorded
+
     try:
         db.session.commit()
-        if any(c.startswith('signature_scheme ') for c in changed):
-            # A cached OCSP answer would keep the previous scheme until it expires
+        if turned_on or any(c.startswith('signature_scheme ') for c in changed):
+            # A cached OCSP answer would keep the previous scheme, or answer as before the mode
             from services.ocsp_service import OCSPService
             OCSPService.invalidate_ca_cache(ca_id)
+        if turned_on:
+            _publish_crl_in_mode(ca)
 
         # Audit log
         AuditService.log_action(
@@ -958,12 +1199,57 @@ def update_ca(ca_id):
         ca_dict = ca.to_dict()
         from services.webhook_service import emit_ca_updated
         emit_ca_updated(ca_dict, actor=username, changes={k: v for k, v in data.items()})
+        if unique_turned_on:
+            # Checked at issuance only: subjects already shared stay, their holders are refused
+            from services.cert.unique_subject import shared_subjects
+            shared = shared_subjects(ca)
+            ca_dict['shared_subjects'] = len(shared)
+            ca_dict['shared_subject_examples'] = shared[:20]
 
         return success_response(data=ca_dict, message='CA updated successfully')
     except Exception as e:
         db.session.rollback()
         logger.error(f"Failed to update CA: {e}")
         return error_response('Failed to update CA', 500)
+
+
+def _activation_refused(findings):
+    from services.cabf.preflight import blockers
+    return error_response('The CA/Browser Forum mode cannot be turned on: '
+                          + '; '.join(f"BR {f['section']}: {f['message']}" for f in blockers(findings)),
+                          409, details={'findings': findings})
+
+
+def _publish_crl_in_mode(ca):
+    """A CA entering the mode serves a CRL it signed in the mode, not the one of before (BR 7.2);
+    a failure is audited and the scheduler or the work queue takes it up."""
+    if not ca.cdp_enabled or not ca.has_private_key or ca.offline:
+        return
+    from services.crl_service import CRLService
+    try:
+        CRLService.generate_crl(ca.id, username=getattr(getattr(g, 'current_user', None), 'username', 'system'))
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        logger.warning(f"CRL of CA {ca.descr} not regenerated after turning the CA/Browser Forum mode on: {e}")
+        AuditService.log_ca('crl_auto_generation_failed', ca,
+                            f'Failed to generate the CRL of {ca.descr} after turning the CA/Browser Forum mode on',
+                            success=False)
+
+
+@bp.route('/api/v2/cas/<int:ca_id>/cabf-preflight', methods=['GET'])
+@require_auth(['read:cas'], ca_scoped=True)
+def cabf_preflight(ca_id):
+    """What turning the CA/Browser Forum mode on for this CA would break (#483); changes nothing."""
+    from services.cabf import BR_VERSION
+    from services.cabf.bindings import issued_before_activation
+    from services.cabf.preflight import activation_findings, blockers
+    ca = ca_scope.usable_ca(ca_id, 'read:cas')
+    findings = activation_findings(ca)
+    return success_response(data={
+        'ca_id': ca.id, 'cabf_mode': bool(ca.cabf_mode), 'br_version': BR_VERSION,
+        'can_enable': not blockers(findings), 'findings': findings,
+        # What the CA issued that the mode would refuse; the mode changes none of it
+        'issued_before_activation': issued_before_activation(ca)})
 
 
 @bp.route('/api/v2/cas/<int:ca_id>', methods=['DELETE'])
@@ -996,6 +1282,45 @@ def delete_ca(ca_id):
         return error_response('Failed to delete CA', 500)
 
 
+# A route of its own (#490): the plain DELETE stays global only, this one weighs the caller's
+# delete:certificates, which may hold on some CAs only, against every CA of the tree
+@bp.route('/api/v2/cas/<int:ca_id>/delete-tree', methods=['GET'])
+@require_auth(['delete:cas', 'delete:certificates'], ca_scoped=True)
+def delete_tree_preview(ca_id):
+    """What deleting the CA with its sub-CAs and their certificates would remove; changes nothing."""
+    from services.ca import tree_deletion
+    ca = db.session.get(CA, ca_id)
+    if not ca:
+        return error_response('CA not found', 404)
+    return success_response(data=tree_deletion.preview(ca, actor=getattr(g, 'current_user', None)))
+
+
+@bp.route('/api/v2/cas/<int:ca_id>/delete-tree', methods=['POST'])
+@require_auth(['delete:cas', 'delete:certificates'], ca_scoped=True)
+def delete_tree(ca_id):
+    """Delete the CA, its sub-CAs and every certificate they issued, all or nothing; the valid
+    certificates of CAs in CA/Browser Forum mode are revoked first.
+    Body: {"confirm": "<the CA's name>", "revocation_reason": "<optional, cessationOfOperation>"}."""
+    from services.ca import tree_deletion
+    data = request.get_json(silent=True)
+    confirm = data.get('confirm') if isinstance(data, dict) else None
+    reason = data.get('revocation_reason') if isinstance(data, dict) else None
+    username = g.current_user.username if hasattr(g, 'current_user') else 'system'
+    try:
+        counts = tree_deletion.delete_tree(ca_id, confirm, username, revocation_reason=reason,
+                                           actor=getattr(g, 'current_user', None))
+    except tree_deletion.TreeRefused as refused:
+        details = {'blockers': refused.blockers} if refused.blockers else {}
+        if refused.revoked:
+            details['revoked'] = refused.revoked
+        return error_response(refused.message, refused.status, details=details or None)
+    except Exception:
+        return error_response('Failed to delete the CA with what it issued: nothing was deleted', 500)
+    return success_response(data={'deleted': counts},
+                            message=f"Deleted the CA, {counts['sub_cas']} sub-CA(s) and "
+                                    f"{counts['certificates']} certificate(s)")
+
+
 def announce_ca_revoked(ca, username, reason):
     """Webhook and WebSocket notice of a CA revocation; returns the CA's
     snapshot, taken before the emit (subscribers may commit)."""
@@ -1025,8 +1350,6 @@ def revoke_ca(ca_id):
     ca = db.session.get(CA, ca_id)
     if not ca:
         return error_response('CA not found', 404)
-    if ca.revoked:
-        return error_response('CA is already revoked', 409)
 
     # A malformed body must not become an "unspecified" revocation
     data = request.get_json(silent=True)
@@ -1036,6 +1359,13 @@ def revoke_ca(ca_id):
         data = {}
     if not isinstance(data, dict):
         return error_response('JSON body must be an object', 400)
+    if ca.revoked:
+        if not data.get('reason'):
+            return error_response('CA is already revoked', 409)
+        reason = normalize_revocation_reason(data.get('reason'))
+        if reason is None:
+            return error_response(invalid_reason_message(data.get('reason')), 400)
+        return _give_revocation_reason(ca, reason, data)
     reason = normalize_revocation_reason(data.get('reason', 'unspecified'))
     if reason is None:
         return error_response(invalid_reason_message(data.get('reason')), 400)
@@ -1053,10 +1383,13 @@ def revoke_ca(ca_id):
 
     # Refused at once when no revocation could honour it, then queued when a
     # policy requires approval for revocations under the parent (fail closed).
-    # A CA the parent already revoked is left to revoke_ca (409, flag restored)
-    if not ca.is_revoked:
+    # A CA the parent already revoked, by a record or its served CRL, is left to revoke_ca (409, flag restored)
+    if not (ca.is_revoked or ca.listed_revoked):
+        from services.cabf import CabfRefused
         try:
             parent = CAService.revocation_issuer(ca, reason)
+        except CabfRefused:
+            raise  # the app handler answers 400 with the requirements
         except ValueError as e:
             return error_response(str(e), 400)
         try:
@@ -1092,6 +1425,35 @@ def revoke_ca(ca_id):
     return success_response(data={**ca_dict, 'warnings': warnings,
                                   'warning_codes': list(getattr(ca, 'revocation_warning_codes', []) or [])},
                             message=message)
+
+
+def _give_revocation_reason(ca, reason, data):
+    """BR 7.2.2: a CA revoked without a reason the mode publishes is given one, under the approval
+    policies of its revocation; nothing else changes."""
+    from services.cabf import CabfRefused
+    try:
+        issuer, _record = CAService.revocation_reason_record(ca, reason)
+    except CabfRefused:
+        raise  # the app handler answers 400 with the requirements
+    except ValueError as e:
+        return error_response(str(e), 409)
+    try:
+        from services.approval_gate import approval_payload, queue_ca_revocation
+        policy, approval = queue_ca_revocation(g.current_user, ca, issuer, reason=reason, reason_only=True,
+                                               comment=data.get('approval_comment'))
+    except Exception as e:
+        logger.error(f"Policy evaluation failed for the revocation reason of CA {ca.id}: {e}", exc_info=True)
+        return error_response('Policy evaluation failed; the revocation reason was not set', 500)
+    if approval is not None:
+        return success_response(data=approval_payload(policy, approval),
+                                message='Revocation reason submitted for approval')
+    try:
+        ca = CAService.give_revocation_reason(
+            ca.id, reason, username=g.current_user.username if hasattr(g, 'current_user') else 'system')
+    except ValueError as e:
+        db.session.rollback()
+        return error_response(str(e), 409)
+    return success_response(data=ca.to_dict(), message=f'Revocation reason of CA "{ca.descr}" set')
 
 
 @bp.route('/api/v2/cas/<int:ca_id>/offline', methods=['POST'])
@@ -1213,13 +1575,14 @@ def take_ca_offline(ca_id):
         )
 
         if mode == 'file_exported':
-            from utils.sanitize import sanitize_filename
-            fname = f"{sanitize_filename(ca.descr or ca.refid or f'ca-{ca_id}')}-offline.key"
+            from utils.sanitize import content_disposition
+            disposition = content_disposition(ca.descr or ca.refid or f'ca-{ca_id}', '-offline.key',
+                                              fallback=ca.refid or f'ca-{ca_id}')
             return Response(
                 encrypted_pem,
                 mimetype='application/x-pem-file',
                 headers={
-                    'Content-Disposition': f'attachment; filename="{fname}"',
+                    'Content-Disposition': disposition,
                     'X-UCM-Offline-Mode': 'file_exported',
                 }
             )
@@ -1295,12 +1658,15 @@ def restore_ca(ca_id):
         logger.error(f"restore_ca: failed to load encrypted PEM for CA {ca_id}: {e}")
         return error_response('Failed to read encrypted CA key', 500)
 
-    # Verify password by attempting decryption
+    # Verify password by attempting decryption, of the DER whose key derivation was costed
     try:
-        priv = serialization.load_pem_private_key(
-            encrypted_pem, password=password.encode('utf-8'),
-            backend=default_backend()
-        )
+        key_data, key_password = inspected_key(encrypted_pem, password.encode('utf-8'))
+    except PasswordNotTried as e:
+        return error_response(str(e), 400)
+    try:
+        load = (serialization.load_pem_private_key if key_data == encrypted_pem
+                else serialization.load_der_private_key)
+        priv = load(key_data, password=key_password, backend=default_backend())
     except (ValueError, TypeError) as e:
         # cryptography raises ValueError on bad password / malformed PEM
         logger.warning(f"restore_ca: password rejected for CA {ca_id}: {e}")

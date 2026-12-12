@@ -10,10 +10,18 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 // `t` keeps its identity across renders, like the real hook: the page loaders
 // list it in their dependencies.
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showInfo: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(false), showPrompt: () => Promise.resolve(null),
+  },
+}))
+
 vi.mock('react-i18next', () => {
   const translation = {
     t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
@@ -27,13 +35,10 @@ vi.mock('react-i18next', () => {
 })
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false), showPrompt: vi.fn().mockResolvedValue(null),
-  }),
+  useNotification: () => stable.notify,
   useMobile: () => ({ isMobile: false, isTablet: false, screenWidth: 1280, sidebarOpen: true, setSidebarOpen: vi.fn() }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(), closeWindow: vi.fn(), windows: [],
+  useInspector: () => ({
+    openEntity: vi.fn(), closeWindow: vi.fn(), windows: [],
     prefs: { sameWindow: true, closeOnNav: true }, updatePrefs: vi.fn(),
   }),
 }))
@@ -87,14 +92,15 @@ describe('DUP-FE-014a — the `pagination` envelope is not a contract', () => {
     certsGetAll.mockResolvedValue({ data: rows(3), pagination: { total: 99 } })
     render(<MemoryRouter><CertificatesPage /></MemoryRouter>)
     await waitFor(() => expect(certsGetAll).toHaveBeenCalled())
-    expect(await screen.findByText('certificates.subtitle:3')).toBeTruthy()
-    expect(screen.queryByText('certificates.subtitle:99')).toBeNull()
+    // The footer of the list says the count
+    expect(await screen.findByText('certificates.range:3')).toBeTruthy()
+    expect(screen.queryByText('certificates.range:99')).toBeNull()
   })
 
   it('CertificatesPage still honours meta.total', async () => {
     certsGetAll.mockResolvedValue({ data: rows(3), meta: { total: 42 } })
     render(<MemoryRouter><CertificatesPage /></MemoryRouter>)
-    expect(await screen.findByText('certificates.subtitle:42')).toBeTruthy()
+    expect(await screen.findByText('certificates.range:42')).toBeTruthy()
   })
 
   it('SSHCertificatesPage counts the rows received when only `pagination` is present', async () => {

@@ -1,7 +1,5 @@
 """Certificate format conversion routes"""
 import base64
-import os
-import tempfile
 
 from flask import request
 from cryptography import x509
@@ -13,12 +11,17 @@ import fips_mode
 from fips_mode import FipsRestricted
 from utils.response import success_response, error_response
 from utils.export_password import validate_export_password
+from utils.password_field import password_type_error
+from utils.algorithm_refusal import refuse_unexportable_key
+from utils.key_codec import refuse_eddsa_key
+from utils.certificate_readability import UnreadableCertificate
+from cryptography.hazmat.primitives.serialization import pkcs7
 
-from . import tools_bp, logger
+from . import tools_bp, logger, TOOL_KEY_SCOPES
 
 
 @tools_bp.route('/convert', methods=['POST'])
-@require_auth()
+@require_auth(key_scopes=TOOL_KEY_SCOPES)
 def convert_certificate():
     """Convert certificate/key between formats
 
@@ -32,7 +35,16 @@ def convert_certificate():
     input_data = data.get('pem', '').strip()
     output_format = data.get('output_format', 'pem')
     password = data.get('password', '') or None
-    pkcs12_password = data.get('pkcs12_password', '')
+    # output_password is the neutral name of pkcs12_password: the password of the OUTPUT (PEM key, PKCS#12, JKS)
+    for field in ('output_password', 'pkcs12_password'):
+        type_err = password_type_error(data.get(field), field)
+        if type_err:
+            return error_response(type_err, 400)
+    output_password = data.get('output_password') or ''
+    pkcs12_password = data.get('pkcs12_password') or ''
+    if output_password and pkcs12_password and output_password != pkcs12_password:
+        return error_response('Send the output password as output_password only', 400)
+    pkcs12_password = output_password or pkcs12_password
     chain_pem = data.get('chain', '').strip()
     key_pem = data.get('private_key', '').strip()
 
@@ -40,9 +52,8 @@ def convert_certificate():
         return error_response('Input data is required', 400)
 
     try:
-        import subprocess
-
-        parser = SmartParser()
+        # The parses below share one password budget: they all serve this one request
+        parser = SmartParser(shared_budget=True)
 
         # Decode binary input if BASE64: prefixed (from file upload)
         is_binary = input_data.startswith('BASE64:')
@@ -50,6 +61,13 @@ def convert_certificate():
             raw_input = base64.b64decode(input_data[7:])
         else:
             raw_input = input_data
+        # Before any parsing, as the imports: the FIPS provider cannot load an EdDSA key
+        refuse_eddsa_key(raw_input, 'the converted file')
+        if key_pem:
+            refuse_eddsa_key(base64.b64decode(key_pem[7:]) if key_pem.startswith('BASE64:') else key_pem,
+                             'the converted key')
+        if chain_pem:
+            refuse_eddsa_key(chain_pem, 'the converted chain')
 
         # Guard rail: binary files (PKCS12/PFX) require a password
         if is_binary and not password:
@@ -73,6 +91,11 @@ def convert_certificate():
                 key_input = key_pem
             key_objects = parser.parse(key_input, password=password)
             objects.extend([o for o in key_objects if o.type == ObjectType.PRIVATE_KEY])
+
+        # A key that was read but cannot be used is refused, not dropped from the output
+        unusable = next((o.error for o in objects if o.type == ObjectType.PRIVATE_KEY and o.error), None)
+        if unusable:
+            return error_response(f'Private key cannot be used: {unusable}', 400)
 
         # Load crypto objects from parsed PEM/DER
         certs = []
@@ -120,8 +143,13 @@ def convert_certificate():
             pem_parts = []
             for cert in certs:
                 pem_parts.append(cert.public_bytes(serialization.Encoding.PEM).decode())
+            if keys and pkcs12_password:
+                pw_err = validate_export_password(pkcs12_password)
+                if pw_err:
+                    return error_response(pw_err, 400)
             for key in keys:
-                enc = serialization.NoEncryption()
+                enc = (serialization.BestAvailableEncryption(pkcs12_password.encode())
+                       if pkcs12_password else serialization.NoEncryption())
                 pem_parts.append(key.private_bytes(
                     encoding=serialization.Encoding.PEM,
                     format=serialization.PrivateFormat.PKCS8,
@@ -148,6 +176,10 @@ def convert_certificate():
                 der_data = certs[0].public_bytes(serialization.Encoding.DER)
                 filename = 'certificate.der'
             elif keys:
+                if pkcs12_password:
+                    return error_response(
+                        'A DER private key cannot be encrypted: use output_format pem, pkcs12 or jks '
+                        'for an output_password, or send no output_password', 400)
                 der_data = keys[0].private_bytes(
                     encoding=serialization.Encoding.DER,
                     format=serialization.PrivateFormat.PKCS8,
@@ -179,6 +211,7 @@ def convert_certificate():
             # Use first cert and key
             cert = certs[0]
             key = keys[0]
+            refuse_unexportable_key(key, 'pkcs12')
 
             # Additional certs (rest of certs + chain)
             ca_certs = certs[1:] + chain_certs if len(certs) > 1 or chain_certs else None
@@ -203,28 +236,13 @@ def convert_certificate():
             if not certs:
                 return error_response('At least one certificate is required for PKCS7', 400)
 
-            # Build PEM with all certs
-            all_certs_pem = ''
-            for cert in certs + chain_certs:
-                all_certs_pem += cert.public_bytes(serialization.Encoding.PEM).decode()
-
-            # Use OpenSSL to create PKCS7
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
-                f.write(all_certs_pem)
-                temp_pem = f.name
-
-            try:
-                p7_data = subprocess.check_output([
-                    'openssl', 'crl2pkcs7', '-nocrl', '-certfile', temp_pem
-                ], timeout=30)
-                result = {
-                    'format': 'pkcs7',
-                    'data': p7_data.decode(),
-                    'filename': 'certificates.p7b',
-                    'detected_format': detected_format
-                }
-            finally:
-                os.unlink(temp_pem)
+            p7_data = pkcs7.serialize_certificates(certs + chain_certs, serialization.Encoding.PEM)
+            result = {
+                'format': 'pkcs7',
+                'data': p7_data.decode(),
+                'filename': 'certificates.p7b',
+                'detected_format': detected_format
+            }
 
         elif output_format == 'jks':
             if not certs:
@@ -241,6 +259,7 @@ def convert_certificate():
 
             cert = certs[0]
             key = keys[0]
+            refuse_unexportable_key(key, 'jks')
             ts = int(_time.time() * 1000)
 
             cert_der = cert.public_bytes(serialization.Encoding.DER)
@@ -278,6 +297,8 @@ def convert_certificate():
 
     except FipsRestricted:
         raise  # the app handler answers 400 with the FIPS problem type
+    except UnreadableCertificate as e:
+        return error_response(str(e), 400)
     except Exception as e:
         logger.error(f'Conversion failed: {e}')
         return error_response('Conversion failed', 400)

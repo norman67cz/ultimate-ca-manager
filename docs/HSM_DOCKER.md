@@ -12,6 +12,8 @@ On first start, a default SoftHSM token (`UCM-Default`) is automatically initial
 
 **Auto-registration:** UCM automatically creates an `SoftHSM-Default` provider in the database when it detects the Docker entrypoint initialized a token (`HSM_DEFAULT_PIN` env var). The provider appears immediately in the HSM page, no manual setup needed.
 
+Until that provider is saved, the entrypoint keeps the new token's PIN in `/opt/ucm/data/softhsm/.default-pin` (mode 0600): a first start that stops before UCM registers the token hands the PIN again at the next start, and UCM removes the file once the provider holds it. The entrypoint removes it itself once the token is gone, and UCM removes it when `SoftHSM-Default` opens another token. In HA mode, or in FIPS mode without `UCM_FIPS_ALLOW_SOFTHSM=1`, no token is created, and the PIN of an existing token is kept for a later standard start.
+
 ## Legacy PKCS#11 key normalization (upgrade)
 
 On upgrade, UCM maintains compatibility for PKCS#11 providers created by older configuration paths:
@@ -21,7 +23,7 @@ On upgrade, UCM maintains compatibility for PKCS#11 providers created by older c
 
 Normalization runs at three levels:
 
-1. **Migration 057**: automatically rewrites legacy JSON fields in all `pkcs11` rows in `hsm_providers`.
+1. **Upgrade from 2.x**: migration 057 of 2.x already rewrote the legacy fields of every `pkcs11` row in `hsm_providers` before the 2.254 pivot.
 2. **Startup repair**: if the `SoftHSM-Default` row already exists, UCM normalizes its configuration at startup as well.
 3. **Runtime fallback**: `PKCS11Provider` accepts legacy aliases on read (before validation).
 
@@ -35,6 +37,7 @@ Since 2.233, SoftHSM tokens are stored in the data volume, under `/opt/ucm/data/
 ```bash
 docker run -d --name ucm -p 8443:8443 \
   -v ucm-data:/opt/ucm/data \
+  -v ucm-config:/etc/ucm \
   neyslim/ultimate-ca-manager:latest
 ```
 
@@ -55,31 +58,37 @@ Before 2.233, a container started without that volume kept its tokens inside the
 
 ## Runtime PKCS#11 dependency installer
 
-Since **v2.142**, `POST /api/v2/hsm/install-dependencies` (the "Install dependencies" button on the HSM page) is **disabled by default** and returns:
+Since **v2.142**, `POST /api/v2/hsm/dependencies/install` (the "Install dependencies" button on the HSM page) is **disabled by default** and returns `403` with an RFC 7807 body:
 
 ```json
 HTTP/1.1 403 Forbidden
+Content-Type: application/problem+json
 {
-  "success": false,
-  "error": "Runtime pip install is disabled. Set UCM_ALLOW_RUNTIME_PIP=1 to opt in, or install the dependency via your system package manager."
+  "status": 403,
+  "detail": "Runtime pip install is disabled. Install HSM dependencies via your system package manager (apt/dnf) or run `/opt/ucm/venv/bin/pip install <pkgs>` manually. To allow in-app installation set UCM_ALLOW_RUNTIME_PIP=1 and restart UCM.",
+  "error": true,
+  "message": "Runtime pip install is disabled. ...",
+  ...
 }
 ```
 
 This closes a remote-code-installation surface in default deployments. Two ways to install missing PKCS#11 packages:
 
-**Recommended: bake into the image / system package**
+**Recommended: install it into the UCM environment**
+
+`python-pkcs11` ships with every DEB, RPM and Docker image, in UCM's own Python environment (`/opt/ucm/venv`); a system package (`apt`, `dnf`) is not seen from that environment. If it is missing:
+
 ```dockerfile
 # Dockerfile derivative
-FROM neyslim/ultimate-ca-manager:2.142
+FROM neyslim/ultimate-ca-manager:3
 USER root
-RUN apt-get update && apt-get install -y python3-pkcs11 && rm -rf /var/lib/apt/lists/*
+RUN /opt/ucm/venv/bin/pip install python-pkcs11
 USER ucm
 ```
 
 ```bash
 # DEB / RPM
-sudo apt install python3-pkcs11           # Debian/Ubuntu
-sudo dnf install python3-PyKCS11          # Fedora/RHEL
+sudo /opt/ucm/venv/bin/pip install python-pkcs11
 sudo systemctl restart ucm
 ```
 
@@ -88,13 +97,13 @@ sudo systemctl restart ucm
 # docker-compose.yml
 services:
   ucm:
-    image: neyslim/ultimate-ca-manager:2.142
+    image: neyslim/ultimate-ca-manager:3
     environment:
       - UCM_ALLOW_RUNTIME_PIP=1
 ```
 
 ```ini
-# /etc/default/ucm or systemd drop-in (DEB/RPM)
+# /etc/ucm/ucm.env or a systemd drop-in (DEB/RPM)
 UCM_ALLOW_RUNTIME_PIP=1
 ```
 
@@ -130,12 +139,20 @@ services:
 
 Then configure the provider in the UCM web UI with the vendor library path.
 
+### USB smart card (PIV, pcscd)
+
+The image ships `opensc` (its PKCS#11 module is `opensc-pkcs11.so`) and `libpcsclite1`, the client library of the PC/SC daemon. It does not ship `pcscd` or a container for it: the reader, the daemon that owns it and the sharing of its socket with the UCM container are the operator's to provide. `libpcsclite1` looks for the daemon's socket at `/run/pcscd/pcscd.comm` (or at the path in `PCSCLITE_CSOCK_NAME`), and the container runs as the user `ucm` (uid 1000), which must be allowed to open it.
+
+The provider is then created on the HSM page: type `PKCS#11`, `module_path` the image's `opensc-pkcs11.so` (`docker exec ucm sh -c 'ls /usr/lib/*/opensc-pkcs11.so'`), the slot or token label, and the card PIN. The PIN is stored in the provider's configuration, encrypted in the database. **Sync keys** registers the card's keys as HSM keys; a key a CA holds is never removed by a later sync.
+
+In HA mode, a CA cannot be created on a key of a local smart card reader provider, OpenSC (`opensc-pkcs11.so`) or YubiKey PIV (`libykcs11.so`): the reader is attached to one host.
+
 ## Cloud HSM
 
-Configure cloud HSM providers via the UCM web UI (Settings → HSM):
+Configure cloud HSM providers via the UCM web UI (**Modules** > **Administration** > **HSM Management**):
 
 - **AWS CloudHSM**: uses PKCS#11 with the CloudHSM client library
-- **Azure Key Vault**: requires `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
+- **Azure Key Vault**: the vault URL, plus the tenant ID, client ID and client secret in the provider form; leave all three empty to use `DefaultAzureCredential` (a managed identity, or the `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` variables of the UCM service)
 - **Google Cloud KMS**: requires GCP service account credentials
 
 ## Backup & Restore

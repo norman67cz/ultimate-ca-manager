@@ -17,6 +17,8 @@ from tests.test_acme_security_paths import (  # reuse the JWS/account harness
     _build_jws, _csr_b64, _nonce, _post_jws, acme_account,  # noqa: F401
 )
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 PROFILES = {
     'default': {
         'description': '90-day server certificate',
@@ -89,7 +91,7 @@ class TestProfileConfiguration:
         """A profile removed after the order must not break finalize."""
         with app.app_context():
             params = acme_profiles.issuance_params('gone')
-            assert params == {'validity_days': 90, 'digest': 'sha256', 'digest_explicit': False,
+            assert params == {'validity_days': 90, 'validity_seconds': 90 * 86400, 'digest': 'sha256', 'digest_explicit': False,
                               'template_id': None}
             assert acme_profiles.issuance_params(None)['validity_days'] == 90
 
@@ -138,7 +140,7 @@ class TestNewOrderProfileSelection:
             assert order.profile == 'shortlived'
             # The profile drives the issuance parameters used at finalize.
             params = acme_profiles.issuance_params(order.profile)
-            assert params == {'validity_days': 7, 'digest': 'sha384', 'digest_explicit': True,
+            assert params == {'validity_days': 7, 'validity_seconds': 7 * 86400, 'digest': 'sha384', 'digest_explicit': True,
                               'template_id': None}
 
     def test_unknown_profile_is_refused(self, client, acme_account, configured_profiles):
@@ -221,7 +223,9 @@ class TestWithdrawnProfileAtFinalize:
         assert response.get_json()['type'].endswith(':invalidProfile')
         with app.app_context():
             refused = AcmeOrder.query.filter_by(order_id=order_id).first()
-            assert refused.status == 'ready' and refused.certificate_id is None
+            # No CSR lifts it: the order is invalid (RFC 8555 §7.1.6)
+            assert refused.status == 'invalid' and refused.certificate_id is None
+            assert json.loads(refused.error)['type'].endswith(':invalidProfile')
 
 
 class TestDefaultDigest:
@@ -335,8 +339,8 @@ class TestDefaultProfile:
         _set_default_profile(app, 'shortlived')
         with app.app_context():
             assert acme_profiles.issuance_params(None) == {
-                'validity_days': 7, 'digest': 'sha384', 'digest_explicit': True,
-                'template_id': None}
+                'validity_days': 7, 'validity_seconds': 7 * 86400, 'digest': 'sha384',
+                'digest_explicit': True, 'template_id': None}
             assert acme_profiles.issuance_params('')['validity_days'] == 7
             assert acme_profiles.issuance_params('default')['validity_days'] == 90
 

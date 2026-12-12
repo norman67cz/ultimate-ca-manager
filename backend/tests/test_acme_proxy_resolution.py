@@ -5,11 +5,14 @@ import base64
 import json
 import logging
 import threading
+import time
 from types import SimpleNamespace
+from tests.seeded_rows import delete_client_accounts
 
 import pytest
 
 import services.acme.acme_proxy_service as proxy_mod
+import services.acme.dns_txt_lock as dns_txt_lock
 from api.acme import acme_proxy_api
 from models import db, SystemConfig, AcmeAccount, AcmeClientAccount, AcmeClientOrder
 from services.acme import outbound
@@ -276,27 +279,46 @@ class TestExactResolution:
 
     def test_no_approximate_fallback_for_an_unknown_challenge(
             self, app, monkeypatch, no_threads):
-        """A pending order of the same requester on the same host is no match."""
+        """A pending order of the same requester whose authorization does not
+        list the challenge is no match."""
         with app.app_context():
             _order(account_id='c1-alice')
-            upstream = _Upstream({CHALL_URL: _Resp(
-                {'type': 'dns-01', 'url': CHALL_URL, 'status': 'pending', 'token': 't'})})
+            upstream = _Upstream({AUTHZ_URL: _pending_authz(
+                chall_url=f'{UPSTREAM}/acme/chall-v3/111/Other')})
             svc = _svc(monkeypatch, upstream)
-            with pytest.raises(ProxyResourceNotFoundError, match='Link'):
+            with pytest.raises(ProxyResourceNotFoundError):
                 svc.respond_challenge(_b64(CHALL_URL), requester_account_id='c1-alice')
+            assert upstream.calls == [AUTHZ_URL]
             assert no_threads == []
 
+    def test_unknown_challenge_found_on_the_requester_authorization(
+            self, app, monkeypatch, no_threads):
+        """Cold cache: the requester's recorded authorizations are read, never
+        the challenge URL itself."""
+        with app.app_context():
+            _order(account_id='c1-alice')
+            _order(account_id='c1-bob', order_url=f'{ORDER_URL}b',
+                   upstream_order_url=f'{ORDER_URL}b',
+                   upstream_authz_urls=json.dumps([f'{UPSTREAM}/acme/authz-v3/bob']))
+            upstream = _Upstream({AUTHZ_URL: _pending_authz()})
+            svc = _svc(monkeypatch, upstream)
+            monkeypatch.setattr(svc, '_get_account_thumbprint', lambda: 'up')
+            monkeypatch.setattr('api.v2.acme_domains.find_provider_for_domain',
+                                lambda *_a, **_k: {'provider': object()})
+            data, link = svc.respond_challenge(_b64(CHALL_URL), requester_account_id='c1-alice')
+            assert data['status'] == 'processing'
+            assert upstream.calls == [AUTHZ_URL]
+            assert _b64(AUTHZ_URL) in link
+
     def test_stale_cache_entry_is_ignored(self, app, monkeypatch, no_threads):
-        """An entry whose order is gone is dropped whole: the Link fallback
-        decides the order and the authorization."""
+        """An entry whose order is gone is dropped whole: the requester's
+        recorded authorizations decide the order."""
         with app.app_context():
             row = _order(account_id='c1-alice')
             key = AcmeProxyService._challenge_cache_key(CHALL_URL, 'c1-alice', None)
             proxy_mod._challenge_order_cache.put(
                 key, (row.id + 1000, 'stale.example.org', f'{UPSTREAM}/acme/authz-v3/stale'))
-            upstream = _Upstream({CHALL_URL: _Resp(
-                {'type': 'dns-01', 'url': CHALL_URL, 'status': 'pending', 'token': 't'},
-                headers={'Link': f'<{AUTHZ_URL}>;rel="up"'})})
+            upstream = _Upstream({AUTHZ_URL: _pending_authz()})
             svc = _svc(monkeypatch, upstream)
             monkeypatch.setattr(svc, '_get_account_thumbprint', lambda: 'up')
             monkeypatch.setattr('api.v2.acme_domains.find_provider_for_domain',
@@ -331,17 +353,17 @@ class TestLinkHeader:
 class TestChallengeIdentifier:
     _MULTI = json.dumps(['one.res-c1.example.com', 'two.res-c1.example.com'])
 
-    def _pending_challenge(self, link=True):
-        headers = {'Link': f'<{AUTHZ_URL}>;rel="up"'} if link else {}
-        return _Resp({'type': 'dns-01', 'url': CHALL_URL, 'status': 'pending',
-                      'token': 'tok'}, headers=headers)
+    @staticmethod
+    def _anonymous_authz():
+        """An authorization that lists the challenge but names no identifier."""
+        return _Resp({'status': 'pending', 'challenges': [
+            {'type': 'dns-01', 'url': CHALL_URL, 'status': 'pending', 'token': 'tok'}]})
 
     def test_multi_domain_reads_the_upstream_authorization(
             self, app, monkeypatch, no_threads):
         with app.app_context():
             _order(domains=self._MULTI)
             upstream = _Upstream({
-                CHALL_URL: self._pending_challenge(),
                 AUTHZ_URL: _pending_authz('two.res-c1.example.com'),
             })
             svc = _svc(monkeypatch, upstream)
@@ -351,7 +373,7 @@ class TestChallengeIdentifier:
             data, _link = svc.respond_challenge(_b64(CHALL_URL))
 
             assert data['status'] == 'processing'
-            assert upstream.calls == [CHALL_URL, AUTHZ_URL]
+            assert upstream.calls == [AUTHZ_URL]
             assert [args[3] for _t, args in no_threads] == ['two.res-c1.example.com']
 
     def test_foreign_identifier_on_the_authorization_is_not_found(
@@ -359,7 +381,6 @@ class TestChallengeIdentifier:
         with app.app_context():
             row = _order(domains=self._MULTI)
             upstream = _Upstream({
-                CHALL_URL: self._pending_challenge(),
                 AUTHZ_URL: _pending_authz('victim.example.org'),
             })
             svc = _svc(monkeypatch, upstream)
@@ -374,8 +395,7 @@ class TestChallengeIdentifier:
             self, app, monkeypatch, no_threads):
         with app.app_context():
             row = _order(domains=self._MULTI)
-            svc = _svc(monkeypatch, _Upstream({
-                CHALL_URL: self._pending_challenge(link=False)}))
+            svc = _svc(monkeypatch, _Upstream({AUTHZ_URL: self._anonymous_authz()}))
             monkeypatch.setattr(svc, '_resolve_challenge_order',
                                 lambda *_a, **_k: (row, None, None))
             monkeypatch.setattr(svc, '_get_account_thumbprint', lambda: 'up')
@@ -387,8 +407,7 @@ class TestChallengeIdentifier:
             self, app, client, monkeypatch, no_threads):
         with app.app_context():
             row_id = _order(domains=self._MULTI).id
-            svc = _svc(monkeypatch, _Upstream({
-                CHALL_URL: self._pending_challenge(link=False)}))
+            svc = _svc(monkeypatch, _Upstream({AUTHZ_URL: self._anonymous_authz()}))
             monkeypatch.setattr(
                 svc, '_resolve_challenge_order',
                 lambda *_a, **_k: (db.session.get(AcmeClientOrder, row_id), None, None))
@@ -509,7 +528,7 @@ def stub_directory(app, monkeypatch):
     monkeypatch.setattr('utils.ssrf_protection.safe_request_get', _counting_get)
     with app.app_context():
         SystemConfig.query.filter_by(key=PROXY_ACCOUNT_ID_KEY).delete()
-        AcmeClientAccount.query.filter_by(directory_url=DIRECTORY_URL).delete()
+        delete_client_accounts(AcmeClientAccount.query.filter_by(directory_url=DIRECTORY_URL))
         account = AcmeClientAccount(directory_url=DIRECTORY_URL, label='C1 stub',
                                     email='c1@example.com')
         db.session.add(account)
@@ -521,7 +540,7 @@ def stub_directory(app, monkeypatch):
     yield SimpleNamespace(gets=gets, account_id=account_id)
     with app.app_context():
         SystemConfig.query.filter_by(key=PROXY_ACCOUNT_ID_KEY).delete()
-        AcmeClientAccount.query.filter_by(directory_url=DIRECTORY_URL).delete()
+        delete_client_accounts(AcmeClientAccount.query.filter_by(directory_url=DIRECTORY_URL))
         db.session.commit()
 
 
@@ -551,16 +570,17 @@ class TestCaches:
         with app.app_context():
             svc = AcmeProxyService('https://ucm.example/acme/proxy')
             svc._ensure_directory()
+            proxy_mod._challenge_order_cache.put('k', (_order().id, DOMAIN, AUTHZ_URL))
         proxy_mod._finalize_url_cache.put(ORDER_URL, f'{ORDER_URL}/finalize')
-        proxy_mod._challenge_order_cache.put('k', (1, DOMAIN, AUTHZ_URL))
         outbound.nonce_pool_push(DIRECTORY_URL, 'pooled')
 
-        reset_proxy_caches()
-        reset_proxy_caches()
+        with app.app_context():
+            reset_proxy_caches()
+            reset_proxy_caches()
+            assert proxy_mod._challenge_order_cache.get('k') is None
 
         assert proxy_mod._directory_cache.get(DIRECTORY_URL) is None
         assert proxy_mod._finalize_url_cache.get(ORDER_URL) is None
-        assert proxy_mod._challenge_order_cache.get('k') is None
         assert outbound.nonce_pool_pop(DIRECTORY_URL) is None
 
     def test_cache_bound_evicts_the_oldest(self):
@@ -649,13 +669,11 @@ class TestDns01Thread:
     def _patch_dns(self, monkeypatch):
         from unittest.mock import MagicMock
 
-        provider_model = SimpleNamespace(id=1, provider_type='manual', credentials='{}')
+        provider_model = SimpleNamespace(id=1, provider_type='manual', _credentials='{}')
         monkeypatch.setattr('api.v2.acme_domains.find_provider_for_domain',
                             lambda *_a, **_k: {'provider': provider_model})
         provider = MagicMock()
-        provider.get_acme_challenge_name.side_effect = lambda d: f'_acme-challenge.{d}'
-        provider.create_txt_record.return_value = (True, 'TXT record created')
-        provider.delete_txt_record_exact.return_value = (True, 'TXT record deleted')
+        provider.get_acme_challenge_name.side_effect = lambda d: f'_acme-challenge.{d.removeprefix("*.")}'
         monkeypatch.setattr('services.acme.dns_providers.create_provider',
                             lambda *_a, **_k: provider)
         monkeypatch.setattr(proxy_mod, 'wait_for_txt',
@@ -729,6 +747,91 @@ class TestDns01Thread:
             for chall, order_id in zip(challenges, ids):
                 state = db.session.get(AcmeClientOrder, order_id).challenges_dict
                 assert state[chall]['status'] == 'submitted'
+
+
+    def test_txt_record_lock_serialises_read_merge_write(self, app):
+        """Two writers of one name, each reading then writing back with its value added."""
+        published = []
+
+        def _merge(value):
+            with app.app_context(), proxy_mod._txt_record_lock('_acme-challenge.example.com'):
+                seen = list(published)
+                time.sleep(0.3)
+                published[:] = seen + [value]
+
+        threads = [threading.Thread(target=_merge, args=(v,)) for v in ('apex', 'wildcard')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        assert sorted(published) == ['apex', 'wildcard']
+
+    def test_txt_values_are_written_under_the_name_lock(self, app, monkeypatch, stub_directory):
+        from contextlib import contextmanager
+        held = []
+
+        stored_at_release = []
+
+        @contextmanager
+        def _recording(name):
+            held.append(name)
+            yield
+            held.remove(name)
+            stored_at_release.append(db.session.get(AcmeClientOrder, order_id).dns_records_created)
+
+        provider = self._patch_dns(monkeypatch)
+        writes = []
+        provider.create_txt_record.side_effect = lambda *_a, **_k: writes.append(list(held)) or (True, 'ok')
+        monkeypatch.setattr(proxy_mod, '_txt_record_lock', _recording)
+        monkeypatch.setattr(AcmeProxyService, '_post_with_account',
+                            lambda *_a: _Resp({'status': 'processing'}))
+        with app.app_context():
+            order_id = _order(order_url=f'{ORDER_URL}lk', upstream_order_url=f'{ORDER_URL}lk').id
+            svc = AcmeProxyService('https://ucm.example/acme/proxy')
+        svc._bg_respond_challenge(app, f'{UPSTREAM}/acme/chall-v3/lk/x', 'tok.up', f'*.{DOMAIN}', order_id)
+        assert writes and all(h == [f'_acme-challenge.{DOMAIN}'] for h in writes)
+        # the cleanup list is stored before the lock is released
+        assert stored_at_release and stored_at_release[0]
+
+    def test_txt_record_lock_does_not_block_another_name(self, app):
+        entered = threading.Event()
+
+        def _hold():
+            with app.app_context(), proxy_mod._txt_record_lock('_acme-challenge.a.example.com'):
+                entered.set()
+                time.sleep(2)
+
+        holder = threading.Thread(target=_hold)
+        holder.start()
+        assert entered.wait(10)
+        started = time.monotonic()
+        with app.app_context(), proxy_mod._txt_record_lock('_acme-challenge.b.example.com'):
+            waited = time.monotonic() - started
+        holder.join(10)
+        assert waited < 1
+
+    def test_txt_published_even_when_the_name_stays_locked(self, app, monkeypatch, stub_directory):
+        """Past the wait, publishing unprotected beats abandoning the challenge."""
+        from contextlib import contextmanager
+        from utils.process_lock import LockBusyError
+
+        @contextmanager
+        def _busy(*_a, **_k):
+            raise LockBusyError('still held')
+            yield
+
+        provider = self._patch_dns(monkeypatch)
+        provider.create_txt_record.return_value = (True, 'ok')
+        monkeypatch.setattr(dns_txt_lock, 'process_lock', _busy)
+        monkeypatch.setattr(AcmeProxyService, '_post_with_account',
+                            lambda *_a: _Resp({'status': 'processing'}))
+        with app.app_context():
+            order_id = _order(order_url=f'{ORDER_URL}busy', upstream_order_url=f'{ORDER_URL}busy').id
+            svc = AcmeProxyService('https://ucm.example/acme/proxy')
+        svc._bg_respond_challenge(app, f'{UPSTREAM}/acme/chall-v3/busy/x', 'tok.up', DOMAIN, order_id)
+        assert provider.create_txt_record.called
+        with app.app_context():
+            assert json.loads(db.session.get(AcmeClientOrder, order_id).dns_records_created)
 
 
 class TestOrderUrlRewrite:

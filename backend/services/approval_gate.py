@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from models import db
 from models.policy import ApprovalRequest, CertificatePolicy
+from utils.validity import days_view
 from services.policy_service import (APPROVAL_REQUEST_LIFETIME, RENEWAL_OPERATIONS,
                                      PolicyEvaluationService)
 
@@ -42,21 +43,98 @@ def certificate_identity(pem_b64: str) -> Tuple[Optional[str], list]:
     return cn, dns
 
 
+class PairApprovalConflict(Exception):
+    """Both members of a related pair require approval, under different policies:
+    one request cannot carry both decisions."""
+
+    def __init__(self, policy, other):
+        super().__init__(
+            f'The two certificates of this related pair require approval under different '
+            f'policies ("{policy.name}" and "{other.name}"): an administrator must perform it')
+
+
+def pair_policy(policy, other):
+    """The policy governing an operation on a related pair: the asked member's,
+    else its partner's; :class:`PairApprovalConflict` when both differ."""
+    if other is None or (policy is not None and policy.id == other.id):
+        return policy
+    if policy is None:
+        return other
+    raise PairApprovalConflict(policy, other)
+
+
+def stored_ca(data: dict):
+    """The CA a stored request names: by its refid when one was recorded, since an id SQLite
+    gave again (before migration 183) names another CA; else by id or reference."""
+    from models import CA
+    if data.get('ca_refid'):
+        return CA.query.filter_by(refid=str(data['ca_refid'])).first()
+    ca_ref = data.get('ca_id')
+    if ca_ref is None or isinstance(ca_ref, bool):
+        return None
+    if isinstance(ca_ref, int) or str(ca_ref).isdecimal():
+        return db.session.get(CA, int(ca_ref))
+    return CA.query.filter_by(refid=str(ca_ref)).first()
+
+
+# Revoking a CA or a cross-certificate is decided by approvers of every CA only (study 3.6, class G)
+GLOBAL_REQUEST_TYPES = frozenset({'ca_revocation', 'cross_revocation'})
+
+
+def request_scope_ca(request_type, data: dict):
+    """The CA whose scope holds a request: None for a global request type, else the one it names."""
+    return None if request_type in GLOBAL_REQUEST_TYPES else stored_ca(data)
+
+
+# What a deleted CA's pending requests name it by: they are closed with it. A certificate or CSR
+# request names its CA by refid when it recorded one, by id only otherwise (as stored_ca reads it)
+_CA_NAMING_KEYS = (('certificate', 'ca_refid'), ('csr', 'ca_refid'), ('certificate', 'ca_id'), ('csr', 'ca_id'),
+                   ('ca_revocation', 'target_ca_id'), ('acme_order', 'ca_refid'), ('est_enroll', 'ca_refid'),
+                   ('scep_request', 'ca_refid'), ('wstep_request', 'ca_refid'))
+
+
+def _names_no_refid(approval) -> bool:
+    import json
+    try:
+        data = json.loads(approval.request_data or '{}')
+    except (TypeError, ValueError):
+        return True
+    return not (isinstance(data, dict) and data.get('ca_refid'))
+
+
+def close_requests_of_deleted_ca(ca, username: str, user_id=None) -> list:
+    """Close as rejected, in the caller's transaction, the pending requests that would be issued
+    by or act on *ca*, which is being deleted; returns them."""
+    closed = {}
+    for request_type, key in _CA_NAMING_KEYS:
+        target = ca.refid if key == 'ca_refid' else ca.id
+        by_id_only = key == 'ca_id' and request_type in ('certificate', 'csr')
+        for approval in resolve_moot_requests(request_type, key, target, outcome='rejected',
+                                              username=username, user_id=user_id,
+                                              reason='CA deleted', commit=False,
+                                              naming=_names_no_refid if by_id_only else None):
+            closed[approval.id] = approval
+    return list(closed.values())
+
+
 def queue_if_approval_required(user, *, ca_id, template_id, cn, san_list,
                                request_type: str, request_data: dict,
                                comment: Optional[str] = None,
-                               operation='issuance',
+                               operation='issuance', partner_policy=None,
                                ) -> Tuple[Optional[CertificatePolicy], Optional[ApprovalRequest]]:
     """``(policy, approval)`` when a policy governing *operation* (a name or
     a tuple of them) requires approval for this request (queued), else
     ``(None, None)``. Administrators bypass, as on the issue form; ``user``
-    None is the renewal scheduler, which never does. Any evaluation error propagates: the caller must fail
-    closed (never act on a policy it could not evaluate)."""
+    None is the renewal scheduler, which never does. ``partner_policy`` returns
+    the policy of the other member of a pair the operation also acts on. Any
+    evaluation error propagates: the caller must fail closed (never act on a policy it could not evaluate)."""
     if getattr(user, 'role', None) == 'admin':
         return None, None
     policy = PolicyEvaluationService.check_approval_required(
         ca_id=ca_id, template_id=template_id, cn=cn, san_list=list(san_list or []),
         operation=operation)
+    if partner_policy is not None:
+        policy = pair_policy(policy, partner_policy())
     if policy is None:
         return None, None
     approval = PolicyEvaluationService.create_approval_request(
@@ -75,44 +153,75 @@ def certificate_scope(cert) -> Tuple[Optional[int], Optional[int], Optional[str]
     return (ca.id if ca else None), getattr(cert, 'template_id', None), cn, dns
 
 
+def issuer_scope(ca):
+    """The ids of every stored record of *ca*'s key (its CRL's scope), for a revocation policy lookup;
+    None when *ca* is None."""
+    if ca is None:
+        return None
+    from models import CA
+    from utils.cert_issuer import same_key_refids
+    ids = tuple(c.id for c in CA.query.filter(CA.refid.in_(same_key_refids(ca))).all())
+    return ids or (ca.id,)
+
+
+def renewal_policy_for(cert, operation=RENEWAL_OPERATIONS) -> Optional[CertificatePolicy]:
+    """The policy that requires approval to renew ``cert``, whoever asks."""
+    ca_id, template_id, cn, dns = certificate_scope(cert)
+    return PolicyEvaluationService.check_approval_required(
+        ca_id=ca_id, template_id=template_id, cn=cn, san_list=dns, operation=operation)
+
+
 def queue_renewal(user, cert, *, validity_days=None, comment: Optional[str] = None,
-                  scheduled_by: Optional[str] = None
+                  scheduled_by: Optional[str] = None, partner=None, validity_seconds=None
                   ) -> Tuple[Optional[CertificatePolicy], Optional[ApprovalRequest]]:
-    """Queue the renewal of ``cert`` when a policy requires approval for it:
-    ``(policy, approval)``, else ``(None, None)``. ``scheduled_by`` names the
-    scheduler for the requests it queues (no user, the held key re-signed),
-    which only renewal policies hold."""
+    """Queue the renewal of ``cert`` when a policy requires approval for it, or
+    for its *partner* renewed with it: ``(policy, approval)``, else ``(None, None)``.
+    ``scheduled_by`` names the scheduler for the requests it queues (no user,
+    the held key re-signed), which only renewal policies hold."""
     ca_id, template_id, cn, dns = certificate_scope(cert)
     data = {'certificate_id': cert.id, 'ca_id': ca_id, 'cn': cn,
             'cert_type': cert.cert_type, 'validity_days': validity_days}
+    if validity_seconds is not None:
+        # The exact duration (#477); validity_days is its ceiling in days, for older readers
+        data.update(validity_seconds=validity_seconds, validity_days=days_view(validity_seconds))
     if scheduled_by:
         data.update(trigger='auto', requested_by=scheduled_by, serial_number=cert.serial_number)
+    operation = 'renewal' if scheduled_by else RENEWAL_OPERATIONS
     return queue_if_approval_required(
         user, ca_id=ca_id, template_id=template_id, cn=cn, san_list=dns,
-        request_type='renewal', request_data=data, comment=comment,
-        operation='renewal' if scheduled_by else RENEWAL_OPERATIONS)
+        request_type='renewal', request_data=data, comment=comment, operation=operation,
+        partner_policy=(lambda: renewal_policy_for(partner, operation)) if partner is not None else None)
 
 
-def revocation_policy_for(cert) -> Optional[CertificatePolicy]:
-    """The policy that requires approval to revoke ``cert``, whoever asks
-    (for the callers that cannot queue a request: ACME, enrolment removal)."""
+def _revocation_scope(ca_id):
+    """*ca_id* widened to the records of its key; None stays None."""
+    from models import CA
+    return (issuer_scope(db.session.get(CA, ca_id)) if ca_id else None) or ca_id
+
+
+def revocation_policy_for(cert, partner=None) -> Optional[CertificatePolicy]:
+    """The policy that requires approval to revoke ``cert``, or the *partner*
+    revoked with it, whoever asks (for the callers that cannot queue a request:
+    ACME, enrolment removal)."""
     ca_id, template_id, cn, dns = certificate_scope(cert)
-    return PolicyEvaluationService.check_approval_required(
-        ca_id=ca_id, template_id=template_id, cn=cn, san_list=dns, operation='revocation')
+    policy = PolicyEvaluationService.check_approval_required(
+        ca_id=_revocation_scope(ca_id), template_id=template_id, cn=cn, san_list=dns, operation='revocation')
+    return policy or (revocation_policy_for(partner) if partner is not None else None)
 
 
 def queue_revocation(user, cert, *, reason: str, invalidity_at=None,
-                     comment: Optional[str] = None, auth_certificate_id=None
+                     comment: Optional[str] = None, auth_certificate_id=None, partner=None
                      ) -> Tuple[Optional[CertificatePolicy], Optional[ApprovalRequest]]:
     """Queue the revocation of ``cert`` when a policy requires approval for
-    it: ``(policy, approval)``, else ``(None, None)``. The serial is kept so
-    the approval revokes the certificate that was asked about, never one
-    renewed in its place."""
+    it, or for the *partner* revoked with it: ``(policy, approval)``, else
+    ``(None, None)``. The serial is kept so the approval revokes the
+    certificate that was asked about, never one renewed in its place."""
     from utils.datetime_utils import utc_isoformat
     ca_id, template_id, cn, dns = certificate_scope(cert)
     return queue_if_approval_required(
-        user, ca_id=ca_id, template_id=template_id, cn=cn, san_list=dns,
+        user, ca_id=_revocation_scope(ca_id), template_id=template_id, cn=cn, san_list=dns,
         request_type='revocation', operation='revocation', comment=comment,
+        partner_policy=(lambda: revocation_policy_for(partner)) if partner is not None else None,
         request_data={'certificate_id': cert.id, 'serial_number': cert.serial_number,
                       'ca_id': ca_id, 'cn': cn or cert.common_name, 'reason': reason,
                       'invalidity_at': utc_isoformat(invalidity_at) if invalidity_at else None,
@@ -126,24 +235,52 @@ def ca_certificate_serial(ca) -> Optional[str]:
     return str(x509.load_pem_x509_certificate(base64.b64decode(ca.crt)).serial_number)
 
 
+def _ca_revocation_scope(parent, ca):
+    return tuple(dict.fromkeys(issuer_scope(parent) + (ca.id,)))
+
+
+def _reason_only_comment(comment, reason_only, cn):
+    """The default comment of a reason given to a revoked CA or cross-certificate: not a revocation."""
+    return comment or (f'Revocation reason request: {cn}' if reason_only else None)
+
+
 def queue_ca_revocation(user, ca, parent, *, reason: str, invalidity_at=None,
-                        comment: Optional[str] = None
+                        comment: Optional[str] = None, reason_only: bool = False
                         ) -> Tuple[Optional[CertificatePolicy], Optional[ApprovalRequest]]:
     """Queue the revocation of an intermediate CA, held by the policies of the
     ``parent`` whose CRL will carry it and by those scoped on the CA itself
     (every certificate it issued falls with it); ``(None, None)`` when none
-    requires approval."""
+    requires approval. ``reason_only``: the reason of one already revoked (give_revocation_reason)."""
     from utils.datetime_utils import utc_isoformat
     return queue_if_approval_required(
-        user, ca_id=(parent.id, ca.id), template_id=None, cn=ca.common_name, san_list=[],
-        request_type='ca_revocation', operation='revocation', comment=comment,
+        user, ca_id=_ca_revocation_scope(parent, ca), template_id=None, cn=ca.common_name, san_list=[],
+        request_type='ca_revocation', operation='revocation',
+        comment=_reason_only_comment(comment, reason_only, ca.common_name),
         request_data={'target_ca_id': ca.id, 'serial_number': ca_certificate_serial(ca),
                       'ca_id': parent.id, 'cn': ca.common_name, 'reason': reason,
-                      'invalidity_at': utc_isoformat(invalidity_at) if invalidity_at else None})
+                      'invalidity_at': utc_isoformat(invalidity_at) if invalidity_at else None,
+                      **({'reason_only': True} if reason_only else {})})
+
+
+def queue_cross_revocation(user, row, issuer, *, reason: str, invalidity_at=None,
+                           comment: Optional[str] = None, reason_only: bool = False
+                           ) -> Tuple[Optional[CertificatePolicy], Optional[ApprovalRequest]]:
+    """Queue the revocation of a cross-certificate, held by the revocation
+    policies of the issuing CA whose CRL will carry it; ``(None, None)`` when none requires approval.
+    ``reason_only``: the reason of one already revoked (cross_certs.give_reason)."""
+    from utils.datetime_utils import utc_isoformat
+    return queue_if_approval_required(
+        user, ca_id=issuer_scope(issuer), template_id=None, cn=row.ca.common_name, san_list=[],
+        request_type='cross_revocation', operation='revocation',
+        comment=_reason_only_comment(comment, reason_only, row.ca.common_name),
+        request_data={'cross_certificate_id': row.id, 'serial_number': row.serial_number,
+                      'ca_id': issuer.id, 'cn': row.ca.common_name, 'reason': reason,
+                      'invalidity_at': utc_isoformat(invalidity_at) if invalidity_at else None,
+                      **({'reason_only': True} if reason_only else {})})
 
 
 _PAYLOAD_SUBJECTS = {'renewal': 'Certificate renewal', 'revocation': 'Certificate revocation',
-                     'ca_revocation': 'CA revocation'}
+                     'ca_revocation': 'CA revocation', 'cross_revocation': 'Cross-certificate revocation'}
 
 
 def approval_payload(policy: CertificatePolicy, approval: ApprovalRequest) -> dict:
@@ -229,13 +366,14 @@ def pending_target_ids(request_type: str, key: str) -> dict:
     return targets
 
 
-def expire_stale_requests(commit: bool = True) -> int:
+def expire_stale_requests(commit: bool = True, notify: bool = False) -> int:
     """Close the pending requests past their deadline as ``expired``. The
     approve and reject routes did so one request at a time when it was
     acted on; the pending list, the counters and the hourly task do it for
     all of them, so they neither accumulate nor pass for pending. Nothing
     is written when there is nothing to expire (the list is a read); a
-    request an approver is acting on at that moment is left to them."""
+    request an approver is acting on at that moment is left to them.
+    Only the scheduled task passes *notify*: a read never calls Intune."""
     from sqlalchemy import and_, or_
     from utils.datetime_utils import utc_now
     now = utc_now().replace(tzinfo=None)
@@ -258,12 +396,21 @@ def expire_stale_requests(commit: bool = True) -> int:
             return 0
     if count:
         logger.info("Expired %s stale approval request(s)", count)
+        if commit:
+            # The protocols follow once the expiry is durable (ACME order invalid, SCEP request rejected)
+            from services.protocol_approval import REQUEST_TYPE_PROTOCOLS, propagate_closed
+            propagate_closed(ApprovalRequest.query.filter(
+                ApprovalRequest.id.in_(stale_ids), ApprovalRequest.status == 'expired',
+                ApprovalRequest.request_type.in_(tuple(REQUEST_TYPE_PROTOCOLS))).all(), notify=notify)
     return count
 
 
 def scheduled_expiry():
-    """Scheduler entry point."""
-    return expire_stale_requests()
+    """Scheduler entry point: expires, then sends the notices reads left owed."""
+    from services.protocol_approval import send_pending_notices
+    count = expire_stale_requests(notify=True)
+    send_pending_notices()
+    return count
 
 
 def request_snapshots(resolved: list) -> list:
@@ -289,14 +436,41 @@ _CANCELLED = 'approval_cancellations'
 
 @event.listens_for(Session, 'after_commit')
 def _cancellations_committed(session):
+    # Kept until the outermost transaction commits, never moved at a RELEASE SAVEPOINT
+    if session.in_nested_transaction():
+        return
     pending = session.info.pop(_UNCOMMITTED, None)
     if pending:
-        session.info.setdefault(_CANCELLED, []).extend(pending)
+        session.info.setdefault(_CANCELLED, []).extend(entry for _tx, entry in pending)
+
+
+def _staged_within(tx, ended) -> bool:
+    while tx is not None:
+        if tx is ended:
+            return True
+        tx = tx.parent
+    return False
 
 
 @event.listens_for(Session, 'after_rollback')
 def _cancellations_rolled_back(session):
-    session.info.pop(_UNCOMMITTED, None)
+    if not session.in_nested_transaction():
+        session.info.pop(_UNCOMMITTED, None)
+
+
+@event.listens_for(Session, 'after_soft_rollback')
+def _savepoint_rolled_back(session, previous_transaction):
+    # A rolled-back savepoint drops only the cancellations staged inside it
+    pending = session.info.get(_UNCOMMITTED)
+    if pending and previous_transaction is not None and previous_transaction.nested:
+        pending[:] = [(tx, e) for tx, e in pending if not _staged_within(tx, previous_transaction)]
+
+
+@event.listens_for(Session, 'after_transaction_end')
+def _cancellations_transaction_end(session, transaction):
+    # A root transaction that ends without a commit (close() fires no rollback event) drops the rest
+    if transaction.parent is None and not transaction.nested:
+        session.info.pop(_UNCOMMITTED, None)
 
 
 def record_cancellations() -> None:
@@ -320,7 +494,7 @@ def _acted_by_requester(approval, user_id, username) -> bool:
 
 def _resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: str,
                           username: str, user_id=None, certificate_id=None,
-                          reason: str, commit: bool = True) -> list:
+                          reason: str, commit: bool = True, naming=None) -> list:
     """Resolve the pending requests a direct action made moot.
 
     ``outcome`` ``'approved'``: the action itself was the approval (an
@@ -337,6 +511,8 @@ def _resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: s
     resolved = []
     touched = 0
     for approval in pending_requests_naming(request_type, key, target_id, lock=True):
+        if naming is not None and not naming(approval):
+            continue
         touched += 1
         if approval_is_expired(approval):
             # Past its expiry and not yet noticed: it expired, the action
@@ -349,8 +525,10 @@ def _resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: s
             # Nobody approves their own request: it is withdrawn, without a vote
             approval.status = 'cancelled'
             approval.resolved_at = utc_now()
-            db.session.info.setdefault(_UNCOMMITTED, []).append(
-                (approval.id, approval.request_type, username, reason))
+            session = db.session()
+            tx = session.get_nested_transaction() or session.get_transaction()
+            session.info.setdefault(_UNCOMMITTED, []).append(
+                (tx, (approval.id, approval.request_type, username, reason)))
             logger.info("Approval request #%s cancelled by its requester: %s", approval.id, reason)
             continue
         approval.add_approval(user_id=user_id, username=username,
@@ -371,7 +549,7 @@ def _resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: s
 
 def resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: str,
                           username: str, user_id=None, certificate_id=None,
-                          reason: str, commit: bool = True) -> list:
+                          reason: str, commit: bool = True, naming=None) -> list:
     """See ``_resolve_moot_requests``. With ``commit`` the action itself is
     already committed: a failure here is logged and never fails or undoes
     it. Without it the caller owns the transaction and must learn about
@@ -379,11 +557,13 @@ def resolve_moot_requests(request_type: str, key: str, target_id, *, outcome: st
     if not commit:
         return _resolve_moot_requests(request_type, key, target_id, outcome=outcome,
                                       username=username, user_id=user_id,
-                                      certificate_id=certificate_id, reason=reason, commit=False)
+                                      certificate_id=certificate_id, reason=reason, commit=False,
+                                      naming=naming)
     try:
         return _resolve_moot_requests(request_type, key, target_id, outcome=outcome,
                                       username=username, user_id=user_id,
-                                      certificate_id=certificate_id, reason=reason, commit=True)
+                                      certificate_id=certificate_id, reason=reason, commit=True,
+                                      naming=naming)
     except Exception:
         db.session.rollback()
         logger.exception("Failed to resolve superseded approval requests for %s %s", request_type, target_id)

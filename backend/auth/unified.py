@@ -11,7 +11,7 @@ import secrets
 import json
 from datetime import datetime, timedelta
 from functools import wraps
-from flask import request, jsonify, g, session, current_app
+from flask import request, jsonify, g, session, current_app, has_request_context
 from utils.datetime_utils import utc_now, utc_isoformat
 from utils.db_transaction import commit_or_rollback
 
@@ -46,6 +46,36 @@ def presented_api_key(request_obj):
     return None
 
 
+# The identity this request already proved against the database (I6): one check per credential
+_IDENTITY = '_ucm_identity'
+# What a session.clear() or a lock changes in the session; a memo taken before it never matches
+_SESSION_MARKS = ('session_version', 'restore_epoch', 'account_created', 'login_time',
+                  'auth_method', 'cert_id', 'locked')
+
+
+def _identity_key(request_obj):
+    """(presented API key's digest, session id, user_id, the session's marks)."""
+    key = presented_api_key(request_obj)
+    if key:
+        return hashlib.sha256(key.encode()).hexdigest(), None, None, None
+    return (None, getattr(session, 'sid', None), session.get('user_id'),
+            tuple(repr(session.get(name)) for name in _SESSION_MARKS))
+
+
+def _window_open():
+    """Whether this request sees a restore window or a maintenance now (no query)."""
+    from services import cluster_maintenance
+    from utils.sqlite_wait import window
+    view = cluster_maintenance.current(refresh=False)
+    return window() is not None or (view is not None and view.active())
+
+
+def forget_identity():
+    """The next identity check of this request goes to the database again."""
+    if has_request_context():
+        g.pop(_IDENTITY, None)
+
+
 class AuthManager:
     """
     Unified Authentication Manager
@@ -56,19 +86,40 @@ class AuthManager:
         """Initialize auth manager"""
         pass
     
-    def authenticate_request(self, request_obj):
+    def authenticate_request(self, request_obj, fresh=False):
         """
         Auto-detect and authenticate request
         Priority: API Key (X-API-Key or Bearer) → Session Cookie
-        
+
+        A success is kept for the rest of the request under its credential; ``fresh`` checks
+        against the database whatever was kept (a restore's gate, auth/restore_hold.py).
+
         Returns:
             dict: User info with permissions, or None if not authenticated
         """
+        memo = has_request_context()
+        key = _identity_key(request_obj) if memo else None
+        held = g.get(_IDENTITY) if memo and not fresh else None
+        opened = _window_open() if memo else False
+        # A memo may predate the maintenance gate (mTLS middleware): served only when no
+        # window is open now and none was open when it was taken (I4)
+        if held is not None and held[0] == key and not opened and not held[2]:
+            return dict(held[1], permissions=list(held[1]['permissions'] or []))
+        result = self._authenticate(request_obj)
+        if memo:
+            # Only a success is kept: a failure takes the full path again (session cleared, certificate)
+            if result:
+                setattr(g, _IDENTITY, (_identity_key(request_obj), dict(result), opened))
+            else:
+                forget_identity()
+        return result
+
+    def _authenticate(self, request_obj):
         # 1. API key (highest priority). A key that fails is refused outright:
         # its header skipped CSRF, so it must not fall back to the session.
         api_key = presented_api_key(request_obj)
         if api_key:
-            return self.verify_api_key(api_key)
+            return self.verify_api_key(api_key, addr=request_obj.remote_addr)
         
         # 2. Check Session Cookie (Flask session)
         if 'user_id' in session:
@@ -78,12 +129,13 @@ class AuthManager:
         
         return None
     
-    def verify_api_key(self, key):
+    def verify_api_key(self, key, addr=None):
         """
         Verify API key and return user info
         
         Args:
             key: API key string (ucm_ak_...)
+            addr: the client address, checked against the key's allowed networks
         
         Returns:
             dict: User info with permissions, or None
@@ -106,6 +158,10 @@ class AuthManager:
         # Check expiration
         if api_key.expires_at and api_key.expires_at < utc_now():
             return None
+
+        # Read here, not only cascaded at revocation: a node, a restore or an edit may skip the cascade
+        if not api_key.lineage_alive():
+            return None
         
         # Reject if the linked user is missing or deactivated. Without this,
         # API keys belonging to a disabled user remain valid until the key
@@ -113,12 +169,19 @@ class AuthManager:
         linked_user = api_key.user
         if not linked_user or not getattr(linked_user, 'active', False):
             return None
+
+        # Outside its networks the key opens nothing and its use is not recorded; require_auth answers 403
+        from auth import api_key_networks
+        if not api_key_networks.admits(api_key.networks, addr):
+            api_key_networks.log_refusal(api_key.id, addr)
+            g.api_key_refused_address = True
+            return None
         
-        # Update last_used timestamp
+        # last_used is telemetry: a lock its write swallows is not the request's
+        from utils.sqlite_wait import lock_not_marked
         api_key.last_used_at = utc_now()
-        if not commit_or_rollback(logger, "Failed to update api_key.last_used_at"):
-            # Don't fail the auth — last_used is non-critical telemetry
-            pass
+        with lock_not_marked():
+            commit_or_rollback(logger, "Failed to update api_key.last_used_at")
         
         # Parse permissions from JSON
         try:
@@ -131,9 +194,12 @@ class AuthManager:
         # minted while its owner was an admin/operator keeps those scopes after
         # the owner is demoted (e.g. to viewer) — privilege that outlives the
         # role change. A key may narrow what its owner can do, never widen it.
-        from auth.permissions import get_effective_permissions
-        owner_permissions = get_effective_permissions(linked_user)
+        from auth.permissions import get_access
+        access = get_access(linked_user)
+        owner_permissions = access.global_perms
+        ca_scope = {}
         if '*' not in owner_permissions:
+            ca_scope = key_ca_scope(permissions, access.scoped)
             if '*' in permissions:
                 # A wildcard key is worth exactly its owner's current scopes.
                 permissions = list(owner_permissions)
@@ -168,8 +234,10 @@ class AuthManager:
             'user': api_key.user,
             'auth_method': 'api_key',
             'permissions': permissions,
+            'ca_scope': ca_scope,
             'api_key_id': api_key.id,
-            'api_key_name': api_key.name
+            'api_key_name': api_key.name,
+            'api_key_expires_at': api_key.expires_at
         }
     
     def verify_session(self):
@@ -185,71 +253,83 @@ class AuthManager:
         user_id = session.get('user_id')
         if not user_id:
             return None
+        # A locked session opens nothing, and stays as it is until unlocked or signed out
+        from auth.session_lock import is_locked
+        if is_locked():
+            return None
         
         user = db.session.get(User, user_id)
         if not user or not user.active:
             return None
-        
+
+        from auth.session_start import session_is_current
+        if not session_is_current(user):
+            logger.info(f"Session closed by a credential change: user={user.username}")
+            session.clear()
+            return None
+        # mTLS off means no session a client certificate opened or unlocked lets anyone in
+        from auth.certificate_sessions import is_certificate_session
+        if is_certificate_session(session):
+            from services.mtls_auth_service import MTLSAuthService
+            if not MTLSAuthService.is_mtls_enabled():
+                logger.info(f"Certificate session refused, mTLS is off: user={user.username}")
+                session.clear()
+                return None
+
         now = utc_now()
-        
-        # Check absolute session lifetime (default 24h)
-        login_time_str = session.get('login_time')
-        if login_time_str:
-            try:
-                login_time = datetime.fromisoformat(login_time_str)
-                max_lifetime = self._get_session_max_lifetime()
-                if (now - login_time).total_seconds() > max_lifetime:
-                    logger.info(
-                        f"Session expired (max lifetime): user={user.username}, "
-                        f"login_time={login_time_str}, max={max_lifetime}s"
-                    )
-                    session.clear()
-                    return None
-            except (ValueError, TypeError) as e:
-                logger.warning(
-                    f"Malformed session login_time={login_time_str!r} for user={user.username}: {e}"
-                )
-        
-        # Check inactivity timeout (default 8h)
-        last_activity_str = session.get('last_activity')
-        if last_activity_str:
-            try:
-                last_activity = datetime.fromisoformat(last_activity_str)
-                inactivity_timeout = self._get_session_timeout()
-                if (now - last_activity).total_seconds() > inactivity_timeout:
-                    logger.info(
-                        f"Session expired (inactivity): user={user.username}, "
-                        f"last_activity={last_activity_str}, timeout={inactivity_timeout}s"
-                    )
-                    session.clear()
-                    return None
-            except (ValueError, TypeError) as e:
-                logger.warning(
-                    f"Malformed session last_activity={last_activity_str!r} for user={user.username}: {e}"
-                )
-        
+        if self.session_ended(session, now, label=user.username):
+            session.clear()
+            return None
+
         # Update last activity timestamp
         session['last_activity'] = now.isoformat()
         
-        from auth.permissions import get_effective_permissions
-        permissions = get_effective_permissions(user)
-        
+        from auth.permissions import get_access
+        access = get_access(user)
+
         return {
             'user_id': user.id,
             'user': user,
             'auth_method': 'session',
-            'permissions': permissions,
+            'permissions': access.global_perms,
+            'ca_scope': access.scoped,
             'session_expires': session.get('expires_at')
         }
     
+    @classmethod
+    def session_ended(cls, data, now, label='', limits=None, log=True):
+        """Whether the session ``data`` is past its maximum lifetime or its inactivity
+        timeout at ``now``; ``limits`` = (max lifetime, inactivity timeout) in seconds."""
+        max_lifetime, inactivity_timeout = limits or cls.session_limits()
+        for key, limit, reason, name in (('login_time', max_lifetime, 'max lifetime', 'max'),
+                                         ('last_activity', inactivity_timeout, 'inactivity',
+                                          'timeout')):
+            value = data.get(key)
+            if not value:
+                continue
+            try:
+                if (now - datetime.fromisoformat(value)).total_seconds() > limit:
+                    if log:
+                        logger.info(f"Session expired ({reason}): user={label}, {key}={value}, "
+                                    f"{name}={limit}s")
+                    return True
+            except (ValueError, TypeError) as e:
+                if log:
+                    logger.warning(f"Malformed session {key}={value!r} for user={label}: {e}")
+        return False
+
+    @classmethod
+    def session_limits(cls):
+        return cls._get_session_max_lifetime(), cls._get_session_timeout()
+
     @staticmethod
     def _get_session_timeout():
         """Get inactivity timeout in seconds from DB config (default 8h = 28800s)"""
         try:
-            from models import SystemConfig
-            config = SystemConfig.query.filter_by(key='session_timeout').first()
-            if config and config.value:
-                return int(config.value)
+            from utils.request_settings import setting_value
+            value = setting_value('session_timeout')
+            if value:
+                return int(value)
         except Exception as e:
             logger.warning(f"Failed to read session_timeout from SystemConfig, using 8h default: {e}")
         return 28800  # 8 hours default
@@ -258,15 +338,23 @@ class AuthManager:
     def _get_session_max_lifetime():
         """Get absolute max session lifetime in seconds from DB config (default 24h = 86400s)"""
         try:
-            from models import SystemConfig
-            config = SystemConfig.query.filter_by(key='session_max_lifetime').first()
-            if config and config.value:
-                return int(config.value)
+            from utils.request_settings import setting_value
+            value = setting_value('session_max_lifetime')
+            if value:
+                return int(value)
         except Exception as e:
             logger.warning(f"Failed to read session_max_lifetime from SystemConfig, using 24h default: {e}")
         return 86400  # 24 hours default
     
-    def create_api_key(self, user_id, name, permissions, expires_days=365):
+    @staticmethod
+    def new_api_key_secret():
+        """A fresh secret, its SHA-256 and the prefix the list shows: (key, key_hash, key_prefix)."""
+        key = f"{API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
+        # First 12 chars identify a key in the UI (e.g. 'ucm_ak_AbC1') without revealing it
+        return key, hashlib.sha256(key.encode()).hexdigest(), key[:12]
+
+    def create_api_key(self, user_id, name, permissions, expires_days=365, not_after=None,
+                       allowed_networks=None, parent_key_hash=None):
         """
         Create new API key
 
@@ -276,6 +364,9 @@ class AuthManager:
             permissions: List of permissions (e.g., ['read:cas', 'write:certificates'])
             expires_days: Days until expiration. Pass ``None`` or ``0`` for a
                 key that never expires.
+            not_after: Latest expiry allowed, e.g. that of the key asking.
+            allowed_networks: Canonical source networks, None or empty for any address.
+            parent_key_hash: Hash of the API key asking, which the new key stops working with.
 
         Returns:
             dict: API key info (key is shown ONLY ONCE!)
@@ -283,18 +374,15 @@ class AuthManager:
         if not APIKey:
             raise Exception("APIKey model not available")
 
-        # Generate secure random key
-        key = f"{API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
-        key_hash = hashlib.sha256(key.encode()).hexdigest()
-        # First 12 chars are enough to identify a key in the UI
-        # (e.g. 'ucm_ak_AbC1') without revealing it.
-        key_prefix = key[:12]
+        key, key_hash, key_prefix = self.new_api_key_secret()
 
         # ``None`` or ``0`` => no expiration
         if expires_days in (None, 0):
             expires_at = None
         else:
             expires_at = utc_now() + timedelta(days=int(expires_days))
+        if not_after is not None and (expires_at is None or expires_at > not_after):
+            expires_at = not_after
 
         # Create API key record
         api_key = APIKey(
@@ -303,7 +391,9 @@ class AuthManager:
             key_prefix=key_prefix,
             name=name,
             permissions=json.dumps(permissions),
-            expires_at=expires_at
+            expires_at=expires_at,
+            allowed_networks=json.dumps(allowed_networks) if allowed_networks else None,
+            parent_key_hash=parent_key_hash,
         )
 
         db.session.add(api_key)
@@ -312,6 +402,7 @@ class AuthManager:
 
         # Return key - ONLY TIME WE SHOW IT!
         return {
+            'allowed_networks': api_key.networks,
             'key': key,  # ⚠️ Store this! We won't show it again
             'id': api_key.id,
             'name': name,
@@ -321,6 +412,19 @@ class AuthManager:
             'expires_at': utc_isoformat(api_key.expires_at)
         }
     
+
+
+def key_ca_scope(key_permissions, owner_scoped) -> dict:
+    """The owner's limited permissions a key holds, on the owner's CAs of the moment: ``*``
+    and ``read:*`` stand for every one of them, or of that action."""
+    held = {}
+    for perm in key_permissions or []:
+        if not isinstance(perm, str):
+            continue
+        for owned, ca_ids in owner_scoped.items():
+            if perm in ('*', owned) or (perm.endswith(':*') and owned.split(':', 1)[0] == perm[:-2]):
+                held[owned] = ca_ids
+    return held
 
 
 def refuse_api_key_on_own_account(user_id):
@@ -334,7 +438,7 @@ def refuse_api_key_on_own_account(user_id):
     return None
 
 
-def require_auth(permissions=None, session_only=False):
+def require_auth(permissions=None, session_only=False, any_of=False, ca_scoped=False, key_scopes=None):
     """
     Decorator to protect routes with authentication
     Supports: Session, JWT, API Key (auto-detected)
@@ -344,6 +448,11 @@ def require_auth(permissions=None, session_only=False):
                     Examples: ['read:cas'], ['write:certificates', 'read:cas']
         session_only: refuse API keys; for routes that change how the
                     account signs in, whatever scopes the key holds
+        any_of: one of the permissions suffices instead of all of them
+        ca_scoped: a permission held on some CAs only passes too; the route filters by
+                    ``g.ca_scope`` (auth/ca_scope.py). Without it such a holder gets 403.
+        key_scopes: sessions pass unchanged, an API key must hold one of these scopes, on
+                    every CA or on some CAs only (auth/key_scopes.py)
     
     Usage:
         @require_auth()  # Any authenticated user
@@ -354,6 +463,7 @@ def require_auth(permissions=None, session_only=False):
         # Recorded so custom role validation knows every scope a route checks
         from auth.permissions import ENFORCED_PERMISSIONS
         ENFORCED_PERMISSIONS.update(permissions or [])
+        ENFORCED_PERMISSIONS.update(key_scopes or [])
 
         @wraps(f)
         def wrapper(*args, **kwargs):
@@ -364,8 +474,18 @@ def require_auth(permissions=None, session_only=False):
             auth_result = auth_manager.authenticate_request(request)
             
             if not auth_result:
-                from utils.response import error_response
-                return error_response('Authentication required', 401)
+                from auth import restore_hold
+                restore_hold.forget()
+                if getattr(g, 'api_key_refused_address', False):
+                    from auth.api_key_networks import REFUSAL_MESSAGE
+                    from utils.response import error_response
+                    return error_response(REFUSAL_MESSAGE, 403)
+                from auth.session_lock import locked_refusal, locks_this_request
+                if locks_this_request():
+                    return locked_refusal()
+                from utils.response import error_response, AUTHENTICATION_REQUIRED_PROBLEM
+                return error_response('Authentication required', 401,
+                                      problem_type=AUTHENTICATION_REQUIRED_PROBLEM)
             if session_only and auth_result['auth_method'] != 'session':
                 return jsonify({
                     'error': 'Forbidden',
@@ -393,29 +513,48 @@ def require_auth(permissions=None, session_only=False):
                     'must_change_password': True
                 }), 403
 
+            # A limited permission is never in g.permissions: it counts only where declared
+            ca_scope = dict(auth_result.get('ca_scope') or {}) if ca_scoped else {}
+
             # Check permissions if specified
             if permissions:
                 user_perms = auth_result['permissions']
                 
                 # Wildcard check - '*' means all permissions
-                if '*' not in user_perms:
-                    # Check each required permission
-                    for perm in permissions:
-                        if not has_permission(perm, user_perms):
-                            return jsonify({
-                                'error': 'Forbidden',
-                                'message': 'Insufficient permissions'
-                            }), 403
-            
+                held = [has_permission(perm, user_perms) or bool(ca_scope.get(perm))
+                        for perm in permissions]
+                if '*' not in user_perms and not (any(held) if any_of else all(held)):
+                    return jsonify({
+                        'error': 'Forbidden',
+                        'message': 'Insufficient permissions'
+                    }), 403
+
+            # Read on the key's whole CA scope, whether or not the route filters by it (#464)
+            from auth.key_scopes import key_scope_refusal
+            refusal = key_scope_refusal(key_scopes, auth_result)
+            if refusal is not None:
+                return refusal
+
             # Inject auth info into Flask's g object
             g.current_user = auth_result['user']
             g.auth_method = auth_result['auth_method']
             g.permissions = auth_result['permissions']
+            g.ca_scope = ca_scope
             g.user_id = auth_result['user_id']
+            g.api_key_id = auth_result.get('api_key_id')
+            # Checked against the database during a restore's gate: kept for its held window
+            from auth import restore_hold
+            restore_hold.remember(auth_result)
 
             # Call the actual route function
             return f(*args, **kwargs)
-        
+
+        # What the route asks, read by the route guard (tests/test_api_key_route_scopes.py)
+        wrapper.permissions = tuple(permissions or ())
+        wrapper.any_of = bool(any_of)
+        wrapper.session_only = bool(session_only)
+        wrapper.key_scopes = tuple(key_scopes or ())
+        wrapper.ca_scoped = bool(ca_scoped)
         return wrapper
     return decorator
 
@@ -449,6 +588,15 @@ def has_permission(required, user_permissions):
     return False
 
 
+def hsm_binding_refusal(authority):
+    """403 naming read:hsm when the caller may not put *authority* ('an SSH CA', 'an X.509 CA')
+    on an HSM key: binding a key takes the right to see the HSM inventory too. None otherwise."""
+    if has_permission('read:hsm', getattr(g, 'permissions', None) or []):
+        return None
+    from utils.response import error_response
+    return error_response(f'Creating {authority} on an HSM key requires the read:hsm permission', 403)
+
+
 def verify_request_auth(request_obj=None):
     """
     Manually verify authentication without aborting with 401.
@@ -468,6 +616,7 @@ def verify_request_auth(request_obj=None):
         g.current_user = result['user']
         g.auth_method = result['auth_method']
         g.permissions = result['permissions']
+        g.ca_scope = {}
         g.user_id = result['user_id']
         return result
         
@@ -493,6 +642,7 @@ def mock_auth(user_id=1, permissions=None):
     g.current_user = MockUser(user_id)
     g.auth_method = 'mock'
     g.permissions = permissions or ['*']
+    g.ca_scope = {}
     g.user_id = user_id
 
 

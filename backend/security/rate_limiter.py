@@ -48,6 +48,10 @@ def _is_lan_ip(ip: str) -> bool:
     return addr.is_private or addr.is_loopback or addr.is_link_local
 
 
+# HA: the rate limit settings changed through the API, stored for every node
+STORED_KEY = 'rate_limit_overrides'
+
+
 class RateLimitConfig:
     """Rate limit configuration per endpoint pattern
     
@@ -139,6 +143,11 @@ class RateLimitConfig:
             '/tsa/': {'rpm': standard_rpm, 'burst': standard_burst},
             '/tsa': {'rpm': standard_rpm, 'burst': standard_burst},
             '/ssh/setup/': {'rpm': standard_rpm, 'burst': standard_burst},
+            '/ssh/krl/': {'rpm': standard_rpm, 'burst': standard_burst},
+            # A token guess costs an enrollment request; a renewal needs the host key, and every
+            # agent of a fleet behind one address asks at each sync: the standard rate
+            '/ssh/enroll/': {'rpm': 10, 'burst': 5},
+            '/ssh/renew/': {'rpm': standard_rpm, 'burst': standard_burst},
             '/.well-known/acme-challenge/': {'rpm': standard_rpm, 'burst': standard_burst},
             # Windows enrolment: a GPO refresh fans a fleet out at once, and
             # these had `_default` before. Separate bucket, same rate.
@@ -175,7 +184,8 @@ class RateLimitConfig:
     @classmethod
     def is_enabled(cls) -> bool:
         if cls._enabled is None:
-            cls._enabled = _get_env_bool('RATE_LIMIT_ENABLED', True)
+            from config.settings import rate_limit_enabled
+            cls._enabled = rate_limit_enabled()
         return cls._enabled
     
     @classmethod
@@ -264,6 +274,89 @@ class RateLimitConfig:
             'whitelist': list(cls._whitelist)
         }
     
+    @staticmethod
+    def validate_update(data: Any) -> Optional[str]:
+        """Error naming the first field of a settings request that cannot be stored, else None."""
+        if not isinstance(data, dict):
+            return 'request body must be an object'
+        if 'enabled' in data and not isinstance(data['enabled'], bool):
+            return 'enabled must be a boolean'
+        limits = data.get('custom_limits')
+        if limits is not None:
+            if not isinstance(limits, dict):
+                return 'custom_limits must be an object keyed by path'
+            for path, limit in limits.items():
+                if not isinstance(limit, dict):
+                    return f'custom_limits[{path}] must be an object with rpm and burst'
+                for name, required in (('rpm', True), ('burst', False)):
+                    value = limit.get(name)
+                    if value is None and not required:
+                        continue
+                    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                        return f'custom_limits[{path}].{name} must be an integer of at least 1'
+        for name in ('whitelist_add', 'whitelist_remove'):
+            values = data.get(name)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                return f'{name} must be a list of IP addresses'
+            for value in values:
+                try:
+                    if not isinstance(value, str):
+                        raise ValueError(value)  # ip_address() would read an int as an address
+                    ipaddress.ip_address(value)
+                except ValueError:
+                    return f'{name} holds an invalid IP address: {str(value)[:64]}'
+        return None
+
+    @staticmethod
+    def merge_stored(stored: Optional[Dict[str, Any]], data: Dict[str, Any]) -> Dict[str, Any]:
+        """The settings stored in the database (HA) after a settings API request ``data``.
+
+        Only what the API changed is kept: each node adds it to its own environment.
+        """
+        out = {'custom_limits': dict((stored or {}).get('custom_limits') or {}),
+               'whitelist_add': set((stored or {}).get('whitelist_add') or []),
+               'whitelist_remove': set((stored or {}).get('whitelist_remove') or [])}
+        if 'enabled' in (stored or {}):
+            out['enabled'] = bool(stored['enabled'])
+        if 'enabled' in data:
+            out['enabled'] = bool(data['enabled'])
+        for path, limit in (data.get('custom_limits') or {}).items():
+            rpm = int(limit['rpm'])
+            out['custom_limits'][path] = {'rpm': rpm, 'burst': int(limit.get('burst', max(1, rpm // 3)))}
+        for ip in data.get('whitelist_add') or []:
+            ip = str(ipaddress.ip_address(ip))
+            out['whitelist_add'].add(ip)
+            out['whitelist_remove'].discard(ip)
+        for ip in data.get('whitelist_remove') or []:
+            ip = str(ipaddress.ip_address(ip))
+            out['whitelist_remove'].add(ip)
+            out['whitelist_add'].discard(ip)
+        out['whitelist_add'] = sorted(out['whitelist_add'])
+        out['whitelist_remove'] = sorted(out['whitelist_remove'])
+        return out
+
+    @classmethod
+    def compose(cls, stored: Optional[Dict[str, Any]]):
+        """This node's environment, then the settings stored in the database (HA)."""
+        stored = stored or {}
+        cls._limits_loaded, cls._enabled, cls._whitelist = False, None, set()
+        cls._load_limits()
+        if 'enabled' in stored:
+            cls._enabled = bool(stored['enabled'])
+        cls._custom_limits = {k: {'rpm': int(v['rpm']), 'burst': int(v['burst'])}
+                              for k, v in (stored.get('custom_limits') or {}).items()}
+        cls._whitelist |= set(stored.get('whitelist_add') or [])
+        cls._whitelist -= set(stored.get('whitelist_remove') or [])
+
+    @staticmethod
+    def read_stored() -> Optional[Dict[str, Any]]:
+        import json
+        from models import SystemConfig
+        row = SystemConfig.query.filter_by(key=STORED_KEY).first()
+        return json.loads(row.value) if row and row.value else None
+
     @classmethod
     def reload(cls):
         """Reload configuration from environment"""
@@ -420,6 +513,28 @@ def get_rate_limiter() -> RateLimiter:
     return _rate_limiter
 
 
+def _describe_route_limit(response):
+    try:
+        from app import limiter
+        current = limiter.current_limit
+        if current is None or not current.breached:
+            return
+        response.headers['X-RateLimit-Limit'] = str(current.limit.amount)
+        response.headers['X-RateLimit-Remaining'] = '0'
+        response.headers['X-RateLimit-Reset'] = str(current.reset_at)
+        if 'Retry-After' not in response.headers:
+            response.headers['Retry-After'] = str(max(1, current.reset_at - int(time.time())))
+    except Exception:
+        logger.debug("Route rate limit not described", exc_info=True)
+
+
+def is_interface_file(req) -> bool:
+    """A file of the build or of a blueprint, public and immutable: no limit counts it,
+    else opening the interface spends the quota of the API calls it makes next."""
+    from api.ui_routes import is_static_file_request
+    return is_static_file_request(req)
+
+
 def init_rate_limiter(app=None) -> RateLimiter:
     """Initialize rate limiter and optionally register middleware"""
     global _rate_limiter
@@ -430,6 +545,8 @@ def init_rate_limiter(app=None) -> RateLimiter:
         def rate_limit_middleware():
             # Skip for certain paths
             if request.path.startswith('/static') or request.path in ['/health', '/api/health', '/api/v2/health']:
+                return None
+            if is_interface_file(request):
                 return None
             
             ip = request.remote_addr
@@ -447,11 +564,18 @@ def init_rate_limiter(app=None) -> RateLimiter:
                     success=False
                 )
                 
-                response = jsonify({
-                    'success': False,
-                    'error': 'Rate limit exceeded',
-                    'retry_after': info.get('retry_after', 60)
-                })
+                if request.path.startswith('/.well-known/est/'):
+                    # RFC 8951 §5: an EST error is a plain-text message
+                    from flask import Response
+                    response = Response('Rate limit exceeded, retry after '
+                                        f"{info.get('retry_after', 60)} seconds",
+                                        mimetype='text/plain')
+                else:
+                    response = jsonify({
+                        'success': False,
+                        'error': 'Rate limit exceeded',
+                        'retry_after': info.get('retry_after', 60)
+                    })
                 response.status_code = 429
                 response.headers['Retry-After'] = str(info.get('retry_after', 60))
                 response.headers['X-RateLimit-Limit'] = str(info.get('limit', 0))
@@ -463,6 +587,10 @@ def init_rate_limiter(app=None) -> RateLimiter:
         
         @app.after_request
         def add_rate_limit_headers(response):
+            if response.status_code == 429:
+                # Refused by the per-route Flask-Limiter layer: describe its limit, not this one's
+                _describe_route_limit(response)
+                return response
             if hasattr(g, 'rate_limit_info') and g.rate_limit_info.get('allowed'):
                 info = g.rate_limit_info
                 response.headers['X-RateLimit-Limit'] = str(info.get('limit', 0))
@@ -511,3 +639,20 @@ def rate_limit(rpm: int = None, burst: int = None):
             return f(*args, **kwargs)
         return wrapper
     return decorator
+
+
+def start_rate_limiting(app):
+    """Start-up: register the limiter, then read again the settings the API stored."""
+    from config.settings import rate_limit_enabled
+    try:
+        if rate_limit_enabled():
+            init_rate_limiter(app)
+        else:
+            app.logger.info("Rate limiter disabled via RATE_LIMIT_ENABLED")
+    except Exception as e:
+        app.logger.warning(f"Rate limiter not loaded: {e}")
+    try:  # the settings stored by the API, by this node before a restart or by another node
+        with app.app_context():
+            RateLimitConfig.compose(RateLimitConfig.read_stored())
+    except Exception as e:
+        app.logger.error(f"Stored rate limit settings not loaded: {e}")

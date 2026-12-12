@@ -10,20 +10,36 @@ import datetime
 import base64
 import uuid
 from flask import Blueprint, request, jsonify, g, Response
-from sqlalchemy import or_
-from auth.unified import require_auth
+from sqlalchemy import func, or_
+from auth.ca_scope import (ALL, NOT_IN_SCOPE, OutOfScope, ca_filter, ca_for, certificate_for,
+                           covers_certificate, hide_unreadable_related, readable_request, scope_of,
+                           with_readable_related)
+from auth.unified import has_permission, require_auth
+from services.cert.unique_subject import OVERRIDE_FIELD, SubjectTaken, override_requested, taken_response
 from utils.response import success_response, error_response, created_response, no_content_response
 from utils import notices as notices_mod
-from utils.pagination import parse_request_pagination
+from utils.export_password import validate_export_password
+from utils.export_options import FORMAT, PASSWORD, read_export_options
+from utils.pagination import parse_request_pagination, parse_request_sort
 from utils.dn_validation import validate_dn_field
+from utils.san_parse import is_valid_san_email
+from utils.request_names import RequestRejected
 from utils.file_validation import validate_upload, CERT_EXTENSIONS
-from utils.sanitize import sanitize_filename
+from utils.sanitize import content_disposition
 from models import db, Certificate, CA
+from models.ca_parent_lock import ParentGone
+from utils.ca_serial_counter import IssuerGone
+from services.cabf.context import requested_validity
 from services.cert_service import CertificateService
+from services.cert.mixins.csr import RelatedSignerError
 from services.deletion_blockers import parse_bulk_ids
 from services.policy_service import PolicyViolation
 from utils.csr_extensions import csr_extensions
+from utils.custom_extensions import TemplateConfigError
 from fips_mode import FipsRestricted
+from utils import key_algorithms
+from utils.csr_diagnostics import weak_csr_hash_error
+from utils.key_type import unsignable_csr_key
 from utils.san_parse import (general_names_from_buckets, parse_extra_san_payload,
                              san_buckets_from_general_names)
 from services.audit_service import AuditService
@@ -31,16 +47,40 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from security.encryption import encrypt_private_key
-from utils.validity import (MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS,
-                            coerce_validity_days, validity_days_in_range)
+from utils.signing_ca import chain_refusal
+from utils.validity import (MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS, MIN_VALIDITY_SECONDS,
+                            SECONDS_PER_DAY, coerce_validity_days, days_view, format_duration,
+                            requested_seconds, validity_days_in_range)
 from utils.datetime_utils import utc_now
 from utils.db_transaction import safe_commit
+from utils.sqlite_wait import BUSY_MESSAGE, is_locked, locked_refusal
 from utils.cert_status import (
     awaits_certificate, pending_requests, signed_requests)
-from utils.key_codec import private_key_to_pem
+from services.import_service import KeyPasswordError, load_import_private_key
+from utils.key_codec import MalformedKey, private_key_to_pem
+from utils.algorithm_refusal import UnsupportedForKeyAlgorithm
 
 bp = Blueprint('csrs_v2', __name__)
 logger = logging.getLogger(__name__)
+
+
+def _username():
+    return getattr(getattr(g, 'current_user', None), 'username', None)
+
+
+def _pending(query=None):
+    """Pending requests the caller may read: all of them, or for a limited holder its own."""
+    return pending_requests(query, scope=scope_of('read:csrs'), owner=_username())
+
+
+def _signing_ca(ca):
+    """The CA a signature uses, reached by both rights the signing routes ask (404 or 403 else).
+    Once write:certificates reaches it the CA is known to the caller: write:csrs refuses with 403."""
+    ca = ca_for(ca, 'write:certificates')
+    try:
+        return ca_for(ca, 'write:csrs')
+    except OutOfScope:
+        raise OutOfScope(403, NOT_IN_SCOPE) from None
 
 
 def _ca_by_id_or_refid(ca_id):
@@ -56,31 +96,73 @@ def _ca_by_id_or_refid(ca_id):
 # Signing one of these is a CA-management action and requires 'write:cas'.
 _CA_CERT_TYPES = frozenset({'intermediate_ca'})
 
+# Longest search term the CSR lists accept; anything longer is cut, so a
+# client cannot make every row run against an arbitrarily long LIKE pattern
+_MAX_SEARCH_LEN = 200
+
+
+def _request_search_term():
+    """The ``search`` query argument, trimmed and bounded."""
+    return (request.args.get('search', '') or '').strip()[:_MAX_SEARCH_LEN]
+
+
+def _apply_request_search(query, search, include_signer=False):
+    """Filter a CSR listing by a free-text term (LIKE wildcards escaped).
+
+    Matches the subject, description and requester -- same contract as the
+    certificates list, so paginated consumers can search server-side (#294).
+    With ``include_signer`` it also matches the signing CA's name, which the
+    history table shows as "Signed By".
+    """
+    if not search:
+        return query
+    safe_search = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    pattern = f'%{safe_search}%'
+    conditions = [
+        Certificate.subject.ilike(pattern, escape='\\'),
+        Certificate.descr.ilike(pattern, escape='\\'),
+        Certificate.created_by.ilike(pattern, escape='\\'),
+    ]
+    if include_signer:
+        signer_refids = db.session.query(CA.refid).filter(CA.descr.ilike(pattern, escape='\\'))
+        conditions.append(Certificate.caref.in_(signer_refids))
+        # Also the issuer DN, which is what a row shows once its CA is gone
+        conditions.append(Certificate.issuer.ilike(pattern, escape='\\'))
+    return query.filter(or_(*conditions))
+
+
+# Table column key -> column the CSR lists may sort on. Only these: the
+# client's value never names a column directly
+_SORT_COLUMNS = {
+    # A generated request stores no subject_cn, an imported one only with a CN
+    'cn': func.coalesce(Certificate.subject_cn, Certificate.descr),
+    'created_at': Certificate.created_at,
+    'id': Certificate.id,
+    'key_type': Certificate.key_algo,
+    'requester': Certificate.created_by,
+    'signed_at': Certificate.valid_from,
+    'valid_to': Certificate.valid_to,
+}
+
+
+def _apply_request_sort(query):
+    """Order a CSR listing by ``sort_by``/``sort_order``, newest first by default;
+    the id ends the order so a row never appears on two pages."""
+    sort = parse_request_sort(_SORT_COLUMNS, ('created_at', 'desc'), tiebreak=Certificate.id)
+    return query.order_by(*sort.clauses)
+
+
 @bp.route('/api/v2/csrs', methods=['GET'])
-@require_auth(['read:csrs'])
+@require_auth(['read:csrs'], ca_scoped=True)
 def list_csrs():
     """List all pending CSRs (Certificates with no crt)"""
     page, per_page = parse_request_pagination(default_per_page=20)
-    search = request.args.get('search', '').strip()
+    search = _request_search_term()
 
     # Requests still awaiting their certificate. The exact complement of the
     # certificates list, so a record shows up in one or the other, never in
     # both and never in neither
-    query = pending_requests()
-
-    # Apply search filter (escape LIKE wildcards) — same contract as the
-    # certificates list, so paginated consumers can search server-side (#294)
-    if search:
-        safe_search = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-        query = query.filter(
-            or_(
-                Certificate.subject.ilike(f'%{safe_search}%', escape='\\'),
-                Certificate.descr.ilike(f'%{safe_search}%', escape='\\'),
-                Certificate.created_by.ilike(f'%{safe_search}%', escape='\\')
-            )
-        )
-
-    query = query.order_by(Certificate.created_at.desc())
+    query = _apply_request_sort(_apply_request_search(_pending(), search))
 
     pagination = query.paginate(page=page, per_page=per_page, error_out=False)
     
@@ -95,7 +177,8 @@ def list_csrs():
         item['key_type'] = cert.key_type
         item['requester'] = cert.created_by
         data.append(item)
-    
+    hide_unreadable_related(pagination.items, data)
+
     return success_response(
         data=data,
         meta={
@@ -110,6 +193,9 @@ def _csr_identity(cert):
     from cryptography import x509 as _x509
     from cryptography.x509.oid import ExtensionOID as _ExtOID, NameOID as _NameOID
     csr_obj = _x509.load_pem_x509_csr(base64.b64decode(cert.csr))
+    unsignable = unsignable_csr_key(csr_obj)
+    if unsignable:
+        raise ValueError(unsignable)
     cn_attrs = csr_obj.subject.get_attributes_for_oid(_NameOID.COMMON_NAME)
     csr_cn = cn_attrs[0].value if cn_attrs else None
     try:
@@ -141,39 +227,120 @@ def _san_type_refusal(cert, template_id, extra_san=None):
     return san_type_refusal(allowed, types, template.name)
 
 
-def _policy_rule_refusal(ca, cert, template_id, validity_days, extra_dns=()):
-    """Issuance policy rules (#335) applied to a stored request: returns
-    ``(refusal_message_or_None, validity_days)`` with the validity capped by
-    the applicable policies. Shared by the unit and bulk Sign CSR routes.
+def _policy_rule_refusal(ca, cert, template_id, validity_seconds, extra_dns=(), whole_days=False):
+    """Issuance policy rules (#335) applied to a stored request. Shared by the
+    unit and bulk Sign CSR routes.
 
-    Returns ``(refusal, validity_days, notices)``: the notices name the policy
-    that shortened the validity and the advisories that apply, so a signature
-    honoured on other terms than the ones asked for says so."""
+    Returns ``(refusal, validity_seconds, notices)``: the validity capped by the
+    applicable policies, in seconds (#477), and notices naming the policy that
+    shortened it and the advisories that apply, so a signature honoured on other
+    terms than the ones asked for says so."""
     try:
         from services.policy_service import PolicyEvaluationService
         csr_cn, csr_dns, key_label = _csr_identity(cert)
         csr_dns = csr_dns + [d for d in extra_dns if d not in csr_dns]
-        requested = validity_days
+        requested = validity_seconds
         policies = PolicyEvaluationService.applicable_policies(ca.id, template_id, csr_cn, csr_dns)
         advisories = []
-        violations, validity_days, capped_by = PolicyEvaluationService.enforce_rules(
+        # A CA is judged in days: a cap under one day is refused, never applied
+        unit = {'validity_days': validity_seconds // SECONDS_PER_DAY} if whole_days else {
+            'validity_seconds': validity_seconds}
+        violations, granted, capped_by = PolicyEvaluationService.enforce_rules(
             policies, key_type=key_label, dns_name_count=len(set(csr_dns)),
-            validity_days=validity_days, signer=ca, notices=advisories,
-            context={'operation': 'csr', 'subject': csr_cn, 'ca_id': ca.id})
+            signer=ca, notices=advisories,
+            context={'operation': 'csr', 'subject': csr_cn, 'ca_id': ca.id}, **unit)
+        validity_seconds = granted * SECONDS_PER_DAY if whole_days else granted
     except (ValueError, TypeError) as e:
-        return f'Invalid CSR: {e}', validity_days, None
+        return f'Invalid CSR: {e}', validity_seconds, None
     if violations:
-        return 'Policy violation: ' + '; '.join(violations), validity_days, None
+        return 'Policy violation: ' + '; '.join(violations), validity_seconds, None
     notice = None
-    if capped_by and validity_days < requested:
-        notice = notices_mod.validity_shortened(
-            requested, validity_days,
-            notices_mod.policy_validity_reason(capped_by, validity_days))
-    return None, validity_days, notices_mod.collect(notice, advisories)
+    if capped_by and validity_seconds < requested:
+        notice = notices_mod.duration_shortened(
+            requested, validity_seconds,
+            notices_mod.policy_duration_reason(capped_by, validity_seconds))
+    return None, validity_seconds, notices_mod.collect(notice, advisories)
 
 
-def _approval_for_csr(user, ca, cert, data, validity_days, cert_type, extra_ekus, validity_notice=None,
-                      extra_san=None):
+def _validity_request_data(seconds):
+    """The duration an approval stores: the days, and the exact seconds when not whole days."""
+    data = {'validity_days': days_view(seconds)}
+    if seconds % SECONDS_PER_DAY:
+        data['validity_seconds'] = seconds
+    return data
+
+
+def _validity_words(seconds):
+    return f'{seconds // SECONDS_PER_DAY} days' if seconds % SECONDS_PER_DAY == 0 else format_duration(seconds)
+
+
+def _ca_clamped_validity(ca, validity_seconds):
+    """``(seconds, notice, refusal)`` with the validity within the issuing CA's own: whole days
+    stay whole days as they always did; an exact duration (#477) is clamped to the second."""
+    ca_cert = x509.load_pem_x509_certificate(base64.b64decode(ca.crt))
+    ca_exp = ca_cert.not_valid_after_utc.replace(tzinfo=None)
+    left = ca_exp - utc_now()
+    if validity_seconds % SECONDS_PER_DAY == 0:
+        if left.days < 1:
+            return validity_seconds, None, 'CA is expired'
+        granted = min(validity_seconds, left.days * SECONDS_PER_DAY)
+    else:
+        left_seconds = int(left.total_seconds())
+        if left_seconds < MIN_VALIDITY_SECONDS:
+            return validity_seconds, None, (f'The issuing CA certificate expires in {max(0, left_seconds)} '
+                                            f'second(s): a certificate must stay valid at least '
+                                            f'{MIN_VALIDITY_SECONDS} seconds')
+        granted = min(validity_seconds, left_seconds)
+    notice = (notices_mod.duration_shortened(validity_seconds, granted, notices_mod.issuer_expiry_reason(ca_exp))
+              if granted < validity_seconds else None)
+    return granted, notice, None
+
+
+def _malformed_request_refusal(cert, cert_type, template_id=None):
+    """The trunk's refusal of the request's subject and names, given before an
+    approval is queued for a signing that would fail."""
+    try:
+        _names_of(x509.load_pem_x509_csr(base64.b64decode(cert.csr)), cert_type, template_id)
+    except (RequestRejected, PolicyViolation) as e:
+        return str(e)
+    return None
+
+
+def _names_of(csr_obj, cert_type, template_id=None, extra_san=None):
+    """SAN entries the Sign CSR route's signature gives *csr_obj*, by the signature's own rule;
+    raises its refusal (RequestRejected, PolicyViolation)."""
+    from models.certificate_template import CertificateTemplate
+    from services.trust_store.csr_operations_mixin import certificate_names
+    template = db.session.get(CertificateTemplate, template_id) if template_id else None
+    return certificate_names(csr_obj, cert_type, san_template=template,
+                             extra_san=general_names_from_buckets(extra_san) if extra_san else None).sans
+
+
+# The Sign CSR form's certificate types, as the signature names them
+_SIGN_CERT_TYPES = {
+    'server': 'server_cert',
+    'client': 'client_cert',
+    'combined': 'combined_cert',
+    'code_signing': 'code_signing',
+    'email': 'email_cert',
+    'intermediate_ca': 'intermediate_ca',
+}
+
+
+def _ca_signing_refusal(backend_cert_type, extra_san):
+    """``(message, status)`` refusing a signature as a CA certificate with added names, or
+    without write:cas: minting a CA is a CA-management action (same right as POST /cas)."""
+    if backend_cert_type not in _CA_CERT_TYPES:
+        return None
+    if extra_san:
+        return 'Names cannot be added when signing a CA certificate', 400
+    if not has_permission('write:cas', getattr(g, 'permissions', []) or []):
+        return 'Signing a CSR as an intermediate CA requires the write:cas permission', 403
+    return None
+
+
+def _approval_for_csr(user, ca, cert, data, validity_seconds, cert_type, extra_ekus, validity_notice=None,
+                      extra_san=None, custom_extensions=None, override=False):
     """Queue the signing for approval when a policy requires it: ``(policy,
     approval)`` or ``(None, None)``. Raises on evaluation error."""
     from services.approval_gate import queue_if_approval_required
@@ -184,13 +351,18 @@ def _approval_for_csr(user, ca, cert, data, validity_days, cert_type, extra_ekus
         user, ca_id=ca.id, template_id=data.get('template_id'), cn=csr_cn, san_list=csr_dns,
         request_type='csr',
         request_data={
-            'csr_id': cert.id, 'ca_id': ca.id, 'cn': csr_cn, 'cert_type': cert_type,
-            'validity_days': validity_days, 'extra_ekus': extra_ekus,
+            'csr_id': cert.id, 'ca_id': ca.id, 'ca_refid': ca.refid, 'cn': csr_cn, 'cert_type': cert_type,
+            **_validity_request_data(validity_seconds), 'extra_ekus': extra_ekus,
             'template_id': data.get('template_id'),
             # Names added to the request's own (#389), signed as approved
             'extra_san': extra_san,
+            'custom_extensions': custom_extensions or [],
             # The duration was already capped by policy: the approver is told
             'validity_notice': validity_notice or None,
+            # A typed duration is refused beyond the CA/Browser Forum maximum on replay, as directly
+            'validity_explicit': 'validity_days' in data or 'validity_seconds' in data,
+            # The requester's override of a taken unique subject, shown to the approver
+            OVERRIDE_FIELD: override,
         },
         comment=data.get('approval_comment'),
     )
@@ -199,19 +371,23 @@ def _approval_for_csr(user, ca, cert, data, validity_days, cert_type, extra_ekus
 
 
 @bp.route('/api/v2/csrs/history', methods=['GET'])
-@require_auth(['read:csrs'])
+@require_auth(['read:csrs'], ca_scoped=True)
 def list_csrs_history():
     """List all signed CSRs (Certificates that had a CSR and now have crt)"""
     
     page, per_page = parse_request_pagination(default_per_page=20)
-    
+    search = _request_search_term()
+
     # Requests that have received their certificate
-    query = signed_requests().order_by(Certificate.created_at.desc())
+    scope = scope_of('read:csrs')
+    query = _apply_request_sort(
+        _apply_request_search(signed_requests(scope=scope), search, include_signer=True))
     
     pagination = query.paginate(page=page, per_page=per_page, error_out=False)
     
-    # Build CA lookup for names
-    cas = {ca.refid: ca for ca in CA.query.all()}
+    # Build CA lookup for names: a limited holder sees the name of a CA it may read
+    cas_query = CA.query if scope is ALL else CA.query.filter(CA.id.in_(sorted(scope)), ca_filter('read:cas'))
+    cas = {ca.refid: ca for ca in cas_query.all()}
     
     data = []
     for cert in pagination.items:
@@ -233,6 +409,7 @@ def list_csrs_history():
             
         item['signed_at'] = cert.valid_from
         data.append(item)
+    hide_unreadable_related(pagination.items, data)
     
     return success_response(
         data=data,
@@ -245,25 +422,38 @@ def list_csrs_history():
     )
 
 @bp.route('/api/v2/csrs/<int:csr_id>', methods=['GET'])
-@require_auth(['read:csrs'])
+@require_auth(['read:csrs'], ca_scoped=True)
 def get_csr(csr_id):
     """Get CSR details"""
-    cert = db.session.get(Certificate, csr_id)
-    if not cert or not cert.csr:
+    cert = readable_request(csr_id)
+    if not cert.csr:
         return error_response('CSR not found', 404)
     
     data = cert.to_dict(include_private=False)
+    hide_unreadable_related([cert], [data])
     # Decode CSR PEM for display
     if cert.csr:
         try:
             data['csr_pem'] = base64.b64decode(cert.csr).decode('utf-8')
         except Exception:
             data['csr_pem'] = cert.csr
+    data['other_extensions'] = _csr_other_extensions(cert.csr)
     
     return success_response(data=data)
 
+
+def _csr_other_extensions(stored):
+    """The extensions of a request outside those the certificate details show in a section."""
+    from utils.cert_extensions import SHOWN_EXTENSION_OIDS
+    from utils.custom_extensions import describe_other_extensions
+    try:
+        pem = stored.encode() if stored.startswith('-----BEGIN') else base64.b64decode(stored)
+        return describe_other_extensions(csr_extensions(x509.load_pem_x509_csr(pem)), SHOWN_EXTENSION_OIDS)
+    except (ValueError, TypeError, x509.DuplicateExtension):
+        return []
+
 @bp.route('/api/v2/csrs', methods=['POST'])
-@require_auth(['write:csrs'])
+@require_auth(['write:csrs'], ca_scoped=True)
 def create_csr():
     """Create a new CSR"""
     data = request.json
@@ -280,6 +470,19 @@ def create_csr():
             dn['O'] = data['organization']
         if country:
             dn['C'] = country
+        for key, field in (('state', 'ST'), ('locality', 'L')):
+            if data.get(key):
+                dn[field] = data[key]
+        # emailAddress is an IA5String (RFC 2985 5.2.1): an ASCII address or nothing
+        email = data.get('email')
+        if email not in (None, ''):
+            if not isinstance(email, str):
+                return error_response('email must be a string', 400)
+            email = email.strip()
+            if email and not is_valid_san_email(email):
+                return error_response(f'Invalid email address: {email}', 400)
+            if email:
+                dn['email'] = email
         
         # Validate DN fields
         for field, value in dn.items():
@@ -287,12 +490,38 @@ def create_csr():
             if not is_valid:
                 return error_response(error, 400)
             
-        # Parse key type (Frontend: "RSA 2048", "EC P-256", etc.)
+        # Parse key type (Frontend: "RSA <bits>", "EC P-256", etc.)
         from utils.key_type import parse_csr_key_type
+        from utils.issuance_defaults import default_issue_key_type
         try:
-            key_type = parse_csr_key_type(data.get('key_type', 'RSA 2048'))
+            key_type = parse_csr_key_type(
+                data.get('key_type') or key_algorithms.get(default_issue_key_type()).display)
+        except FipsRestricted:
+            raise
         except ValueError as exc:
             return error_response(str(exc), 400)
+
+        # RFC 9763: the id of a certificate A whose stored key signs a relatedCertRequest
+        related_to = data.get('related_to')
+        if related_to is not None and (isinstance(related_to, bool) or not isinstance(related_to, int)
+                                       or related_to < 1):
+            return error_response('related_to must be a certificate id', 400)
+        # Signing with A's stored key is a use of that key: gated like its export
+        if related_to is not None and not scope_of('read:private_keys'):
+            return error_response(
+                "Signing with the related certificate's private key requires the "
+                'read:private_keys permission', 403)
+        # A readable (else not found, as an absent id) and, keys held on some CAs, its key in reach
+        if related_to is not None and (scope_of('read:private_keys') is not ALL
+                                       or scope_of('read:certificates') is not ALL):
+            related = certificate_for(related_to, 'read:certificates')
+            if not covers_certificate(related, 'read:private_keys'):
+                return error_response(NOT_IN_SCOPE, 403)
+        # A kept key (an RA's) signs nothing outside its own use, relatedCertRequest included
+        if related_to is not None:
+            from utils.kept_keys import KEY_KEPT_RELATED, key_kept
+            if key_kept(db.session.get(Certificate, related_to)):
+                return error_response(KEY_KEPT_RELATED, 403)
 
         # Parse SANs - frontend sends ["DNS:example.com", "IP:1.2.3.4", ...]
         from utils.san_parse import parse_csr_san_entries
@@ -312,7 +541,8 @@ def create_csr():
             san_email=san_buckets['san_email'] or None,
             san_uri=san_buckets['san_uri'] or None,
             san_upn=san_buckets['san_upn'] or None,
-            username=getattr(g, 'current_user', None) and g.current_user.username or 'system'
+            username=getattr(g, 'current_user', None) and g.current_user.username or 'system',
+            related_to=related_to,
         )
         
         AuditService.log_action(
@@ -326,19 +556,23 @@ def create_csr():
         
         cert_dict = cert.to_dict()
         from services.webhook_service import emit_csr_submitted
-        emit_csr_submitted(cert_dict)
+        emit_csr_submitted(cert_dict, actor=g.current_user.username)
 
         return created_response(
             data=cert_dict,
             message='CSR created successfully'
         )
+    except (FipsRestricted, OutOfScope):
+        raise
+    except RelatedSignerError as e:
+        return error_response(str(e), 400)
     except Exception as e:
         logger.error(f"Failed to create CSR: {e}")
         return error_response('Failed to create CSR', 500)
 
 
 @bp.route('/api/v2/csrs/upload', methods=['POST'])
-@require_auth(['write:csrs'])
+@require_auth(['write:csrs'], ca_scoped=True)
 def upload_csr():
     """
     Upload CSR from JSON body with PEM content
@@ -368,9 +602,12 @@ def upload_csr():
         except (ValueError, TypeError) as e:
             return error_response(f'Invalid CSR PEM: {e}', 400)
 
+        unsignable = unsignable_csr_key(csr)
+        if unsignable:
+            return error_response(unsignable, 400)
         # RFC 2986 §2.2: verify CSR signature
         if not csr.is_signature_valid:
-            return error_response('CSR has invalid signature', 400)
+            return error_response(weak_csr_hash_error(csr) or 'CSR has invalid signature', 400)
         
         # Extract subject info
         subject = csr.subject
@@ -426,7 +663,7 @@ def upload_csr():
             san_email=json.dumps(san_email) if san_email else None,
             san_uri=json.dumps(san_uri) if san_uri else None,
             source='upload',
-            created_by=getattr(g, 'username', 'system')
+            created_by=g.current_user.username
         )
         
         db.session.add(new_cert)
@@ -445,6 +682,8 @@ def upload_csr():
 
         # Return CSR-friendly format
         result = new_cert.to_dict()
+        from services.webhook_service import emit_csr_submitted
+        emit_csr_submitted(dict(result), actor=g.current_user.username)
         result['status'] = 'Pending'
         result['cn'] = cn
         result['department'] = ou
@@ -459,7 +698,7 @@ def upload_csr():
 
 
 @bp.route('/api/v2/csrs/import', methods=['POST'])
-@require_auth(['write:csrs'])
+@require_auth(['write:csrs'], ca_scoped=True)
 def import_csr():
     """
     Import CSR from file OR pasted PEM content
@@ -494,9 +733,12 @@ def import_csr():
         except (ValueError, TypeError) as e:
             return error_response(f'Invalid CSR PEM: {e}', 400)
 
+        unsignable = unsignable_csr_key(csr)
+        if unsignable:
+            return error_response(unsignable, 400)
         # RFC 2986 §2.2: verify CSR signature
         if not csr.is_signature_valid:
-            return error_response('CSR has invalid signature', 400)
+            return error_response(weak_csr_hash_error(csr) or 'CSR has invalid signature', 400)
         
         # Extract subject info
         subject = csr.subject
@@ -547,7 +789,7 @@ def import_csr():
             san_ip=json.dumps(san_ip) if san_ip else None,
             san_email=json.dumps(san_email) if san_email else None,
             san_uri=json.dumps(san_uri) if san_uri else None,
-            created_by='import',
+            created_by=g.current_user.username,
             created_at=utc_now()
         )
         
@@ -566,8 +808,12 @@ def import_csr():
             success=True
         )
 
+        cert_dict = cert.to_dict()
+        from services.webhook_service import emit_csr_submitted
+        emit_csr_submitted(cert_dict, actor=g.current_user.username)
+
         return created_response(
-            data=cert.to_dict(),
+            data=cert_dict,
             message=f'CSR "{cert.descr}" imported successfully'
         )
 
@@ -576,7 +822,7 @@ def import_csr():
         return error_response('Import failed', 500)
 
 @bp.route('/api/v2/csrs/<int:csr_id>/resubmit', methods=['POST'])
-@require_auth(['write:csrs', 'read:certificates'])
+@require_auth(['write:csrs', 'read:certificates'], ca_scoped=True)
 def resubmit_csr(csr_id):
     """Put a signed request back in the pending list to be signed again (#389).
 
@@ -584,12 +830,21 @@ def resubmit_csr(csr_id):
     the request twice. The new row carries the same request, and the key when
     the server holds it; the certificate already issued is left untouched.
     """
-    signed = db.session.get(Certificate, csr_id)
-    if not signed or not signed.csr or not signed.crt:
+    # Readable both as a request and as a certificate, and within the caller's write:csrs
+    signed = readable_request(csr_id, 'write:csrs', not_found='Signed request not found')
+    certificate_for(csr_id, 'read:certificates', not_found='Signed request not found')
+    if not signed.csr or not signed.crt:
         return error_response('Signed request not found', 404)
+    # The copied key becomes the caller's own pending one: an account limited to some CAs never
+    # moves a key that read:private_keys does not give it on the signing CA; a global write:csrs
+    # holder without read:private_keys keeps resubmitting with the key (#389)
+    keys = scope_of('read:private_keys')
+    limited = bool(keys) or scope_of('write:csrs') is not ALL
+    if signed.prv and keys is not ALL and limited and not covers_certificate(signed, 'read:private_keys'):
+        return error_response(NOT_IN_SCOPE, 403)
 
     # Already waiting to be signed again: answer with that row
-    waiting = pending_requests().filter(Certificate.csr == signed.csr).first()
+    waiting = _pending().filter(Certificate.csr == signed.csr).first()
     if waiting is not None:
         return success_response(data=waiting.to_dict(), message='Request already pending')
 
@@ -633,11 +888,16 @@ def resubmit_csr(csr_id):
         details=f'Request of certificate {signed.id} pending again as request {row.id}',
         success=True,
     )
+    from services.webhook_service import emit_csr_submitted
+    emit_csr_submitted(row.to_dict(), actor=g.current_user.username)
     return created_response(data=row.to_dict(), message='Request pending again')
 
 
+EXPORT_OPTIONS = {'format': FORMAT, 'password': PASSWORD}
+
+
 @bp.route('/api/v2/csrs/<int:csr_id>/export', methods=['GET', 'POST'])
-@require_auth(['read:csrs'])
+@require_auth(['read:csrs'], ca_scoped=True)
 def export_csr(csr_id):
     """
     Export the CSR as a PEM file, or its private key with format=key.
@@ -650,28 +910,32 @@ def export_csr(csr_id):
     key as encrypted PKCS#8.
     """
     
-    cert = db.session.get(Certificate, csr_id)
-    if not cert or not cert.csr:
+    cert = readable_request(csr_id)
+    if not cert.csr:
         return error_response('CSR not found', 404)
 
-    if request.method == 'POST' and request.is_json:
-        data = request.get_json(silent=True) or {}
-        export_format = str(data.get('format') or 'csr').lower()
-        password = data.get('password') or None
-    else:
-        export_format = (request.args.get('format') or 'csr').lower()
-        password = None
-        if request.args.get('password'):
-            return error_response('Password must be sent via POST body (JSON), not query string', 400)
-    if export_format not in ('csr', 'key'):
-        return error_response('format must be csr or key', 400)
+    # A GET may fetch the key in clear, with no password anywhere in the request
+    opts, refused = read_export_options(EXPORT_OPTIONS, ('csr', 'key'), 'CSR')
+    if refused:
+        return refused
+    export_format = opts.get('format', 'csr')
+    password = opts.get('password') or None
+    # A HEAD would decrypt and audit a key it never sends
+    if export_format == 'key' and request.method not in ('GET', 'POST'):
+        return error_response('A key export is a GET or a POST', 400)
 
     if export_format == 'key':
-        from auth.unified import has_permission
-        if not has_permission('read:private_keys', getattr(g, 'permissions', []) or []):
+        if not scope_of('read:private_keys'):
             return error_response(
                 'Private key export requires the read:private_keys permission', 403
             )
+        # Held on some CAs: the signing CA's for a signed request, the author's own pending one
+        if scope_of('read:private_keys') is not ALL:
+            readable_request(csr_id, 'read:private_keys')
+        # An empty password means an unencrypted key; any other must follow the shared rule
+        pw_err = validate_export_password(password, allow_empty=True)
+        if pw_err:
+            return error_response(pw_err, 400)
         if not cert.prv:
             return error_response('CSR has no private key', 400)
         try:
@@ -698,7 +962,7 @@ def export_csr(csr_id):
         return Response(
             key_pem,
             mimetype='application/x-pem-file',
-            headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(cert.descr or cert.refid)}.key"'}
+            headers={'Content-Disposition': content_disposition(cert.descr or cert.refid, '.key', fallback=cert.refid)}
         )
     
     try:
@@ -706,11 +970,17 @@ def export_csr(csr_id):
         return Response(
             csr_pem,
             mimetype='application/x-pem-file',
-            headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(cert.descr or cert.refid)}.csr"'}
+            headers={'Content-Disposition': content_disposition(cert.descr or cert.refid, '.csr', fallback=cert.refid)}
         )
     except Exception as e:
         logger.error(f"CSR export failed: {e}")
         return error_response('Export failed', 500)
+
+def _reaches(csr_id, perm):
+    """Whether ``perm`` reaches the request ``csr_id`` (404 for one the caller cannot read)."""
+    readable_request(csr_id, perm)
+    return True
+
 
 def _is_a_request(csr_id):
     """Whether this id names a signing request rather than a certificate.
@@ -739,10 +1009,10 @@ def _is_a_request(csr_id):
     ).scalar()
 
 @bp.route('/api/v2/csrs/<int:csr_id>', methods=['DELETE'])
-@require_auth(['delete:csrs'])
+@require_auth(['delete:csrs'], ca_scoped=True)
 def delete_csr(csr_id):
     """Delete a CSR"""
-    if not _is_a_request(csr_id):
+    if not _is_a_request(csr_id) or not _reaches(csr_id, 'delete:csrs'):
         # Not a request: either nothing holds this id, or it holds a
         # certificate, which is deleted through its own route and its own
         # permission, behind the check that it be revoked first.
@@ -766,7 +1036,7 @@ def delete_csr(csr_id):
 
 
 @bp.route('/api/v2/csrs/<int:csr_id>/key', methods=['POST'])
-@require_auth(['write:csrs'])
+@require_auth(['write:csrs'], ca_scoped=True)
 def upload_csr_private_key(csr_id):
     """
     Upload/attach a private key to an existing CSR
@@ -776,9 +1046,7 @@ def upload_csr_private_key(csr_id):
     - passphrase: Optional passphrase if key is encrypted
     """
     
-    csr = db.session.get(Certificate, csr_id)
-    if not csr:
-        return error_response('CSR not found', 404)
+    csr = readable_request(csr_id, 'write:csrs')
     
     # Verify it's a CSR (has csr but no crt)
     if not csr.csr or csr.crt:
@@ -811,14 +1079,12 @@ def upload_csr_private_key(csr_id):
         password = passphrase.encode('utf-8') if passphrase else None
         
         try:
-            private_key = serialization.load_pem_private_key(
-                key_bytes,
-                password=password,
-                backend=default_backend()
-            )
+            private_key = load_import_private_key(key_bytes, password)
+        except UnsupportedForKeyAlgorithm:
+            raise
+        except (MalformedKey, KeyPasswordError) as e:
+            return error_response(str(e), 400)
         except Exception as e:
-            if 'password' in str(e).lower() or 'decrypt' in str(e).lower():
-                return error_response('Private key is encrypted - please provide passphrase', 400)
             logger.error(f"Invalid private key for CSR: {e}")
             return error_response('Invalid private key format', 400)
 
@@ -845,7 +1111,7 @@ def upload_csr_private_key(csr_id):
         # Encrypt with our key encryption if configured
         key_encoded = base64.b64encode(unencrypted_key).decode('utf-8')
         csr.prv = encrypt_private_key(key_encoded)
-        
+
         ok, err = safe_commit(logger, "Failed to upload private key")
         if not ok:
             return err
@@ -862,17 +1128,61 @@ def upload_csr_private_key(csr_id):
         )
 
         return success_response(
-            data=csr.to_dict(),
+            data=with_readable_related(csr, csr.to_dict()),
             message='Private key uploaded successfully'
         )
 
+    except UnsupportedForKeyAlgorithm:
+        raise  # the app handler answers 400 with the algorithm problem type
     except Exception as e:
         logger.error(f"Failed to upload private key: {e}")
         return error_response('Failed to upload private key', 500)
 
 
+@bp.route('/api/v2/csrs/preview-sans', methods=['POST'])
+@require_auth(['write:csrs', 'write:certificates'], ca_scoped=True)
+def preview_csr_sans():
+    """
+    The Subject Alternative Names a certificate signed from a CSR will carry, as the Sign CSR route
+    would sign it (nothing is stored)
+
+    JSON body: pem, and the Sign CSR route's cert_type, template_id, san_dns, san_ip, san_email, san_uri
+    Returns: {sans: ["DNS:www.example.com", ...]}
+    """
+    from utils.cert_extensions import san_texts
+    data = request.get_json(silent=True) or {}
+    pem = data.get('pem')
+    if not isinstance(pem, str) or not pem.strip():
+        return error_response('pem is required', 400)
+    if len(pem) > 65536:  # the upload's own bound
+        return error_response('CSR PEM too large (max 64KB)', 413)
+    extra_san, san_err = parse_extra_san_payload(data)
+    if san_err:
+        return error_response(san_err, 400)
+    extra_san = extra_san if any(extra_san.values()) else None
+    backend_cert_type = _SIGN_CERT_TYPES.get(data.get('cert_type', 'server'), 'server_cert')
+    ca_refusal = _ca_signing_refusal(backend_cert_type, extra_san)
+    if ca_refusal:
+        return error_response(*ca_refusal)
+    from services.template_service import disabled_template_error
+    disabled = disabled_template_error(data.get('template_id'))
+    if disabled:
+        return error_response(disabled, 400)
+    try:
+        csr_obj = x509.load_pem_x509_csr(pem.strip().encode())
+    except (ValueError, TypeError) as e:
+        return error_response(f'Invalid CSR: {e}', 400)
+    try:
+        sans = _names_of(csr_obj, backend_cert_type, data.get('template_id'), extra_san)
+    except (RequestRejected, PolicyViolation) as e:
+        return error_response(str(e), 400)
+    except (ValueError, TypeError) as e:
+        return error_response(f'Invalid CSR: {e}', 400)
+    return success_response(data={'sans': san_texts(sans)})
+
+
 @bp.route('/api/v2/csrs/<int:csr_id>/sign', methods=['POST'])
-@require_auth(['write:csrs', 'write:certificates'])
+@require_auth(['write:csrs', 'write:certificates'], ca_scoped=True)
 def sign_csr(csr_id):
     """
     Sign a CSR with a CA to issue a certificate
@@ -880,14 +1190,17 @@ def sign_csr(csr_id):
     JSON body:
         ca_id: ID of the CA to sign with
         validity_days: Number of days the certificate should be valid (default: 365)
+        validity_seconds: the exact duration instead (60 to ten years), which must agree with
+            validity_days when both are given
         cert_type: server, client, combined, code_signing, email or intermediate_ca
         extra_ekus: EKU names or OIDs added to the type's own
         san_dns, san_ip, san_email, san_uri: names added to the request's own
+        custom_extensions: [{oid, critical, value (hex)}] added verbatim (#437)
+        override_unique_subject: true attests that the certificate is for the same entity as the one
+            that already carries the subject under a CA enforcing a unique subject (audited)
     """
     
-    cert = db.session.get(Certificate, csr_id)
-    if not cert:
-        return error_response('CSR not found', 404)
+    cert = readable_request(csr_id, 'write:csrs')
     
     if not cert.csr:
         return error_response('No CSR data found', 400)
@@ -896,6 +1209,7 @@ def sign_csr(csr_id):
         return error_response('CSR already signed', 400)
     
     data = request.get_json(silent=True) or {}
+    override = override_requested(data)
     ca_id = data.get('ca_id')
     validity_days = coerce_validity_days(data.get('validity_days', 365))
     if validity_days is None:
@@ -903,6 +1217,9 @@ def sign_csr(csr_id):
     if not validity_days_in_range(validity_days):
         return error_response(
             f'validity_days must be between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}', 400)
+    validity_seconds, validity_err = requested_seconds(data, validity_days)
+    if validity_err:
+        return error_response(validity_err, 400)
     cert_type = data.get('cert_type', 'server')
     extra_ekus = data.get('extra_ekus')
 
@@ -920,40 +1237,27 @@ def sign_csr(csr_id):
     if san_err:
         return error_response(san_err, 400)
     extra_san = extra_san if any(extra_san.values()) else None
-    
-    # Map frontend cert_type to backend cert_type format
-    cert_type_map = {
-        'server': 'server_cert',
-        'client': 'client_cert', 
-        'combined': 'combined_cert',
-        'code_signing': 'code_signing',
-        'email': 'email_cert',
-        'intermediate_ca': 'intermediate_ca'
-    }
-    backend_cert_type = cert_type_map.get(cert_type, 'server_cert')
 
-    # Signing a CSR as an intermediate CA creates a real CA record with signing
-    # authority — that is a CA-management action, not a certificate-issuance
-    # one, and must require the same permission as POST /api/v2/cas. Without
-    # this a principal holding only write:csrs / write:certificates could mint
-    # an intermediate able to issue for arbitrary names.
-    if backend_cert_type in _CA_CERT_TYPES and extra_san:
-        return error_response('Names cannot be added when signing a CA certificate', 400)
-    if backend_cert_type in _CA_CERT_TYPES:
-        from auth.unified import has_permission
-        if not has_permission('write:cas', getattr(g, 'permissions', []) or []):
-            return error_response(
-                'Signing a CSR as an intermediate CA requires the write:cas permission',
-                403,
-            )
+    from utils.custom_extensions import validate_custom_extensions
+    custom_extensions, ext_err = validate_custom_extensions(data.get('custom_extensions'))
+    if ext_err:
+        return error_response(ext_err, 400)
+
+    backend_cert_type = _SIGN_CERT_TYPES.get(cert_type, 'server_cert')
+    ca_refusal = _ca_signing_refusal(backend_cert_type, extra_san)
+    if ca_refusal:
+        return error_response(*ca_refusal)
+    # A CA is issued in whole days
+    signs_ca = backend_cert_type in _CA_CERT_TYPES
+    if signs_ca and validity_seconds % SECONDS_PER_DAY:
+        return error_response('An intermediate CA is issued for a whole number of days: '
+                              'validity_seconds must be a multiple of 86400', 400)
 
     if not ca_id:
         return error_response('CA ID required', 400)
     
-    # Get the CA from CA table (not Certificate table)
-    ca = _ca_by_id_or_refid(ca_id)
-    if not ca:
-        return error_response('CA not found', 404)
+    # Get the CA from CA table (not Certificate table), within the caller's scope
+    ca = _signing_ca(_ca_by_id_or_refid(ca_id))
     
     if not ca.crt or not ca.has_private_key:
         return error_response('CA is not valid for signing', 400)
@@ -964,8 +1268,9 @@ def sign_csr(csr_id):
             f"CA is offline: {ca.offline_reason or 'no reason provided'}",
             400
         )
-    if ca.revoked_in_chain:
-        return error_response('CA is revoked and can no longer sign', 400)
+    refusal = chain_refusal(ca, 'CA is revoked and can no longer sign')
+    if refusal:
+        return error_response(refusal, 400)
 
     from services.template_service import disabled_template_error
     disabled = disabled_template_error(data.get('template_id'))
@@ -977,19 +1282,30 @@ def sign_csr(csr_id):
         return error_response(f'Invalid CSR: {e}', 400)
     if san_refusal:
         return error_response(san_refusal, 400)
+    try:
+        malformed = _malformed_request_refusal(cert, backend_cert_type, data.get('template_id'))
+    except (ValueError, TypeError) as e:
+        return error_response(f'Invalid CSR: {e}', 400)
+    if malformed:
+        return error_response(malformed, 400)
 
-    refusal, validity_days, validity_notice = _policy_rule_refusal(
-        ca, cert, data.get('template_id'), validity_days,
-        extra_dns=(extra_san or {}).get('san_dns') or ())
+    refusal, validity_seconds, validity_notice = _policy_rule_refusal(
+        ca, cert, data.get('template_id'), validity_seconds,
+        extra_dns=(extra_san or {}).get('san_dns') or (), whole_days=signs_ca)
     if refusal:
         return error_response(refusal, 400)
     # An issuance policy that requires approval binds this path as it binds
     # the issue form (administrators bypass). Fail closed on any error.
     try:
         policy, approval = _approval_for_csr(
-            g.current_user, ca, cert, data, validity_days, backend_cert_type, extra_ekus,
-            validity_notice=validity_notice, extra_san=extra_san)
+            g.current_user, ca, cert, data, validity_seconds, backend_cert_type, extra_ekus,
+            validity_notice=validity_notice, extra_san=extra_san, custom_extensions=custom_extensions,
+            override=override)
     except Exception as e:
+        refused = locked_refusal(e)
+        if refused is not None:
+            logger.warning(f"CSR {csr_id} not signed: the database is busy with another write")
+            return refused
         logger.error(f"Policy evaluation failed for CSR {csr_id}; refusing to sign: {e}", exc_info=True)
         return error_response('Policy evaluation failed; the request was not signed', 500)
     if approval is not None:
@@ -1001,38 +1317,36 @@ def sign_csr(csr_id):
     # Clamp validity to CA expiration
     ca_clamp_notice = None
     try:
-        from cryptography import x509 as _x509
-        ca_pem = base64.b64decode(ca.crt) if ca.crt else None
-        if ca_pem:
-            ca_cert = _x509.load_pem_x509_certificate(ca_pem)
-            ca_exp = ca_cert.not_valid_after_utc.replace(tzinfo=None)
-            max_days = (ca_exp - utc_now()).days
-            if max_days < 1:
-                return error_response('CA is expired', 400)
-            if validity_days > max_days:
-                ca_clamp_notice = notices_mod.validity_shortened(
-                    validity_days, max_days,
-                    notices_mod.issuer_expiry_reason(ca_exp))
-                validity_days = max_days
+        validity_seconds, ca_clamp_notice, expired = _ca_clamped_validity(ca, validity_seconds)
+        if expired:
+            return error_response(expired, 400)
     except Exception as e:
         logger.warning(f"Could not clamp validity to CA expiration: {e}")
 
     try:
         # Sign the CSR - use CA refid
-        signed_result = CertificateService.sign_csr(
-            cert_id=csr_id,
-            caref=ca.refid,
-            validity_days=validity_days,
-            cert_type=backend_cert_type,
-            extra_ekus=extra_ekus,
-            # An operator explicitly signing a CSR may issue delegated
-            # OCSP/timestamping certs (the documented responder workflow);
-            # protocol enrollees (ACME/EST) never get these EKUs
-            allow_sensitive_ekus=True,
-            username=getattr(g.current_user, 'username', 'system'),
-            extra_san=general_names_from_buckets(extra_san) if extra_san else None,
-            policy_template_id=data.get('template_id'),
-        )
+        sign_notices = []
+        # A duration the operator typed is refused beyond the CA/Browser Forum maximum, not capped
+        with requested_validity('validity_days' in data or 'validity_seconds' in data):
+            signed_result = CertificateService.sign_csr(
+                cert_id=csr_id,
+                caref=ca.refid,
+                validity_days=days_view(validity_seconds),
+                validity_seconds=validity_seconds,
+                cert_type=backend_cert_type,
+                extra_ekus=extra_ekus,
+                # An operator explicitly signing a CSR may issue delegated
+                # OCSP/timestamping certs (the documented responder workflow);
+                # protocol enrollees (ACME/EST) never get these EKUs
+                allow_sensitive_ekus=True,
+                username=getattr(g.current_user, 'username', 'system'),
+                extra_san=general_names_from_buckets(extra_san) if extra_san else None,
+                policy_template_id=data.get('template_id'),
+                notices=sign_notices,
+                custom_extensions=custom_extensions,
+                override_unique_subject=override,
+                source='csr',
+            )
         
         # Determine if result is a CA or Certificate
         is_ca_result = isinstance(signed_result, CA)
@@ -1043,7 +1357,7 @@ def sign_csr(csr_id):
             resource_type='ca' if is_ca_result else 'certificate',
             resource_id=signed_result.id,
             resource_name=signed_result.descr if is_ca_result else cert.subject,
-            details=f'CSR signed as {"Intermediate CA" if is_ca_result else "certificate"} by CA {ca.descr} (id={ca_id}), validity={validity_days} days'
+            details=f'CSR signed as {"Intermediate CA" if is_ca_result else "certificate"} by CA {ca.descr} (id={ca_id}), validity={_validity_words(validity_seconds)}'
                     + (f', names added: {", ".join(v for vs in extra_san.values() for v in vs)}' if extra_san else '')
         )
         
@@ -1052,21 +1366,35 @@ def sign_csr(csr_id):
             # The request came from elsewhere: the key stayed there (#348)
             msg += '; the CA holds no private key (certificate only), import its key to let it sign'
         return success_response(
-            data=signed_result.to_dict(),
+            data=with_readable_related(signed_result, signed_result.to_dict()),
             message=msg,
             meta=notices_mod.meta_with_notices(
-                notices_mod.collect(validity_notice, ca_clamp_notice)),
+                notices_mod.collect(validity_notice, ca_clamp_notice, sign_notices)),
         )
     except FipsRestricted:
         raise
+    except (ParentGone, IssuerGone):
+        # The signing CA's tree was deleted between the request's read and the write
+        db.session.rollback()
+        return error_response('The signing CA was deleted meanwhile', 409)
+    except SubjectTaken as e:
+        return taken_response(e)
     except PolicyViolation as e:
+        logger.warning(f"CSR {csr_id} not signed, refused: {e}")
         return error_response(f'Policy violation: {e}', 400)
+    except (TemplateConfigError, RequestRejected) as e:
+        return error_response(str(e), 400)
     except ValueError as e:
         if 'another request' in str(e):
             return error_response('CSR was signed by another request; reload it', 409)
         logger.error(f"CSR Sign Error: {e}", exc_info=True)
         return error_response("Failed to sign CSR", 500)
     except Exception as e:
+        # Another writer held SQLite: nothing was stored, the busy 503 asks to send it again
+        refused = locked_refusal(e)
+        if refused is not None:
+            logger.warning(f"CSR {csr_id} not signed: the database is busy with another write")
+            return refused
         logger.error(f"CSR Sign Error: {e}", exc_info=True)
         return error_response("Failed to sign CSR", 500)
 
@@ -1075,8 +1403,17 @@ def sign_csr(csr_id):
 # Bulk Operations
 # ============================================================
 
+def _request_in_batch(csr_id, perm):
+    """``(request, None)`` when ``perm`` reaches it, else ``(None, error)``: one the caller cannot
+    read fails as an absent one."""
+    try:
+        return readable_request(csr_id, perm), None
+    except OutOfScope as refused:
+        return None, ('Not found' if refused.status == 404 else refused.message)
+
+
 @bp.route('/api/v2/csrs/bulk/sign', methods=['POST'])
-@require_auth(['write:csrs', 'write:certificates'])
+@require_auth(['write:csrs', 'write:certificates'], ca_scoped=True)
 def bulk_sign_csrs():
     """Bulk sign CSRs with a CA"""
 
@@ -1092,13 +1429,17 @@ def bulk_sign_csrs():
     if not validity_days_in_range(validity_days):
         return error_response(
             f'validity_days must be between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}', 400)
+    validity_seconds, validity_err = requested_seconds(data, validity_days)
+    if validity_err:
+        return error_response(validity_err, 400)
 
     if not ca_id:
         return error_response('ca_id required', 400)
 
-    ca = _ca_by_id_or_refid(ca_id)
-    if not ca or not ca.crt or not ca.has_private_key:
-        return error_response('CA not found or not valid for signing', 404)
+    # The scope first: an absent CA and one out of scope answer alike (#464)
+    ca = _signing_ca(_ca_by_id_or_refid(ca_id))
+    if not ca.crt or not ca.has_private_key:
+        return error_response('CA is not valid for signing', 400)
     from services.template_service import disabled_template_error
     disabled = disabled_template_error(data.get('template_id'))
     if disabled:
@@ -1107,27 +1448,20 @@ def bulk_sign_csrs():
     # Clamp validity to CA expiration
     bulk_clamp_notice = None
     try:
-        ca_pem = base64.b64decode(ca.crt)
-        ca_cert = x509.load_pem_x509_certificate(ca_pem)
-        ca_exp = ca_cert.not_valid_after_utc.replace(tzinfo=None)
-        max_days = (ca_exp - utc_now()).days
-        if max_days < 1:
-            return error_response('CA is expired', 400)
-        if validity_days > max_days:
-            bulk_clamp_notice = notices_mod.validity_shortened(
-                validity_days, max_days,
-                notices_mod.issuer_expiry_reason(ca_exp))
-            validity_days = max_days
+        validity_seconds, bulk_clamp_notice, expired = _ca_clamped_validity(ca, validity_seconds)
+        if expired:
+            return error_response(expired, 400)
     except Exception as e:
         logger.warning(f"Could not clamp validity to CA expiration: {e}")
 
     results = {'success': [], 'failed': []}
+    signed_notices = []
 
     for csr_id in ids:
         try:
-            cert = db.session.get(Certificate, csr_id)
-            if not cert:
-                results['failed'].append({'id': csr_id, 'error': 'Not found'})
+            cert, refused = _request_in_batch(csr_id, 'write:csrs')
+            if refused:
+                results['failed'].append({'id': csr_id, 'error': refused})
                 continue
             if not cert.csr:
                 results['failed'].append({'id': csr_id, 'error': 'No CSR data'})
@@ -1136,14 +1470,16 @@ def bulk_sign_csrs():
                 results['failed'].append({'id': csr_id, 'error': 'Already signed'})
                 continue
             try:
-                refusal = _san_type_refusal(cert, data.get('template_id'))
+                refusal = (_san_type_refusal(cert, data.get('template_id'))
+                           or _malformed_request_refusal(cert, 'server_cert',
+                                                         data.get('template_id')))
             except (ValueError, TypeError) as e:
                 refusal = f'Invalid CSR: {e}'
             if refusal:
                 results['failed'].append({'id': csr_id, 'error': refusal})
                 continue
             refusal, item_validity, _item_notice = _policy_rule_refusal(
-                ca, cert, data.get('template_id'), validity_days)
+                ca, cert, data.get('template_id'), validity_seconds)
             if refusal:
                 results['failed'].append({'id': csr_id, 'error': refusal})
                 continue
@@ -1152,6 +1488,12 @@ def bulk_sign_csrs():
                     g.current_user, ca, cert, data, item_validity, 'server_cert', None,
                     validity_notice=_item_notice)
             except Exception as e:
+                # Rolled back: a failed flush would otherwise fail every request after this one
+                db.session.rollback()
+                if is_locked(e):
+                    logger.warning(f"Bulk sign: CSR {csr_id} not evaluated, the database is busy with another write")
+                    results['failed'].append({'id': csr_id, 'error': BUSY_MESSAGE})
+                    continue
                 logger.error(f"Policy evaluation failed for CSR {csr_id}: {e}", exc_info=True)
                 results['failed'].append({'id': csr_id, 'error': 'Policy evaluation failed'})
                 continue
@@ -1161,17 +1503,32 @@ def bulk_sign_csrs():
                      'notice': ' '.join(_item_notice) or None})
                 continue
 
-            signed_cert = CertificateService.sign_csr(
-                cert_id=csr_id, caref=ca.refid, validity_days=item_validity,
-                allow_sensitive_ekus=True,
-                username=getattr(g.current_user, 'username', 'system'),
-                policy_template_id=data.get('template_id'))
+            item_notices = []
+            # A duration the operator typed is refused beyond the CA/Browser Forum maximum, not capped
+            with requested_validity('validity_days' in data or 'validity_seconds' in data):
+                signed_cert = CertificateService.sign_csr(
+                    cert_id=csr_id, caref=ca.refid, validity_days=days_view(item_validity),
+                    validity_seconds=item_validity,
+                    allow_sensitive_ekus=True,
+                    username=getattr(g.current_user, 'username', 'system'),
+                    policy_template_id=data.get('template_id'), notices=item_notices)
             results['success'].append(csr_id)
+            signed_notices += [f'CSR {csr_id}: {n}' for n in item_notices if n]
         except PolicyViolation as e:
+            logger.warning(f"Bulk sign: CSR {csr_id} not signed, refused: {e}")
             results['failed'].append({'id': csr_id, 'error': f'Policy violation: {e}'})
-        except FipsRestricted as e:
+        except SubjectTaken as e:
+            results['failed'].append({'id': csr_id, 'error': e.audited})
+        except (FipsRestricted, TemplateConfigError, RequestRejected) as e:
             results['failed'].append({'id': csr_id, 'error': str(e)})
         except Exception as e:
+            # Rolled back: the next requests go on, this one is sent again by its caller
+            db.session.rollback()
+            if is_locked(e):
+                logger.warning(f"Bulk sign: CSR {csr_id} not signed, the database is busy with another write")
+                results['failed'].append({'id': csr_id, 'error': BUSY_MESSAGE})
+                continue
+            logger.error(f"Bulk sign: CSR {csr_id} failed (template {data.get('template_id')}): {e}", exc_info=True)
             results['failed'].append({'id': csr_id, 'error': 'Signing failed'})
 
     AuditService.log_action(
@@ -1186,11 +1543,11 @@ def bulk_sign_csrs():
     return success_response(
         data=results, message=f'{len(results["success"])} CSRs signed',
         meta=notices_mod.meta_with_notices(
-            notices_mod.collect(bulk_clamp_notice)))
+            notices_mod.collect(bulk_clamp_notice, signed_notices)))
 
 
 @bp.route('/api/v2/csrs/bulk/delete', methods=['POST'])
-@require_auth(['delete:csrs'])
+@require_auth(['delete:csrs'], ca_scoped=True)
 def bulk_delete_csrs():
     """Bulk delete CSRs"""
 
@@ -1204,6 +1561,10 @@ def bulk_delete_csrs():
         try:
             if not _is_a_request(csr_id):
                 results['failed'].append({'id': csr_id, 'error': 'Not found'})
+                continue
+            _cert, refused = _request_in_batch(csr_id, 'delete:csrs')
+            if refused:
+                results['failed'].append({'id': csr_id, 'error': refused})
                 continue
             if CertificateService.delete_certificate(csr_id, username=getattr(g.current_user, 'username', 'system')):
                 results['success'].append(csr_id)

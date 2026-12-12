@@ -5,6 +5,7 @@
 
 // Resource -> i18n key of its label, in display order
 const CATEGORY_LABELS = [
+  ['dashboard', 'shell.bar.dashboard'],
   ['certificates', 'rbac.categories.certificates'],
   ['private_keys', 'common.privateKey'],
   ['cas', 'rbac.categories.certificateAuthorities'],
@@ -22,14 +23,23 @@ const CATEGORY_LABELS = [
   ['ad_connector', 'adConnector.title'],
   ['hsm', 'rbac.categories.hsmManagement'],
   ['ssh', 'rbac.categories.ssh'],
+  ['ssh_cas', 'rbac.categories.sshCas'],
   ['policies', 'policies.title'],
   ['approvals', 'common.approvals'],
   ['key_recovery', 'common.keyRecovery'],
   ['audit', 'rbac.categories.auditLogs'],
   ['users', 'rbac.categories.userManagement'],
   ['groups', 'rbac.categories.groups'],
+  ['apikeys', 'rbac.categories.apiKeys'],
   ['settings', 'rbac.categories.settings'],
+  ['sso', 'common.sso'],
+  ['system', 'common.system'],
+  ['instance', 'rbac.categories.instanceState'],
+  ['backups', 'rbac.categories.backups'],
+  ['updates', 'rbac.categories.updates'],
 ]
+/** Resources the frontend knows how to label. */
+export const PERMISSION_RESOURCES = CATEGORY_LABELS.map(([resource]) => resource)
 const ORDER = new Map(CATEGORY_LABELS.map(([resource], i) => [resource, i]))
 const LABELS = new Map(CATEGORY_LABELS)
 const ACTION_ORDER = ['read', 'write', 'delete']
@@ -76,4 +86,26 @@ export function ignoredPermissions(stored = [], grantable = []) {
 export function appliedPermissions(stored = [], grantable = []) {
   const allowed = new Set(grantable)
   return normalizePermissions(stored).filter(p => allowed.has(p))
+}
+
+/** Label keys of the actions a grid draws as its columns. */
+export const ACTION_LABEL_KEYS = {
+  read: 'groups.actions.read', write: 'groups.actions.write', delete: 'groups.actions.delete',
+  export: 'groups.actions.export', admin: 'groups.actions.admin',
+}
+
+/** Columns of a permission grid: read, write, delete, then any other action the list holds. */
+export function permissionActions(permissions = []) {
+  return [...new Set([...ACTION_ORDER, ...permissions.map((p) => String(p).split(':')[0]).filter((a) => a && a !== '*')])]
+}
+
+const actionName = (t, action) => (action === '*' ? t('rbac.anyAction') : ACTION_LABEL_KEYS[action] ? t(ACTION_LABEL_KEYS[action]) : action)
+
+/** Permissions in words, one resource after another: never an `action:resource` scope on screen. */
+export function describePermissions(t, permissions = []) {
+  const list = (Array.isArray(permissions) ? permissions : [permissions]).filter(Boolean).map((p) => (p === '*' ? '*:*' : p))
+  return groupPermissions(list).map((g) => t('rbac.permissionOf', {
+    resource: g.key === '*' ? t('rbac.anyResource') : g.labelKey ? t(g.labelKey) : g.label,
+    actions: g.permissions.map((p) => actionName(t, String(p).split(':')[0])).join(', '),
+  })).join(' · ')
 }

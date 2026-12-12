@@ -15,6 +15,10 @@ from models import db, CA, RevokedSerial  # noqa: E402
 from services.ocsp_service import OCSPService  # noqa: E402
 from services.crl_service import CRLService  # noqa: E402
 
+from tests.fresh_app import fresh_app_fixtures
+
+app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures()
+
 CAS = '/api/v2/cas'
 
 
@@ -417,7 +421,8 @@ class TestIssuerResolution:
 
             db.session.expire_all()
             new_ca = db.session.get(CA, imported['id'])
-            assert new_ca.caref is None  # an import carries no parent link
+            # The import links it under the CA whose key signed it, never the namesake created first
+            assert new_ca.caref == real['refid']
             assert new_ca.issuing_ca().id == real['id']
             assert new_ca.revoked_in_chain is True
 
@@ -588,8 +593,9 @@ class TestRevocationHardening:
             db.session.commit()
             db.session.expire_all()
             row = db.session.get(CA, sub['id'])
-            assert row.is_root is True  # by DN alone
-            assert row.issuing_ca() is not None  # but its signature says otherwise
+            # Only the issuer column changes: the certificate's names differ, the column is not what decides
+            assert row.is_root is False
+            assert row.issuing_ca() is not None
             assert row.issuing_ca().id == root['id']
             assert _post(auth_client, f'{CAS}/{sub["id"]}/revoke', {'reason': 'keyCompromise'}).status_code == 200
             db.session.expire_all()

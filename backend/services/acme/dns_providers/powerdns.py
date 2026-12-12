@@ -4,6 +4,7 @@ Uses PowerDNS HTTP API for DNS record management
 https://doc.powerdns.com/authoritative/http-api/
 """
 import requests
+from urllib.parse import quote
 from typing import Tuple, Dict, Any, Optional
 import logging
 
@@ -62,20 +63,52 @@ class PowerDnsDnsProvider(BaseDnsProvider):
         if not zone:
             return False, f"Could not find zone for {domain}"
         fqdn = record_name if record_name.endswith('.') else record_name + '.'
-        data = {'rrsets': [{'name': fqdn, 'type': 'TXT', 'ttl': ttl, 'changetype': 'REPLACE',
-                            'records': [{'content': f'"{record_value}"', 'disabled': False}]}]}
+        # REPLACE rewrites the whole rrset, so send the existing values plus the new one.
+        success, result = self._request('GET', f'/zones/{zone}?rrset_name={quote(fqdn)}&rrset_type=TXT')
+        if not success:
+            return False, f"Failed to read existing records: {result}"
+        rrsets = [r for r in (result or {}).get('rrsets', [])
+                  if r.get('type') == 'TXT' and r.get('name', '').lower() == fqdn.lower()]
+        records = [{'content': r['content'], 'disabled': r.get('disabled', False)}
+                   for rr in rrsets for r in rr.get('records', [])]
+        content = f'"{record_value}"'
+        same = [r for r in records if r['content'] == content]
+        if any(not r['disabled'] for r in same):
+            return True, "Record already present"
+        # A disabled copy is re-enabled: PowerDNS refuses a duplicate record in an rrset
+        if same:
+            same[0]['disabled'] = False
+        else:
+            records.append({'content': content, 'disabled': False})
+        data = {'rrsets': [{'name': fqdn, 'type': 'TXT', 'ttl': rrsets[0].get('ttl', ttl) if rrsets else ttl,
+                            'changetype': 'REPLACE', 'records': records}]}
         success, result = self._request('PATCH', f'/zones/{zone}', data)
         if not success:
             return False, f"Failed to create record: {result}"
         return True, "Record created successfully"
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         zone = self._find_zone(domain)
         if not zone:
             return False, f"Could not find zone for {domain}"
         fqdn = record_name if record_name.endswith('.') else record_name + '.'
-        data = {'rrsets': [{'name': fqdn, 'type': 'TXT', 'changetype': 'DELETE'}]}
-        success, result = self._request('PATCH', f'/zones/{zone}', data)
+        # The other values of the rrset belong to other challenges: write them back
+        success, result = self._request('GET', f'/zones/{zone}?rrset_name={quote(fqdn)}&rrset_type=TXT')
+        if not success:
+            return False, f"Failed to read existing records: {result}"
+        rrsets = [r for r in (result or {}).get('rrsets', [])
+                  if r.get('type') == 'TXT' and r.get('name', '').lower() == fqdn.lower()]
+        records = [{'content': r['content'], 'disabled': r.get('disabled', False)}
+                   for rr in rrsets for r in rr.get('records', [])]
+        remaining = [r for r in records if not self.txt_matches(r['content'], record_value)]
+        if len(remaining) == len(records):
+            return True, "Record not found (already deleted?)"
+        if remaining:
+            rrset = {'name': fqdn, 'type': 'TXT', 'ttl': rrsets[0].get('ttl', 300),
+                     'changetype': 'REPLACE', 'records': remaining}
+        else:
+            rrset = {'name': fqdn, 'type': 'TXT', 'changetype': 'DELETE'}
+        success, result = self._request('PATCH', f'/zones/{zone}', {'rrsets': [rrset]})
         if not success:
             return False, f"Failed to delete record: {result}"
         return True, "Record deleted successfully"

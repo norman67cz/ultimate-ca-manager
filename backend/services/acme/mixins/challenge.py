@@ -3,13 +3,20 @@ import json
 import hashlib
 import base64
 import logging
+import time
+from typing import Optional
+
+import requests
 
 from models import db
 from models.acme_models import AcmeChallenge, AcmeAuthorization
-from services.acme.http01 import fetch_following_redirects
+from services.acme.http01 import TOTAL_TIMEOUT_FACTOR, IncorrectResponse, fetch_following_redirects
 from utils.datetime_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# Per connect attempt and handshake; TOTAL_TIMEOUT_FACTOR times this bounds the whole validation
+TLS_ALPN_TIMEOUT = 10
 
 
 class ChallengeMixin:
@@ -138,7 +145,14 @@ class ChallengeMixin:
                 return False
 
         except Exception as e:
-            self._invalidate_challenge(challenge, 'connection', str(e))
+            # RFC 8555 §6.7: the server answered, so an oversized or encoded body is an
+            # incorrectResponse; a deadline or a network failure is a connection problem.
+            if isinstance(e, IncorrectResponse):
+                self._invalidate_challenge(challenge, 'incorrectResponse', str(e))
+            elif isinstance(e, requests.Timeout):
+                self._invalidate_challenge(challenge, 'connection', f'Timed out: {e}')
+            else:
+                self._invalidate_challenge(challenge, 'connection', str(e))
             try:
                 db.session.commit()
             except Exception as commit_err:
@@ -463,18 +477,32 @@ class ChallengeMixin:
             # validation. The SNI name is already decoupled below, and
             # check_hostname is off.
             candidates = pinned_ips if pinned_ips else [identifier_value]
+            late = TimeoutError('tls-alpn-01 handshake not completed in time')
+            deadline = time.monotonic() + TOTAL_TIMEOUT_FACTOR * TLS_ALPN_TIMEOUT
             sock = None
-            last_err = None
+            last_err = late
             for cand in candidates:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise late
                 try:
-                    sock = socket.create_connection((cand, 443), timeout=10)
+                    sock = socket.create_connection((cand, 443), timeout=min(TLS_ALPN_TIMEOUT, remaining))
                     break
                 except OSError as conn_err:
                     last_err = conn_err
             if sock is None:
-                raise last_err
+                raise late if time.monotonic() >= deadline else last_err
             with sock:
-                with ctx.wrap_socket(sock, server_hostname=sni_hostname) as ssock:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise late
+                # CPython bounds a whole do_handshake by the socket timeout, however the bytes trickle in
+                sock.settimeout(min(TLS_ALPN_TIMEOUT, remaining))
+                try:
+                    ssock = ctx.wrap_socket(sock, server_hostname=sni_hostname)
+                except TimeoutError as handshake_err:
+                    raise late from handshake_err
+                with ssock:
                     # Verify ALPN was negotiated
                     negotiated = ssock.selected_alpn_protocol()
                     if negotiated != 'acme-tls/1':
@@ -512,6 +540,13 @@ class ChallengeMixin:
                             actual_hash = ext_value
                         
                         if actual_hash == expected_hash:
+                            san_error = self._tls_alpn_san_error(
+                                cert, identifier_type, identifier_value)
+                            if san_error:
+                                self._invalidate_challenge(
+                                    challenge, 'incorrectResponse', san_error)
+                                db.session.commit()
+                                return False
                             challenge.status = "valid"
                             challenge.validated = utc_now()
                             self._update_authorization_status(auth)
@@ -532,6 +567,28 @@ class ChallengeMixin:
                 raise
             return False
     
+    @staticmethod
+    def _tls_alpn_san_error(cert, identifier_type: str, identifier_value: str) -> Optional[str]:
+        """RFC 8737 §3, RFC 8738 §6: the SAN holds the identifier and nothing else."""
+        import ipaddress
+        from cryptography import x509 as x509_mod
+        try:
+            names = list(cert.extensions.get_extension_for_class(
+                x509_mod.SubjectAlternativeName).value)
+        except x509_mod.ExtensionNotFound:
+            names = []
+        if len(names) == 1:
+            name = names[0]
+            if identifier_type == 'ip':
+                if isinstance(name, x509_mod.IPAddress) and \
+                        name.value == ipaddress.ip_address(identifier_value):
+                    return None
+            elif isinstance(name, x509_mod.DNSName) and \
+                    name.value.lower().rstrip('.') == identifier_value.lower().rstrip('.'):
+                return None
+        return (f'Validation certificate subjectAltName must be exactly the identifier '
+                f'{identifier_value} (RFC 8737 §3)')
+
     def _invalidate_challenge(
         self,
         challenge: AcmeChallenge,
@@ -547,7 +604,10 @@ class ChallengeMixin:
         challenge.error = json.dumps(problem)
 
         authorization = challenge.authorization
-        if authorization is None:
+        if authorization is not None:
+            # A deactivation committed during the validation must be seen here
+            db.session.refresh(authorization, ['status'])
+        if authorization is None or authorization.status == 'deactivated':
             return
         authorization.status = 'invalid'
 
@@ -564,6 +624,13 @@ class ChallengeMixin:
         Args:
             auth: AcmeAuthorization object
         """
+        # A deactivated authorization is final (RFC 8555 §7.5.2): a validation
+        # that finishes afterwards must not bring it back, even one that started
+        # before the deactivation was committed.
+        db.session.refresh(auth, ['status'])
+        if auth.status == 'deactivated':
+            return
+
         # Check if any challenge is valid
         valid_challenges = [c for c in auth.challenges if c.status == "valid"]
         

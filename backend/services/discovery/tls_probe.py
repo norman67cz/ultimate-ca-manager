@@ -6,12 +6,16 @@ import ssl
 import hashlib
 import ipaddress
 import logging
+import time
 from typing import Dict
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 
+from services.tls_starttls import StartTLSError, negotiate, resolve_protocol
+
 from .helpers import _is_blocked_ip
+from .reverse_dns import FOUND, reverse_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +31,8 @@ class TLSProbeMixin:
 
         SEC-06: the PTR name must resolve back to the same IP (anti-rebinding).
         """
-        try:
-            ptr_host, _, _ = socket.gethostbyaddr(host)
-        except (socket.herror, socket.gaierror, OSError):
-            return None
-        if not ptr_host or ptr_host == host:
+        outcome, ptr_host = reverse_lookup(host)
+        if outcome != FOUND:
             return None
         try:
             resolved = socket.getaddrinfo(ptr_host, None)[0][4][0]
@@ -43,13 +44,20 @@ class TLSProbeMixin:
         return ptr_host
 
     def probe_tls(self, host: str, port: int = 443, timeout: int = None,
-                  resolve_dns: bool = False, sni_hostname: str = None) -> Dict:
+                  resolve_dns: bool = False, sni_hostname: str = None,
+                  protocol: str = 'auto') -> Dict:
         """Connect to host:port via TLS and return certificate info.
+        ``protocol`` (auto, tls, smtp, imap, pop3, ldap, ftp) says whether STARTTLS comes first.
         If sni_hostname is set, connect to host but use sni_hostname for TLS SNI.
         For IP targets, avoids sending IP as SNI per RFC 6066.
         On TLSV1_UNRECOGNIZED_NAME, retries without SNI then with PTR hostname."""
         connect_timeout = timeout or self.timeout
-        result = {'target': host, 'port': port}
+        try:
+            used = resolve_protocol(protocol, port)
+        except ValueError as e:
+            # An unknown protocol fails this probe, not the run that holds it
+            return {'target': host, 'port': port, 'error': str(e), 'error_type': 'protocol'}
+        result = {'target': host, 'port': port, 'protocol': used}
         if sni_hostname:
             result['sni_hostname'] = sni_hostname
 
@@ -99,6 +107,10 @@ class TLSProbeMixin:
                     break  # No usable PTR hostname — nothing left to try
             try:
                 with socket.create_connection((host, port), timeout=connect_timeout) as sock:
+                    if used != 'tls':
+                        # The cleartext exchange gets the probe's timeout in all, the handshake its own
+                        negotiate(sock, used, time.monotonic() + connect_timeout)
+                        sock.settimeout(connect_timeout)
                     kwargs = {}
                     if sni:
                         kwargs['server_hostname'] = sni
@@ -141,14 +153,13 @@ class TLSProbeMixin:
                             'san_uris': san_uris,
                         })
 
-                # Reverse DNS resolution
+                # Reverse DNS of a host that answered, with the lookup's deadline; the outcome
+                # tells the scan whether to keep, replace or clear the stored name
                 if resolve_dns and not sni_hostname:
-                    try:
-                        hostname, _, _ = socket.gethostbyaddr(host)
-                        if hostname and hostname != host:
-                            result['dns_hostname'] = hostname
-                    except (socket.herror, socket.gaierror, OSError):
-                        pass
+                    outcome, hostname = reverse_lookup(host)
+                    result['dns_lookup'] = outcome
+                    if hostname:
+                        result['dns_hostname'] = hostname
 
                 return result  # Success — stop retrying
 
@@ -159,6 +170,10 @@ class TLSProbeMixin:
                     continue  # Try next SNI strategy
                 result['error'] = str(e)
                 result['error_type'] = 'tls'
+                return result
+            except StartTLSError as e:
+                result['error'] = str(e)
+                result['error_type'] = 'starttls'
                 return result
             except ConnectionRefusedError:
                 result['error'] = 'Connection refused'

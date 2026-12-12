@@ -15,7 +15,8 @@ import pytest
 import json
 import os
 import sys
-from tests.conftest import get_json, assert_success, assert_error
+from tests.conftest import get_json, assert_success, assert_error, assert_refused
+from tests.fresh_app import fresh_app_fixtures
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -182,6 +183,16 @@ class TestGeneralSettings:
         assert data['session_timeout'] == 7200
         assert data['max_login_attempts'] == 3
 
+    @pytest.mark.parametrize('value', [0, 2, -1, 'many', 4.5, True])
+    def test_patch_max_login_attempts_under_the_minimum_is_refused(self, auth_client, value):
+        """Under 3 every login would lock at its first failure: refused, nothing stored."""
+        before = assert_success(auth_client.get('/api/v2/settings/general'))['max_login_attempts']
+        r = patch_json(auth_client, '/api/v2/settings/general', {'max_login_attempts': value})
+        assert r.status_code == 400, r.data
+        assert 'max_login_attempts' in r.get_json()['message']
+        data = assert_success(auth_client.get('/api/v2/settings/general'))
+        assert data['max_login_attempts'] == before
+
     def test_patch_general_boolean_field(self, auth_client):
         r = patch_json(auth_client, '/api/v2/settings/general', {'auto_backup_enabled': True})
         assert_success(r)
@@ -189,27 +200,22 @@ class TestGeneralSettings:
         data = assert_success(r)
         assert data['auto_backup_enabled'] is True
 
-    def test_key_recovery_dual_control_default_on(self, auth_client):
+    def test_key_recovery_dual_control_default_on(self, auth_client, monkeypatch, dual_control_at_its_default):
         """Defaults to ON and is not locked when no env override is set."""
-        import os
-        os.environ.pop('KEY_RECOVERY_DUAL_CONTROL', None)
-        os.environ.pop('key_recovery_dual_control', None)
+        monkeypatch.delenv('KEY_RECOVERY_DUAL_CONTROL', raising=False)
+        monkeypatch.delenv('key_recovery_dual_control', raising=False)
         data = assert_success(auth_client.get('/api/v2/settings/general'))
         assert data['key_recovery_dual_control'] is True
         assert data['key_recovery_dual_control_locked'] is False
 
-    def test_key_recovery_dual_control_toggle_persists(self, auth_client):
-        import os
-        os.environ.pop('KEY_RECOVERY_DUAL_CONTROL', None)
-        os.environ.pop('key_recovery_dual_control', None)
+    def test_key_recovery_dual_control_toggle_persists(self, auth_client, monkeypatch, dual_control_at_its_default):
+        monkeypatch.delenv('KEY_RECOVERY_DUAL_CONTROL', raising=False)
+        monkeypatch.delenv('key_recovery_dual_control', raising=False)
         assert_success(patch_json(auth_client, '/api/v2/settings/general',
                                   {'key_recovery_dual_control': False}))
         data = assert_success(auth_client.get('/api/v2/settings/general'))
         assert data['key_recovery_dual_control'] is False
         assert data['key_recovery_dual_control_locked'] is False
-        # restore
-        assert_success(patch_json(auth_client, '/api/v2/settings/general',
-                                  {'key_recovery_dual_control': True}))
 
     def test_key_recovery_dual_control_env_locks(self, auth_client, monkeypatch):
         """Env override forces the value and marks the toggle read-only."""
@@ -242,6 +248,9 @@ class TestGeneralSettings:
 class TestBackupSettings:
     """Backup endpoints: GET config, create, download, delete, schedule, history."""
 
+    # An archive serialises the whole database: an empty one keeps it fast.
+    app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures('class')
+
     def test_get_backup_settings(self, auth_client):
         r = auth_client.get('/api/v2/settings/backup')
         data = assert_success(r)
@@ -250,23 +259,22 @@ class TestBackupSettings:
     def test_create_backup(self, auth_client):
         """Create backup — auto-generates password if not provided."""
         r = post_json(auth_client, '/api/v2/settings/backup/create', {})
-        # May succeed or fail depending on BackupService availability
-        assert r.status_code in (200, 500)
-        if r.status_code == 200:
-            data = assert_success(r)
-            assert 'filename' in data
-            assert 'size' in data
-            assert data.get('password_generated') is True
-            assert 'password' in data
+        data = assert_success(r)
+        assert data['size'] > 0
+        assert data.get('password_generated') is True
+        assert len(data['password']) >= 12
+        listed = assert_success(auth_client.get('/api/v2/system/backups'))
+        assert data['filename'] in str(listed)
 
     def test_create_backup_with_password(self, auth_client):
         r = post_json(auth_client, '/api/v2/settings/backup/create', {'password': 'securePass123!'})
-        assert r.status_code in (200, 500)
-        if r.status_code == 200:
-            data = assert_success(r)
-            assert 'filename' in data
-            # Should NOT include password in response when user-provided
-            assert data.get('password_generated') is not True
+        data = assert_success(r)
+        assert data['size'] > 0
+        # A password the caller chose is never echoed back
+        assert data.get('password_generated') is not True
+        assert 'password' not in data and b'securePass123!' not in r.data
+        listed = assert_success(auth_client.get('/api/v2/system/backups'))
+        assert data['filename'] in str(listed)
 
     def test_create_backup_short_password(self, auth_client):
         """Password shorter than 8 chars should be rejected."""
@@ -424,11 +432,19 @@ class TestEmailSettings:
         r = post_json(auth_client, '/api/v2/settings/email/test', {})
         assert_error(r, 400)
 
-    def test_test_email_with_address(self, auth_client):
-        """Sending test email — will fail without SMTP but should NOT 500."""
+    def test_test_email_with_address(self, app, auth_client):
+        """Without a usable SMTP server the test fails as not configured."""
+        from models import db
+        from models.email_notification import SMTPConfig
+        with app.app_context():
+            for row in SMTPConfig.query.all():
+                row.enabled = False
+            db.session.commit()
         r = post_json(auth_client, '/api/v2/settings/email/test', {'email': 'test@test.local'})
-        # Should return 200 (sent) or 500 (SMTP error) — not an unhandled crash
-        assert r.status_code in (200, 500)
+        assert_refused(r, 400, 'SMTP is not configured or disabled')
+        body = r.get_json()
+        assert body['type'] == 'urn:ucm:problem:connection-test-failed'
+        assert body['details']['reason'] == 'not_configured'
 
     # Template
     def test_get_email_template(self, auth_client):

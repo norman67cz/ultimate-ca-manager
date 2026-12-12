@@ -9,10 +9,18 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 // `t` keeps its identity across renders, like the real hook: the page loaders
 // list it in their dependencies.
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showInfo: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(false),
+  },
+}))
+
 vi.mock('react-i18next', () => {
   const translation = {
     t: (key, opts) => (opts && typeof opts.count === 'number' ? `${key}:${opts.count}` : key),
@@ -26,18 +34,15 @@ vi.mock('react-i18next', () => {
 })
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false),
-  }),
+  useNotification: () => stable.notify,
   useMobile: () => ({
     isMobile: false, isTablet: false, isDesktop: true, isTouch: false, isLargeScreen: true,
     screenWidth: 1280, sidebarOpen: true, setSidebarOpen: vi.fn(),
   }),
 }))
 
-vi.mock('../../contexts/WindowManagerContext', () => ({
-  useWindowManager: () => ({ openWindow: vi.fn(), closeWindow: vi.fn(), windows: [] }),
+vi.mock('../../contexts/InspectorContext', () => ({
+  useInspector: () => ({ openEntity: vi.fn(), closeWindow: vi.fn(), windows: [] }),
 }))
 
 vi.mock('../../hooks', async () => {
@@ -70,7 +75,7 @@ const row = (status) => ({
 })
 
 const badgesWithText = (text) =>
-  screen.queryAllByText(text).filter((el) => /badge-enhanced/.test(el.className || ''))
+  screen.queryAllByText(text).filter((el) => /\bbadge\b/.test(el.className || ''))
 
 async function renderWith(status) {
   getAll.mockResolvedValue({ data: { items: [row(status)], total: 1 } })
@@ -90,7 +95,7 @@ describe('DUP-FE-013a — user certificate status badge fallback', () => {
     await waitFor(() => expect(badgesWithText('common.status').length).toBeGreaterThan(0))
     expect(badgesWithText('common.valid')).toHaveLength(0)
     badgesWithText('common.status').forEach((b) => {
-      expect(b.className).not.toMatch(/status-success-bg/)
+      expect(b.className).not.toMatch(/\bgood\b/)
     })
   })
 
@@ -103,12 +108,18 @@ describe('DUP-FE-013a — user certificate status badge fallback', () => {
   it('still badges the statuses it knows', async () => {
     await renderWith('valid')
     await waitFor(() => expect(badgesWithText('common.valid').length).toBeGreaterThan(0))
-    expect(badgesWithText('common.valid')[0].className).toMatch(/status-success-bg/)
+    expect(badgesWithText('common.valid')[0].className).toMatch(/\bgood\b/)
   })
 
-  it('still badges a revoked certificate danger', async () => {
+  it('badges a revoked certificate as the Certificates zone does (muted)', async () => {
     await renderWith('revoked')
     await waitFor(() => expect(badgesWithText('common.revoked').length).toBeGreaterThan(0))
-    expect(badgesWithText('common.revoked')[0].className).toMatch(/status-danger-bg/)
+    expect(badgesWithText('common.revoked')[0].className).toMatch(/\bmuted\b/)
+  })
+
+  it('names an enrolment whose certificate is gone', async () => {
+    await renderWith('orphan')
+    await waitFor(() => expect(badgesWithText('userCertificates.module.orphan').length).toBeGreaterThan(0))
+    expect(badgesWithText('common.status')).toHaveLength(0)
   })
 })

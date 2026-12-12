@@ -3,7 +3,8 @@ from typing import List, Optional
 from sqlalchemy import or_
 from models import db, CA, Certificate
 from models.crl import CRLMetadata
-from services.cert.serial_resolution import resolve_record_serial, same_serial
+from services.cert.serial_resolution import resolve_record_serial
+from utils.cert_issuer import same_key_refids
 from utils.datetime_utils import utc_now
 
 logger = logging.getLogger(__name__)
@@ -70,28 +71,47 @@ def _dedupe_live_records(records: list) -> list:
     return kept
 
 
+def _without_no_rev_avail(records: list, refids) -> list:
+    """RFC 9608 §2: a CRL never lists a noRevAvail certificate, whatever record names its serial."""
+    from utils.serial_format import canonical_serial
+    columns = sorted({canonical_serial(r.serial_number) for r in records if r.serial_number})
+    unlisted = set()
+    for start in range(0, len(columns), 500):
+        unlisted.update(serial for (serial,) in db.session.query(Certificate.serial_number).filter(
+            Certificate.caref.in_(refids), Certificate.no_rev_avail.is_(True),
+            Certificate.serial_number.in_(columns[start:start + 500])))
+    return [r for r in records if canonical_serial(r.serial_number) not in unlisted] if unlisted else records
+
+
 class CRLQueryMixin:
     @staticmethod
-    def get_revoked_certificates(ca_id: int) -> list:
-        """Revoked entries the full CRL of this CA carries; the revoked child
-        CAs come from ``_revoked_child_cas``."""
+    def get_revoked_certificates(ca_id: int, delta: bool = False) -> list:
+        """Revoked entries the full CRL (or with ``delta``, the delta CRL) of this CA
+        carries; the revoked child CAs come from ``_revoked_child_cas``."""
         ca = db.session.get(CA, ca_id)
         if not ca:
             raise ValueError(f"CA with id {ca_id} not found")
         from models.revoked_serial import RevokedSerial
         now = utc_now()
+        refids = same_key_refids(ca)
         certificates = Certificate.query.filter(
-            Certificate.caref == ca.refid,
+            Certificate.caref.in_(refids),
             Certificate.revoked == True,  # noqa: E712
+            Certificate.no_rev_avail.isnot(True),  # RFC 9608: its revocation is local
             _not_expired(Certificate.valid_to, now),
         ).order_by(Certificate.id).all()
         child_cas = sorted(_revoked_child_cas(ca, now), key=lambda c: c.id)
+        from services.cert.issued_lookup import answered_revocation, gravest_records_by_serial, revocation_order
+        # Every record of the key in one query, expired ones included as persisted_revocation reads them
+        records = _without_no_rev_avail(RevokedSerial.query.filter(RevokedSerial.caref.in_(refids)).all(), refids)
+        by_serial = gravest_records_by_serial(records)
+        # A held row under a final record of its serial is listed with the graver reason, as OCSP
+        certificates = [answered_revocation(c, ca, by_serial, delta=delta) for c in certificates]
         # The certificate record comes first: it carries the invalidity date
         live = _dedupe_live_records(certificates + child_cas)
-        persisted = RevokedSerial.query.filter(
-            RevokedSerial.caref == ca.refid,
-            RevokedSerial.valid_to > now,
-        ).order_by(RevokedSerial.revoked_at, RevokedSerial.id).all()
+        # Gravest record of a serial first, as persisted_revocation answers OCSP
+        persisted = sorted((r for r in records if r.valid_to is not None and r.valid_to > now),
+                           key=revocation_order)
         return live + CRLQueryMixin._filter_orphan_serials(persisted, live)
 
     @staticmethod
@@ -99,9 +119,8 @@ class CRLQueryMixin:
         """Revocation records a CRL must still carry once the live records are listed.
 
         Dropped: a serial a live record already lists (identical column or
-        same resolved integer, as ``same_serial``), a serial still carried by
-        its linked certificate that is no longer revoked, and repeats of a
-        serial kept earlier in the list."""
+        same resolved integer, as ``same_serial``), and repeats of a serial
+        kept earlier in the list. A record says revoked whichever row it is linked to."""
         listed_columns, listed_ints = set(), set()
 
         def _remember(record):
@@ -122,20 +141,9 @@ class CRLQueryMixin:
         for record in live_records:
             _remember(record)
 
-        linked_ids = {r.certificate_id for r in revoked_serials
-                      if getattr(r, 'certificate_id', None) is not None}
-        linked = {}
-        if linked_ids:
-            linked = {c.id: c for c in Certificate.query.filter(
-                Certificate.id.in_(linked_ids)).all()}
-
         kept = []
         for record in revoked_serials:
             if _listed(record):
-                continue
-            holder = linked.get(getattr(record, 'certificate_id', None))
-            # Lifted revocation the row outlived; a renewed serial differs and stays
-            if holder is not None and not holder.revoked and same_serial(record, holder):
                 continue
             _remember(record)
             kept.append(record)

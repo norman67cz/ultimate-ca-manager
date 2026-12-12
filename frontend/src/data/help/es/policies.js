@@ -2,125 +2,126 @@ export default {
   helpContent: {
     title: 'Políticas de certificados',
     subtitle: 'Reglas de emisión y cumplimiento normativo',
-    overview: 'Defina y gestione políticas de certificados que controlan las reglas de emisión, requisitos de clave, límites de validez y flujos de aprobación. Las políticas se evalúan en orden de prioridad cuando se solicitan certificados.',
+    overview: 'Definir y gestionar políticas de certificados que controlan las reglas de emisión, los requisitos de clave, los límites de validez y los flujos de aprobación. Las políticas se evalúan por orden de prioridad cuando se solicitan certificados.',
     sections: [
       {
         title: 'Operaciones',
         items: [
           { label: 'Emisión', text: 'El formulario de emisión, la firma de CSR y la firma masiva, y las renovaciones que realiza un operador' },
-          { label: 'Renovación', text: 'Renovaciones por un operador, una o masivas, y por el planificador, que encola su renovación en lugar de realizarla' },
-          { label: 'Revocación', text: 'Revocaciones de certificados y de CA intermedias por un operador (una CA también bajo las políticas limitadas a ella); un cliente ACME no puede esperar una decisión, por lo que su revocación se rechaza' },
-          { label: 'Varias a la vez', text: 'Una política puede regir varias operaciones; una sin ninguna (un antiguo tipo de renovación o revocación, nunca aplicado) no rige nada hasta que elijas' },
+          { label: 'Renovación', text: 'Las renovaciones de un operador, una o en masa, y las del planificador, que pone su renovación en cola en lugar de realizarla' },
+          { label: 'Revocación', text: 'Las revocaciones de certificados y de CA intermedias por un operador (una CA también bajo las políticas con ella como alcance); un cliente ACME no puede esperar una decisión, por lo que su revocación se rechaza' },
+          { label: 'Varias a la vez', text: 'Una política puede regir varias operaciones; una sin ninguna (un antiguo tipo de renovación o de revocación, nunca aplicado) no rige nada hasta que se elija' },
         ]
       },
       {
         title: 'Reglas',
         items: [
-          { label: 'Validez máxima', text: 'Duración máxima del certificado en días' },
-          { label: 'Tipos de clave permitidos', text: 'Restringir qué algoritmos y tamaños de clave se pueden utilizar' },
-          { label: 'Restricciones de SAN', text: 'Limitar el número de SAN y aplicar patrones de nombres DNS' },
-          { label: 'Hashes de firma permitidos', text: 'SHA-256, SHA-384 o SHA-512; si no se selecciona ninguno, se permite cualquiera. Cuando nadie ha elegido el hash, se aplica el predeterminado si está permitido y, si no, el más débil de los permitidos. El formulario de emisión ofrece solo los tipos de clave permitidos, y Crear CA solo los tipos de clave y hashes permitidos' },
+          { label: 'Validez máxima', text: 'Duración máxima del certificado, en segundos, minutos, horas, días o años (en días por defecto)' },
+          { label: 'Tipos de clave permitidos', text: 'Restringir qué algoritmos y tamaños de clave pueden usarse, incluidos ML-DSA-44, ML-DSA-65 y ML-DSA-87; el modo FIPS elimina ML-DSA cuando el módulo FIPS no lo aprueba' },
+          { label: 'Esquemas de firma (solo API)', text: 'La regla allowed_signature_schemes, ausente del formulario de política: PKCS#1 v1.5, RSA-PSS, ECDSA, EdDSA, ML-DSA o SLH-DSA, contrastada con la clave de la CA firmante. Los hashes de firma permitidos no vinculan a una CA ML-DSA, que firma sin un resumen aparte' },
+          { label: 'Restricciones de SAN', text: 'Limitar el número de nombres DNS (los demás tipos de SAN no se cuentan); un patrón DNS por política (*.company.com, o company.com para incluir el propio dominio) limita la política a los nombres coincidentes' },
+          { label: 'Hashes de firma permitidos', text: 'SHA-256, SHA-384 o SHA-512; ninguno seleccionado permite cualquiera. Cuando nadie eligió el hash, se aplica el predeterminado si está permitido, y si no el más débil de los permitidos. El formulario de emisión solo ofrece los tipos de clave permitidos, Crear CA solo los tipos de clave y los hashes permitidos' },
         ]
       },
       {
         title: 'Flujos de aprobación',
         items: [
-          { label: 'Grupos de aprobación', text: 'Asignar un grupo de usuarios responsable de aprobar solicitudes' },
+          { label: 'Grupos de aprobación', text: 'Asignar un grupo de usuarios responsable de aprobar las solicitudes' },
           { label: 'Aprobadores mínimos', text: 'Número de aprobaciones requeridas antes de la emisión' },
-          { label: 'Notificaciones', text: 'Correo cuando la política rechaza una operación o la retiene para aprobación; a las direcciones indicadas o, si no hay, a sus aprobadores. Un rechazo repetido se notifica una vez por hora' },
+          { label: 'Notificaciones', text: 'Correo cuando la política rechaza una operación o retiene una para su aprobación; a las direcciones indicadas, y si no a sus aprobadores. Un rechazo repetido se notifica una vez por hora' },
         ]
       },
     ],
     tips: [
-      'Un número de prioridad más bajo = mayor precedencia. Use 1–10 para políticas críticas.',
-      'Aplique políticas a CA específicas para un control granular.',
-      'Active las notificaciones para detectar infracciones de políticas a tiempo.',
+      'Un número de prioridad más bajo = mayor precedencia para la aprobación. Las reglas de todas las políticas dentro del alcance se aplican juntas, prevaleciendo la más estricta.',
+      'Limitar las políticas a CA concretas para un control más fino.',
+      'Activar las notificaciones para detectar pronto las infracciones de política.',
     ],
   },
   helpGuides: {
     title: 'Políticas de certificados',
     content: `
-## Descripción general
+## Visión general
 
-Las políticas de certificados definen las reglas y restricciones aplicadas cuando se emiten, renuevan o revocan certificados. Las políticas se evalúan en **orden de prioridad** (número menor = mayor precedencia) y pueden aplicarse a CA específicas.
+Las políticas de certificados definen las reglas y restricciones que se aplican cuando se emiten, renuevan o revocan certificados. Las políticas se evalúan por **orden de prioridad** (número más bajo = mayor precedencia) y pueden limitarse a CA concretas.
+
+## La lista
+
+Las políticas se enumeran por prioridad, el orden en que el servidor las aplica, y por nombre entre prioridades iguales, con su alcance, sus operaciones, su prioridad, su aprobación y su estado (**Aplicada** o **Deshabilitada**); los chips filtran por estado, y la búsqueda y el filtro de operaciones acotan la lista. Un nombre abre la política en el inspector, con sus propiedades, reglas y aprobación; **Editar política**, **Deshabilitar** o **Habilitar** requieren write:policies, **Eliminar política…** requiere delete:policies y una confirmación.
 
 ## Operaciones
 
 Una política rige una o varias operaciones: su requisito de aprobación y sus reglas se aplican a ellas.
 
 ### Emisión
-El formulario de emisión, la firma de CSR y la firma masiva, y las renovaciones que realiza un operador. Es la opción más común. Controla tipos de clave, períodos de validez, restricciones de SAN y si se requiere aprobación.
+El formulario de emisión, la firma de CSR y la firma masiva, y las renovaciones que realiza un operador. Es la elección más habitual. Controla los tipos de clave, los períodos de validez, las restricciones de SAN y si se requiere aprobación.
 
 ### Renovación
-Renovaciones por un operador, una o masivas, y por el planificador. Con una política de renovación que requiere aprobación, el planificador encola la renovación en lugar de realizarla, y la aprobación vuelve a firmar la clave que conserva el servidor.
+Las renovaciones de un operador, una o en masa, y las del planificador. Bajo una política de renovación que exige aprobación, el planificador pone la renovación en cola en lugar de realizarla, y la aprobación vuelve a firmar la clave que el servidor custodia.
 
 ### Revocación
-Revocaciones de certificados (uno, masivas, desde los certificados de usuario) y de CA intermedias. Se limita por la CA emisora, la plantilla y el patrón DNS; la revocación de una CA la retienen también las políticas limitadas a esa CA, ya que todos los certificados que emitió caen con ella. Las demás reglas no se aplican. Un cliente ACME no puede esperar una decisión: su revocación se rechaza y se deja a los operadores. Eliminar un registro mTLS se rechaza hasta que se revoque su certificado, sea quien sea su titular; los administradores lo omiten.
+Las revocaciones de certificados (uno, en masa, desde los certificados de usuario) y de CA intermedias. Con alcance por la CA emisora, la plantilla y el patrón DNS; la revocación de una CA también la retienen las políticas con esa CA como alcance, ya que todos los certificados que emitió caen con ella. Las demás reglas no se aplican. Un cliente ACME no puede esperar una decisión: su revocación se rechaza y se deja a los operadores. Quitar una inscripción mTLS se rechaza hasta que su certificado esté revocado, sea quien sea su titular; los administradores saltan la regla.
 
-Una política creada antes de que existieran las operaciones conserva lo que hacía: una política de emisión sigue siéndolo, y un tipo de renovación o revocación, nunca aplicado, no rige nada hasta que elijas sus operaciones.
+Una política creada antes de que existieran las operaciones conserva lo que hacía: una política de emisión sigue siéndolo, y un tipo renovación o revocación, nunca aplicado, no rige nada hasta que se elijan sus operaciones.
 
 ## Configuración de reglas
 
 ### Validez máxima
-Duración máxima del certificado en días. Valores comunes:
-- **90 días**: Automatización de corta duración (estilo ACME)
-- **397 días**: Línea base del CA/Browser Forum para TLS público
-- **730 días**: PKI interna/privada
-- **365 días**: Firma de código
+Duración máxima del certificado, una cantidad y una unidad (de segundos a años, en días por defecto, 60 segundos como mínimo). Valores habituales:
+- **90 días**: automatización de corta duración (estilo ACME)
+- **397 días**: referencia del CA/Browser Forum para TLS público
+- **730 días**: PKI interna o privada
+- **365 días**: firma de código
 
 ### Tipos de clave permitidos
-Restringir qué algoritmos y tamaños de clave se pueden utilizar:
-- **RSA-2048**: Mínimo para confianza pública
-- **RSA-3072**: El tamaño de clave predeterminado para las CAs nuevas
-- **RSA-4096**: Mayor seguridad, certificados más grandes
-- **EC-P256**: Moderno, rápido, recomendado
-- **EC-P384**: Curva elíptica de mayor seguridad
-- **EC-P521**: Máxima seguridad (raramente necesario)
+Restringir qué algoritmos y tamaños de clave pueden usarse:
+- **RSA-2048**: mínimo para la confianza pública
+- **RSA-3072**: el tamaño de clave por defecto para las CA nuevas
+- **RSA-4096**: mayor seguridad, certificados más grandes
+- **EC-P256**: moderna, rápida, recomendada
+- **EC-P384**: curva elíptica de mayor seguridad
+- **EC-P521**: seguridad máxima (rara vez necesaria)
+- **ML-DSA-44 / ML-DSA-65 / ML-DSA-87**: poscuánticos (FIPS 204), niveles NIST 2, 3 y 5; eliminados en modo FIPS cuando el módulo FIPS no los aprueba
 
-**Hashes de firma permitidos** restringe el hash de firma del mismo modo (SHA-256, SHA-384, SHA-512); si no se selecciona ninguno, se permite cualquiera. Cuando nadie ha elegido el hash, se aplica el predeterminado si está permitido y, si no, el más débil de los permitidos. El formulario de emisión ofrece solo los tipos de clave permitidos, y Crear CA solo los tipos de clave y hashes permitidos.
+La regla \`allowed_signature_schemes\`, que solo se define por la API (el formulario de política no la muestra), restringe cómo firma la CA firmante (PKCS#1 v1.5, RSA-PSS, ECDSA, EdDSA, ML-DSA, SLH-DSA). Los hashes de firma permitidos no vinculan a una CA ML-DSA, que firma sin un resumen aparte.
+
+**Hashes de firma permitidos** restringe el hash de firma de la misma manera (SHA-256, SHA-384, SHA-512); ninguno seleccionado permite cualquiera. Cuando nadie eligió el hash, se aplica el predeterminado si está permitido, y si no el más débil de los permitidos. El formulario de emisión solo ofrece los tipos de clave permitidos, Crear CA solo los tipos de clave y los hashes permitidos.
 
 ### Restricciones de SAN
-- **Máximo de nombres DNS**: Limitar el número de Subject Alternative Names
-- **Patrón DNS**: Restringir a patrones de dominio específicos (p. ej. \`*.company.com\`)
+- **SANs máximos**: limita el número de nombres DNS en el SAN; las entradas IP, de correo y URI no se cuentan. En ACME, un nombre DNS que lleva solo el CN también cuenta (RFC 8555 §7.4)
+- **Restricción de patrón DNS**: limita la política a las solicitudes cuyo CN o SAN DNS coinciden, etiqueta por etiqueta y sin distinguir mayúsculas: \`*.company.com\` cubre los nombres bajo company.com, \`company.com\` cubre también company.com. Los demás nombres no se rechazan: la política no se les aplica
 
 ## Flujos de aprobación
 
-Cuando se activa **Requerir aprobación**, la emisión del certificado se pausa hasta que el número requerido de aprobadores del grupo asignado hayan aprobado la solicitud.
+Cuando **Requerir aprobación antes de la emisión** está activado, la emisión del certificado queda en pausa hasta que el número requerido de aprobadores del grupo asignado haya aprobado la solicitud.
 
 ### Configuración
-- **Grupo de aprobación**: Seleccionar un grupo de usuarios responsable de las aprobaciones
-- **Aprobadores mínimos**: Número de aprobaciones requeridas (p. ej. 2 de 3 miembros del grupo)
-- **Notificaciones**: correo cuando la política rechaza una operación (una regla incumplida) o la retiene para aprobación. Se envía a las direcciones de notificación de la política o, si no hay, a sus aprobadores (los miembros de su grupo de aprobación, o todo usuario que pueda aprobar). Cada solicitud retenida se notifica una vez, con un enlace a ella; el mismo rechazo repetido, por ejemplo por un cliente ACME que reintenta, una vez por hora. Debe haber SMTP configurado
+- **Grupo de aprobación**: seleccionar un grupo de usuarios responsable de las aprobaciones
+- **Aprobadores mínimos**: número de aprobaciones requeridas (por ejemplo 2 de 3 miembros del grupo)
+- **Notificaciones**: correo cuando la política rechaza una operación (una regla incumplida) o retiene una para su aprobación. Van a las direcciones de notificación de la política, y si no a sus aprobadores (los miembros de su grupo de aprobación, o todo usuario que pueda aprobar). Cada solicitud retenida se notifica una vez, con un enlace a ella; el mismo rechazo repetido, por un cliente ACME que reintenta por ejemplo, una vez por hora. Debe estar configurado SMTP
 
-> 💡 Use flujos de aprobación para certificados de alto valor como firma de código y certificados comodín.
+> 💡 Usar flujos de aprobación para certificados de alto valor, como la firma de código y los certificados comodín.
 
-## Sistema de prioridad
+## Sistema de prioridades
 
-Las políticas se evalúan en orden de prioridad. Los números más bajos tienen mayor precedencia:
-- **1–10**: Políticas de seguridad críticas (firma de código, comodín)
-- **10–20**: Cumplimiento estándar (TLS público, PKI interna)
-- **20+**: Valores predeterminados permisivos
+Las políticas se evalúan por orden de prioridad. Los números más bajos tienen mayor precedencia:
+- **1-10**: políticas de seguridad críticas (firma de código, comodín)
+- **10-20**: cumplimiento estándar (TLS público, PKI interna)
+- **20+**: valores por defecto permisivos
 
-Cuando varias políticas coinciden con una solicitud de certificado, la de mayor prioridad (número más bajo) prevalece.
+Cuando varias políticas coinciden con una solicitud de certificado, la de mayor prioridad (número más bajo) decide la aprobación; las reglas de todas las políticas coincidentes se aplican juntas (la menor validez máxima, la intersección de los tipos de clave permitidos, y así sucesivamente). Entre políticas coincidentes de la misma prioridad el servidor no sigue ningún orden fijo: darles prioridades distintas.
 
 ## Alcance
 
 ### Todas las CA
-La política se aplica a todas las CA del sistema. Úsela para reglas a nivel de organización.
+La política se aplica a todas las CA del sistema. Usarla para reglas de toda la organización.
 
-### CA específica
-La política se aplica solo a certificados emitidos por la CA seleccionada. Úsela para un control granular.
+### CA concreta
+La política se aplica solo a los certificados emitidos por la CA seleccionada. Usarla para un control más fino.
 
-## Políticas predeterminadas
+## Políticas por defecto
 
-UCM incluye 5 políticas integradas que reflejan las mejores prácticas de PKI del mundo real:
-- **Firma de código** (prioridad 5): Claves fuertes, aprobación requerida
-- **Certificados comodín** (prioridad 8): Aprobación requerida, máximo 10 SAN
-- **TLS para servidor web** (prioridad 10): Conforme al CA/B Forum, máximo 397 días
-- **Automatización de corta duración** (prioridad 15): Estilo ACME de 90 días
-- **PKI interna** (prioridad 20): 730 días, reglas flexibles
-
-> 💡 Personalice o desactive las políticas predeterminadas para adaptarlas a los requisitos de su organización.
+Una instalación nueva no tiene ninguna política: crear las que la organización necesite. Una instalación actualizada desde una versión anterior puede enumerar cinco políticas de ejemplo (Code Signing, Wildcard Certificates, Web Server TLS, Short-Lived Automation, Internal PKI), todas deshabilitadas.
 `
-  }
+  },
 }

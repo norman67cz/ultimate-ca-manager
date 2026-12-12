@@ -12,8 +12,19 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448, dsa
 from utils.foreign_algorithms import describe_public_key
+from utils.key_facts import key_facts
 from utils.signature_label import signature_algorithm_label
-from utils.qc_statements import QC_STATEMENTS_OID, describe_qc_extension
+from utils.qc_statements import QC_STATEMENTS_OID, RESERVED_POLICY_NAMES, describe_qc_extension
+from utils.custom_extensions import describe_other_extensions
+
+# Extensions the sections of parse_certificate_extensions render
+SHOWN_EXTENSION_OIDS = frozenset({
+    ExtensionOID.BASIC_CONSTRAINTS, ExtensionOID.KEY_USAGE, ExtensionOID.EXTENDED_KEY_USAGE,
+    ExtensionOID.SUBJECT_ALTERNATIVE_NAME, ExtensionOID.SUBJECT_KEY_IDENTIFIER,
+    ExtensionOID.AUTHORITY_KEY_IDENTIFIER, ExtensionOID.CRL_DISTRIBUTION_POINTS,
+    ExtensionOID.AUTHORITY_INFORMATION_ACCESS, ExtensionOID.CERTIFICATE_POLICIES,
+    ExtensionOID.NAME_CONSTRAINTS, ExtensionOID.PRECERT_SIGNED_CERTIFICATE_TIMESTAMPS,
+})
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +61,10 @@ EKU_NAMES = {
 }
 
 
-def _load_certificate(pem_data):
-    """Load an X.509 certificate from PEM or base64-encoded PEM data."""
+def load_certificate(pem_data):
+    """An X.509 certificate from PEM or base64-encoded PEM data, or the one passed in."""
+    if isinstance(pem_data, x509.Certificate):
+        return pem_data
     if not pem_data:
         return None
     try:
@@ -64,9 +77,28 @@ def _load_certificate(pem_data):
         return None
 
 
+def _typed_general_name(name):
+    """`{type, value}` of a GeneralName; dns, ip and email are the types a CA's creation accepts."""
+    if isinstance(name, x509.DNSName):
+        return {'type': 'dns', 'value': name.value}
+    if isinstance(name, x509.IPAddress):
+        return {'type': 'ip', 'value': str(name.value)}
+    if isinstance(name, x509.RFC822Name):
+        return {'type': 'email', 'value': name.value}
+    if isinstance(name, x509.UniformResourceIdentifier):
+        return {'type': 'uri', 'value': name.value}
+    if isinstance(name, x509.DirectoryName):
+        return {'type': 'dirName', 'value': name.value.rfc4514_string()}
+    if isinstance(name, x509.RegisteredID):
+        return {'type': 'registeredID', 'value': name.value.dotted_string}
+    if isinstance(name, x509.OtherName):
+        return {'type': 'otherName', 'value': name.type_id.dotted_string}
+    return {'type': 'other', 'value': str(getattr(name, 'value', name))}
+
+
 def parse_certificate_extensions(pem_data):
-    """Parse X.509 extensions from PEM or base64-encoded certificate data."""
-    cert = _load_certificate(pem_data)
+    """Parse X.509 extensions from PEM, base64-encoded PEM or a loaded certificate."""
+    cert = load_certificate(pem_data)
     if not cert:
         return {}
 
@@ -186,6 +218,8 @@ def parse_certificate_extensions(pem_data):
             policy_data = {'oid': policy.policy_identifier.dotted_string}
             if policy.policy_identifier._name != 'Unknown OID':
                 policy_data['name'] = policy.policy_identifier._name
+            elif policy_data['oid'] in RESERVED_POLICY_NAMES:
+                policy_data['name'] = RESERVED_POLICY_NAMES[policy_data['oid']]
             if policy.policy_qualifiers:
                 qualifiers = []
                 for q in policy.policy_qualifiers:
@@ -214,6 +248,12 @@ def parse_certificate_extensions(pem_data):
             nc_data['permitted'] = [str(s.value) if hasattr(s, 'value') else str(s) for s in nc.permitted_subtrees]
         if nc.excluded_subtrees:
             nc_data['excluded'] = [str(s.value) if hasattr(s, 'value') else str(s) for s in nc.excluded_subtrees]
+        # The same subtrees typed as a CA's creation takes them ({type, value}): a bare string cannot
+        # tell a dNSName from an rfc822Name or a URI
+        if nc.permitted_subtrees:
+            nc_data['permitted_names'] = [_typed_general_name(s) for s in nc.permitted_subtrees]
+        if nc.excluded_subtrees:
+            nc_data['excluded_names'] = [_typed_general_name(s) for s in nc.excluded_subtrees]
         extensions['name_constraints'] = nc_data
 
     # Signed Certificate Timestamps (SCT) — RFC 6962
@@ -228,13 +268,19 @@ def parse_certificate_extensions(pem_data):
     except x509.ExtensionNotFound:
         pass
 
+    # Everything else, custom extensions included: OID, criticality and raw value
+    shown = set(SHOWN_EXTENSION_OIDS) | ({QC_STATEMENTS_OID} if 'qc_statements' in extensions else set())
+    other = describe_other_extensions(cert.extensions, shown)
+    if other:
+        extensions['other_extensions'] = other
+
     return extensions
 
 
 def parse_certificate_info(pem_data):
     """Parse key info, signature algorithm, and fingerprints from PEM data.
     Returns dict with key_algorithm, key_size, signature_algorithm, fingerprints."""
-    cert = _load_certificate(pem_data)
+    cert = load_certificate(pem_data)
     if not cert:
         return {}
 
@@ -243,7 +289,13 @@ def parse_certificate_info(pem_data):
     # Key algorithm and size
     foreign = describe_public_key(cert)
     pub_key = None if foreign else cert.public_key()
-    if foreign:
+    facts = key_facts(cert)
+    info['security_level'], info['post_quantum'] = facts['security_level'], facts['post_quantum']
+    if facts['post_quantum']:
+        info['key_algorithm'], info['key_size'] = facts['key_algorithm'], None
+        if foreign:
+            info['key_oid'] = foreign['oid']
+    elif foreign:
         info['key_algorithm'] = foreign['label']
         info['key_size'] = foreign['key_size']
         info['key_oid'] = foreign['oid']
@@ -272,9 +324,15 @@ def parse_certificate_info(pem_data):
     # Fingerprints
     der_data = cert.public_bytes(serialization.Encoding.DER)
     info['fingerprint_sha256'] = hashlib.sha256(der_data).hexdigest()
-    info['fingerprint_sha1'] = hashlib.sha1(der_data).hexdigest()
+    info['fingerprint_sha1'] = hashlib.sha1(der_data, usedforsecurity=False).hexdigest()
 
     return info
+
+
+def san_texts(san_value):
+    """Each SAN as "TYPE:value" ("DNS:a.example", "IP:192.0.2.1"), the form of Certificate.san_entries,
+    which knows DNS, IP, Email, URI and UPN; here also DirName, RegisteredID, OtherName(<oid>) and Unknown."""
+    return [f"{e['type']}:{e['value']}" for e in _parse_san(san_value)]
 
 
 def _parse_san(san_value):

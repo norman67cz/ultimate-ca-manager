@@ -5,6 +5,7 @@ from models import db
 from models.ssh import SSHCertificate
 from utils.datetime_utils import utc_now
 from tests.test_ssh import _create_ssh_ca, _generate_test_ssh_key, post_json
+from tests.ssh_cleanup import ssh_rows_stay_in_their_module  # noqa: F401
 
 MSG = 'Cannot delete a valid, non-revoked SSH certificate. Revoke it first.'
 
@@ -32,11 +33,13 @@ def test_valid_certificate_refused(app, auth_client):
     assert _exists(app, cid)
 
 
-def test_revoked_certificate_deleted(app, auth_client):
+def test_revoked_certificate_kept_until_it_expires(app, auth_client):
     cid = _issue(auth_client)
     post_json(auth_client, f'/api/v2/ssh/certificates/{cid}/revoke', {'reason': 'unspecified'})
-    assert auth_client.delete(f'/api/v2/ssh/certificates/{cid}').status_code == 204
-    assert not _exists(app, cid)
+    r = auth_client.delete(f'/api/v2/ssh/certificates/{cid}')
+    assert r.status_code == 409
+    assert 'stays in the KRL until it expires' in r.get_json()['message']
+    assert _exists(app, cid)
 
 
 def test_expired_certificate_deleted(app, auth_client):

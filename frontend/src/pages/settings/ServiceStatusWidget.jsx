@@ -1,17 +1,19 @@
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Power, ArrowClockwise } from '@phosphor-icons/react'
-import {
-  Button, LoadingSpinner, DetailSection, DetailGrid, DetailField,
-  ServiceReconnectOverlay
-} from '../../components'
+import { ServiceReconnectOverlay } from '../../components'
+import { Btn, Facts, SkeletonPanel } from '../../components/atelier'
+import { SettingsGroup } from '../../components/atelier/SettingsView'
+import { formatBytes } from '../../lib/fileSize'
+import { compactAgo } from '../../lib/relativeTime'
 import { systemService } from '../../services'
 import { useNotification } from '../../contexts'
 import { useServiceReconnect } from '../../hooks'
 import { usePermission } from '../../hooks'
+import { fact } from '../../components/atelier/facts'
+import { useSectionLoad } from '../../hooks/useSectionLoad'
 
 export default function ServiceStatusWidget() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { showError, showConfirm } = useNotification()
   const { canWrite } = usePermission()
   const [status, setStatus] = useState(null)
@@ -19,9 +21,9 @@ export default function ServiceStatusWidget() {
   const [restarting, setRestarting] = useState(false)
   const { reconnecting, status: reconnectStatus, attempt, countdown, waitForRestart, cancel } = useServiceReconnect()
 
-  const fetchStatus = async () => {
+  const fetchStatus = async (opening = false) => {
     try {
-      const response = await systemService.getServiceStatus()
+      const response = await systemService.getServiceStatus({ reuse: opening === true })
       setStatus(response.data)
     } catch {
       setStatus(null)
@@ -30,21 +32,12 @@ export default function ServiceStatusWidget() {
     }
   }
 
+  const track = useSectionLoad()
   useEffect(() => {
-    fetchStatus()
-    const interval = setInterval(fetchStatus, 30000)
+    track(fetchStatus(true))
+    const interval = setInterval(() => fetchStatus(), 30000)
     return () => clearInterval(interval)
-  }, [])
-
-  const formatUptime = (seconds) => {
-    if (!seconds) return '-'
-    const days = Math.floor(seconds / 86400)
-    const hours = Math.floor((seconds % 86400) / 3600)
-    const mins = Math.floor((seconds % 3600) / 60)
-    if (days > 0) return `${days}d ${hours}h ${mins}m`
-    if (hours > 0) return `${hours}h ${mins}m`
-    return `${mins}m`
-  }
+  }, [track]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleRestart = async () => {
     const confirmed = await showConfirm(t('settings.restartConfirmMessage'), {
@@ -58,8 +51,8 @@ export default function ServiceStatusWidget() {
     try {
       await systemService.restartService()
       waitForRestart()
-    } catch {
-      showError(t('settings.restartFailed'))
+    } catch (e) {
+      showError(e?.message || t('settings.restartFailed'))
       setRestarting(false)
     }
   }
@@ -69,35 +62,32 @@ export default function ServiceStatusWidget() {
       {reconnecting && (
         <ServiceReconnectOverlay status={reconnectStatus} attempt={attempt} countdown={countdown} onCancel={cancel} />
       )}
-      <DetailSection title={t('settings.serviceStatus')} icon={Power} iconClass="icon-bg-orange" className="mt-4">
-      {loading ? (
-        <LoadingSpinner size="sm" />
-      ) : status ? (
-        <div className="space-y-3">
-          <DetailGrid columns={2}>
-            <DetailField label={t('settings.version')} value={`v${status.version}`} />
-            <DetailField label="PID" value={status.pid} />
-            <DetailField label={t('settings.uptime')} value={formatUptime(status.uptime_seconds)} />
-            <DetailField label={t('settings.memory')} value={`${status.memory_mb} MB`} />
-            <DetailField label="Python" value={status.python_version} />
-            <DetailField label={t('settings.environment')} value={status.is_docker ? 'Docker' : 'System'} />
-          </DetailGrid>
-          {canWrite('settings') && !status.is_docker && (
-            <div className="pt-2">
-              <Button type="button" variant="outline" onClick={handleRestart} disabled={restarting}>
-                <ArrowClockwise size={16} className={restarting ? 'spin' : ''} />
-                {restarting ? t('settings.restarting') : t('settings.restartService')}
-              </Button>
-            </div>
-          )}
-          {status.is_docker && (
-            <p className="text-xs text-text-tertiary pt-2">{t('settings.dockerRestartNotice')}</p>
-          )}
-        </div>
-      ) : (
-        <p className="text-secondary">{t('settings.serviceStatusUnavailable')}</p>
-      )}
-    </DetailSection>
+      <SettingsGroup legend={t('settings.serviceStatus')} grid={false}>
+        {loading ? (
+          <SkeletonPanel label={t('common.loading')} />
+        ) : status ? (
+          <>
+            <Facts items={[
+              fact(t('settings.version'), status.version),
+              fact('PID', status.pid),
+              fact(t('settings.about.started'), status.uptime_seconds ? compactAgo(new Date(Date.now() - status.uptime_seconds * 1000), t) : null),
+              fact(t('settings.memory'), status.memory_mb ? formatBytes(status.memory_mb * 1024 * 1024, i18n?.language) : null),
+              fact('Python', status.python_version),
+              [t('settings.environment'), status.is_docker ? 'Docker' : t('settings.about.envNative')],
+            ]} />
+            {canWrite('settings') && !status.is_docker && (
+              <div className="settings-actions">
+                <Btn icon="refresh" onClick={handleRestart} disabled={restarting}>
+                  {restarting ? t('settings.restarting') : t('settings.restartService')}
+                </Btn>
+              </div>
+            )}
+            {status.is_docker && <p className="group-hint">{t('settings.dockerRestartNotice')}</p>}
+          </>
+        ) : (
+          <p className="group-hint">{t('settings.serviceStatusUnavailable')}</p>
+        )}
+      </SettingsGroup>
     </>
   )
 }

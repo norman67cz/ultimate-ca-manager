@@ -26,3 +26,47 @@ Contact: licensing@ucm.tools
 
 Versions released before 2.243 remain available under their original licence,
 BSD 3-Clause with the Commons Clause. This change is not retroactive.
+
+---
+
+THIRD-PARTY FONTS AND STYLESHEET
+
+The web interface ships these fonts, unmodified, under frontend/dist/fonts/
+(frontend/public/fonts/ in the source), each with its licence text beside it:
+
+- IBM Plex Sans 3.201 (Regular, Medium, SemiBold, Bold),
+  Copyright 2019 IBM Corp., https://github.com/IBM/plex,
+  SIL Open Font License 1.1 (LICENSE-IBMPlexSans.txt).
+- IBM Plex Serif 3.006 (Regular, SemiBold),
+  Copyright 2020 IBM Corp., https://github.com/IBM/plex,
+  SIL Open Font License 1.1 (LICENSE-IBMPlexSerif.txt).
+- Fira Code 6.002 (Regular, Medium, SemiBold),
+  Copyright 2014-2021 The Fira Code Project Authors, https://github.com/tonsky/FiraCode,
+  SIL Open Font License 1.1 (LICENSE-FiraCode.txt).
+
+The web interface's stylesheet includes the Preflight base styles of Tailwind CSS 3.4.19
+(frontend/src/styles/preflight.css), https://github.com/tailwindlabs/tailwindcss,
+under the MIT License:
+
+  Copyright (c) Tailwind Labs, Inc.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+The other third-party components of each release, with their declared
+licences, are listed in its SBOM (docs/SBOM.md).

@@ -4,6 +4,8 @@ import path from 'path'
 
 export default defineConfig({
   plugins: [react()],
+  // Per checkout: node_modules may be a link shared by several checkouts
+  cacheDir: path.resolve(__dirname, '.vite'),
   define: {
     __APP_VERSION__: JSON.stringify('test'),
   },
@@ -21,11 +23,6 @@ export default defineConfig({
       },
     },
     pool: 'forks',
-    maxForks: 2,
-    minForks: 1,
-    forks: {
-      execArgv: ['--max-old-space-size=4096'],
-    },
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
@@ -36,7 +33,7 @@ export default defineConfig({
         '**/*.d.ts',
         'src/main.jsx',
         'src/App.jsx',
-        'src/pages/**',  // Pages are integration-tested via E2E
+        'src/pages/**',  // Pages: no CI job runs the browser E2E suite yet, so this is uncovered
         'src/hooks/**',  // Hooks tested via component tests
         'src/contexts/**'  // Contexts tested via component tests
       ],

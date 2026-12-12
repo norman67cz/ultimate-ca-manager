@@ -10,6 +10,7 @@ from models import db
 from models.policy import CertificatePolicy, ApprovalRequest
 from datetime import date, timedelta
 from utils.datetime_utils import utc_now
+from utils.validity import SECONDS_PER_DAY as _DAY
 from utils import key_algorithms
 import copy
 import compliance_profiles
@@ -28,11 +29,35 @@ APPROVAL_REQUEST_LIFETIME = timedelta(days=7)
 
 
 _REQUEST_LABELS = {'renewal': 'Renewal', 'revocation': 'Revocation',
-                   'ca_revocation': 'CA revocation'}
+                   'ca_revocation': 'CA revocation', 'cross_revocation': 'Cross-certificate revocation'}
 
 
 class PolicyViolation(ValueError):
     """A request breaks a policy Rule (#335); the message names the rule."""
+
+
+class RequestedValidityRefused(PolicyViolation):
+    """A policy refuses the notAfter the requester fixed: no other key or CSR lifts it."""
+
+
+class DnsNameCountRefused(PolicyViolation):
+    """A policy refuses the number of DNS names; *policies* judge another count, such as an
+    ACME order's own names, which a CSR repeating a name exceeds without them doing so."""
+
+    def __init__(self, message, policies=()):
+        super().__init__(message)
+        self.policies = list(policies)
+
+
+def _dns_count_violation(rules, policy_name, dns_name_count):
+    """The refusal of *dns_name_count* by ``san_restrictions.max_dns_names``, or None."""
+    san_rules = rules.get('san_restrictions') or {}
+    max_dns = san_rules.get('max_dns_names') if isinstance(san_rules, dict) else None
+    if (dns_name_count is not None and isinstance(max_dns, int)
+            and not isinstance(max_dns, bool) and max_dns > 0
+            and dns_name_count > max_dns):
+        return f'{dns_name_count} DNS names exceed the {max_dns} allowed by policy "{policy_name}"'
+    return None
 
 
 # Signature hashes a policy can allow, weakest first
@@ -141,7 +166,7 @@ def _certification_messages(rules, name, req, verb):
     return []
 
 
-def _rule_messages(rules, name, req, advisory=False):
+def _rule_messages(rules, name, req, advisory=False, key_rule=None, key_rule_rsa=None):
     """Why the request *req* breaks the key, hash, scheme, date, HSM and TSA
     rules of one policy; with *advisory* the wording is a recommendation."""
     from services.template_service import _normalize_key_type_label
@@ -158,9 +183,12 @@ def _rule_messages(rules, name, req, advisory=False):
                 out.append(
                     f'Policy "{name}" lists no known key type in allowed_key_types '
                     f'({", ".join(str(a) for a in allowed)}): issuance is refused until it is corrected')
-        elif requested not in labels:
+        elif not (key_rule(requested) if key_rule else requested in labels):
+            shown = sorted(labels)
+            if key_rule_rsa:  # the rule admits RSA sizes no list holds: say the rule instead
+                shown = [key_rule_rsa] + [label for label in shown if not label.startswith('RSA-')]
             out.append(f'Key type {requested or key_type} {verb} policy "{name}" '
-                       f'(allowed: {", ".join(sorted(labels))})')
+                       f'(allowed: {", ".join(shown)})')
 
     allowed_digests = _rule_digests(rules)
     digest = req.get('digest')
@@ -176,7 +204,8 @@ def _rule_messages(rules, name, req, advisory=False):
         out.append(f'Signature scheme {scheme} {verb} policy "{name}" '
                    f'(allowed: {", ".join(schemes)}){hint}')
 
-    pq = key_type if _is_pq_label(key_type) else (scheme if scheme in ('ml_dsa', 'slh_dsa') else None)
+    # The registry reads every spelling; the prefix still catches SLH-DSA, which it lacks
+    pq = key_type if (key_algorithms.is_post_quantum(key_type) or _is_pq_label(key_type)) else (scheme if scheme in ('ml_dsa', 'slh_dsa') else None)
     if rules.get('pq_standalone') is True and pq and not advisory and not req.get('pq_hybrid'):
         out.append(f'A post-quantum key or signature ({pq}) alone {verb} policy "{name}": '
                    f'pair it with a classical certificate')
@@ -213,10 +242,14 @@ class SystemPolicy:
     priority = 0
     requires_approval = False
 
-    def __init__(self, name, rules, kind=None):
+    def __init__(self, name, rules, kind=None, key_rule=None, key_rule_rsa=None):
         self.name = name
         self._rules = rules
         self.kind = kind  # 'profile' for a compliance profile
+        # Predicate on a requested label, in place of membership in allowed_key_types,
+        # and the RSA sizes it admits as a refusal states them
+        self.key_rule = key_rule
+        self.key_rule_rsa = key_rule_rsa
 
     def get_rules(self):
         return copy.deepcopy(self._rules)
@@ -226,10 +259,13 @@ def fips_policy():
     """The policy FIPS mode puts ahead of all others, None outside FIPS mode."""
     if not fips_mode.enabled():
         return None
+    # allowed_key_types is what forms offer; issuance admits every RSA size the FIPS rule does
     return SystemPolicy('FIPS mode', {
         'allowed_key_types': list(key_algorithms.fips_approved_labels()),
         'allowed_digests': list(POLICY_DIGESTS),
-    })
+    }, key_rule=key_algorithms.fips_approved_key_label,
+        key_rule_rsa=f'RSA of an even length from {key_algorithms.FIPS_RSA_MIN_BITS} to '
+                     f'{key_algorithms.FIPS_RSA_MAX_BITS} bits')
 
 
 def with_system_policies(policies, ca_id=None):
@@ -331,9 +367,10 @@ class PolicyEvaluationService:
 
     @staticmethod
     def enforce_rules(policies: list, *, key_type=None, dns_name_count=None,
-                      validity_days=None, digest=None, context=None, notify=True,
+                      validity_days=None, validity_seconds=None, digest=None, context=None, notify=True,
                       ca_id=None, signer=None, signer_scheme=None, signer_storage=None,
-                      signer_certification=None, not_after=None, tsa_signer=False, pq_hybrid=False, notices=None):
+                      signer_certification=None, not_after=None, not_before=None, tsa_signer=False,
+                      pq_hybrid=False, notices=None):
         """Apply the Rules of *policies* to a request (#335).
 
         Returns ``(violations, validity_days, capped_by)``: the
@@ -341,20 +378,23 @@ class PolicyEvaluationService:
         (``allowed_key_types``, ``allowed_digests``, ``allowed_signature_schemes``,
         ``key_type_horizons``, ``key_type_issue_until``, ``require_hsm_ca_key``,
         ``hsm_certifications``, ``tsa_signer_key_types``, ``pq_standalone``, ``san_restrictions.max_dns_names``),
-        the validity capped by the lowest ``max_validity_days``
-        among the policies, and the name of the policy that set that cap, or
-        ``None`` when nothing was shortened. Parameters left ``None`` are not
+        the validity capped by the lowest ``max_validity_days`` or
+        ``max_validity_seconds`` among the policies, and the name of the policy
+        that set that cap, or ``None`` when nothing was shortened. The validity
+        comes back in the unit it was given: *validity_seconds* (#477) wins over
+        *validity_days*; a day count capped below one day is refused. Parameters left ``None`` are not
         checked. The system policies (FIPS mode, and the compliance profile of
         *ca_id* when given) apply whatever the list.
         Key types compare in the template label form (RSA-2048,
         EC-P256), whatever spelling the request used; *digest* is the hash the
-        signature is computed with (None for Ed25519/Ed448 signers).
+        signature is computed with (None for Ed25519, Ed448 and ML-DSA signers).
 
         *signer* (a CA row or its loaded signing key) gives the signature scheme
         and key storage the rules read; *signer_scheme* and *signer_storage*
         say them when no signer exists yet (*signer_certification*: the
         certification declared for its HSM). The end of the certificate is
-        *not_after* (a date), else today plus the capped validity. *tsa_signer*
+        *not_after* (a date), else *not_before* (a datetime, default now) plus the
+        capped validity. *tsa_signer*
         marks a TSA signing certificate. The ``advisories`` of each policy are
         appended to *notices* (a list) and never refuse anything.
 
@@ -373,44 +413,49 @@ class PolicyEvaluationService:
         checked = with_system_policies(policies, ca_id)
         rules_of = [policy.get_rules() or {} for policy in checked]
 
-        effective_validity = validity_days
+        in_seconds = validity_seconds is not None
+        effective = (int(validity_seconds) if in_seconds
+                     else None if validity_days is None else int(validity_days) * _DAY)
         capped_by = None
         for policy, rules in zip(checked, rules_of):
-            max_validity = rules.get('max_validity_days')
-            if (effective_validity is not None and isinstance(max_validity, int)
-                    and not isinstance(max_validity, bool) and max_validity > 0
-                    and effective_validity > max_validity):
-                effective_validity = max_validity
-                capped_by = policy.name
+            for key, unit in (('max_validity_days', _DAY), ('max_validity_seconds', 1)):
+                cap = rules.get(key)
+                if (effective is not None and isinstance(cap, int) and not isinstance(cap, bool)
+                        and cap > 0 and effective > cap * unit):
+                    effective, capped_by = cap * unit, policy.name
+        effective_validity = effective if in_seconds else validity_days
+        sub_day = None
+        if not in_seconds and capped_by:
+            effective_validity = effective // _DAY
+            if effective_validity < 1:  # the day paths (CAs, TSA) never issue under a day
+                effective_validity = validity_days
+                from utils.validity import format_duration
+                sub_day = (f'Policy "{capped_by}" caps validity at {format_duration(effective)}, '
+                           f'shorter than the one day this certificate allows')
 
         today = utc_now().date()
         end = not_after
-        if end is None and effective_validity is not None:
-            end = (utc_now() + timedelta(days=effective_validity)).date()
+        if end is None and effective is not None:
+            end = ((not_before or utc_now()) + timedelta(seconds=effective)).date()
         req = {'key_type': key_type, 'digest': digest, 'signer_scheme': signer_scheme,
                'signer_storage': signer_storage, 'signer_certification': signer_certification,
                'not_after': end, 'today': today,
                'tsa_signer': tsa_signer, 'pq_hybrid': pq_hybrid}
-        violations = []
+        violations = [sub_day] if sub_day else []
         by_policy = {}
         for policy, rules in zip(checked, rules_of):
             before = len(violations)
-            violations += _rule_messages(rules, policy.name, req)
+            violations += _rule_messages(rules, policy.name, req, key_rule=getattr(policy, 'key_rule', None),
+                                         key_rule_rsa=getattr(policy, 'key_rule_rsa', None))
             advisories = rules.get('advisories')
             if notices is not None and isinstance(advisories, dict):
                 for text in _rule_messages(advisories, policy.name, req, advisory=True):
                     if text not in notices:
                         notices.append(text)
 
-            san_rules = rules.get('san_restrictions') or {}
-            max_dns = san_rules.get('max_dns_names') if isinstance(san_rules, dict) else None
-            if (dns_name_count is not None and isinstance(max_dns, int)
-                    and not isinstance(max_dns, bool) and max_dns > 0
-                    and dns_name_count > max_dns):
-                violations.append(
-                    f'{dns_name_count} DNS names exceed the {max_dns} allowed by policy '
-                    f'"{policy.name}"'
-                )
+            count_refused = _dns_count_violation(rules, policy.name, dns_name_count)
+            if count_refused:
+                violations.append(count_refused)
             if len(violations) > before:
                 by_policy[id(policy)] = violations[before:]
         if by_policy and notify:
@@ -420,6 +465,12 @@ class PolicyEvaluationService:
             except Exception as e:  # never turns a refusal into a 500
                 logger.warning("Policy violation notification failed: %s", e)
         return violations, effective_validity, capped_by
+
+    @staticmethod
+    def dns_name_count_violations(policies: list, dns_name_count, ca_id=None):
+        """The messages of enforce_rules that refuse *dns_name_count* alone."""
+        return [msg for policy in with_system_policies(policies, ca_id)
+                if (msg := _dns_count_violation(policy.get_rules() or {}, policy.name, dns_name_count))]
 
     @staticmethod
     def allowed_digests(policies: list):
@@ -435,41 +486,54 @@ class PolicyEvaluationService:
     @staticmethod
     def choose_digest(policies: list, default='sha256'):
         """The digest for a path whose hash nobody chose: *default* when the
-        policies accept it, else the weakest one they all accept. An explicit
-        choice (template, ACME profile, CA form) is checked, never replaced."""
+        policies accept it, else the weakest they all accept that is at least as
+        strong, else the strongest they accept. An explicit choice (template,
+        ACME profile, CA form) is checked, never replaced."""
         default = normalize_digest(default) or 'sha256'
         allowed = PolicyEvaluationService.allowed_digests(policies)
         if not allowed or default in allowed:
             return default
-        return allowed[0]
+        floor = POLICY_DIGESTS.index(default)
+        stronger = [d for d in allowed if POLICY_DIGESTS.index(d) > floor]
+        return stronger[0] if stronger else allowed[-1]
 
     @staticmethod
     def checked_signing_hash(policies: list, ca_key, digest=None, *, explicit=True,
                              key_type=None, context=None, validity_days=None, not_after=None,
-                             tsa_signer=False, notices=None, ca_id=None):
-        """``(hash for builder.sign(), violations)``. An implicit *digest* yields
-        to the weakest one the policies allow; the hash the key really signs
-        with (HSM-bound, None for Ed25519/Ed448) is then checked with *key_type*,
-        and *ca_key* (its scheme and storage) against the signature rules."""
+                             tsa_signer=False, notices=None, ca_id=None, pq_hybrid=False, notify=True,
+                             validity_seconds=None, capped=None):
+        """``(hash for builder.sign(), violations)``. Without *digest*, the one
+        matching the CA key; an implicit *digest* is a preference kept while the
+        policies allow it, else the CA key's yields to them. The hash the key really
+        signs with (HSM-bound, None for Ed25519, Ed448 and ML-DSA) is then checked
+        with *key_type*, and *ca_key* (its scheme and storage) against the signature rules.
+        *capped* (a dict) receives the capped ``validity`` and the ``policy`` that capped it."""
         from cryptography.hazmat.primitives import hashes
         from services.trust_store.constants import hash_algorithm
+        from utils.issuance_defaults import digest_for_key
         from utils.signing_hash import signing_hash_for
-        key_default = key_algorithms.default_digest_for_key(ca_key)
-        name = str(digest or key_default).strip().lower()
-        if not explicit:
-            # SHA-256 is the callers' placeholder default: the key's registry digest stands in
-            name = PolicyEvaluationService.choose_digest(
-                policies, key_default if name == 'sha256' else name)
-        try:
-            requested = hash_algorithm(name)
-        except ValueError as e:
-            return hashes.SHA256(), [str(e)]
+        key_default = digest_for_key(ca_key)  # None: the key takes no digest
+        requested = None
+        if digest or key_default:
+            name = str(digest or key_default).strip().lower()
+            if not explicit:
+                preferred = normalize_digest(digest)
+                allowed = PolicyEvaluationService.allowed_digests(policies)
+                name = (preferred if preferred and (not allowed or preferred in allowed)
+                        else PolicyEvaluationService.choose_digest(policies, key_default))
+            try:
+                requested = hash_algorithm(name)
+            except ValueError as e:
+                return hashes.SHA256(), [str(e)]
         sign_hash = signing_hash_for(ca_key, requested)
-        violations, _, _ = PolicyEvaluationService.enforce_rules(
+        violations, validity, capped_by = PolicyEvaluationService.enforce_rules(
             policies, key_type=key_type,
             digest=sign_hash.name if sign_hash is not None else None, context=context,
-            signer=ca_key, validity_days=validity_days, not_after=not_after,
-            tsa_signer=tsa_signer, notices=notices, ca_id=ca_id)
+            signer=ca_key, validity_days=validity_days, validity_seconds=validity_seconds,
+            not_after=not_after, tsa_signer=tsa_signer, notices=notices, ca_id=ca_id,
+            pq_hybrid=pq_hybrid, notify=notify)
+        if capped is not None:
+            capped.update(validity=validity, policy=capped_by)
         return sign_hash, violations
 
     @staticmethod
@@ -521,7 +585,8 @@ class PolicyEvaluationService:
         """What the policies in scope leave of the signature rules, for a form:
         ``allowed_signature_schemes`` (intersection, None when unrestricted),
         ``key_type_horizons`` and ``key_type_issue_until`` (earliest date per
-        label, ISO strings), ``require_hsm_ca_key`` and ``tsa_signer_key_types``."""
+        label, ISO strings), ``require_hsm_ca_key``, ``tsa_signer_key_types`` and
+        ``pq_standalone`` (a post-quantum key only in a hybrid pair)."""
         return PolicyEvaluationService.signature_rules_of(
             PolicyEvaluationService.applicable_policies(ca_id, template_id))
 
@@ -530,10 +595,11 @@ class PolicyEvaluationService:
         """``effective_signature_rules`` for an explicit list of policies."""
         schemes = None
         horizons, issue_until, tsa = {}, {}, None
-        hsm = False
+        hsm = pq_paired_only = False
         certifications = None
         for policy in policies:
             rules = policy.get_rules() or {}
+            pq_paired_only = pq_paired_only or rules.get('pq_standalone') is True
             allowed = rules.get('allowed_signature_schemes')
             if isinstance(allowed, list) and allowed:
                 keep = [s for s in SIGNATURE_SCHEMES if s in allowed]
@@ -559,6 +625,7 @@ class PolicyEvaluationService:
             'hsm_certifications': ({k: v.isoformat() if v else None for k, v in sorted(certifications.items())}
                                    if certifications is not None else None),
             'tsa_signer_key_types': sorted(tsa) if tsa is not None else None,
+            'pq_standalone': pq_paired_only,
         }
 
     @staticmethod
@@ -585,17 +652,23 @@ class PolicyEvaluationService:
         if not names:
             return False
         
-        # Check if any name matches the pattern
-        for name in names:
-            name = str(name)
-            if dns_pattern == '*.':
-                # Wildcard policy: matches if name starts with *.
-                if name.startswith('*.'):
-                    return True
-            elif name.startswith(dns_pattern) or name.endswith(dns_pattern):
-                return True
-        
-        return False
+        return any(PolicyEvaluationService._dns_pattern_covers(dns_pattern, str(name)) for name in names)
+
+    @staticmethod
+    def _dns_pattern_covers(pattern: str, name: str) -> bool:
+        """Label match, case and root dot ignored (RFC 4343): ``*.x`` and ``.x`` cover
+        the names under x, ``x`` covers x too; ``*.`` covers wildcard names only."""
+        if pattern.strip() in ('*.', '*'):
+            return name.strip().startswith('*.')
+        name = name.strip().lower().rstrip('.')
+        if name.startswith('dns:'):
+            name = name[4:].strip()
+        base = pattern.strip().lower().rstrip('.')
+        subdomains_only = base.startswith(('*.', '.'))
+        base = base[2:] if base.startswith('*.') else base.lstrip('.')
+        if not base:
+            return True
+        return name.endswith('.' + base) or (not subdomains_only and name == base)
 
     @staticmethod
     def create_approval_request(
@@ -617,8 +690,11 @@ class PolicyEvaluationService:
         Returns:
             The created ApprovalRequest
         """
+        from services.approval_gate import request_scope_ca
+        ca = request_scope_ca(request_type, request_data)
         approval = ApprovalRequest(
             request_type=request_type,
+            ca_id=ca.id if ca is not None else None,
             policy_id=policy.id,
             requester_id=requester_id,
             requester_comment=comment or (

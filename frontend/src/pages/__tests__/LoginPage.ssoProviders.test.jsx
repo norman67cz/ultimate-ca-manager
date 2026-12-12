@@ -9,7 +9,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, act, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 const services = vi.hoisted(() => ({
   getSsoProviders: vi.fn(),
@@ -51,21 +51,28 @@ vi.mock('../../services/auth.service', () => ({
 }))
 
 vi.mock('../../services/auth-methods.service', () => ({
-  authMethodsService: { detectMethods: services.detectMethods },
+  authMethodsService: { detectMethods: services.detectMethods, isWebAuthnSupported: () => false },
 }))
 
 import LoginPage from '../LoginPage'
+import { apiContract } from '../../test/apiContract.js'
 
 function renderLogin() {
   return render(<MemoryRouter initialEntries={['/login']}><LoginPage /></MemoryRouter>)
 }
 
 const networkError = () => Object.assign(new Error('Network error'), { status: 0 })
+// The retry listens for 'online' once the failure is known, from a passive effect that may run after
+// the form shows: send the event until the retry starts, well before its 2 s fallback timer
+const goOnline = () => waitFor(() => {
+  if (services.getSsoProviders.mock.calls.length < 2) act(() => { window.dispatchEvent(new Event('online')) })
+  expect(services.getSsoProviders).toHaveBeenCalledTimes(2)
+})
 
 describe('LoginPage — SSO provider loading', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    services.isEmailConfigured.mockResolvedValue({ configured: false })
+    services.isEmailConfigured.mockResolvedValue({ data: apiContract('auth_email_configured') })
     services.detectMethods.mockResolvedValue({ password: true, mtls: false })
   })
 
@@ -76,14 +83,14 @@ describe('LoginPage — SSO provider loading', () => {
   it('shows the SSO button when providers load', async () => {
     services.getSsoProviders.mockResolvedValue(PROVIDERS)
     renderLogin()
-    expect(await screen.findByText('Company SSO')).toBeInTheDocument()
+    expect(await screen.findByText(/^Company SSO · /)).toBeInTheDocument()
   })
 
   it('keeps the SSO button when /auth/methods fails', async () => {
     services.getSsoProviders.mockResolvedValue(PROVIDERS)
     services.detectMethods.mockRejectedValue(networkError())
     renderLogin()
-    expect(await screen.findByText('Company SSO')).toBeInTheDocument()
+    expect(await screen.findByText(/^Company SSO · /)).toBeInTheDocument()
   })
 
   it('reloads the providers when the browser comes back online', async () => {
@@ -93,12 +100,11 @@ describe('LoginPage — SSO provider loading', () => {
     renderLogin()
 
     // Login form is shown without SSO buttons after the failed load.
-    expect(await screen.findByText('auth.signInToContinue')).toBeInTheDocument()
-    expect(screen.queryByText('Company SSO')).not.toBeInTheDocument()
+    expect(await screen.findByText('auth.page.lead')).toBeInTheDocument()
+    expect(screen.queryByText(/^Company SSO · /)).not.toBeInTheDocument()
 
-    await act(async () => { window.dispatchEvent(new Event('online')) })
-
-    expect(await screen.findByText('Company SSO')).toBeInTheDocument()
+    await goOnline()
+    expect(await screen.findByText(/^Company SSO · /)).toBeInTheDocument()
     expect(services.getSsoProviders).toHaveBeenCalledTimes(2)
   })
 
@@ -112,14 +118,14 @@ describe('LoginPage — SSO provider loading', () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(services.getSsoProviders).toHaveBeenCalledTimes(1)
-    expect(screen.queryByText('Company SSO')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Company SSO · /)).not.toBeInTheDocument()
 
     // First retry after 2 s fails, second one after another 4 s succeeds.
     await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(services.getSsoProviders).toHaveBeenCalledTimes(2)
     await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
     expect(services.getSsoProviders).toHaveBeenCalledTimes(3)
-    expect(screen.getByText('Company SSO')).toBeInTheDocument()
+    expect(screen.getByText(/^Company SSO · /)).toBeInTheDocument()
 
     // No further requests once the providers are loaded.
     await act(async () => { await vi.advanceTimersByTimeAsync(60000) })
@@ -138,20 +144,18 @@ describe('LoginPage — SSO provider loading', () => {
     it('reselects it as the first load would have', async () => {
       services.getSsoProviders.mockRejectedValueOnce(networkError()).mockResolvedValue(LDAP)
       renderLogin()
-      expect(await screen.findByText('auth.continueAs')).toBeInTheDocument()
-      await act(async () => { window.dispatchEvent(new Event('online')) })
-      expect(await screen.findByText('auth.signingInWith')).toBeInTheDocument()
+      expect(await screen.findByLabelText('auth.page.username')).toHaveValue('alice')
+      await goOnline()
+      expect(await screen.findByText('auth.signingInWith LDAP')).toBeInTheDocument()
     })
 
     it('leaves the form alone once the user has moved on', async () => {
       services.getSsoProviders.mockRejectedValueOnce(networkError()).mockResolvedValue(LDAP)
       renderLogin()
-      fireEvent.click(await screen.findByText('auth.continueAs'))
-      await waitFor(() => expect(services.detectMethods).toHaveBeenCalledWith('alice'))
-      await act(async () => { window.dispatchEvent(new Event('online')) })
-      await waitFor(() => expect(services.getSsoProviders).toHaveBeenCalledTimes(2))
+      fireEvent.change(await screen.findByLabelText('auth.page.password'), { target: { value: 'p' } })
+      await goOnline()
       await act(async () => {})
-      expect(screen.queryByText('auth.signingInWith')).not.toBeInTheDocument()
+      expect(screen.queryByText('auth.signingInWith LDAP')).not.toBeInTheDocument()
     })
   })
 })

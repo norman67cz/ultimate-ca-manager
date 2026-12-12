@@ -18,7 +18,7 @@ from cryptography.x509 import ocsp
 from cryptography.x509.oid import CRLEntryExtensionOID, NameOID
 from sqlalchemy import create_engine, text
 
-from models import db, CA, Certificate, RevokedSerial, SystemConfig
+from models import db, CA, Certificate, OCSPResponse, RevokedSerial, SystemConfig
 from services.crl.query import CRLQueryMixin
 from services.crl_service import CRLService
 from services.ocsp_service import OCSPService
@@ -103,7 +103,7 @@ def backend(request, app):
 def _make_ca(*, delta=False):
     tag = uuid.uuid4().hex[:10]
     ca_key = _key()
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'B6 CA {tag}')])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'Persist CA {tag}')])
     now = datetime.now(timezone.utc)
     ca_cert = (x509.CertificateBuilder()
                .subject_name(name).issuer_name(name)
@@ -115,7 +115,7 @@ def _make_ca(*, delta=False):
                .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
                               critical=False)
                .sign(ca_key, hashes.SHA256()))
-    ca = CA(refid=f'b6-ca-{tag}', descr=f'B6 CA {tag}', serial=0,
+    ca = CA(refid=f'persist-ca-{tag}', descr=f'Persist CA {tag}', serial=0,
             prv=base64.b64encode(ca_key.private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                 serialization.NoEncryption())).decode(),
@@ -143,10 +143,12 @@ def _issue(ca_key, ca_cert, serial):
 def _store(ca, leaf, column=None, *, revoked=False, reason='keyCompromise',
            valid_to='default', revoked_at=None):
     now = _now()
+    # A spelling other than the canonical one is a row migration 144 left pending: raw SQL
+    legacy = column is not None and column != str(leaf.serial_number)
     row = Certificate(
-        refid=f'b6-cert-{uuid.uuid4().hex[:10]}', descr='b6', caref=ca.refid,
+        refid=f'persist-cert-{uuid.uuid4().hex[:10]}', descr='persist', caref=ca.refid,
         crt=base64.b64encode(leaf.public_bytes(serialization.Encoding.PEM)).decode(),
-        serial_number=column if column is not None else str(leaf.serial_number),
+        serial_number=None if legacy else str(leaf.serial_number),
         subject=leaf.subject.rfc4514_string(), issuer=leaf.issuer.rfc4514_string(),
         revoked=revoked,
         revoked_at=(revoked_at or now) if revoked else None,
@@ -156,6 +158,11 @@ def _store(ca, leaf, column=None, *, revoked=False, reason='keyCompromise',
     )
     db.session.add(row)
     db.session.commit()
+    if legacy:
+        db.session.execute(text(f'UPDATE {Certificate.__tablename__} SET serial_number = :s WHERE id = :i'),
+                           {'s': column, 'i': row.id})
+        db.session.commit()
+        db.session.refresh(row)
     return row
 
 
@@ -299,13 +306,21 @@ class TestFullCrl:
         assert set(entries) == {SERIAL_A, SERIAL_B}
         assert all(_reason(e) == x509.ReasonFlags.superseded for e in entries.values())
 
-    def test_a_record_its_unrevoked_certificate_still_carries_is_dropped(self, backend):
-        """A lifted revocation the record outlived: the certificate still holds
-        the serial and is valid, so the CRL must not list it."""
+    def test_a_hold_record_its_unrevoked_certificate_still_carries_is_listed(self, backend):
+        """A record says revoked with no exception: the holds a lift left were deleted once (154)."""
         ca, ca_key, ca_cert = _make_ca()
         row = _store(ca, _issue(ca_key, ca_cert, SERIAL_A), str(SERIAL_A))
         _persist(ca, format(SERIAL_A, 'X'), reason='certificateHold', certificate_id=row.id)
-        assert set(_entries(_full_crl(ca))) == set()
+        entries = _entries(_full_crl(ca))
+        assert set(entries) == {SERIAL_A}
+        assert _reason(entries[SERIAL_A]) == x509.ReasonFlags.certificate_hold
+
+    def test_a_final_record_its_unrevoked_certificate_still_carries_is_listed(self, backend):
+        """Non-regression: a final reason was listed before the hold exception went too."""
+        ca, ca_key, ca_cert = _make_ca()
+        row = _store(ca, _issue(ca_key, ca_cert, SERIAL_A), str(SERIAL_A))
+        _persist(ca, format(SERIAL_A, 'X'), reason='keyCompromise', certificate_id=row.id)
+        assert set(_entries(_full_crl(ca))) == {SERIAL_A}
 
     def test_the_live_record_wins_over_the_persistent_one(self, backend):
         ca, ca_key, ca_cert = _make_ca()
@@ -361,18 +376,41 @@ class TestDeltaCrl:
     def test_a_serial_replaced_after_the_base_is_on_the_delta(self, backend):
         """Scenario 7."""
         ca, ca_key, ca_cert = _make_ca(delta=True)
+        # Revoked before the base: on the base already, not repeated
+        _persist(ca, str(SERIAL_C), revoked_at=_now() - timedelta(hours=1))
         base = CRLService.generate_crl(ca.id)
         current = _store(ca, _issue(ca_key, ca_cert, SERIAL_B))
         _persist(ca, str(SERIAL_A), reason='superseded', certificate_id=current.id,
                  revoked_at=base.this_update + timedelta(seconds=1))
-        # Revoked before the base: on the base already, not repeated
-        _persist(ca, str(SERIAL_C), revoked_at=base.this_update - timedelta(hours=1))
 
         meta = CRLService.generate_delta_crl(ca.id)
         delta = x509.load_pem_x509_crl(meta.crl_pem.encode())
         entries = _entries(delta)
         assert set(entries) == {SERIAL_A}
         assert _reason(entries[SERIAL_A]) == x509.ReasonFlags.superseded
+
+    def test_a_revocation_the_base_missed_is_on_the_delta(self, backend):
+        # RFC 5280 §5.2.4: what the base lacks, whatever its revocation date
+        ca, ca_key, ca_cert = _make_ca(delta=True)
+        base = CRLService.generate_crl(ca.id)
+        _store(ca, _issue(ca_key, ca_cert, SERIAL_A), revoked=True,
+               revoked_at=base.this_update - timedelta(seconds=1))
+        meta = CRLService.generate_delta_crl(ca.id)
+        assert set(_entries(x509.load_pem_x509_crl(meta.crl_pem.encode()))) == {SERIAL_A}
+
+    def test_a_reason_changed_since_the_base_is_on_the_delta(self, backend):
+        ca, ca_key, ca_cert = _make_ca(delta=True)
+        row = _store(ca, _issue(ca_key, ca_cert, SERIAL_A), revoked=True,
+                     reason='certificateHold', revoked_at=_now() - timedelta(hours=1))
+        _store(ca, _issue(ca_key, ca_cert, SERIAL_B), revoked=True,
+               revoked_at=_now() - timedelta(hours=1))
+        CRLService.generate_crl(ca.id)
+        row.revoke_reason = 'keyCompromise'
+        db.session.commit()
+        meta = CRLService.generate_delta_crl(ca.id)
+        entries = _entries(x509.load_pem_x509_crl(meta.crl_pem.encode()))
+        assert set(entries) == {SERIAL_A}
+        assert _reason(entries[SERIAL_A]) == x509.ReasonFlags.key_compromise
 
     def test_the_delta_lists_a_serial_once(self, backend):
         ca, ca_key, ca_cert = _make_ca(delta=True)
@@ -439,12 +477,23 @@ class TestOcsp:
         assert SERIAL_A in _entries(_full_crl(ca))
         assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.REVOKED
 
-    def test_a_live_valid_certificate_wins_over_a_record(self, app, backend):
+    def test_a_live_valid_certificate_does_not_hide_a_record(self, app, backend):
+        """RFC 6960 §2.2: the serial is revoked for this issuer, as its CRL says."""
         ca, ca_key, ca_cert = _make_ca()
         leaf = _issue(ca_key, ca_cert, SERIAL_A)
         _store(ca, leaf, str(SERIAL_A))
         _persist(ca, format(SERIAL_A, 'x'))
-        assert _ocsp(app, ca_cert, leaf) == (ocsp.OCSPCertStatus.GOOD, None)
+        assert SERIAL_A in _entries(_full_crl(ca))
+        assert _ocsp(app, ca_cert, leaf) == (ocsp.OCSPCertStatus.REVOKED, x509.ReasonFlags.key_compromise)
+
+    def test_a_record_linked_to_the_live_row_still_revokes(self, app, backend):
+        """A lifted hold deletes its record: one left linked to an unrevoked row is not a lift."""
+        ca, ca_key, ca_cert = _make_ca()
+        leaf = _issue(ca_key, ca_cert, SERIAL_A)
+        row = _store(ca, leaf, str(SERIAL_A))
+        _persist(ca, str(SERIAL_A), certificate_id=row.id)
+        assert SERIAL_A in _entries(_full_crl(ca))
+        assert _ocsp(app, ca_cert, leaf) == (ocsp.OCSPCertStatus.REVOKED, x509.ReasonFlags.key_compromise)
 
     @pytest.mark.parametrize('stored,expected', [
         ('cACompromise', x509.ReasonFlags.ca_compromise),
@@ -456,7 +505,7 @@ class TestOcsp:
         ca, _, _ = _make_ca()
         revoked_at = _now() - timedelta(hours=2)
         _persist(ca, str(SERIAL_A), reason=stored, revoked_at=revoked_at)
-        found = OCSPService._persisted_revocation(ca, OCSPService._serial_spellings(SERIAL_A))
+        found = OCSPService._persisted_revocation(ca, SERIAL_A)
         assert found is not None
         assert found[1] == expected
         assert abs((found[0] - revoked_at).total_seconds()) < 1
@@ -466,7 +515,7 @@ class TestOcsp:
         other, _, _ = _make_ca()
         _persist(other, str(SERIAL_A))
         leaf = _issue(ca_key, ca_cert, SERIAL_A)
-        assert OCSPService._persisted_revocation(ca, OCSPService._serial_spellings(SERIAL_A)) is None
+        assert OCSPService._persisted_revocation(ca, SERIAL_A) is None
         assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.UNKNOWN
 
     def test_the_spellings(self):
@@ -634,7 +683,7 @@ class TestAutoDeleteEndToEnd:
             return True
         monkeypatch.setattr(CertificateService, 'delete_certificate', staticmethod(_delete))
 
-        ca = create_ca(cn=f'B6 Auto Delete {uuid.uuid4().hex[:6]}')
+        ca = create_ca(cn=f'Persist Auto Delete {uuid.uuid4().hex[:6]}')
         with app.app_context():
             _CREATED_CA_REFIDS.append(db.session.get(CA, ca['id']).refid)
         cert = create_cert(ca_id=ca['id'])
@@ -662,3 +711,166 @@ class TestAutoDeleteEndToEnd:
                 caref=ca_row.refid, serial_number=serial).all()
             assert len(records) == 1
             assert records[0].certificate_id is None
+
+
+# --------------------------------------------------------------------------
+# Rows written before migration 144, then converted by it
+# --------------------------------------------------------------------------
+
+def _migrate_rows_of(ca):
+    """Migration 144's conversion, run on this CA's rows only (the session database is shared)."""
+    import importlib
+    migration = importlib.import_module('migrations._from_2_254.144_canonical_certificate_serials')
+    certs = db.session.execute(text(
+        f"SELECT id, caref, serial_number, crt FROM {Certificate.__tablename__} "
+        "WHERE caref = :c AND serial_number IS NOT NULL AND serial_number <> ''"), {'c': ca.refid}).fetchall()
+    revoked = db.session.execute(text(
+        f"SELECT id, serial_number, certificate_id FROM {RevokedSerial.__tablename__} WHERE caref = :c"),
+        {'c': ca.refid}).fetchall()
+    cert_updates, revoked_updates, pending = migration.plan(certs, revoked)
+    for table, updates in ((Certificate.__tablename__, cert_updates), (RevokedSerial.__tablename__, revoked_updates)):
+        for row_id, serial in updates:
+            db.session.execute(text(f"UPDATE {table} SET serial_number = :s WHERE id = :i"),
+                               {'s': serial, 'i': row_id})
+    db.session.commit()
+    db.session.expire_all()
+    return pending
+
+
+class TestMigratedRows:
+
+    def test_a_revoked_hex_row_and_its_record_answer_revoked(self, app, backend):
+        from services.cert.issued_lookup import REVOKED, issued_certificate_status
+        ca, ca_key, ca_cert = _make_ca()
+        leaf = _issue(ca_key, ca_cert, SERIAL_A)
+        row = _store(ca, leaf, format(SERIAL_A, 'X'), revoked=True)
+        record = _persist(ca, str(SERIAL_A), certificate_id=row.id)
+        db.session.execute(text(f"UPDATE {RevokedSerial.__tablename__} SET serial_number = :s WHERE id = :i"),
+                           {'s': format(SERIAL_A, 'x'), 'i': record.id})
+        db.session.commit()
+        assert _migrate_rows_of(ca) == []
+        assert db.session.get(Certificate, row.id).serial_number == str(SERIAL_A)
+        assert db.session.get(RevokedSerial, record.id).serial_number == str(SERIAL_A)
+        assert SERIAL_A in _entries(_full_crl(ca))
+        assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.REVOKED
+        assert issued_certificate_status(ca, leaf)[1] == REVOKED
+
+    def test_a_migrated_row_revoked_afterwards_keeps_one_record(self, app, backend):
+        from services.cert_service import CertificateService
+        ca, ca_key, ca_cert = _make_ca()
+        leaf = _issue(ca_key, ca_cert, SERIAL_B)
+        row = _store(ca, leaf, format(SERIAL_B, 'x'))
+        assert _migrate_rows_of(ca) == []
+        CertificateService.revoke_certificate(row.id, reason='keyCompromise', username='admin')
+        db.session.commit()
+        records = RevokedSerial.query.filter_by(caref=ca.refid).all()
+        assert [r.serial_number for r in records] == [str(SERIAL_B)]
+        assert SERIAL_B in _entries(_full_crl(ca))
+        assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.REVOKED
+
+    def test_twins_stay_pending_and_a_revoked_one_is_still_listed(self, app, backend):
+        ca, ca_key, ca_cert = _make_ca()
+        leaf = _issue(ca_key, ca_cert, SERIAL_C)
+        first = _store(ca, leaf, str(SERIAL_C))
+        twin = _store(ca, leaf, format(SERIAL_C, 'x'), revoked=True)
+        assert _migrate_rows_of(ca) == [{
+            'caref': ca.refid, 'serial_number': str(SERIAL_C), 'count': 2,
+            'rows': [{'id': first.id, 'stored': str(SERIAL_C)}, {'id': twin.id, 'stored': format(SERIAL_C, 'x')}]}]
+        assert db.session.get(Certificate, twin.id).serial_number == format(SERIAL_C, 'x')
+        assert SERIAL_C in _entries(_full_crl(ca))
+        assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.REVOKED
+
+    def test_a_pending_row_revoked_reuses_the_record_of_its_serial(self, app, backend):
+        from services.cert_service import CertificateService
+        ca, ca_key, ca_cert = _make_ca()
+        leaf = _issue(ca_key, ca_cert, SERIAL_A)
+        _store(ca, leaf, str(SERIAL_A))
+        twin = _store(ca, leaf, format(SERIAL_A, 'x'))
+        # A suspension: a final record already revokes the row, and revoking it again is refused
+        _persist(ca, str(SERIAL_A), reason='certificateHold')
+        CertificateService.revoke_certificate(twin.id, reason='keyCompromise', username='admin')
+        db.session.commit()
+        assert [r.serial_number for r in RevokedSerial.query.filter_by(caref=ca.refid)] == [str(SERIAL_A)]
+
+
+# --------------------------------------------------------------------------
+# Twin CA records (same subject and key) share one OCSP cache
+# --------------------------------------------------------------------------
+
+def _twin_of(ca):
+    """A second record of *ca*'s certificate and key, as a duplicate import leaves it."""
+    tag = uuid.uuid4().hex[:10]
+    twin = CA(refid=f'persist-twin-{tag}', descr=f'{ca.descr} twin', serial=0, prv=ca.prv, crt=ca.crt,
+              subject=ca.subject, issuer=ca.issuer, ocsp_enabled=True, cdp_enabled=True)
+    db.session.add(twin)
+    db.session.commit()
+    _CREATED_CA_REFIDS.append(twin.refid)
+    return twin
+
+
+def _cached(ca_id, serial, status='good'):
+    now = _now()
+    db.session.add(OCSPResponse(ca_id=ca_id, cert_serial=f'{format(serial, "x")}:sha1',
+                                response_der=b'\x30\x00', status=status,
+                                this_update=now, next_update=now + timedelta(days=1)))
+    db.session.commit()
+
+
+def _cache_rows(ca_id):
+    db.session.expire_all()
+    return OCSPResponse.query.filter_by(ca_id=ca_id).count()
+
+
+class TestTwinRecordsShareTheCache:
+
+    def test_a_revocation_under_the_twin_clears_the_answer_cached_under_the_first(self, app, backend):
+        """/ocsp matches the first record; the leaf belongs to the twin. The
+        'good' cached under the first must not outlive the revocation."""
+        from services.cert_service import CertificateService
+        first, ca_key, ca_cert = _make_ca()
+        twin = _twin_of(first)
+        leaf = _issue(ca_key, ca_cert, SERIAL_A)
+        row = _store(twin, leaf)
+        assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.GOOD
+        assert _cache_rows(first.id) == 1
+
+        CertificateService.revoke_certificate(row.id, reason='keyCompromise', username='admin')
+        db.session.commit()
+
+        assert _cache_rows(first.id) == 0
+        assert _ocsp(app, ca_cert, leaf)[0] == ocsp.OCSPCertStatus.REVOKED
+
+    def test_clearing_a_cas_cache_clears_its_twins(self, backend):
+        first, _, _ = _make_ca()
+        twin = _twin_of(first)
+        _cached(first.id, SERIAL_A)
+        _cached(twin.id, SERIAL_B)
+        OCSPService.invalidate_ca_cache(twin.id)
+        assert (_cache_rows(first.id), _cache_rows(twin.id)) == (0, 0)
+
+    def test_an_unrelated_ca_keeps_its_cache(self, backend):
+        first, _, _ = _make_ca()
+        other, _, _ = _make_ca()
+        _cached(first.id, SERIAL_A)
+        _cached(other.id, SERIAL_A)
+        OCSPService.invalidate_cached_responses(str(SERIAL_A), ca_id=first.id)
+        OCSPService.invalidate_ca_cache(first.id)
+        assert (_cache_rows(first.id), _cache_rows(other.id)) == (0, 1)
+
+    def test_an_external_crl_on_the_twin_purges_the_firsts_cache(self, backend):
+        first, ca_key, ca_cert = _make_ca()
+        twin = _twin_of(first)
+        for record in (first, twin):
+            record.prv = None
+        db.session.commit()
+        _cached(first.id, SERIAL_A)
+        now = datetime.now(timezone.utc)
+        crl = (x509.CertificateRevocationListBuilder()
+               .issuer_name(ca_cert.subject)
+               .last_update(now - timedelta(minutes=1)).next_update(now + timedelta(days=1))
+               .add_extension(x509.CRLNumber(7), critical=False)
+               .add_revoked_certificate(x509.RevokedCertificateBuilder()
+                                        .serial_number(SERIAL_A).revocation_date(now).build())
+               .sign(ca_key, hashes.SHA256()))
+        CRLService.install_external_crl(twin.id, crl.public_bytes(serialization.Encoding.DER))
+        assert _cache_rows(first.id) == 0

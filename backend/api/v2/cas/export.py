@@ -5,41 +5,84 @@ CAs Export Operations
 from . import bp
 from flask import request, Response, g
 import base64
-import subprocess
-import tempfile
-import os
 import logging
 
+from auth import ca_scope
 from auth.unified import require_auth, has_permission
 from utils.response import success_response, error_response
-from utils.sanitize import sanitize_filename
+from utils.sanitize import content_disposition
 from utils.datetime_utils import utc_isoformat
 from models import CA, Certificate, db
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
-from utils.pkcs12_export import legacy_flag, pkcs12_encryption
+from utils.pkcs12_export import pkcs12_encryption
+from utils.algorithm_refusal import refuse_unexportable_key
+from utils.p7b import p7b_from_pems
+from utils.export_pems import readable_pems, skipped_headers, nothing_readable
 import fips_mode
 from fips_mode import FipsRestricted
 from utils.key_codec import load_pem_bytes
 
 from utils.export_password import validate_export_password
-from services.key_export_audit import audit_key_export
+from utils.export_options import BOOL, FORMAT, PASSWORD, TEXT, read_export_options
+from services.key_export_audit import audit_key_export, encrypt_key_pem
 
 logger = logging.getLogger(__name__)
 
 
-def _parent_cas(ca):
-    """The CAs above *ca*, nearest first, skipping any without a certificate.
+def _export_chain(ca, include_chain, variant, explicit=False):
+    """``(own certificate PEM, parent PEMs)``.
 
-    Every export format walked the hierarchy itself, and none of the five
-    copies had a loop guard: a ``caref`` pointing back down the chain kept
-    appending forever — filling memory, and for the p7b branch filling the
-    temporary file it never got to unlink.
-    """
-    from utils.ca_chain import walk_ca_chain
-    return [parent for parent in walk_ca_chain(ca, include_start=False) if parent.crt]
+    *ca*'s own certificate becomes its cross-certificate only when the caller named a variant;
+    the CAs above it follow the served rule either way."""
+    from utils.ca_chain import issuer_chain
+    if not include_chain and not explicit:
+        return base64.b64decode(ca.crt), []
+    links = issuer_chain(ca, variant, substitute_start=explicit)
+    return links[0].pem, ([link.pem for link in links[1:]] if include_chain else [])
+
+
+def _requested_variant(source, ca):
+    """``(variant, None)``, or ``(None, 400 response)`` when the chain of *ca* cannot present it."""
+    from utils.ca_chain import AUTO, ChainVariantError, parse_variant, variant_ids
+    value = source.get('chain_variant') or AUTO
+    try:
+        parse_variant(value)
+        if value not in variant_ids(ca):
+            raise ChainVariantError(f'Chain variant {value} is not part of the chain of this CA')
+    except ChainVariantError as exc:
+        return None, error_response(str(exc), 400)
+    return value, None
+
+
+def _bulk_pems(cas, option):
+    """The CA certificates of a bulk export, each followed by the cross-certificates *option* adds.
+
+    ``primary`` (default) adds none, ``auto`` the served ones, ``all`` every attached one, ``cross:<id>`` that one.
+    Returns ``(pems, skipped)``: an unreadable certificate is skipped and named (a cross-certificate as ``cross:<id>``).
+    Raises ChainVariantError for any other value."""
+    from services.ca import cross_certs
+    from utils.ca_chain import ChainVariantError, parse_variant
+    value = option or 'primary'
+    wanted = parse_variant(value) if value != 'all' else 'all'
+    entries, found = [], False
+    for ca in cas:
+        entries.append((ca.id, ca.crt))
+        if wanted == 'primary':
+            continue
+        if wanted == 'auto':
+            rows = [r for r in [cross_certs.served_for(ca)] if r is not None]
+        elif wanted == 'all':
+            rows = list(ca.cross_certificates)
+        else:
+            rows = [r for r in ca.cross_certificates if r.id == wanted[1]]
+            found = found or bool(rows)
+        entries.extend((f'cross:{r.id}', r.crt) for r in rows)
+    if isinstance(wanted, tuple) and not found:
+        raise ChainVariantError(f'Cross-certificate {value} does not exist')
+    return readable_pems(entries, 'CA')
 
 
 # The bounds, and the reason for the ceiling, now live in
@@ -52,72 +95,73 @@ def _validate_export_password(password):
 
 
 def _audit_key_export(ca, export_format, password):
-    audit_key_export('ca', ca.id, ca.descr or ca.refid, export_format, password)
+    # An offline CA's key leaves as stored, encrypted under its offline password
+    audit_key_export('ca', ca.id, ca.descr or ca.refid, export_format, password,
+                     sealed=bool(ca.offline and ca.prv))
 
 
 @bp.route('/api/v2/cas/export', methods=['GET', 'POST'])
-@require_auth(['read:cas'])
+@require_auth(['read:cas'], ca_scoped=True)
 def export_all_cas():
     """Export all CA certificates in various formats"""
 
     if request.method == 'POST' and request.is_json:
         data = request.get_json()
         export_format = data.get('format', 'pem').lower()
+        variant_option = data.get('chain_variant')
     else:
         export_format = request.args.get('format', 'pem').lower()
+        variant_option = request.args.get('chain_variant')
 
-    cas = CA.query.filter(CA.crt.isnot(None), CA.crt != '').all()
+    cas = CA.query.filter(CA.crt.isnot(None), CA.crt != '', ca_scope.ca_filter('read:cas')).all()
     if not cas:
         return error_response('No CAs to export', 404)
+    if export_format not in ('pem', 'pkcs7', 'p7b'):
+        return error_response('Bulk export only supports PEM and P7B formats. Use individual export for DER/PKCS12/PFX', 400)
+
+    from utils.ca_chain import ChainVariantError
+    try:
+        pems, skipped = _bulk_pems(cas, variant_option)
+    except ChainVariantError as exc:
+        return error_response(str(exc), 400)
+    if not pems:
+        return nothing_readable(skipped, 'CA')
+    headers = skipped_headers(skipped, 'CAs')
 
     try:
         if export_format == 'pem':
             pem_data = b''
-            for ca in cas:
-                if ca.crt:
-                    pem_data += base64.b64decode(ca.crt)
-                    if not pem_data.endswith(b'\n'):
-                        pem_data += b'\n'
+            for pem_cert in pems:
+                pem_data += pem_cert
+                if not pem_data.endswith(b'\n'):
+                    pem_data += b'\n'
 
             return Response(
                 pem_data,
                 mimetype='application/x-pem-file',
-                headers={'Content-Disposition': 'attachment; filename="ca-certificates.pem"'}
+                headers={**headers, 'Content-Disposition': 'attachment; filename="ca-certificates.pem"'}
             )
 
-        elif export_format == 'pkcs7' or export_format == 'p7b':
-            with tempfile.NamedTemporaryFile(mode='wb', suffix='.pem', delete=False) as f:
-                for ca in cas:
-                    if ca.crt:
-                        f.write(base64.b64decode(ca.crt))
-                        f.write(b'\n')
-                pem_file = f.name
-
-            try:
-                p7b_output = subprocess.check_output([
-                    'openssl', 'crl2pkcs7', '-nocrl',
-                    '-certfile', pem_file,
-                    '-outform', 'DER'
-                ], stderr=subprocess.DEVNULL, timeout=30)
-
-                return Response(
-                    p7b_output,
-                    mimetype='application/x-pkcs7-certificates',
-                    headers={'Content-Disposition': 'attachment; filename="ca-certificates.p7b"'}
-                )
-            finally:
-                os.unlink(pem_file)
-
-        else:
-            return error_response(f'Bulk export only supports PEM and P7B formats. Use individual export for DER/PKCS12/PFX', 400)
+        return Response(
+            p7b_from_pems(pems),
+            mimetype='application/x-pkcs7-certificates',
+            headers={**headers, 'Content-Disposition': 'attachment; filename="ca-certificates.p7b"'}
+        )
 
     except Exception as e:
         logger.error(f"Export failed: {e}")
         return error_response('Export failed', 500)
 
 
+EXPORT_FORMATS = ('pem', 'der', 'pkcs7', 'p7b', 'key', 'pkcs12', 'pfx', 'jks')
+EXPORT_OPTIONS = {
+    'format': FORMAT, 'include_key': BOOL, 'include_chain': BOOL,
+    'password': PASSWORD, 'legacy': BOOL, 'chain_variant': TEXT,
+}
+
+
 @bp.route('/api/v2/cas/<int:ca_id>/export', methods=['GET', 'POST'])
-@require_auth(['read:cas'])
+@require_auth(['read:cas'], ca_scoped=True)
 def export_ca(ca_id):
     """
     Export CA certificate in various formats
@@ -129,33 +173,28 @@ def export_ca(ca_id):
         password: string - Required for PKCS12
     """
 
-    ca = db.session.get(CA, ca_id)
-    if not ca:
-        return error_response('CA not found', 404)
+    ca = ca_scope.usable_ca(ca_id, 'read:cas')
 
     if not ca.crt:
         return error_response('CA certificate data not available', 400)
 
-    if request.method == 'POST' and request.is_json:
-        data = request.get_json()
-        export_format = data.get('format', 'pem').lower()
-        include_key = bool(data.get('include_key', False))
-        include_chain = bool(data.get('include_chain', False))
-        password = data.get('password')
-        legacy = legacy_flag(data.get('legacy'))  # 3DES/SHA-1 profile (#331)
-    else:
-        export_format = request.args.get('format', 'pem').lower()
-        include_key = request.args.get('include_key', 'false').lower() == 'true'
-        include_chain = request.args.get('include_chain', 'false').lower() == 'true'
-        password = request.args.get('password')
-        legacy = False
-        # Passwords and key-bearing formats must not travel in the URL
-        if password or include_key or export_format in ('pkcs12', 'p12', 'pfx', 'jks', 'key'):
-            if password:
-                logger.warning("Rejected CA %s export with password in query string", ca_id)
-            return error_response(
-                'Password and private key exports must use POST with a JSON body, '
-                'not the query string', 400)
+    opts, refused = read_export_options(EXPORT_OPTIONS, EXPORT_FORMATS, 'CA')
+    if refused:
+        return refused
+    export_format = opts.get('format', 'pem')
+    include_key = opts.get('include_key', False)
+    include_chain = opts.get('include_chain', False)
+    password = opts.get('password')
+    legacy = opts.get('legacy', False)  # 3DES/SHA-1 profile (#331)
+    variant, variant_err = _requested_variant(opts, ca)
+    # A GET reads no password, so it serves no key
+    if request.method != 'POST' and (include_key or export_format in ('pkcs12', 'pfx', 'jks', 'key')):
+        return error_response(
+            'Password and private key exports must use POST with a JSON body, '
+            'not the query string', 400)
+
+    if variant_err:
+        return variant_err
 
     # A CA key leaves UCM only with read:private_keys, as a certificate key does
     if include_key or export_format in ('pkcs12', 'pfx', 'key', 'jks'):
@@ -163,68 +202,76 @@ def export_ca(ca_id):
                 and has_permission('read:private_keys', g.permissions)):
             return error_response(
                 'Private key export requires the write:cas and read:private_keys permissions', 403)
-        # HSM-backed CAs cannot export their private key — it never leaves the HSM
-        if ca.uses_hsm:
-            return error_response('Cannot export HSM-backed key', 409)
+
+    if include_key and export_format not in ('pem', 'pkcs12', 'p12', 'pfx', 'jks', 'key'):
+        return error_response(
+            f'include_key is not supported with format {export_format}: it carries no private key', 400)
 
     # Cap export password length (PKCS12/PFX/JKS or PEM-encrypted key)
     pw_err = _validate_export_password(password)
     if pw_err:
         return error_response(pw_err, 400)
 
+    # The state of the key is judged after the request is: a bad password answers 400 whatever the CA
+    if include_key or export_format in ('pkcs12', 'pfx', 'key', 'jks'):
+        # HSM-backed CAs cannot export their private key — it never leaves the HSM
+        if ca.uses_hsm:
+            return error_response('Cannot export HSM-backed key', 409)
+        # An offline CA's stored key is sealed under its offline password: it leaves only
+        # as stored, in PEM without a password, never re-encrypted nor bundled
+        if ca.offline and ca.prv and (password or export_format not in ('pem', 'key')):
+            return error_response(
+                'The key of an offline CA is sealed under its offline password; '
+                'export it as PEM or KEY without a password', 409)
+
     try:
-        cert_pem = base64.b64decode(ca.crt)
+        explicit = opts.get('chain_variant') not in (None, '', 'auto')
+        cert_pem, parent_pems = _export_chain(ca, include_chain, variant, explicit)
 
         # Private key only export
         if export_format == 'key':
             if not ca.prv:
                 return error_response('CA has no private key', 400)
             key_pem = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
-            if password:
-                private_key = serialization.load_pem_private_key(key_pem, password=None, backend=default_backend())
-                key_pem = private_key.private_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.PKCS8,
-                    encryption_algorithm=serialization.BestAvailableEncryption(password.encode())
-                )
+            key_pem = encrypt_key_pem(key_pem, password)
             _audit_key_export(ca, export_format, password)
             return Response(
                 key_pem,
                 mimetype='application/x-pem-file',
-                headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.key"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.key', fallback=ca.refid)}
             )
 
         if export_format == 'pem':
             result = cert_pem
             content_type = 'application/x-pem-file'
-            filename = f"{sanitize_filename(ca.descr or ca.refid)}.crt"
+            suffix = '.crt'
 
             # Include private key if requested
             if include_key and ca.prv:
-                key_pem = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
+                key_pem = encrypt_key_pem(
+                    load_pem_bytes(ca.prv, context=f"CA {ca.id}"), password)
                 if not result.endswith(b'\n'):
                     result += b'\n'
                 result += key_pem
-                filename = f"{sanitize_filename(ca.descr or ca.refid)}_with_key.pem"
+                suffix = '_with_key.pem'
 
             # Include parent CA chain if requested
-            if include_chain and ca.caref:
-                for parent in _parent_cas(ca):
-                    parent_cert = base64.b64decode(parent.crt)
+            if include_chain:
+                for parent_cert in parent_pems:
                     if not result.endswith(b'\n'):
                         result += b'\n'
                     result += parent_cert
                 if include_key:
-                    filename = f"{sanitize_filename(ca.descr or ca.refid)}_full_chain.pem"
+                    suffix = '_full_chain.pem'
                 else:
-                    filename = f"{sanitize_filename(ca.descr or ca.refid)}_chain.pem"
+                    suffix = '_chain.pem'
 
             if include_key and ca.prv:
                 _audit_key_export(ca, export_format, password)
             return Response(
                 result,
                 mimetype=content_type,
-                headers={'Content-Disposition': f'attachment; filename="{filename}"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, suffix, fallback=ca.refid)}
             )
 
         elif export_format == 'der':
@@ -235,7 +282,7 @@ def export_ca(ca_id):
             return Response(
                 der_bytes,
                 mimetype='application/x-x509-ca-cert',
-                headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.der"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.der', fallback=ca.refid)}
             )
 
         elif export_format == 'pkcs12':
@@ -247,14 +294,11 @@ def export_ca(ca_id):
             cert = x509.load_pem_x509_certificate(cert_pem, default_backend())
             key_pem = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
             private_key = serialization.load_pem_private_key(key_pem, password=None, backend=default_backend())
+            refuse_unexportable_key(private_key, 'pkcs12')
 
             # Build parent CA chain if available and requested
-            ca_certs = []
-            if include_chain and ca.caref:
-                for parent in _parent_cas(ca):
-                    ca_certs.append(x509.load_pem_x509_certificate(
-                        base64.b64decode(parent.crt), default_backend()
-                    ))
+            ca_certs = [x509.load_pem_x509_certificate(parent_pem, default_backend())
+                        for parent_pem in parent_pems]
 
             p12_bytes = pkcs12.serialize_key_and_certificates(
                 name=(ca.descr or ca.refid).encode(),
@@ -268,35 +312,16 @@ def export_ca(ca_id):
             return Response(
                 p12_bytes,
                 mimetype='application/x-pkcs12',
-                headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.p12"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.p12', fallback=ca.refid)}
             )
 
         elif export_format == 'pkcs7' or export_format == 'p7b':
 
-            # Create temporary PEM file with CA chain
-            with tempfile.NamedTemporaryFile(mode='wb', suffix='.pem', delete=False) as f:
-                f.write(cert_pem)
-                # Include parent chain
-                if include_chain and ca.caref:
-                    for parent in _parent_cas(ca):
-                        f.write(b'\n')
-                        f.write(base64.b64decode(parent.crt))
-                pem_file = f.name
-
-            try:
-                p7b_output = subprocess.check_output([
-                    'openssl', 'crl2pkcs7', '-nocrl',
-                    '-certfile', pem_file,
-                    '-outform', 'DER'
-                ], stderr=subprocess.DEVNULL, timeout=30)
-
-                return Response(
-                    p7b_output,
-                    mimetype='application/x-pkcs7-certificates',
-                    headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.p7b"'}
-                )
-            finally:
-                os.unlink(pem_file)
+            return Response(
+                p7b_from_pems([cert_pem, *parent_pems]),
+                mimetype='application/x-pkcs7-certificates',
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.p7b', fallback=ca.refid)}
+            )
 
         elif export_format == 'pfx':
             # PFX is same as PKCS12
@@ -308,14 +333,11 @@ def export_ca(ca_id):
             cert = x509.load_pem_x509_certificate(cert_pem, default_backend())
             key_pem_data = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
             private_key = serialization.load_pem_private_key(key_pem_data, password=None, backend=default_backend())
+            refuse_unexportable_key(private_key, 'pfx')
 
             # Build parent CA chain if available and requested
-            ca_certs = []
-            if include_chain and ca.caref:
-                for parent in _parent_cas(ca):
-                    ca_certs.append(x509.load_pem_x509_certificate(
-                        base64.b64decode(parent.crt), default_backend()
-                    ))
+            ca_certs = [x509.load_pem_x509_certificate(parent_pem, default_backend())
+                        for parent_pem in parent_pems]
 
             p12_bytes = pkcs12.serialize_key_and_certificates(
                 name=(ca.descr or ca.refid).encode(),
@@ -329,7 +351,7 @@ def export_ca(ca_id):
             return Response(
                 p12_bytes,
                 mimetype='application/x-pkcs12',
-                headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.pfx"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.pfx', fallback=ca.refid)}
             )
 
         elif export_format == 'jks':
@@ -345,6 +367,7 @@ def export_ca(ca_id):
             cert_obj = x509.load_pem_x509_certificate(cert_pem, default_backend())
             key_pem_data = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
             private_key = serialization.load_pem_private_key(key_pem_data, password=None, backend=default_backend())
+            refuse_unexportable_key(private_key, 'jks')
 
             cert_der = cert_obj.public_bytes(serialization.Encoding.DER)
             key_pkcs8 = private_key.private_bytes(
@@ -355,12 +378,9 @@ def export_ca(ca_id):
 
             cert_chain = [("X.509", cert_der)]
 
-            if include_chain and ca.caref:
-                for parent in _parent_cas(ca):
-                    parent_cert = x509.load_pem_x509_certificate(
-                        base64.b64decode(parent.crt), default_backend()
-                    )
-                    cert_chain.append(("X.509", parent_cert.public_bytes(serialization.Encoding.DER)))
+            for parent_pem in parent_pems:
+                parent_cert = x509.load_pem_x509_certificate(parent_pem, default_backend())
+                cert_chain.append(("X.509", parent_cert.public_bytes(serialization.Encoding.DER)))
 
             ts = int(time.time() * 1000)
             pke = pyjks.PrivateKeyEntry(
@@ -377,7 +397,7 @@ def export_ca(ca_id):
             return Response(
                 jks_bytes,
                 mimetype='application/x-java-keystore',
-                headers={'Content-Disposition': f'attachment; filename="{sanitize_filename(ca.descr or ca.refid)}.jks"'}
+                headers={'Content-Disposition': content_disposition(ca.descr or ca.refid, '.jks', fallback=ca.refid)}
             )
 
         else:

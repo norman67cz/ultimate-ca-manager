@@ -1,0 +1,592 @@
+/*
+ * What the product has and the Atelier mockup has not, drawn for the zones copied from it; not
+ * copies. The handle that sets a column's width is drawn with the header's separator (adjust.css).
+ */
+/* The mockup's #app wraps the zone's stage so that its rules on #app.dock-right apply; it draws no box. */
+.atl #app.zone-app{display:contents}
+/* A dialog of the mockup drawn outside a zone carries the scope without a box of its own. */
+.atl.atl-island{display:contents}
+/*
+ * The issue form's own pieces (the product asks more than the mockup's form): the validity label
+ * with its days/date switch, an input with its button, the optional subject fields, the Brainpool
+ * note, the critical flag of a custom extension, and the warning variant of the result icon.
+ */
+.atl .label-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:15px}
+.atl .label-row>label{flex:1;min-width:0}
+.atl .label-row .text-link{padding:0;min-height:15px;display:inline-flex;align-items:center}
+.atl .label-row .text-link .icon{width:15px;height:15px}
+.atl .inline-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+.atl .subject-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px}
+.atl .subject-grid .field.wide{grid-column:span 2}
+.atl .brainpool{display:flex;gap:6px;align-items:flex-start}
+.atl .brainpool .icon{width:13px;height:13px;margin-top:2px;flex-shrink:0;color:var(--warn)}
+.atl .ext-row:not(.fixed){grid-template-columns:minmax(0,210px) minmax(0,1fr) auto 36px}
+.atl .ext-row .ext-critical{min-height:36px}
+.atl .row-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+/* A row's own icon buttons in a table cell stay on one line; a card without its checkbox drops the indent of its description */
+.atl .module-table td .row-actions{flex-wrap:nowrap;gap:1px}
+/* A row's own buttons keep the row at its density (36 px), as the icons of .table-actions do */
+.atl .module-table td .btn,.atl .module-table td .row-actions>.icon-btn{min-height:27px;padding-top:0;padding-bottom:0}
+.atl .mobile-record:not(:has(.check-hit)) .row-description{margin-left:0}
+/* The row actions a phone record carries (cardActions) sit at the end of its state line, as tight as in a cell */
+.atl .mobile-record .row-status>.row-actions{gap:1px;margin-left:auto}
+.atl .result-icon.warn{background:var(--warnbg);color:var(--warn)}
+@media(max-width:800px){.atl .subject-grid{grid-template-columns:1fr}.atl .subject-grid .field.wide{grid-column:auto}.atl .ext-row:not(.fixed){grid-template-columns:minmax(0,1fr) 40px;grid-template-areas:"oid remove" "value value" "critical critical"}.atl .ext-row .ext-critical{grid-area:critical}}
+/* Authorities: a root alone on one line, the group of idle roots and the button that draws more of them
+   (the tree of a large installation), in the vocabulary of the mockup's ca-card. */
+.atl .ca-compact,.atl .ca-more{list-style:none}
+.atl .ca-lines{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.atl .ca-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px;min-width:244px;padding:7px 12px;background:var(--panel);border:1px solid var(--line);border-radius:5px;cursor:pointer}
+.atl .ca-line:hover{background:var(--hover)}
+.atl .ca-line.active{background:var(--selected);border-color:var(--accent)}
+.atl .ca-line>.icon{width:16px;height:16px;color:var(--accent);flex-shrink:0}
+.atl .ca-line strong{font-size:13px;font-weight:500;overflow-wrap:anywhere}
+.atl .ca-line-count,.atl .ca-line-date{font-size:12px;color:var(--muted);white-space:nowrap}
+/* The mockup's wide rules (maquette.css, from 801 px) again for a width between 800 and 801 px: a wide dialog's
+   form beside its aside, the CA tree's branches, the overview's loading cards. */
+@media not all and (max-width:800px){.atl dialog.wide .form-layout{grid-template-columns:minmax(0,1fr) 250px}}
+@media not all and (max-width:800px){.atl .ca-group{display:flex;flex-direction:column;gap:12px;padding-left:44px;position:relative}.atl .ca-group:before{content:'';position:absolute;left:0;top:var(--mid);width:22px;border-top:1px solid var(--control)}.atl .ca-group>.ca-node:before{content:'';position:absolute;left:-22px;top:var(--mid);width:22px;border-top:1px solid var(--control)}.atl .ca-group>.ca-node:after{content:'';position:absolute;left:-22px;top:-12px;bottom:0;border-left:1px solid var(--control)}.atl .ca-group>.ca-node:first-child:after{top:var(--mid)}.atl .ca-group>.ca-node:last-child:after{bottom:auto;height:calc(var(--mid) + 12px)}.atl .ca-group>.ca-node:first-child:last-child:after{display:none}}
+@media not all and (max-width:800px){.atl .sk-card.card-queue{min-height:569px}.atl .sk-card:is(.card-health,.card-hierarchy){min-height:528px}.atl .sk-card:is(.card-horizon,.card-compliance){min-height:352px}.atl .sk-card.card-activity{min-height:496px}}
+.atl .ca-node:focus-visible>.ca-line,.atl .ca-node:focus-visible>.ca-bundle-head{outline:2px solid var(--accent);outline-offset:3px}
+.atl .ca-node.ca-bundle{flex-direction:column;gap:10px}
+.atl .ca-bundle-head{display:flex;align-items:center;gap:6px;min-height:26px;font-size:12px;color:var(--muted);cursor:pointer}
+.atl .ca-bundle-head .icon{width:14px;height:14px}
+/* The side panel of an authority: the tools under a section, the content of a folded section. */
+.atl .ca-side-tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.atl .ca-side .notice .text-link{min-height:24px;padding:2px 0}
+/* The key notice's actions: under its sentence, a gap between them, the second under the first when the line is short */
+.atl .ca-side .notice .notice-actions{display:flex;flex-wrap:wrap;column-gap:18px}
+/* The Authorities page in two columns (above 800 up to 1000 px, a fractional width included): each column of the facts carries its sections, folded on its width */
+@media not all and (max-width:800px){@media(max-width:1000px){
+  .atl .ca-layout>.ca-side>.kvg{grid-column:1/-1;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:26px;align-items:start}
+  .atl .ca-layout>.ca-side>.kvg>.kvg-col{display:grid;grid-column:auto;grid-template-columns:fit-content(42%) minmax(auto,1fr) auto;column-gap:14px;align-content:start;container-type:inline-size}
+}}
+/* The list view of the Authorities: the selection bar above the table, in the grid's first column */
+.atl .ca-list-col{display:flex;flex-direction:column;min-width:0;min-height:0}
+.atl .ca-fold>div:not([hidden]){margin-top:10px}
+.atl .ca-fold .code-preview{margin:0;max-height:240px;overflow:auto}
+/* The chain repair strip under the page head: a notice holding the counts, the progress bar and the findings. */
+.atl .ca-repair-body{flex:1;min-width:0;display:grid;gap:8px}
+.atl .ca-repair-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px}
+.atl .ca-repair-head strong{color:var(--text);font-weight:500}
+/* The next pass, the findings and Run now keep together at the end of the head; the figures go on their own line. */
+.atl .ca-repair-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;margin-left:auto}
+.atl .ca-repair-next{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.atl .ca-repair-figures{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;margin:0;color:var(--muted);font-size:12px}
+.atl .ca-repair .setup-progress{margin:0;padding:0;flex:none}
+.atl .ca-repair-pct{white-space:nowrap}
+/* A notice or a refusal among the fields of a form (the creation of an authority) spans the form. */
+.atl .form-fields>.notice,.atl .form-fields>.field-error{grid-column:1/-1;margin:0}
+/* A log line is shown as the file wrote it: its spacing kept, a long token broken rather than widening the table. */
+.atl .log-message{white-space:pre-wrap;overflow-wrap:anywhere}
+/* A certificate's comment (#454) keeps its line breaks and tabs, as typed */
+.atl .cert-comment{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+/* A command to paste: one line that scrolls on its own, then its copy button. A public key wraps whole. */
+.atl .command-line{display:flex;align-items:center;gap:8px;margin:8px 0 12px}
+.atl .command-line code{flex:1;min-width:0;overflow-x:auto;white-space:nowrap;padding:8px 10px;background:var(--raised);border-radius:4px;font-size:12px}
+.atl .public-key{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;padding:10px;background:var(--raised);border-radius:4px}
+/* Work queues: a row without an action its group has elsewhere keeps the action's place, so the due dates line up. */
+.atl .work-action .slot{visibility:hidden}
+/* A page action the mockup's phone head hides (every button but the primary one) keeps a way in under the queue. */
+.atl .phone-only{display:none}
+@media (max-width:800px){.atl .phone-only{display:flex;flex-wrap:wrap;gap:8px}}
+/* A mockup text-link button the product renders as a link (it navigates): the button's box, above the scope's revert and
+   under a context which lays its links out (.card-tools, .health-foot). */
+.atl a:where(.text-link[data-link]){display:inline-block}
+/* A phone-only action of the product (no counterpart in the mockup) takes the mockup's 40 px phone controls. */
+@media (max-width:800px){.atl .phone-only .btn{min-height:40px}}
+/* A toast keeps the lines of its message; one that stays takes the rule and icon of its type, the mockup's failure toast for an error. */
+.atl #toast{white-space:pre-line;overflow-wrap:anywhere}
+/* A toast shown takes the pointer (its delay pauses under it, a swipe down closes it); a swipe moves it with the pointer. */
+.atl #toast.visible{pointer-events:auto;touch-action:none;user-select:none}
+.atl #toast[data-swipe="move"]{transform:translate(-50%,var(--toast-swipe-y,0))}
+/* In an open modal dialog the toast is a popover (top layer): the browser's popover box gives way to the toast's own. */
+.atl #toast[popover]{top:auto;right:auto;margin:0;overflow:visible}
+.atl #toast[popover]:not(.failure){border:0}
+/* On a phone the line takes the width of its message up to the screen's, not half of it (the left edge sits mid-screen). */
+@media (max-width:800px){.atl #toast{width:max-content}}
+/* The error of a form dialog sits in its action bar, on a line of its own above the buttons. */
+.atl .modal-actions:has(>.dialog-notice){flex-wrap:wrap}
+.atl .modal-actions>.dialog-notice{order:-1;flex:1 0 100%;margin:0;align-items:center}
+.atl .modal-actions>.dialog-notice>span{flex:1;white-space:pre-line;overflow-wrap:anywhere}
+/* The close button at the right edge: the text keeps its 78ch measure (adjust.css), the free room goes before the button. */
+.atl .modal-actions>.dialog-notice .icon-btn{width:28px;min-height:28px;margin:-4px -6px -4px auto;color:inherit}
+/* Tailwind's reset follows the scope in the bundle and gives a search field `textfield`: the browser's own, as in the mockup */
+.atl [type=search]{-webkit-appearance:revert;appearance:revert}
+.atl #toast.failure.tone-warn{border-left-color:var(--warn-fill)}
+.atl #toast.failure.tone-warn .toast-msg .icon{color:var(--warn)}
+.atl #toast.failure.tone-good{border-left-color:var(--good)}
+.atl #toast.failure.tone-good .toast-msg .icon{color:var(--good)}
+.atl #toast.failure.tone-accent{border-left-color:var(--accent)}
+.atl #toast.failure.tone-accent .toast-msg .icon{color:var(--accent)}
+/*
+ * Sign-in pages (components/auth/AuthFrame.jsx). The zone fills the window and scrolls itself
+ * (the product's body never scrolls; the mockup's does under 800 px).
+ */
+.atl.atl-auth{height:100%;overflow:auto}
+/* Two tools at the top right (language, then theme): side by side, spaced as the bar's tools. */
+.atl .auth-tools{display:flex;align-items:center;gap:8px}
+.atl .lang-flag{width:17px;flex-shrink:0;text-align:center}
+/* The product's mark in the box of the mockup's 30 × 34 image. */
+.atl .auth-brand>svg{display:block;width:30px;height:34px}
+/* A notice in the card (maintenance, SSO test) takes the card's gap, not the page's margin under it. */
+.atl .auth-card>.notice{margin:0}
+/* Strength of a new password: five bars and the level in words, never the colour alone. */
+.atl .auth-meter{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)}
+.atl .auth-meter-bars{display:flex;gap:4px}
+.atl .auth-meter-bars i{flex:1;height:4px;border-radius:999px;background:var(--line)}
+.atl .auth-meter.is-weak .is-on{background:var(--bad)}
+.atl .auth-meter.is-fair .is-on,.atl .auth-meter.is-good .is-on{background:var(--warn-fill)}
+.atl .auth-meter.is-strong .is-on{background:var(--good)}
+/* Forced 2FA enrolment: the authenticator's QR code on white, the backup codes on two columns. */
+.atl .auth-qr{display:flex;justify-content:center;padding:12px;background:var(--paper);border-radius:6px}
+.atl .auth-qr img{display:block;width:176px;height:176px}
+.atl .backup-codes{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;margin:0;padding:10px 12px;list-style:none;background:var(--raised);border-radius:6px}
+@media(max-width:800px){.atl .auth-tools{gap:4px}.atl .auth-tools .shell-icon-btn{width:40px;height:40px;min-width:40px;min-height:40px}.atl .auth-tools .shell-pop{position:absolute;top:calc(100% + 8px);right:0;left:auto;width:220px;max-width:calc(100vw - 24px)}}
+/* Protocol pages: a form inside a dock section keeps the mockup's 12 px rhythm around it (the mockup's docks hold no form). */
+.atl .module-detail .dock-form{margin:12px 0}
+/*
+ * The views of a protocol page: the mockup's .view-btn row under the page head (as its .filters-row);
+ * the tabs past the room leave the row for a « More » menu at its end (ViewSwitch), never a scroll.
+ */
+.atl .page-views{position:relative;display:flex;align-items:center;border-bottom:1px solid var(--line);margin-bottom:13px;flex-shrink:0;min-width:0}
+.atl .page-views-row{position:relative;display:flex;align-items:center;gap:5px;flex:0 1 auto;min-width:0;overflow:hidden}
+.atl .page-views-row .view-btn:first-child{padding-left:2px}
+.atl .page-views-row .tools-divider{flex-shrink:0}
+/* A tab or divider past the room keeps its width for the measure, out of the row, the reading and the pointer */
+.atl .page-views-row>[data-overflow]{position:absolute;top:0;left:0;visibility:hidden;pointer-events:none}
+.atl .views-more{flex:none;margin-left:5px}
+.atl .views-more-btn .icon{width:12px;height:12px}
+.atl .views-more-btn[aria-expanded=true]{color:var(--text)}
+.atl .views-menu .tabs-menu-open .counter{margin-left:8px}
+.atl .view-panel{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+@media(max-width:800px){.atl .page-views{margin-bottom:12px}.atl .view-panel{display:block}}
+/* ACME server profiles: one row of six controls (name, description, validity, digest, template, remove); one column on a phone. */
+.atl .profile-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) 180px 110px minmax(0,1.2fr) 36px;gap:8px;align-items:center}
+.atl .profile-row .icon-btn{width:36px;min-height:36px}
+.atl .profile-row .profile-validation{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:-4px}
+/* The validation line closes its profile: a rule before the next row, so it never reads as that row's */
+.atl .profile-row:not(:last-child) .profile-validation{padding-bottom:10px;border-bottom:1px solid var(--line)}
+@media(max-width:800px){.atl .profile-row{grid-template-columns:minmax(0,1fr) 40px}.atl .profile-row>:not(.icon-btn):not(.sr-only){grid-column:1}}
+/* The dock slot of a page whose views draw their own dock: no box, the dock inside lays out as the mockup's #inspector. */
+.atl .dock-slot{display:contents}
+/*
+ * Settings: what the product's sections hold beyond the mockup's fields. A group's sentence under
+ * its legend, its blocks stacked when they are not fields, a row of actions, a notice among the
+ * fields, a segmented choice at its own width, the padlock of a field reserved to administrators,
+ * and the title a link lands on, focused without the keyboard outline.
+ */
+.atl .settings-group>.group-hint{margin:-5px 0 12px}
+/*
+ * The settings table of contents scrolls on its own when taller than the page (its height is set by
+ * SettingsToc); its links draw their focus ring inside, where the scroll does not clip it.
+ */
+.atl .settings-toc:not(.guide-toc){overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--control) transparent}
+.atl .settings-toc:not(.guide-toc) a:focus-visible{outline-offset:-2px}
+.atl .group-hint{font-size:12px;line-height:1.6;color:var(--muted)}
+.atl .settings-group>legend .badge{font-weight:400}
+/* A stack is one column of its group's width: a wide child is held to it instead of widening the column and its
+   neighbours; a block that scrolls (a release notes' pre) scrolls inside it. */
+.atl .settings-stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;min-width:0}
+.atl .settings-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+/* A button of a group's actions holds to the group: a long label (a file's name) wraps inside it, icon first. */
+.atl .settings-actions>.btn{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:start}
+.atl .settings-grid>.settings-actions,.atl .settings-grid>.notice{grid-column:1/-1}
+.atl .settings-grid>.notice,.atl .settings-stack>.notice,.atl .settings-body>.notice{margin:0}
+/* A list in a section or a group of it (Operations, the API keys, the anomalies) keeps to its width: its own region scrolls. */
+.atl .settings-body>.filters-row{min-width:0}
+.atl .settings-body>.table-workspace,.atl .settings-stack>.table-workspace{min-width:0}
+.atl .notice-actions{margin-top:8px}
+.atl .pre-line{white-space:pre-line}
+.atl .field>.segmented{align-self:flex-start;flex-wrap:wrap}
+/* A dialog never scrolls sideways: a segmented choice wraps at its edge, a field's hidden file input keeps its 1 px box, */
+/* a checklist keeps to the dialog's width and a line's badges go under its name when short of room. */
+.atl dialog .segmented{flex-wrap:wrap;max-width:100%}
+.atl .field input.sr-only{width:1px;height:1px;min-height:0;padding:0}
+.atl .columns-list{grid-template-columns:minmax(0,1fr)}
+.atl .columns-list>.checkbox-line:has(>.badge){flex-wrap:wrap;row-gap:4px}
+/* The search palette is a column held to the window: its head and field stay in view, only its results scroll. */
+.atl dialog[open]:has(>.modal-body>.command-results){display:flex;flex-direction:column;overflow:hidden}
+.atl dialog:has(>.modal-body>.command-results)>.modal-body{display:flex;flex-direction:column;flex:0 1 auto;min-height:0}
+.atl .modal-body>.command-results{flex:0 1 auto;min-height:44px}
+.atl .lock-mark{display:inline-flex;margin-left:5px;vertical-align:-2px;color:var(--muted)}
+.atl .lock-mark .icon{width:12px;height:12px}
+.atl .settings-section .panel-heading h2[data-quiet-focus]:focus-visible{outline:none;box-shadow:none}
+/*
+ * Settings, data and system sections: a sentence among the fields spans the grid; a value and
+ * its copy button on one line; the archives' summary; a task's name over what its last run said;
+ * a list in a notice or a finding; release notes folded under their summary.
+ */
+.atl .settings-grid>.group-hint{grid-column:1/-1;margin:0}
+.atl .copy-value{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
+.atl .backup-digest{display:inline-flex;align-items:center;gap:6px;margin-left:10px}
+.atl .backup-summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px}
+.atl .backup-summary .badge{margin-right:6px}
+.atl .task-cell{display:flex;flex-direction:column;gap:2px;min-width:0}
+.atl .restore-todo,.atl .preflight-examples{margin:6px 0 0;padding-left:18px;list-style:disc}
+.atl .preflight-examples{color:var(--muted);font-size:12px}
+.atl .release-notes summary{cursor:pointer;font-size:13px;font-weight:500;min-height:28px}
+.atl .release-notes-body{margin-top:8px;padding:12px 16px;background:var(--raised);border-radius:4px;font-size:12px;line-height:1.7;max-height:320px;overflow:auto;overflow-wrap:anywhere}
+.atl .release-notes-body h1,.atl .release-notes-body h2,.atl .release-notes-body h3{font-size:13px;font-weight:500;margin:12px 0 4px}
+.atl .release-notes-body p{margin:4px 0}
+.atl .release-notes-body ul,.atl .release-notes-body ol{margin:4px 0;padding-left:18px}
+.atl .release-notes-body code{font-family:Fira,monospace;font-size:12px}
+.atl .release-notes-body pre,.atl .update-popup-notes pre{overflow-x:auto}
+.atl .release-notes-body a{color:var(--accent)}
+.atl .segmented .swatch{margin-right:6px;vertical-align:-1px}
+/*
+ * Settings integrations (SSO, AD, Microsoft CA, Windows, webhooks, deployment, CT). A test, a notice,
+ * a row list of a folded part of a dialog form spans its two columns; a role mapping row has four
+ * controls (group, base role, custom role, remove) under the names of its columns; a list of
+ * checkboxes (webhook events) runs on two columns.
+ */
+.atl .advanced-panel>.settings-test,.atl .form-fields>.settings-test{grid-column:1/-1}
+.atl .advanced-panel>.notice,.atl .form-fields .form-fields>.notice{grid-column:1/-1;margin:0}
+.atl .ext-row.role-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr) 36px}
+.atl .ext-row.row-head{font-size:12px;color:var(--muted)}
+.atl .eku-list.two-columns{grid-template-columns:1fr 1fr;gap:0 16px}
+.atl .text-link.bad{color:var(--bad)}
+/* A checkbox field out of a settings grid (a dialog form, a folded part) keeps its box beside its words */
+.atl .checkbox-line.field{flex-direction:row}
+/* A row of actions led by a labelled field (a filter) lines its buttons up with the control, not the label */
+.atl .settings-actions:has(>.field){align-items:flex-end}
+/* A notice holding a command line lets it scroll inside the notice instead of widening the page */
+.atl .notice:has(>span>.command-line),.atl .notice>span:has(>.command-line){min-width:0}
+@media(max-width:800px){.atl .ext-row.role-row{grid-template-columns:minmax(0,1fr) 40px;grid-template-areas:none}.atl .ext-row.role-row>select{grid-column:1/-1}.atl .ext-row.role-row>.icon-btn{grid-column:2;grid-row:1}.atl .ext-row.row-head{display:none}.atl .eku-list.two-columns{grid-template-columns:1fr}}
+/* The page help's guide: its contents line above the sections, its steps numbered as the mockup's help lists its items */
+.atl .help-toc{margin:0 0 20px;line-height:1.7}
+.atl .help-grid ol{padding-left:17px;margin:0}
+/* The guide's sub-headings under a section's title (class by Markdown depth, whatever the tag), its nested lists,
+   and its tables in the mockup's comparison table: a section that holds one takes the grid's whole width */
+.atl .help-grid .help-h3,.atl .help-grid .help-h4{font-size:12px;font-weight:600;margin:16px 0 6px}
+.atl .help-grid .help-h4{color:var(--muted)}
+.atl .help-grid li>ul,.atl .help-grid li>ol{margin:2px 0}
+.atl .help-table{margin:12px 0}
+.atl .help-table .compare-table{font-size:12px}
+.atl .help-grid>section{min-width:0}
+.atl .help-grid>section:has(.help-table){grid-column:1/-1}
+/* The email template editor: the source and its preview side by side, one height that keeps the dialog below
+   the top bar (the template draws its own canvas) */
+.atl .field textarea.template-source,.atl .template-preview{height:clamp(160px,calc(100dvh - 480px),360px)}
+.atl iframe.template-preview{width:100%;border:1px solid var(--control);border-radius:4px}
+.atl pre.template-preview{margin:0;overflow:auto}
+/* Inspector, deployments: the binding a work-queue link names, marked as the mockup's current setup step. */
+.atl .record-list>li[aria-current=true]{background:var(--selected)}
+/* Users, group dialog: the permission grid (absent from the mockup) in its compare table, a box per action column. */
+.atl .compare-table.group-perms{min-width:0}
+.atl .group-perms th:not(:first-child),.atl .group-perms td:not(:first-child){width:84px;text-align:center}
+.atl .group-perms td{padding:8px}
+/* A permission limitable to CAs (#464): its box, then the CAs toggle that limits it to the scope's CAs,
+   pressed as the segmented control's selected button. */
+.atl .scope-cell{display:inline-flex;align-items:center;gap:6px}
+.atl .scope-toggle{min-height:24px;min-width:34px;padding:2px 5px;font-size:11px;border:1px solid var(--line);border-radius:3px;color:var(--muted)}
+.atl .scope-toggle-slot{display:inline-block;min-width:34px}
+.atl .scope-toggle[aria-pressed=true]{background:var(--selected);border-color:var(--accent);color:var(--accent);font-weight:500}
+.atl .flag.scoped{color:var(--accent);font-size:11px}
+/* The role's permissions: the grid, its scope note and the ignored list each take the dock's whole width */
+.atl .module-detail.rbac-perms>*{grid-column:1/-1}
+/* The CAs of a scope: a box per CA, the CAs under a root indented by their depth */
+.atl .scope-ca-list{list-style:none;margin:6px 0 0;padding:4px 10px;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:4px}
+.atl .scope-ca-list>li{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;padding-left:calc(var(--depth,0)*18px);min-height:30px}
+.atl .scope-ca-list label{display:inline-flex;align-items:center;gap:8px;min-height:28px;cursor:pointer}
+/* A module table with a checkbox column (absent from the mockup's modules) gives it the Certificates table's 40 px and 6 px;
+   a spanning cell (the empty state's message) keeps the table's own padding. */
+.atl .module-table:has(>thead>tr>th:first-child>.check-hit) th:first-child,.atl .module-table:has(>thead>tr>th:first-child>.check-hit) td:first-child:not([colspan]){width:40px;padding:0 6px}
+/* Import: the file field says it takes dropped files, in the dashed box of the mockup's empty dashboard slot */
+.atl .drop-zone{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:14px;border:1px dashed var(--control);border-radius:5px;color:var(--muted)}
+/* Files dragged over the field: the box takes the accent and the selected row's background */
+.atl .field.dragover .drop-zone{border-color:var(--accent);background:var(--selected)}
+/* Guide (/guide/:chapter, absent from the mockup): a page of its own that scrolls in the document (a reader view
+   finds its article), the masthead held at the top; the scope's grid steps aside. */
+.atl.guide-app{display:block;min-height:100dvh;background:var(--bg)}
+/* The masthead stays at the top of the window while the chapter scrolls under it. */
+.atl .guide-head{position:sticky;top:0;height:62px;z-index:15}
+/* The masthead holds the brand, the search at the middle and the way back to the console. */
+.atl .guide-head-tools{flex:1;min-width:0;display:flex;justify-content:center;gap:8px}
+/* The page's stage keeps the mockup's side padding and leaves room above and under the chapter. */
+.atl .guide-stage{padding-top:24px;padding-bottom:48px}
+/* The settings layout: the chapters, then a reading column of at most 740 px, centred. */
+.atl .guide-layout{grid-template-columns:220px minmax(0,740px);justify-content:center;gap:32px}
+/* The chapters stay at hand under the masthead, and scroll themselves when longer than the window. */
+.atl .guide-toc{top:86px;max-height:calc(100dvh - 110px);overflow:auto;scrollbar-width:thin;padding-bottom:12px}
+/* A group of chapters under its name, as the Modules menu groups the modules. */
+.atl .guide-toc-group+.guide-toc-group{margin-top:14px}
+/* The group's name: small and muted, aligned with the links. */
+.atl .guide-toc-head{font-size:12px;font-weight:600;color:var(--muted);padding:0 10px 4px}
+/* The chapter read: the selected row's background, the text's colour. */
+.atl .guide-toc a[aria-current]{background:var(--selected);color:var(--text)}
+/* The chapter's actions above it, at the right of the reading column. */
+.atl .guide-actions{justify-content:flex-end}
+/* On this page: the sections of the chapter read, a column of their own from 1200 px. */
+.atl .guide-onpage{display:none}
+/* Its name, as a group of the chapters. */
+.atl .guide-onpage-head{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px;padding-left:12px}
+/* The lists without their marks. */
+.atl .guide-onpage-list,.atl .guide-onpage-list ul{list-style:none;margin:0;padding:0}
+/* A section: a line of its own, its left edge the mark of the one read. */
+.atl .guide-onpage-list a{display:block;padding:4px 8px 4px 12px;border-left:2px solid transparent;line-height:1.4;overflow-wrap:anywhere}
+/* A ## in the text's colour, a step above its sub-sections. */
+.atl .guide-onpage-list .guide-onpage-h2{font-size:13px;font-weight:500;color:var(--text)}
+/* The sub-sections of a ##, indented under a rule. */
+.atl .guide-onpage-list ul{margin:2px 0 8px 12px;border-left:1px solid var(--line)}
+/* A ###: smaller and muted, its mark over the rule. */
+.atl .guide-onpage-list .guide-onpage-h3{font-size:12px;color:var(--muted);margin-left:-1px}
+/* The section being read: the accent's rule, the text's colour. */
+.atl .guide-onpage-list a[aria-current]{border-left-color:var(--accent);color:var(--text)}
+/* A section under the pointer. */
+.atl .guide-onpage-list a:hover{color:var(--accent)}
+/* Short of room for the column: the sections folded in a panel above the chapter. */
+.atl .guide-onpage-fold{background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:0 14px}
+/* The fold's name, a target of a button's height. */
+.atl .guide-onpage-fold>summary{padding:10px 0;cursor:pointer;font-weight:500}
+/* The fold open: its list under a rule. */
+.atl .guide-onpage-fold[open]>summary{border-bottom:1px solid var(--line)}
+/* The list in the fold. */
+.atl .guide-onpage-fold>.guide-onpage-list{padding:8px 0 12px}
+@media(min-width:1200px){
+/* Wide: the chapters, the reading column and On this page, centred. */
+.atl .guide-layout{grid-template-columns:220px minmax(0,972px)}
+/* Wide: the reading column then On this page beside the actions, the article and the foot. */
+.atl .guide-main{grid-template-columns:minmax(0,740px) 200px;grid-template-rows:repeat(3,auto) 1fr;column-gap:32px}
+/* Wide: every part of the chapter in the reading column. */
+.atl .guide-main>*{grid-column:1}
+/* Wide: On this page held under the masthead, beside the whole chapter. */
+.atl .guide-main>.guide-onpage{display:block;grid-column:2;grid-row:1/-1;align-self:start;position:sticky;top:86px;max-height:calc(100dvh - 110px);overflow:auto;scrollbar-width:thin}
+/* Wide: the fold gives way to the column. */
+.atl .guide-onpage-fold{display:none}
+}
+/* The chapter: a panel with room around the text. */
+.atl .guide-article{padding:28px 40px 36px}
+/* Where the chapter sits: its group, then its name, small above the title. */
+.atl .guide-crumbs ol{list-style:none;margin:0 0 10px;padding:0;display:flex;flex-wrap:wrap;gap:4px 8px;font-size:12px;color:var(--muted)}
+/* A step after the first, behind a chevron the screen reader does not read. */
+.atl .guide-crumbs li+li:before{content:'›';content:'›'/'';margin-right:8px}
+/* The chapter's name in the text's colour. */
+.atl .guide-crumbs [aria-current]{color:var(--text)}
+/* The chapter's subtitle under its title. */
+.atl .guide-subtitle{margin-top:8px;color:var(--muted);font-size:15px;line-height:1.6}
+/* The chapter's title and a section reached take the focus without a ring, a keyboard one draws it (the mockup's settings sections). */
+.atl .guide-article [tabindex="-1"]:focus{outline:none}
+/* The keyboard's focus ring on a heading. */
+.atl .guide-article [tabindex="-1"]:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+/* The text of a chapter at a reading size, about 72 characters a line, in the text's colour. */
+.atl .guide-body{margin-top:8px;max-width:72ch;font-size:15px;line-height:1.75;color:var(--text);overflow-wrap:anywhere}
+/* Paragraphs and lists spaced as prose. */
+.atl .guide-body p,.atl .guide-body ul,.atl .guide-body ol{margin:0 0 14px}
+/* Lists indented under their text. */
+.atl .guide-body ul,.atl .guide-body ol{padding-left:22px}
+/* List items breathe. */
+.atl .guide-body li{margin:4px 0}
+/* A nested list follows its item closely. */
+.atl .guide-body li>ul,.atl .guide-body li>ol{margin:4px 0 0}
+/* The chapter's sections, sub-sections and their parts, by Markdown depth; a heading reached clears the masthead. */
+.atl .guide-body h2,.atl .guide-body h3,.atl .guide-body h4{scroll-margin-top:86px;line-height:1.3}
+/* A section opens with room above it, a rule and a size well above a sub-section's. */
+.atl .guide-body h2{font-size:22px;font-weight:600;margin:48px 0 14px;padding-top:26px;border-top:1px solid var(--line)}
+/* The chapter's first section follows its title without a rule. */
+.atl .guide-body>h2:first-child{margin-top:26px;padding-top:0;border-top:0}
+/* A sub-section. */
+.atl .guide-body h3{font-size:16px;font-weight:600;margin:30px 0 8px}
+/* A part of a sub-section, muted. */
+.atl .guide-body h4{font-size:14px;margin:22px 0 6px;color:var(--muted)}
+/* Code spans, tables and notices at the text's size. */
+.atl .guide-body .notice,.atl .guide-body .compare-table{font-size:13px}
+/* A table in its box, spaced from the text. */
+.atl .guide-body .help-table{margin:14px 0 18px}
+/* The navigation chapter is a quick help: its grid at the reading size. */
+.atl .guide-article .help-grid{margin-top:22px}
+/* The navigation chapter's text at the reading size. */
+.atl .guide-article .help-grid p,.atl .guide-article .help-grid li{font-size:13px;line-height:1.8}
+/* While the chapter loads. */
+.atl .guide-wait{display:flex;justify-content:center;padding:48px 0}
+/* The foot of the chapter: its neighbours, then the whole guide's printing. */
+.atl .guide-foot{display:grid;gap:14px;margin-top:4px}
+/* The previous and next chapters at the two ends of a line. */
+.atl .guide-pager{display:flex;gap:12px;flex-wrap:wrap}
+/* A neighbour: its direction small above its name, in the box of a button. */
+.atl .guide-pager a{display:flex;flex-direction:column;gap:3px;min-width:0;max-width:100%;padding:9px 13px;border:1px solid var(--line);border-radius:4px;background:var(--panel)}
+/* The direction of a neighbour. */
+.atl .guide-pager small{font-size:12px;color:var(--muted)}
+/* The neighbour's name. */
+.atl .guide-pager span{font-weight:500}
+/* The next chapter at the right end. */
+.atl .guide-pager .guide-next{margin-left:auto;text-align:right}
+/* The printing, after the neighbours. */
+.atl .guide-print{justify-content:flex-end}
+/* The whole guide one chapter after the other, in the reading column's width. */
+.atl .guide-all-main{display:grid;gap:22px;max-width:780px;margin:0 auto;width:100%}
+/* The guide's search in the masthead: the mockup's search field, its results under it. */
+.atl .guide-search{position:relative;flex:0 1 420px;min-width:0;display:flex}
+/* The field takes the room the masthead leaves it. */
+.atl .guide-search .search{min-width:0}
+/* The results: the mockup's menu panel under the field, scrolled within the window. */
+.atl .guide-results{position:absolute;top:calc(100% + 8px);left:0;z-index:20;width:min(620px,calc(100vw - 32px));max-height:min(70dvh,560px);overflow:auto;background:var(--panel);border:1px solid var(--control);border-radius:6px;box-shadow:0 18px 50px color-mix(in srgb,var(--ink) 44%,transparent);padding:10px}
+/* The count of results and the no-result message, in the menu head's tone. */
+.atl .guide-results-count,.atl .guide-results-note{font-size:12px;color:var(--muted);padding:4px 8px 8px}
+/* A chapter's results under its name. */
+.atl .guide-results-group+.guide-results-group{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
+/* The chapter's name, small and muted, as a group of the Modules menu. */
+.atl .guide-results-head{font-size:12px;font-weight:600;color:var(--muted);padding:6px 8px 2px}
+/* The results' list without its marks. */
+.atl .guide-results ul{list-style:none;margin:0;padding:0}
+/* A result: the palette's result, its title over its excerpt. */
+.atl .guide-result{width:100%;flex-direction:column;align-items:flex-start;gap:3px}
+/* The excerpt of a result. */
+.atl .guide-excerpt{font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+/* A term found: the warning's background under the text's colour, underlined by the warning's fill so it shows on every theme. */
+.atl mark.guide-hit{background:var(--warnbg);color:var(--text);box-shadow:inset 0 -2px 0 var(--warn-fill);border-radius:2px;padding:0 1px}
+/* The way back to the console keeps its words beside the search. */
+.atl .guide-back{flex-shrink:0}
+/* The help dialog's way to the whole guide closes its toolbar, at the right. */
+.atl .toolbar>.help-open-guide{margin-left:auto;flex-shrink:0}
+@media(max-width:1000px){
+/* A narrow window: the help's way to the guide keeps its words, which the mockup's narrow toolbar drops. */
+.atl .toolbar>.help-open-guide>.help-open-label{display:inline}
+}
+@media(max-width:800px){
+/* A phone: the help's way to the guide is an icon, its words for the screen reader, beside the views. */
+.atl .toolbar>.help-open-guide{width:40px;min-height:40px;padding:6px;justify-content:center}
+/* The words of that icon, out of sight. */
+.atl .toolbar>.help-open-guide>.help-open-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+/* A phone: the help's search takes the line under the views and that icon. */
+.atl .toolbar:has(>.help-open-guide)>.search{order:1}
+/* A phone: the way back to the console keeps its icon, its words for the screen reader. */
+.atl .guide-back .guide-back-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+/* A phone: the back button is a square target. */
+.atl .guide-back{width:40px;min-height:40px;padding:6px}
+/* A phone: the results take the window's width under the masthead. */
+.atl .guide-results{position:fixed;top:62px;left:8px;right:8px;width:auto;max-height:calc(100dvh - 76px)}
+/* A phone: one column, the chapters being the selects above the chapter. */
+.atl .guide-layout{grid-template-columns:minmax(0,1fr)}
+/* A phone: the article gives the text its width. */
+.atl .guide-article{padding:20px 16px 24px}
+/* A phone: the reading size stays, sections a little closer. */
+.atl .guide-body h2{font-size:20px;margin-top:36px}
+/* A phone: a heading reached clears the masthead and the stage's top. */
+.atl .guide-body h2,.atl .guide-body h3,.atl .guide-body h4{scroll-margin-top:76px}
+/* A phone: the selects of chapters and sections follow each other closely. */
+.atl .guide-main{gap:12px}
+/* A phone: the page's stage starts closer to the masthead. */
+.atl .guide-stage{padding-top:14px}
+}
+@media print{
+/* Printed: the reading column alone, in the paper's colours, the page's frame and the console's chrome left out. */
+.atl.guide-app{display:block;min-height:0;color-scheme:light;--text:CanvasText;--muted:CanvasText;--panel:Canvas;--bg:Canvas;--raised:Canvas;--line:GrayText;--accent:LinkText;background:Canvas;color:CanvasText}
+/* Printed: no masthead, chapters, selects, actions, sections, way to the chapter, foot nor notice. */
+.atl .guide-head,.atl .guide-toc,.atl .guide-jump,.atl .guide-actions,.atl .guide-onpage,.atl .guide-onpage-fold,.atl .guide-crumbs,.atl .guide-foot,.atl .guide-skip,.atl .guide-main>.notice,.atl .guide-all-main>.notice{display:none!important}
+/* Printed: the layout and the column are the article alone. */
+.atl .guide-layout,.atl .guide-main{display:block}
+/* Printed: no padding around the column. */
+.atl .guide-stage{padding:0}
+/* Printed: the chapter without its panel's frame, the text at the page's width. */
+.atl .guide-article{border:0;padding:0;overflow:visible}
+/* Printed: the text takes the page's width. */
+.atl .guide-body{max-width:none}
+/* Printed: each chapter of the whole guide starts a page. */
+.atl .guide-print-chapter+.guide-print-chapter{break-before:page}
+/* Printed: a heading stays with the text it opens. */
+.atl .guide-body h2,.atl .guide-body h3,.atl .guide-body h4{break-after:avoid}
+/* Printed: a table unrolls whole. */
+.atl .guide-body .compare-scroll{overflow:visible;max-height:none}
+}
+/* The journal's resource takes the room left and ends in an ellipsis rather than scroll the region; its title holds it whole */
+.atl .audit-table td.audit-resource{max-width:1px;width:100%;overflow:hidden}
+.atl .audit-table td.audit-resource>.resource{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+/* An inspector lays its overview out by its own width, in the dock as in a floating window (container queries on the
+   panel): three columns; two with the chain under the validity, the identity beside both; then one, validity, identity,
+   chain. The overview takes its content's height, so « More details » follows it on screen. */
+.atl .detail-panel{container-type:inline-size}
+/* Each column of the overview and of « More details » is the container its facts fold by (adjust.css, Facts) */
+.atl .detail-panel .detail-overview>section,.atl .detail-panel .advanced-panel>section{container-type:inline-size}
+.atl .detail-panel .detail-overview{height:auto}
+@container (max-width:960px){.atl .detail-overview{gap:20px;grid-template-columns:1fr 1.2fr;grid-template-rows:auto 1fr}.atl .detail-overview>section+section{padding-left:20px}.atl .detail-overview>section:nth-child(2){grid-column:2;grid-row:1/span 2}.atl .detail-overview .overview-chain{display:block;grid-column:1;grid-row:2;border-left:0;border-top:1px solid var(--line);padding:18px 0 0}}
+@container (max-width:740px){.atl .extensions{grid-template-columns:1fr;gap:12px}}
+@container (max-width:540px){.atl .detail-overview{display:flex;flex-direction:column;gap:20px}.atl .detail-overview>section+section{border-left:0;border-top:1px solid var(--line);padding:18px 0 0}}
+/* « More details » in one column in a narrow panel, as the mockup's form does under 800 px: a DN never in a half. */
+@container (max-width:540px){.atl .detail-panel>.advanced>.advanced-panel{grid-template-columns:minmax(0,1fr)}}
+/* « More details » follows the overview; folded in the dock at the right or a floating window, it stays on screen at
+   the panel's foot while what is above it scrolls (the mockup's sticky save bar). */
+.atl .detail-overview+.advanced{margin-top:18px}
+.atl #app.dock-right .detail-panel>.advanced:not(.open),.atl .float-window .detail-panel>.advanced:not(.open){position:sticky;bottom:-18px;z-index:2;margin-bottom:-18px;padding-bottom:18px;background:var(--panel)}
+.atl .detail-panel .advanced-toggle>span{white-space:nowrap}
+/* Aperçu: the chain of trust as a vertical tree (the mockup's miniChain()), one continuous link through the centres of
+   the nodes' marks, each node's role in small after its name, the certificate as the current node, not as a link. */
+.atl .chain-mini{gap:0}
+.atl .chain-mini .chain-node{display:grid;grid-template-columns:23px minmax(0,1fr);align-items:start;gap:10px;padding:0 0 10px}
+.atl .chain-mini .chain-node:last-child{padding:0}
+.atl .chain-mini .chain-node:not(:last-child)::after{content:'';position:absolute;left:11px;top:11px;bottom:-11px;width:1px;background:var(--control)}
+.atl .chain-mini .chain-mark{position:relative;z-index:1;display:grid;place-items:center;width:23px;height:23px;border:1px solid var(--control);border-radius:4px;background:var(--panel)}
+.atl .chain-mini .chain-mark .icon{width:13px;height:13px;color:var(--muted)}
+.atl .chain-mini .chain-label{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-width:0;min-height:23px}
+.atl .chain-mini .chain-name{color:var(--text);overflow-wrap:anywhere;text-align:left}
+.atl .chain-mini .chain-name.text-link{padding:0;color:var(--accent)}
+.atl .chain-mini .chain-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.atl .chain-mini .chain-role{font-size:12px;color:var(--muted)}
+.atl .chain-mini .chain-node.current{color:var(--text)}
+.atl .chain-mini .current .chain-mark{border-color:var(--accent);background:var(--selected)}
+.atl .chain-mini .current .chain-mark .icon{color:var(--accent)}
+.atl .chain-mini .current .chain-name{font-weight:500}
+/* #474: what a duplicate or a template seeded from a certificate leaves out, listed in its notice */
+.atl .notice .duplicate-notes{margin:4px 0 0;padding-left:17px}
+/* A duplicate CA: the common name left empty on purpose is pointed out, the settings kept without a field follow the list */
+.atl .field.duplicate-cn input{border-color:var(--warn)}
+.atl .field.duplicate-cn small{color:var(--warn)}
+.atl .notice .duplicate-kept{display:block;margin-top:4px}
+/* Prefill from a file (#474): the action above a creation form, its panel under it */
+.atl .prefill-file{margin-bottom:16px}
+.atl .prefill-file-panel{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:13px;background:var(--raised);border-radius:4px;font-size:12px}
+.atl .prefill-file-panel>.btn{align-self:flex-start}
+.atl .prefill-file-panel small{color:var(--muted);font-size:12px;line-height:1.6}
+/* The CA/B Forum validation type after a certificate's name (#477): text in a chip, never a row colour */
+.atl td .chip[data-mark=validation]{margin-left:8px;padding:0 5px;font-size:11px;line-height:16px;color:var(--muted)}
+/* The duration and estimated end under a validity field counted in days */
+.atl .validity-hint{color:var(--muted);font-size:12px;line-height:1.6}
+/* A duration (#477): the amount, then its unit, on one line */
+.atl .duration-control{display:flex;gap:6px;min-width:0}.atl .duration-control input{flex:1 1 70px;min-width:0}.atl .duration-control select,.atl .field .duration-control select{flex:0 1 auto;width:auto;min-width:0}
+/* A certificate under a revoked CA (#479): its state, then a red mark; the revoked CA of the chain and the warning above it */
+.atl .cert-state{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.atl td .cert-state{flex-wrap:nowrap}
+.atl .chip.chain-revoked-mark{color:var(--bad);padding:1px 6px;line-height:16px}
+.atl .chain-box.revoked{border-color:var(--bad);background:var(--badbg)}
+.atl .chain-box.revoked header .icon,.atl .chain-cross.bad .icon,.atl .mini-notice.bad .icon{color:var(--bad)}
+.atl .chain-cross.bad,.atl .mini-notice.bad,.atl .chain-box .revoked-line{color:var(--bad)}
+.atl .chain-cross.bad{margin:0 0 12px}
+.atl .chain-mini .chain-role.bad{color:var(--bad)}
+/* #483: a refusal of the CA/Browser Forum mode, one violation per line: section, text, code */
+.atl .cabf-violations{margin:8px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 12px;line-height:1.6}
+.atl .cabf-violations li{display:contents}
+/* A list of technical entries, not prose: the whole width of the notice */
+.atl .notice>span:has(>ul.cabf-violations){max-width:none}
+.atl .cabf-violations .cabf-text{display:block}
+.atl .cabf-violations .cabf-code{display:block;font-size:11px;opacity:.8;overflow-wrap:anywhere}
+.atl .cabf-section{white-space:nowrap;font-weight:500}
+.atl .cabf-findings .rl-meta .mono+.mono{margin-left:8px}
+.atl .cabf-refusal-dialog{margin:0}
+
+/* The instance theme's preview (#485): the family's surface and two strokes of its accent, one half per mode shown */
+.atl .theme-preview{display:flex;width:240px;max-width:100%;height:56px;border:1px solid var(--control);border-radius:4px;overflow:hidden}
+.atl .theme-preview-half{flex:1;display:flex;flex-direction:column;justify-content:center;gap:7px;padding:0 14px}
+.atl .theme-preview-half i{display:block;height:6px;width:70%;border-radius:3px}
+.atl .theme-preview-half i+i{width:40%;opacity:.6}
+/* The SSL Checker's list: a row opened onto its result, which wraps and does not light up on hover (#480) */
+.atl .module-table .ssl-batch-detail>td{white-space:normal;height:auto;padding:14px 14px 18px}.atl tbody tr.ssl-batch-detail:hover{background:none}.atl .ssl-batch-result{display:grid;gap:22px;min-width:0}
+/* The « ? » of a long hint beside its label, and its bubble (HelpTip): the text stays readable to assistive technology while closed */
+.atl .field-head{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}.atl .field-head>label{min-width:0}.atl .field-head>label .optional{color:var(--muted);font-weight:400}
+.atl legend .help-tip,.atl .format-option .help-tip{margin-left:6px;vertical-align:middle}
+.atl .help-tip{display:inline-flex;align-items:center;flex-shrink:0;font-size:inherit;line-height:1}
+.atl .help-tip-btn{display:inline-grid;place-items:center;width:1.35em;height:1.35em;min-height:0;padding:0;border:1px solid var(--control);border-radius:50%;background:none;color:var(--muted);font-size:inherit;font-weight:500;line-height:1;cursor:help}
+.atl .help-tip-btn:hover,.atl .help-tip-btn[aria-expanded=true]{color:var(--accent);border-color:var(--accent)}
+.atl .help-tip-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.atl .help-tip-text:not(.open){display:block;position:absolute;inset:auto;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.atl .help-tip-text.open{position:fixed;inset:auto;margin:0;z-index:70;display:block;width:max-content;height:auto;max-width:min(46ch,var(--help-tip-room,calc(100vw - 16px)));overflow:visible;overscroll-behavior:contain;padding:9px 11px;border:1px solid var(--control);border-radius:5px;background:var(--panel);color:var(--text);box-shadow:0 8px 30px color-mix(in srgb,var(--ink) 27%,transparent);font-size:12px;font-weight:400;line-height:1.6;white-space:normal;text-align:left;overflow-wrap:anywhere;cursor:auto}
+.atl .help-tip-text.open::before{content:'';position:absolute;left:0;right:0;height:10px;top:-10px}.atl .help-tip-text.open[data-side=top]::before{top:auto;bottom:-10px}
+.atl .settings-test>.help-tip{align-self:center}
+@media(forced-colors:active){.atl .help-tip-text.open{border-color:CanvasText}}
+.atl .advanced-head{display:flex;align-items:center;gap:6px}.atl .advanced-head>.advanced-toggle{width:auto;min-width:0}
+.atl .label-row>.field-head{flex:1;min-width:0}
+/* EAB quotas (#491): count, window and type on one line, the remove button at the end */
+.atl .eab-quotas{display:grid;gap:8px;border:0;padding:0;margin:0}
+.atl .eab-quota-row{display:grid;grid-template-columns:minmax(90px,1fr) minmax(180px,2fr) minmax(120px,1.2fr) auto;gap:8px;align-items:end}
+.atl .eab-quota-row>.field{margin:0;min-width:0}
+.atl .eab-quota-row>.icon-btn{margin-bottom:4px}
+@media (max-width:640px){.atl .eab-quota-row{grid-template-columns:1fr 1fr}.atl .eab-quota-row>.duration-field{grid-column:1/-1}}

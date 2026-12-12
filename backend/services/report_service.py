@@ -11,6 +11,7 @@ import base64
 import html
 from models import db, Certificate, CA, User, AuditLog, SystemConfig
 from services.email_service import EmailService
+from utils.config_cas import config_compare_and_set
 import logging
 from utils.datetime_utils import utc_now, utc_isoformat
 from utils.days_remaining import days_remaining as compute_days_remaining
@@ -49,6 +50,10 @@ class ReportService:
         },
     }
 
+    # The reports that list or count certificates: they need read:certificates too (#464)
+    CERTIFICATE_REPORTS = ('certificate_inventory', 'expiring_certificates', 'ca_hierarchy',
+                           'compliance_status', 'revoked_certificates')
+
     # Email attachment per data format; PDF schedules are 'pdf_<template>'.
     ATTACHMENT_TYPES = {'csv': 'text/csv', 'json': 'application/json'}
 
@@ -58,13 +63,14 @@ class ReportService:
         return value if isinstance(value, str) and value in cls.ATTACHMENT_TYPES else 'csv'
     
     @classmethod
-    def generate_report(cls, report_type: str, params: dict = None) -> dict:
+    def generate_report(cls, report_type: str, params: dict = None, where=(), ca_where=()) -> dict:
         """
         Generate a report of specified type.
         
         Args:
             report_type: One of REPORT_TYPES keys
             params: Optional parameters (days, format, etc.)
+            where, ca_where: conditions on Certificate and on CA, the caller's scope (#464)
             
         Returns:
             Report data with metadata and content
@@ -85,7 +91,10 @@ class ReportService:
             raise ValueError(f"Unknown report type: {report_type}")
         
         # Generate report data
-        data = generators[report_type](params)
+        if report_type in cls.CERTIFICATE_REPORTS:
+            data = generators[report_type](params, where=tuple(where), ca_where=tuple(ca_where))
+        else:
+            data = generators[report_type](params)
         
         # Format output
         if format_type == 'csv':
@@ -119,9 +128,9 @@ class ReportService:
         return 'valid'
 
     @classmethod
-    def _generate_certificate_inventory(cls, params: dict) -> dict:
+    def _generate_certificate_inventory(cls, params: dict, where=(), ca_where=()) -> dict:
         """Generate certificate inventory report"""
-        certs = Certificate.query.all()
+        certs = Certificate.query.filter(*where).all()
         
         items = []
         stats = {'total': 0, 'valid': 0, 'expired': 0, 'revoked': 0, 'expiring': 0}
@@ -153,7 +162,7 @@ class ReportService:
         }
     
     @classmethod
-    def _generate_expiring_certificates(cls, params: dict) -> dict:
+    def _generate_expiring_certificates(cls, params: dict, where=(), ca_where=()) -> dict:
         """Generate expiring certificates report"""
         days = params.get('days', 30)
         now = utc_now()
@@ -163,7 +172,8 @@ class ReportService:
             Certificate.valid_to != None,
             Certificate.valid_to <= threshold,
             Certificate.valid_to > now,
-            Certificate.revoked == False
+            Certificate.revoked == False,
+            *where,
         ).order_by(Certificate.valid_to).all()
         
         items = []
@@ -190,7 +200,7 @@ class ReportService:
         }
     
     @classmethod
-    def _generate_revoked_certificates(cls, params: dict) -> dict:
+    def _generate_revoked_certificates(cls, params: dict, where=(), ca_where=()) -> dict:
         """Certificates revoked in the last ``days`` days, optionally for one ``reason``."""
         try:
             days = min(max(int(params.get('days', 30)), 1), 3650)
@@ -201,6 +211,7 @@ class ReportService:
             Certificate.revoked == True,  # noqa: E712
             Certificate.revoked_at != None,  # noqa: E711
             Certificate.revoked_at >= since,
+            *where,
         )
         reason = params.get('reason')
         if reason:
@@ -233,9 +244,9 @@ class ReportService:
         }
 
     @classmethod
-    def _generate_ca_hierarchy(cls, params: dict) -> dict:
+    def _generate_ca_hierarchy(cls, params: dict, where=(), ca_where=()) -> dict:
         """Generate CA hierarchy report"""
-        cas = CA.query.all()
+        cas = CA.query.filter(*ca_where).all()
         
         items = []
         stats = {'total': 0, 'root': 0, 'intermediate': 0}
@@ -244,6 +255,7 @@ class ReportService:
         from sqlalchemy import func
         cert_counts = dict(
             db.session.query(Certificate.caref, func.count(Certificate.id))
+            .filter(*where)
             .group_by(Certificate.caref)
             .all()
         )
@@ -330,7 +342,7 @@ class ReportService:
         }
     
     @classmethod
-    def _generate_compliance_status(cls, params: dict) -> dict:
+    def _generate_compliance_status(cls, params: dict, where=(), ca_where=()) -> dict:
         """Generate compliance status report"""
         # Check for policy violations
         items = []
@@ -338,12 +350,14 @@ class ReportService:
         # Check certificates without proper extensions
         total_active = Certificate.query.filter(
             Certificate.revoked == False,
-            Certificate.valid_to > utc_now()
+            Certificate.valid_to > utc_now(),
+            *where,
         ).count()
         
         # Check expired CAs
         expired_cas = CA.query.filter(
-            CA.valid_to < utc_now()
+            CA.valid_to < utc_now(),
+            *ca_where,
         ).count()
         
         # Check weak keys (RSA < 2048)
@@ -371,7 +385,8 @@ class ReportService:
             Certificate.valid_to != None,
             Certificate.valid_to <= threshold,
             Certificate.valid_to > now,
-            Certificate.revoked == False
+            Certificate.revoked == False,
+            *where,
         ).count()
         
         items.append({
@@ -408,6 +423,7 @@ class ReportService:
     @classmethod
     def _to_csv(cls, items: list, columns: list) -> str:
         """Convert items to CSV string"""
+        from utils.csv_cells import csv_dict
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=columns, extrasaction='ignore')
         writer.writeheader()
@@ -419,7 +435,7 @@ class ReportService:
                 if isinstance(val, (dict, list)):
                     val = json.dumps(val)
                 flat_item[col] = val
-            writer.writerow(flat_item)
+            writer.writerow(csv_dict(flat_item))
         return output.getvalue()
     
     @classmethod
@@ -508,9 +524,9 @@ Ultimate Certificate Manager
 
 def schedulable_reports() -> list:
     """Schedule keys: every data report, then 'pdf_<template>' (and the legacy 'executive_pdf')."""
-    from services.pdf_report_service import PDFReportService
+    from services.reporting.templates import TEMPLATES
     return (list(ReportService.REPORT_TYPES)
-            + [f'pdf_{t}' for t in PDFReportService.TEMPLATES]
+            + [f'pdf_{t}' for t in TEMPLATES]
             + ['executive_pdf'])
 
 
@@ -559,7 +575,22 @@ def run_scheduled_reports():
         if freq == 'monthly' and current_dom != sched.get('day_of_month', 1):
             continue
         
-        # Time matches — send the report
+        # One send per report and slot, whichever node runs the tick: the marker
+        # moves from its previous value to this slot by compare-and-set
+        marker = f'report_last_sent_{report_key}'
+        slot = f"{now.strftime('%Y-%m-%d')}T{sched_time}"
+        try:
+            previous = SystemConfig.query.filter_by(key=marker).with_entities(SystemConfig.value).scalar()
+            reserved = previous != slot and config_compare_and_set(marker, previous, slot)
+        except Exception as e:
+            # Not reserved, not sent: the other reports of this tick still run
+            db.session.rollback()
+            logger.error(f"Scheduled report {report_key} could not be reserved: {e}")
+            continue
+        if not reserved:
+            logger.info(f"Scheduled report {report_key} for {slot} already sent")
+            continue
+
         logger.info(f"Running scheduled report: {report_key} ({freq} at {sched_time})")
         try:
             send_report(report_key, recipients, sched.get('format', 'csv'))

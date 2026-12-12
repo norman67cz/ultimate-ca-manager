@@ -15,7 +15,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key, values) => values?.domain ? `${key}:${values.domain}` : key,
+    i18n: { language: 'en' },
   }),
+  initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
 vi.mock('../../../services', () => ({
@@ -37,6 +39,7 @@ vi.mock('../../../services/apiClient', () => ({
 }))
 
 vi.mock('../../../contexts', () => ({
+  useMobile: () => ({ isMobile: false }),
   useNotification: () => ({
     showConfirm: mocks.showConfirm,
     showSuccess: mocks.showSuccess,
@@ -44,35 +47,19 @@ vi.mock('../../../contexts', () => ({
   }),
 }))
 
-vi.mock('../../../hooks', () => ({
+vi.mock('../../../hooks', async () => ({
+  usePersistedState: (await vi.importActual('../../../hooks/usePersistedState')).usePersistedState,
+  useClipboard: () => ({ copy: vi.fn() }),
   usePermission: () => ({
     canWrite: mocks.canWrite,
     canDelete: mocks.canDelete,
   }),
 }))
+vi.mock('../../../stores/timezoneStore', () => ({ getAppTimezone: () => 'UTC' }))
 
-vi.mock('../../../components', () => ({
-  Badge: ({ children }) => <span>{children}</span>,
-  Button: ({ children, ...props }) => <button {...props}>{children}</button>,
-  EmptyState: ({ title }) => <div>{title}</div>,
-  FilterSelect: () => <div />,
-  ResponsiveDataTable: ({ columns, data }) => (
-    <div>
-      {data.map((row) => (
-        <div key={row.id}>
-          <span>{row.domain}</span>
-          {columns.map((column) => (
-            <span key={column.key}>
-              {column.render ? column.render(row[column.key], row) : row[column.key]}
-            </span>
-          ))}
-        </div>
-      ))}
-    </div>
-  ),
-}))
-
+import { MemoryRouter } from 'react-router'
 import LocalOrdersTab from '../LocalOrdersTab'
+import { WithDockSlot } from '../../protocols/__tests__/withDockSlot'
 
 const order = {
   id: 7,
@@ -101,15 +88,23 @@ describe('LocalOrdersTab', () => {
 
   it('hides purge without delete:acme even when write:acme is granted', async () => {
     mocks.canDelete.mockReturnValue(false)
-    render(<LocalOrdersTab />)
+    render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findAllByText('example.com')
     expect(screen.queryByText('acme.purgeLocalOrders')).not.toBeInTheDocument()
   })
 
-  it('passes translated scope and danger options to delete confirmation', async () => {
-    render(<LocalOrdersTab />)
+  it('closes its toolbar with Refresh on the right, after the purge', async () => {
+    render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findAllByText('example.com')
-    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    const bar = document.querySelector('.toolbar')
+    expect(bar.lastElementChild).toHaveAccessibleName('common.refresh')
+    expect(bar.lastElementChild.previousElementSibling).toHaveClass('spacer')
+  })
+
+  it('passes translated scope and danger options to delete confirmation', async () => {
+    render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
+    await screen.findAllByText('example.com')
+    fireEvent.click(screen.getByTitle('common.delete'))
 
     await waitFor(() => expect(mocks.showConfirm).toHaveBeenCalledWith(
       'acme.deleteLocalOrderConfirmDesc:example.com',
@@ -123,7 +118,7 @@ describe('LocalOrdersTab', () => {
   })
 
   it('passes translated scope and danger options to purge confirmation', async () => {
-    render(<LocalOrdersTab />)
+    render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findAllByText('example.com')
     fireEvent.click(screen.getByText('acme.purgeLocalOrders'))
 
@@ -145,15 +140,41 @@ describe('LocalOrdersTab', () => {
       .mockResolvedValueOnce(response([], 2, 50))
       .mockResolvedValueOnce(response([order], 1, 50))
 
-    render(<LocalOrdersTab />)
+    render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findByText('1 / 2')
-    fireEvent.click(screen.getByRole('button', { name: '›' }))
+    fireEvent.click(screen.getByRole('button', { name: 'table.nextPage' }))
     await screen.findByText('2 / 2')
-    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    fireEvent.click(screen.getByTitle('common.delete'))
 
     await waitFor(() => {
       const urls = mocks.get.mock.calls.map(([url]) => url)
       expect(urls.filter((url) => url.includes('page=1')).length).toBeGreaterThan(1)
     })
+  })
+})
+
+describe('LocalOrdersTab in the URL', () => {
+  it('reopens the order of the URL, read by id when the page does not hold it', async () => {
+    mocks.get.mockImplementation(async (url) => (url.startsWith('/acme/orders?') ? response([], 1, 80) : { data: { ...order, id: 99, domain: 'far.example.com' } }))
+    render(<MemoryRouter initialEntries={['/acme?tab=localorders&item=99']}><WithDockSlot><LocalOrdersTab /></WithDockSlot></MemoryRouter>)
+    expect(await screen.findByRole('heading', { level: 2, name: 'far.example.com' })).toBeInTheDocument()
+    expect(mocks.get).toHaveBeenCalledWith('/acme/orders/99')
+  })
+})
+
+describe('LocalOrdersTab dock', () => {
+  it('shows the order id in a chip that copies it whole', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
+    mocks.get.mockResolvedValue(response([{ ...order, order_id: 'ord-0123456789' }], 1, 1))
+    render(<MemoryRouter initialEntries={['/acme?tab=localorders&item=7']}><WithDockSlot><LocalOrdersTab /></WithDockSlot></MemoryRouter>)
+    await screen.findByRole('heading', { level: 2, name: 'example.com' })
+    const id = [...document.querySelectorAll('dl.kv > div.row')].find((r) => r.querySelector('dt').textContent === 'acme.orderId')
+    fireEvent.click(id.querySelector('dd.v').querySelector('.code-value .cp'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('ord-0123456789'))
+    // The account is an identifier too: a chip, never a plain value cut anywhere
+    const account = [...document.querySelectorAll('dl.kv > div.row')].find((r) => r.querySelector('dt').textContent === 'acme.account')
+    expect(account.querySelector('dd.v').querySelector('.code-value')).toHaveTextContent('acct')
   })
 })

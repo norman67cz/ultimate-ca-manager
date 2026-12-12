@@ -1,12 +1,11 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FloppyDisk } from '@phosphor-icons/react'
-import { ToggleSwitch } from '../../components/ui/ToggleSwitch'
-import { Input, Select, Button } from '../../components'
-import { pickerCas } from '../../lib/caSelection'
+import { Icon } from '../../components/atelier'
+import { Input, Select, ToggleSwitch } from '../../components/atelier/Form'
+import { pickerCas, unlistedPickerCas, withLevels } from '../../lib/caSelection'
 
 export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCancel }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [formData, setFormData] = useState({
     domain: domain?.domain || '',
     dns_provider_id: (domain?.dns_provider_id?.toString?.() ?? dnsProviders[0]?.id?.toString() ?? ''),
@@ -17,6 +16,7 @@ export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCanc
 
   // Only CAs able to sign now, plus the saved one so an existing domain keeps showing its CA
   const signingCas = pickerCas(cas, formData.issuing_ca_id)
+  const unlisted = unlistedPickerCas(cas, formData.issuing_ca_id)
 
   const handleSubmit = (e) => {
     e.preventDefault()
@@ -30,8 +30,12 @@ export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCanc
   }
 
   return (
-    <form onSubmit={handleSubmit} className="p-4 space-y-4">
+    <form onSubmit={handleSubmit}>
+      <div className="form-fields">
       <Input
+        id="acme-domain-name"
+        full
+        data-autofocus=""
         label={t('acme.domainName')}
         value={formData.domain}
         onChange={(e) => setFormData(prev => ({ ...prev, domain: e.target.value.toLowerCase() }))}
@@ -42,6 +46,7 @@ export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCanc
       />
       
       <Select
+        id="acme-domain-provider"
         label={t('acme.provider')}
         value={formData.dns_provider_id}
         onChange={(val) => setFormData(prev => ({ ...prev, dns_provider_id: val }))}
@@ -53,17 +58,18 @@ export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCanc
       />
 
       <Select
+        id="acme-domain-ca"
         label={t('acme.issuingCA')}
         value={formData.issuing_ca_id}
         onChange={(val) => setFormData(prev => ({ ...prev, issuing_ca_id: val }))}
         options={[
           { value: '', label: t('acme.useDefaultCA') },
-          ...signingCas.map(ca => ({
+          ...withLevels(t, cas, signingCas, (ca) => ca.common_name || ca.descr || `CA #${ca.id}`).map(ca => ({
             value: ca.id.toString(),
-            label: ca.common_name || ca.descr || `CA #${ca.id}`
+            label: ca.levelLabel
           }))
         ]}
-        helperText={t('acme.issuingCAProxyHelper')}
+        helperText={[t('acme.issuingCAProxyHelper'), unlisted > 0 && t('cas.notListedForSigning', { count: unlisted })].filter(Boolean).join(/^(ja|zh)/.test(i18n?.language || '') ? '' : ' ')}
       />
 
       <ToggleSwitch
@@ -80,19 +86,13 @@ export default function DomainForm({ domain, dnsProviders, cas, onSubmit, onCanc
         description={t('acme.autoApproveDesc')}
       />
       {formData.auto_approve && (
-        <div className="p-3 rounded-md border border-yellow-500/40 bg-yellow-500/10 text-sm text-yellow-200">
-          ⚠ {t('acme.autoApproveWarning')}
-        </div>
+        <p className="notice warn"><Icon name="warning" /><span>{t('acme.autoApproveWarning')}</span></p>
       )}
       
-      <div className="flex justify-end gap-2 pt-4 border-t border-border">
-        <Button type="button" variant="secondary" onClick={onCancel}>
-          {t('common.cancel')}
-        </Button>
-        <Button type="submit">
-          <FloppyDisk size={14} />
-          {domain ? t('common.update') : t('common.create')}
-        </Button>
+      </div>
+      <div className="modal-actions">
+        <button type="button" className="btn" data-action="close-modal" onClick={onCancel}>{t('common.cancel')}</button>
+        <button type="submit" className="btn primary"><Icon name="check" />{domain ? t('common.update') : t('common.create')}</button>
       </div>
     </form>
   )

@@ -16,7 +16,9 @@ import pytest
 import json
 import os
 import sys
-from tests.conftest import get_json, assert_success, assert_error
+from tests.conftest import get_json, assert_success, assert_error, assert_refused
+
+pytestmark = pytest.mark.usefixtures('drop_new_config_rows')
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -253,14 +255,31 @@ class TestProviderOperations:
         """Test connection to non-existent HSM fails but doesn't crash."""
         pid = self._create_provider(auth_client)
         r = auth_client.post(f'{HSM_BASE}/providers/{pid}/test')
-        # Should return 200 with failure info or 400/500 — not crash
-        assert r.status_code in (200, 400, 500)
+        # The test ran and failed: a typed 400 that still carries the verdict
+        assert_refused(r, 400, 'token_label is required')
+        body = r.get_json()
+        assert body['type'] == 'urn:ucm:problem:connection-test-failed'
+        assert body['data'] == {'success': False, 'message': 'token_label is required'}
+
+    def test_test_provider_status_follows_the_verdict(self, auth_client, monkeypatch):
+        """200 when the test passes, a typed 400 when it fails; data.success says the same."""
+        from services.hsm.hsm_service import HsmService
+        pid = self._create_provider(auth_client)
+        for verdict, status in (({'success': True, 'message': 'Connected'}, 200),
+                                ({'success': False, 'message': 'Login failed'}, 400)):
+            monkeypatch.setattr(HsmService, 'test_provider', staticmethod(lambda _pid, v=verdict: v))
+            r = auth_client.post(f'{HSM_BASE}/providers/{pid}/test')
+            assert r.status_code == status, r.data
+            assert r.get_json()['data'] == verdict
 
     def test_sync_provider_fails_gracefully(self, auth_client):
         """Sync with non-existent HSM fails but doesn't crash."""
         pid = self._create_provider(auth_client)
         r = auth_client.post(f'{HSM_BASE}/providers/{pid}/sync')
-        assert r.status_code in (200, 400, 500)
+        # The provider is broken on purpose: a handled failure, with no detail
+        assert_refused(r, 500, 'HSM synchronization error')
+        keys = assert_success(auth_client.get(f'{HSM_BASE}/keys?provider_id={pid}'))
+        assert not keys
 
 
 # ============================================================
@@ -311,6 +330,32 @@ class TestDependencies:
             assert 'provider' in dep
             assert 'installed' in dep
             assert isinstance(dep['installed'], bool)
+
+    def test_displayed_floors_are_those_of_requirements(self, auth_client):
+        # Each package the page names carries the floor requirements.txt installs
+        import re
+        req_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                'requirements.txt')
+        floors = {}
+        for line in open(req_path):
+            m = re.match(r'^([A-Za-z0-9_.-]+)\s*(>=[^\s#,;]+)', line)
+            if m:
+                floors[m.group(1).lower()] = m.group(2)
+        data = assert_success(auth_client.get(f'{HSM_BASE}/dependencies'))
+        shown = [spec for dep in data['dependencies'] for spec in dep.get('packages', []) if '>=' in spec]
+        assert {spec.split('>=')[0] for spec in shown} == {
+            'python-pkcs11', 'azure-keyvault-keys', 'azure-identity', 'google-cloud-kms'}
+        # The install script the page points to installs the same floors
+        import importlib.util
+        spec_ = importlib.util.spec_from_file_location('install_hsm_deps', os.path.join(
+            os.path.dirname(req_path), 'scripts', 'install_hsm_deps.py'))
+        script = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(script)
+        installed = [s for dep in script.DEPENDENCIES.values() for s in dep['packages']]
+        assert len(installed) == 4
+        for spec in shown + installed:
+            name, floor = re.match(r'^([A-Za-z0-9_.-]+)(>=.+)$', spec).groups()
+            assert floors.get(name.lower()) == floor, spec
 
     def test_install_dependencies_missing_provider(self, auth_client, monkeypatch):
         # Runtime pip install is disabled by default; opt in for the

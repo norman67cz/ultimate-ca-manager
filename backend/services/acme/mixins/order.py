@@ -190,9 +190,10 @@ class OrderMixin:
                     wildcard=is_wildcard,
                     expires=utc_now() + timedelta(days=7),
                 )
+                # No challenge was performed, so none is listed (RFC 8555
+                # §7.1.4) and CAA validationmethods cannot match it (RFC 8657 §4).
                 db.session.add(auth)
                 db.session.flush()
-                self._create_challenges(auth, status='valid', validated=utc_now())
                 try:
                     db.session.commit()
                 except Exception as e:
@@ -311,9 +312,9 @@ class OrderMixin:
         db.session.add(auth)
         db.session.flush()
         
-        if skip_challenges:
-            self._create_challenges(auth, status='valid', validated=utc_now())
-        else:
+        # Auto-approved: no challenge was performed, so none is listed (RFC 8555
+        # §7.1.4) and an order reusing it claims no CAA validation method (RFC 8657 §4).
+        if not skip_challenges:
             self._create_challenges(auth, status="pending")
         
         try:
@@ -407,7 +408,7 @@ class OrderMixin:
             copied.append(copy)
         return copied
 
-    def _create_challenges(self, auth: AcmeAuthorization, status: str, validated: datetime = None):
+    def _create_challenges(self, auth: AcmeAuthorization, status: str):
         """Helper to create standard challenges for an authorization.
 
         RFC 8555 §7.1.3 / §8.4: wildcard identifiers (``*.example.com``)
@@ -435,7 +436,6 @@ class OrderMixin:
                 status=status,
                 token=dns_token,
                 url=f"{self.base_url}/acme/challenge/{secrets.token_urlsafe(16)}",
-                validated=validated
             )
             auth.challenges.append(dns_challenge)
 
@@ -452,7 +452,6 @@ class OrderMixin:
                         status=status,
                         token=secrets.token_urlsafe(32),
                         url=f"{self.base_url}/acme/challenge/{secrets.token_urlsafe(16)}",
-                        validated=validated
                     )
                     auth.challenges.append(persist_challenge)
 
@@ -469,7 +468,6 @@ class OrderMixin:
             status=status,
             token=http_token,
             url=f"{self.base_url}/acme/challenge/{secrets.token_urlsafe(16)}",
-            validated=validated
         )
         auth.challenges.append(http_challenge)
 
@@ -481,7 +479,6 @@ class OrderMixin:
             status=status,
             token=tls_token,
             url=f"{self.base_url}/acme/challenge/{secrets.token_urlsafe(16)}",
-            validated=validated
         )
         auth.challenges.append(tls_challenge)
     
@@ -555,26 +552,72 @@ class OrderMixin:
             order.error = json.dumps(fallback)
 
     def expire_order_if_needed(self, order: AcmeOrder) -> bool:
-        """Lazily invalidate an expired non-final order."""
-        if order.status not in ('pending', 'ready') or order.expires >= utc_now():
+        """Lazily invalidate a non-final order that expired, or whose valid
+        authorization did (RFC 8555 §7.1.6: the order then becomes invalid)."""
+        if order.status not in ('pending', 'ready'):
+            return False
+        now = utc_now()
+        lapsed = [a for a in order.authorizations if a.status == 'valid' and a.expires < now]
+        if order.expires >= now and not lapsed:
             return False
 
         order.status = 'invalid'
-        problem = self._problem_data('malformed', 'Order has expired')
+        detail = 'Order has expired' if order.expires < now else \
+            f'Authorization for {lapsed[0].identifier_value} has expired'
+        problem = self._problem_data('malformed', detail)
         order.error = json.dumps(problem)
         for authorization in order.authorizations:
             if authorization.status == 'pending':
                 self._expire_authorization(authorization, update_order=False)
+        for authorization in lapsed:
+            authorization.status = 'expired'
         self._set_order_authorization_error(order, problem)
         self._commit_state_change('expire ACME order')
         return True
 
+    def deactivate_authorization(self, authorization: AcmeAuthorization) -> None:
+        """RFC 8555 §7.5.2: the account relinquishes a pending or valid authorization.
+
+        A reused authorization is a copy carrying its source's expiry (#338), so the
+        account's other valid copies of the same proof go with it; the open orders
+        of every deactivated row become invalid."""
+        if authorization.status == 'deactivated':
+            return
+        rows = [authorization]
+        if authorization.status == 'valid' and authorization.account_id:
+            rows += AcmeAuthorization.query.filter(
+                AcmeAuthorization.id != authorization.id,
+                AcmeAuthorization.account_id == authorization.account_id,
+                AcmeAuthorization.identifier == authorization.identifier,
+                AcmeAuthorization.wildcard == authorization.wildcard,
+                AcmeAuthorization.status == 'valid',
+                AcmeAuthorization.expires == authorization.expires,
+            ).all()
+        for row in rows:
+            row.status = 'deactivated'
+            order = row.order
+            if order is not None and order.status in ('pending', 'ready'):
+                order.status = 'invalid'
+                order.error = self._problem(
+                    'unauthorized',
+                    f'Authorization for {row.identifier_value} was deactivated')
+        self._commit_state_change('deactivate ACME authorization')
+
     def expire_authorization_if_needed(self, authorization: AcmeAuthorization) -> bool:
-        """Lazily invalidate an expired pending authorization."""
-        if authorization.status != 'pending' or authorization.expires >= utc_now():
+        """Lazily invalidate an expired pending authorization; a valid one
+        becomes ``expired`` and takes its open order with it (RFC 8555 §7.1.6)."""
+        if authorization.status not in ('pending', 'valid') or authorization.expires >= utc_now():
             return False
 
-        self._expire_authorization(authorization, update_order=True)
+        if authorization.status == 'valid':
+            authorization.status = 'expired'
+            order = authorization.order
+            if order is not None and order.status in ('pending', 'ready'):
+                order.status = 'invalid'
+                order.error = self._problem(
+                    'malformed', f'Authorization for {authorization.identifier_value} has expired')
+        else:
+            self._expire_authorization(authorization, update_order=True)
         self._commit_state_change('expire ACME authorization')
         return True
 
@@ -623,15 +666,31 @@ class OrderMixin:
         self._commit_state_change('mark ACME order processing')
         return True
 
-    def restore_processing_order(self, order_id: str) -> None:
-        """Restore retryable finalize failures that did not invalidate the order."""
+    def reopen_order_after_bad_csr(self, order_id: str) -> None:
+        """Put a processing order back to ready after a badCSR refusal (RFC 8555 §7.4) or an
+        EAB quota reached before signing (§6.6); any other failure invalidates it."""
         order = AcmeOrder.query.filter_by(order_id=order_id).first()
         if order is None:
             return
         db.session.refresh(order)
         if order.status == 'processing':
             order.status = 'ready'
-            self._commit_state_change('restore ACME order ready status')
+            self._commit_state_change('reopen ACME order after badCSR')
+
+    def refuse_ready_order(self, order: AcmeOrder, error_type: str, detail: str) -> bool:
+        """Make a ready order that no CSR can satisfy invalid (RFC 8555 §7.1.6).
+        False when another request took it first."""
+        refused = db.session.query(AcmeOrder).filter(
+            AcmeOrder.id == order.id, AcmeOrder.status == 'ready',
+        ).update({AcmeOrder.status: 'invalid', AcmeOrder.error: self._problem(error_type, detail)},
+                 synchronize_session=False)
+        if refused != 1:
+            db.session.rollback()
+            db.session.refresh(order)
+            return False
+        self._commit_state_change('mark ACME order invalid')
+        db.session.refresh(order)
+        return True
 
     def invalidate_processing_order(
         self,

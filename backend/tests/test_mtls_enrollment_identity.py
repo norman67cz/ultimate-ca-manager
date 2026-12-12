@@ -22,6 +22,8 @@ from tests.test_mtls_p12_identity import (  # noqa: F401  (fixture + helpers)
     _forged_cert_with_serial, _post, _serial_int, victim,
 )
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates', 'drop_new_users')
+
 
 def _login(app, username, password):
     client = app.test_client()
@@ -35,7 +37,7 @@ class TestUserCertificateRoutesShareTheRule:
     @pytest.mark.parametrize('fmt', ['pem', 'pkcs12', 'jks'])
     def test_forged_serial_exports_no_key(self, app, viewer_client, victim, fmt):
         forged = _forged_cert_with_serial(_serial_int(victim['serial']))
-        r = _post(viewer_client, '/api/v2/mtls/enroll-import', {'pem': forged, 'name': 'forged'})
+        r = _post(viewer_client, '/api/v2/mtls/enroll-import', {'password': 'ViewerPass123!', 'pem': forged, 'name': 'forged'})
         # A forged self-signed certificate is no longer enrollable at all
         assert r.status_code == 400, (r.status_code, r.get_json())
 
@@ -53,7 +55,8 @@ class TestUserCertificateRoutesShareTheRule:
             db.session.commit()
             legacy_id = legacy.id
         try:
-            r = auth_client.get(f'/api/v2/user-certificates/{legacy_id}/export?format=pem')
+            r = auth_client.post(f'/api/v2/user-certificates/{legacy_id}/export',
+                                 json={'format': 'pem'})
             assert r.status_code == 200, r.data[:200]
             assert b'PRIVATE KEY' in r.data
         finally:
@@ -108,17 +111,66 @@ class TestSerialInterpretation:
                 db.session.commit()
 
 
+    def test_the_hexadecimal_reading_costs_no_second_query(self, app):
+        """Serial '10' with only the 0x10 row stored: one SELECT on the
+        certificates table resolves it, not one per reading."""
+        from sqlalchemy import event
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Single query CA')])
+        now = datetime.now(timezone.utc)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'leaf-0x10')]))
+            .issuer_name(ca_name).public_key(key.public_key()).serial_number(16)
+            .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+            .sign(ca_key, hashes.SHA256())
+        )
+        import threading
+        statements, mine = [], threading.get_ident()
+
+        def hook(conn, cursor, statement, *args):
+            # Another thread's queries on the engine are not this lookup's cost
+            if 'FROM certificates' in statement and threading.get_ident() == mine:
+                statements.append(statement)
+
+        with app.app_context():
+            row = Certificate(
+                refid='single-query-16', descr='leaf-0x10',
+                crt=base64.b64encode(cert.public_bytes(serialization.Encoding.PEM)).decode(),
+                cert_type='usr_cert', subject=cert.subject.rfc4514_string(),
+                issuer=ca_name.rfc4514_string(), serial_number='16',
+                valid_from=now.replace(tzinfo=None), valid_to=(now + timedelta(days=30)).replace(tzinfo=None),
+            )
+            legacy = AuthCertificate(
+                user_id=1, cert_serial='10', cert_subject='CN=leaf-0x10',
+                cert_issuer=ca_name.rfc4514_string(), cert_fingerprint='', name='legacy-0x10', enabled=True,
+            )
+            db.session.add_all([row, legacy])
+            db.session.commit()
+            event.listen(db.engine, 'before_cursor_execute', hook)
+            try:
+                resolved = certificate_row_for(legacy)
+            finally:
+                event.remove(db.engine, 'before_cursor_execute', hook)
+                db.session.delete(legacy)
+                db.session.delete(row)
+                db.session.commit()
+            assert resolved is not None and resolved.refid == 'single-query-16'
+            assert len(statements) == 1, statements
+
+
 class TestEnrolmentCannotSquatASerial:
 
     def test_self_signed_certificate_is_refused(self, auth_client):
         forged = _forged_cert_with_serial(12345)
-        r = _post(auth_client, '/api/v2/mtls/enroll-import', {'pem': forged, 'name': 'x'})
+        r = _post(auth_client, '/api/v2/mtls/enroll-import', {'password': 'changeme123', 'pem': forged, 'name': 'x'})
         assert r.status_code == 400
         assert b'not issued by a CA of this server' in r.data
 
     def test_login_refuses_a_certificate_that_is_not_the_enrolled_one(self, app, auth_client, create_ca):
         ca_data = create_ca(cn='mTLS login identity CA')
-        r = _post(auth_client, '/api/v2/mtls/certificates', {'ca_id': ca_data['id'], 'name': 'login'})
+        r = _post(auth_client, '/api/v2/mtls/certificates', {'password': 'changeme123', 'ca_id': ca_data['id'], 'name': 'login'})
         assert r.status_code == 201, r.get_json()
         data = r.get_json()['data']
         module = importlib.import_module('services.mtls_auth_service')
@@ -183,7 +235,8 @@ class TestListingsAndInputs:
                 row.value = ca.refid
             db.session.commit()
         try:
-            r = _post(auth_client, '/api/v2/users/1/mtls/certificates', {'mode': 'generate'})
+            r = _post(auth_client, '/api/v2/users/1/mtls/certificates',
+                      {'mode': 'generate', 'password': 'changeme123'})
             assert r.status_code == 201, r.get_json()
             data = r.get_json()['data']
         finally:

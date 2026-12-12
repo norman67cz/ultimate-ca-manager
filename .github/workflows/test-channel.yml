@@ -4,8 +4,9 @@ name: Test Channel — RC Build Sanity
 # Builds a DEB package as a workflow artifact (NO publish, NO release).
 # This catches packaging regressions BEFORE we tag a -rcN release.
 #
-# To actually publish an RC: bump VERSION on `test` to `X.Y-rcN`, commit, then
-# `git tag vX.Y-rcN && git push origin vX.Y-rcN`. That triggers build-release.yml
+# To actually publish an RC: rehearse it first (build-release.yml dispatched with
+# dry_run), run `scripts/bump-version.sh X.Y-rcN` on `dev`, commit, then advance `test`
+# to it and `git tag vX.Y-rcN && git push origin vX.Y-rcN`. That triggers build-release.yml
 # which publishes to GitHub Releases as a pre-release.
 
 on:
@@ -20,9 +21,11 @@ jobs:
   build-deb-sanity:
     name: DEB Build Sanity (no publish)
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -36,9 +39,9 @@ jobs:
           echo "Building sanity DEB for: $VERSION"
 
       - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -50,8 +53,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential debhelper fakeroot devscripts dh-python python3-all
+          scripts/ci/apt-install.sh build-essential debhelper fakeroot devscripts dh-python python3-all python3-pip python3-setuptools
 
       - name: Stamp packaging changelog
         run: |
@@ -79,6 +81,30 @@ jobs:
           path: ucm_*.deb
           retention-days: 14
 
+  # The sanity DEB is installed on test pushes only (no RPM is built in this workflow).
+  smoke-deb-sanity:
+    name: DEB install smoke (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    needs: build-deb-sanity
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:13', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb-sanity-${{ needs.build-deb-sanity.outputs.version }}
+          path: pkg
+
+      - name: Install and run in the distribution container
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/pkg:/pkg:ro" -v "$PWD/scripts/ci/package-smoke.sh:/smoke.sh:ro" \
+            "$IMAGE" sh -c 'sh /smoke.sh /pkg/ucm_*.deb'
+
   rc-reminder:
     name: Release Candidate Reminder
     runs-on: ubuntu-latest
@@ -90,13 +116,15 @@ jobs:
           ============================================================
           DEB sanity build OK on `test`.
 
-          To publish a Release Candidate:
-            1. On the `test` branch, set VERSION to e.g. 2.137-rc1
-            2. Update frontend/package.json + package-lock.json to match
-            3. Commit and push
-            4. git tag v2.137-rc1 && git push origin v2.137-rc1
-            5. build-release.yml will publish DEB/RPM/Docker as a GitHub
-               pre-release (NOT marked as latest).
+          To publish a Release Candidate X.Y-rcN:
+            1. Rehearse it: run build-release.yml by workflow_dispatch with
+               version X.Y-rcN and dry_run on; it publishes nothing
+            2. On the `test` branch, run scripts/bump-version.sh X.Y-rcN
+               (VERSION, both npm files, the chart) and commit
+            3. Push, then git tag vX.Y-rcN && git push origin vX.Y-rcN
+            4. build-release.yml will publish DEB/RPM/Docker as a GitHub
+               pre-release (NOT marked as latest); the Helm chart is pushed
+               for a stable release only.
 
           Run the maintainer-local smoke-test matrix before promoting to stable.
           ============================================================

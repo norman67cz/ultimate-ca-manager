@@ -2,23 +2,29 @@
  * SSHCertificatesPage: the certificate type follows the type of the selected CA.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+
+// Stable across renders: t and showError are loader dependencies, a fresh one reloads in a loop
+const stable = vi.hoisted(() => ({
+  i18n: {
+    t: (key) => key,
+    i18n: { language: 'en', changeLanguage: () => {}, on: () => {}, off: () => {} },
+  },
+  notify: {
+    showSuccess: () => {}, showError: () => {}, showInfo: () => {}, showWarning: () => {},
+    showConfirm: () => Promise.resolve(false),
+  },
+}))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key) => key,
-    i18n: { language: 'en', changeLanguage: vi.fn(), on: vi.fn(), off: vi.fn() },
-  }),
+  useTranslation: () => stable.i18n,
   Trans: ({ children }) => children,
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 
 vi.mock('../../contexts', () => ({
-  useNotification: () => ({
-    showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(),
-    showConfirm: vi.fn().mockResolvedValue(false),
-  }),
+  useNotification: () => stable.notify,
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
 }))
 
@@ -89,10 +95,8 @@ describe('SSHCertificatesPage: certificate type follows the CA', () => {
   it('follows the CA the user picks in the selector', async () => {
     casGetAll.mockResolvedValue({ data: [USER_CA, HOST_CA] })
     const form = await openForm()
-    const triggers = form.querySelectorAll('[role="combobox"]')
-    fireEvent.keyDown(triggers[0], { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('option', { name: 'Hosts CA' }))
-    await waitFor(() => expect(form.querySelectorAll('[role="combobox"]')[1]).toHaveTextContent('sshCertificates.typeHost'))
+    fireEvent.change(within(form).getByLabelText('sshCertificates.selectCa'), { target: { value: String(HOST_CA.id) } })
+    await waitFor(() => expect(within(form).getByLabelText('sshCertificates.certType')).toHaveValue('host'))
     expect(await submitAndGetType(form)).toBe('host')
   })
 

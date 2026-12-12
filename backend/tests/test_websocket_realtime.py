@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from flask import Flask
 
+from tests.session_support import pose_signed_in
 from auth.twofa_enforcement import ENROLL_SESSION_KEY
 from models import User, db
 from models.group import Group, GroupMember
@@ -74,11 +75,12 @@ def _session_client(app, user_id=None, **extra):
     """A Flask test client whose server-side session holds what a login would put there."""
     client = app.test_client()
     with client.session_transaction() as sess:
-        now = utc_now().isoformat()
         if user_id is not None:
-            sess['user_id'] = user_id
-        sess['login_time'] = now
-        sess['last_activity'] = now
+            with app.app_context():
+                pose_signed_in(sess, db.session.get(User, user_id))
+        else:
+            now = utc_now().isoformat()
+            sess.update(login_time=now, last_activity=now)
         sess.update(extra)
     return client
 
@@ -100,6 +102,15 @@ def _sid(ws):
 def _rooms(ws):
     sid = _sid(ws)
     return set(socketio.server.rooms(sid)) - {sid}
+
+
+def _deactivate_unseen(app, user_id):
+    """Deactivated by plain SQL, which no flush sees (a deactivation through the ORM cuts the
+    sockets at its commit): the revalidation alone closes the socket."""
+    with app.app_context():
+        db.session.execute(db.update(User).where(User.id == user_id).values(active=False))
+        db.session.commit()
+        db.session.remove()
 
 
 def _named(received, name):
@@ -177,14 +188,15 @@ class TestHandshake:
             assert connected[0]['status'] == 'ok'
             assert connected[0]['user_id'] == user['id']
             assert connected[0]['timestamp']
-            # viewer: read:certificates and read:cas, no read:audit nor read:system
+            # viewer: read:certificates, read:cas, read:ssh and read:ssh_cas, no read:audit nor read:system
             assert _rooms(ws) == {f"user:{user['id']}", emitters.ROOM_CERTIFICATES,
-                                  emitters.ROOM_CAS}
+                                  emitters.ROOM_CAS, emitters.ROOM_SSH, emitters.ROOM_SSH_CAS}
 
     def test_admin_wildcard_joins_every_scope(self, app, auth_client):
         with _socket(app, auth_client) as ws:
             scopes = {r for r in _rooms(ws) if r.startswith('scope:')}
-            assert scopes == {emitters.ROOM_CERTIFICATES, emitters.ROOM_CAS,
+            assert scopes == {emitters.ROOM_CERTIFICATES, emitters.ROOM_CAS, emitters.ROOM_SSH,
+                              emitters.ROOM_SSH_CAS,
                               emitters.ROOM_SYSTEM_ALERTS, emitters.ROOM_AUDIT}
 
     def test_custom_role_permissions_decide_the_rooms(self, app, make_user):
@@ -220,14 +232,14 @@ class TestApiKeyIsNeverAccepted:
     @pytest.fixture
     def api_key(self, app, auth_client, monkeypatch):
         monkeypatch.setitem(app.config, 'API_KEY_MAX_PER_USER', 1000)
-        r = auth_client.post('/api/v2/account/apikeys', json={
+        r = auth_client.post('/api/v2/account/apikeys', json={'password': 'changeme123',
             'name': 'ws-realtime', 'permissions': ['read:certificates', 'read:cas']})
         data = assert_success(r, 201)
         yield data['key']
         auth_client.delete(f"/api/v2/account/apikeys/{data['id']}")
 
     def test_the_key_is_valid_over_http(self, app, api_key):
-        r = app.test_client().get('/api/v2/websocket/status', headers={'X-API-Key': api_key})
+        r = app.test_client().get('/api/v2/certificates', headers={'X-API-Key': api_key})
         assert r.status_code == 200, r.data
 
     @pytest.mark.parametrize('form', ['auth', 'query', 'x-api-key', 'bearer'])
@@ -251,16 +263,20 @@ class TestRevalidation:
         with _socket(app, client) as ws:
             sid = _sid(ws)
             assert sid in events.connected_clients
-            client.post('/api/v2/auth/logout')
+            # Gone from the store without a request ending it (a request's save cuts the socket
+            # itself): only the revalidation sees it
+            iface = app.session_interface
+            cookie = client.get_cookie('session').value
+            sid_ = iface._unsign(app, cookie) if iface.use_signer else cookie
+            with app.app_context():
+                iface._delete_session(iface._get_store_id(sid_))
             ws.emit('ping')
             assert not ws.is_connected()
             assert sid not in events.connected_clients
 
     def test_disabled_user_is_cut(self, app, reader, revalidate_now):
         ws, user_id = reader
-        with app.app_context():
-            db.session.get(User, user_id).active = False
-            db.session.commit()
+        _deactivate_unseen(app, user_id)
         ws.emit('subscribe', {'rooms': [f'user:{user_id}']})
         assert not ws.is_connected()
 
@@ -299,12 +315,14 @@ class TestRevalidation:
         second = make_user(role_perms=PRIVILEGED)
         client = _session_client(app, first)
         with _socket(app, client) as ws:
-            with client.session_transaction() as sess:
-                sess['user_id'] = second
+            # A session fully valid for the other account: only the identity check can cut
+            with client.session_transaction() as sess, app.app_context():
+                pose_signed_in(sess, db.session.get(User, second))
             ws.emit('ping')
             assert not ws.is_connected()
 
     def test_failing_session_check_cuts(self, app, reader, revalidate_now, monkeypatch, caplog):
+        # No revalidation delay leaves no grace for an unreachable database either
         ws, _ = reader
         sid = _sid(ws)
 
@@ -508,6 +526,32 @@ class TestEmission:
                                  'issuer': 'Issuer CA', 'valid_to': '2030-01-01T00:00:00Z'}
         assert event['timestamp']
 
+    def test_ssh_ca_events_reach_only_ssh_ca_readers(self, app, make_user):
+        ca_reader = make_user(role_perms=['read:certificates', 'read:cas'])
+        ssh_reader = make_user(role_perms=['read:certificates', 'read:ssh_cas'])
+        with _socket(app, _session_client(app, ca_reader)) as ws_ca, \
+                _socket(app, _session_client(app, ssh_reader)) as ws_ssh:
+            ws_ca.get_received()
+            ws_ssh.get_received()
+            emitters.on_ssh_ca_created(4, 'host-ca', 'host', 'admin')
+            assert _named(ws_ca.get_received(), 'event') == []
+            (event,) = _named(ws_ssh.get_received(), 'event')
+            assert event['type'] == 'ssh_ca.created' and event['data']['id'] == 4
+
+    def test_ssh_certificate_events_reach_only_ssh_readers(self, app, make_user):
+        cert_reader = make_user(role_perms=['read:certificates', 'read:ssh_cas'])
+        ssh_reader = make_user(role_perms=['read:certificates', 'read:ssh'])
+        with _socket(app, _session_client(app, cert_reader)) as ws_cert, \
+                _socket(app, _session_client(app, ssh_reader)) as ws_ssh:
+            ws_cert.get_received()
+            ws_ssh.get_received()
+            emitters.on_ssh_certificate_issued(5, 'alice', 4, 'user')
+            emitters.on_ssh_certificate_revoked(5, 'alice', 'keyCompromise', 'admin')
+            emitters.on_ssh_certificate_deleted(5, 'alice', 'admin')
+            assert _named(ws_cert.get_received(), 'event') == []
+            assert [e['type'] for e in _named(ws_ssh.get_received(), 'event')] == [
+                'ssh_certificate.issued', 'ssh_certificate.revoked', 'ssh_certificate.deleted']
+
     def test_audit_critical_only_reaches_audit_readers(self, app, make_user):
         cert_reader = make_user(role_perms=['read:certificates', 'read:cas'])
         auditor = make_user(role_perms=['read:certificates', 'read:audit'])
@@ -524,11 +568,16 @@ class TestEmission:
     @pytest.mark.parametrize('fn,room', [
         (lambda: emitters.on_certificate_revoked(1, 'cn', 'keyCompromise', 'admin'),
          emitters.ROOM_CERTIFICATES),
-        (lambda: emitters.on_ssh_certificate_deleted(1, 'k', 'admin'), emitters.ROOM_CERTIFICATES),
+        (lambda: emitters.on_ssh_certificate_issued(1, 'k', 2, 'user'), emitters.ROOM_SSH),
+        (lambda: emitters.on_ssh_certificate_revoked(1, 'k', 'keyCompromise', 'admin'), emitters.ROOM_SSH),
+        (lambda: emitters.on_ssh_certificate_deleted(1, 'k', 'admin'), emitters.ROOM_SSH),
         (lambda: emitters.on_discovery_new_cert('h', 443, 'CN=h'), emitters.ROOM_CERTIFICATES),
         (lambda: emitters.on_ca_created(1, 'n', 'cn', 'admin'), emitters.ROOM_CAS),
-        (lambda: emitters.on_crl_regenerated(1, 'n', '2030', 0), emitters.ROOM_CAS),
-        (lambda: emitters.on_ssh_ca_deleted(1, 'n', 'admin'), emitters.ROOM_CAS),
+        # A CA's event reaches its own room too, for the sockets limited to it (#464)
+        (lambda: emitters.on_crl_regenerated(1, 'n', '2030', 0), (emitters.ROOM_CAS, 'scope:cas:ca:1')),
+        (lambda: emitters.on_ssh_ca_created(1, 'n', 'user', 'admin'), emitters.ROOM_SSH_CAS),
+        (lambda: emitters.on_ssh_ca_updated(1, 'n', 'admin'), emitters.ROOM_SSH_CAS),
+        (lambda: emitters.on_ssh_ca_deleted(1, 'n', 'admin'), emitters.ROOM_SSH_CAS),
         (lambda: emitters.on_user_created(1, 'u', 'admin'), emitters.ROOM_AUDIT),
         (lambda: emitters.on_group_deleted(1, 'g', 'admin'), emitters.ROOM_AUDIT),
         (lambda: emitters.on_audit_critical('a', 'u', 'r'), emitters.ROOM_AUDIT),
@@ -539,9 +588,8 @@ class TestEmission:
         seen = []
         monkeypatch.setattr(socketio, 'emit', lambda *a, **kw: seen.append((a, kw)))
         fn()
-        ((args, kw),) = seen
-        assert args[0] == 'event'
-        assert kw['to'] == room
+        assert [args[0] for args, _kw in seen] == ['event'] * len(seen)
+        assert [kw['to'] for _args, kw in seen] == ([room] if isinstance(room, str) else list(room))
 
     def test_logout_by_keyword(self, monkeypatch):
         seen = []
@@ -725,9 +773,7 @@ class TestStatus:
         base = events.get_connected_clients_count()
         with _socket(app, client) as ws:
             assert events.get_connected_clients_count() == base + 1
-            with app.app_context():
-                db.session.get(User, user_id).active = False
-                db.session.commit()
+            _deactivate_unseen(app, user_id)
             ws.emit('ping')
             assert not ws.is_connected()
             assert events.get_connected_clients_count() == base
@@ -766,7 +812,11 @@ class TestStartup:
         monkeypatch.setitem(app.config, 'CORS_ORIGINS', origins)
         events.init_websocket(app)
         (kw,) = init_kwargs
-        assert kw['cors_allowed_origins'] == origins
+        # Engine.IO asks the live list (#453) rather than a copy taken at start
+        accepted = kw['cors_allowed_origins']
+        assert all(accepted(o, {}) for o in origins)
+        assert not accepted('https://evil.test', {})
+        assert not accepted(None, {})
         assert kw['manage_session'] is False
         assert kw['async_mode'] == 'gevent'
         assert (kw['ping_timeout'], kw['ping_interval']) == (60, 25)
@@ -777,7 +827,8 @@ class TestStartup:
                              'https://pki.example.com'])
         events.init_websocket(app)
         (kw,) = init_kwargs
-        assert kw['cors_allowed_origins'] == ['https://pki.example.com', 'https://b.test:8443']
+        accepted = kw['cors_allowed_origins']
+        assert accepted('https://pki.example.com', {}) and accepted('https://b.test:8443', {})
 
     @pytest.mark.parametrize('bad', ['https://ucm.test/path', 'ftp://ucm.test',
                                      'https://*.ucm.test', 'https://user:pw@ucm.test', 42])
@@ -787,7 +838,9 @@ class TestStartup:
         with caplog.at_level(logging.WARNING, logger='websocket.events'):
             events.init_websocket(app)
         (kw,) = init_kwargs
-        assert kw['cors_allowed_origins'] == ['https://ok.test']
+        assert kw['cors_allowed_origins']('https://ok.test', {})
+        if isinstance(bad, str):
+            assert not kw['cors_allowed_origins'](bad, {})
         assert any(repr(bad) in r.getMessage() for r in caplog.records
                    if r.levelno == logging.WARNING)
 

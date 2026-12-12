@@ -12,10 +12,13 @@ from cryptography.x509 import ocsp
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from tests.api_contract import assert_contract
 from api.ocsp_routes import OCSP_REQUEST_TYPE, _find_ca_by_issuer_hash
 from models import db, CA, Certificate, OCSPResponse, SystemConfig
 from services.cert_service import CertificateService
 from services.ocsp_service import OCSPService
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
 
 
 def _ca_model(ca_dict):
@@ -141,7 +144,7 @@ class TestGenerateResponse:
             ca = create_ca(cn='OCSP Good CA')
             cert = create_cert(cn='good.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(cert).serial_number, 16)
+            serial = int(_cert_model(cert).serial_number)
 
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good'
@@ -155,7 +158,7 @@ class TestGenerateResponse:
             cert = create_cert(cn='revoked.example.com', ca_id=ca['id'])
             CertificateService.revoke_certificate(cert['id'], reason='keyCompromise', username='test')
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(cert).serial_number, 16)
+            serial = int(_cert_model(cert).serial_number)
 
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'revoked'
@@ -276,10 +279,13 @@ class TestGenerateResponse:
                 key='ocsp_response_validity_hours', value='6'
             ))
             db.session.commit()
-
-            der, status = OCSPService().generate_response(
-                _ca_model(ca), _load_x509(_cert_model(cert)).serial_number
-            )
+            try:
+                der, status = OCSPService().generate_response(
+                    _ca_model(ca), _load_x509(_cert_model(cert)).serial_number
+                )
+            finally:  # a setting left behind changes what later tests of the worker see
+                SystemConfig.query.filter_by(key='ocsp_response_validity_hours').delete()
+                db.session.commit()
 
             assert status == 'good'
             response = ocsp.load_der_ocsp_response(der)
@@ -566,7 +572,7 @@ class TestKeylessCASigning:
         with app.app_context():
             ca_obj, _, target, responder_cert = self._keyless_with_responder(
                 create_ca, create_cert, monkeypatch, 'Keyless Single CA')
-            serial = int(_cert_model(target).serial_number, 16)
+            serial = int(_cert_model(target).serial_number)
 
             der, status = OCSPService().generate_response(ca_obj, serial)
 
@@ -605,7 +611,7 @@ class TestKeylessCASigning:
             ca = create_ca(cn='Keyless Unauthorized CA')
             target = create_cert(cn='keyless-unauth.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(target).serial_number, 16)
+            serial = int(_cert_model(target).serial_number)
             ca_obj.prv = None
             db.session.commit()
 
@@ -627,9 +633,9 @@ class TestKeylessCASigning:
         with app.app_context():
             ca = create_ca(cn=f'Offline OCSP CA {offline_mode}')
             target = create_cert(
-                cn=f'offline-{offline_mode}.example.com', ca_id=ca['id'])
+                cn=f'offline-{offline_mode.replace("_", "-")}.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(target).serial_number, 16)
+            serial = int(_cert_model(target).serial_number)
             ca_obj.offline = True
             ca_obj.offline_mode = offline_mode
             if wipe_key:
@@ -652,7 +658,7 @@ class TestKeylessCASigning:
             ca = create_ca(cn='HSM Fault OCSP CA')
             target = create_cert(cn='hsm-fault.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(target).serial_number, 16)
+            serial = int(_cert_model(target).serial_number)
 
             def _hsm_down(self, ca_arg):
                 raise ValueError('HSM signing failed: provider unreachable')
@@ -674,7 +680,7 @@ class TestKeylessCASigning:
             ca_obj.offline = True
             ca_obj.offline_mode = 'file_exported'
             db.session.commit()
-            serial = int(_cert_model(target).serial_number, 16)
+            serial = int(_cert_model(target).serial_number)
 
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good'
@@ -686,10 +692,25 @@ class TestKeylessCASigning:
 
 
 class TestCleanup:
-    def test_cleanup_runs(self, app):
+    def test_cleanup_removes_only_the_expired_answers(self, app, create_ca):
+        ca_id = create_ca(cn='OCSP cleanup CA')['id']
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         with app.app_context():
-            # Should not raise even with nothing to clean
+            rows = [OCSPResponse(ca_id=ca_id, cert_serial=f'cleanup-{name}', response_der=b'0',
+                                 status='good', this_update=now - timedelta(days=2),
+                                 next_update=now + delta)
+                    for name, delta in (('expired', timedelta(hours=-1)),
+                                        ('current', timedelta(hours=1)))]
+            db.session.add_all(rows)
+            db.session.commit()
+            expired, current = (row.id for row in rows)
+
             OCSPService().cleanup_expired_responses()
+            db.session.expire_all()
+            assert db.session.get(OCSPResponse, expired) is None
+            assert db.session.get(OCSPResponse, current) is not None
+            OCSPResponse.query.filter_by(id=current).delete()
+            db.session.commit()
 
 
 if __name__ == '__main__':
@@ -719,7 +740,7 @@ class TestResponderIdRfc6960:
         )
         from asn1crypto import keys as asn1_keys
         loaded = asn1_keys.PublicKeyInfo.load(spki)
-        return hashlib.sha1(loaded['public_key'].contents[1:]).digest()
+        return hashlib.sha1(loaded['public_key'].contents[1:], usedforsecurity=False).digest()
 
     @staticmethod
     def _aki(cert):
@@ -732,7 +753,7 @@ class TestResponderIdRfc6960:
             cert = create_cert(cn='responder-id.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
             ca_cert = _load_x509(ca_obj)
-            serial = int(_cert_model(cert).serial_number, 16)
+            serial = int(_cert_model(cert).serial_number)
 
             der, _ = OCSPService().generate_response(ca_obj, serial)
             assert self._responder_id_by_key(der) == self._key_hash(ca_cert)
@@ -748,7 +769,7 @@ class TestResponderIdRfc6960:
             responder_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             responder_cert = _delegated_certificate(ca_cert, ca_key, responder_key)
             _configure_delegated_responder(ca_obj, _cert_model(cert), responder_cert, responder_key)
-            serial = int(_cert_model(cert).serial_number, 16)
+            serial = int(_cert_model(cert).serial_number)
 
             der, _ = OCSPService().generate_response(ca_obj, serial)
             responder_id = self._responder_id_by_key(der)
@@ -804,6 +825,104 @@ class TestResponderIdRfc6960:
             assert responder_id == self._key_hash(responder_cert)
             assert responder_id != self._key_hash(ca_cert)
 
+    @staticmethod
+    def _with_compressed_point(cert, signer_key):
+        """*cert* re-signed with its EC point in compressed form (33 bytes for P-256)."""
+        from asn1crypto import keys as asn1_keys, x509 as asn1_x509
+        from cryptography.hazmat.primitives.asymmetric import ec, padding
+        loaded = asn1_x509.Certificate.load(cert.public_bytes(serialization.Encoding.DER))
+        tbs = loaded['tbs_certificate']
+        point = cert.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint)
+        tbs['subject_public_key_info']['public_key'] = asn1_keys.ECPointBitString(point)
+        tbs_der = tbs.dump(force=True)
+        if isinstance(signer_key, ec.EllipticCurvePrivateKey):
+            signature = signer_key.sign(tbs_der, ec.ECDSA(hashes.SHA256()))
+        else:
+            signature = signer_key.sign(tbs_der, padding.PKCS1v15(), hashes.SHA256())
+        der = asn1_x509.Certificate({
+            'tbs_certificate': asn1_x509.TbsCertificate.load(tbs_der),
+            'signature_algorithm': loaded['signature_algorithm'],
+            'signature_value': signature,
+        }).dump()
+        return x509.load_der_x509_certificate(der), point
+
+    def test_compressed_point_responder_hashes_the_certificate_bits(self, app, create_ca, create_cert):
+        """byKey covers the BIT STRING as the certificate carries it, not a re-encoding of the key."""
+        from cryptography.hazmat.primitives.asymmetric import ec
+        with app.app_context():
+            ca = create_ca(cn='ResponderID Compressed CA')
+            first = create_cert(cn='compressed-a.example.com', ca_id=ca['id'])
+            second = create_cert(cn='compressed-b.example.com', ca_id=ca['id'])
+            ca_obj = _ca_model(ca)
+            ca_cert = _load_x509(ca_obj)
+            from services.hsm.ca_key_loader import get_ca_signing_key
+            ca_key = get_ca_signing_key(ca_obj)
+            responder_key = ec.generate_private_key(ec.SECP256R1())
+            responder_cert, point = self._with_compressed_point(
+                _delegated_certificate(ca_cert, ca_key, responder_key), ca_key)
+            assert len(point) == 33
+            _configure_delegated_responder(ca_obj, _cert_model(first), responder_cert, responder_key)
+            expected = hashlib.sha1(point, usedforsecurity=False).digest()
+
+            single, _ = OCSPService().generate_response(ca_obj, int(_cert_model(first).serial_number))
+            assert self._responder_id_by_key(single) == expected
+            ids = [_cert_id(_load_x509(_cert_model(c)), ca_cert, hashes.SHA1()) for c in (first, second)]
+            parsed = OCSPService().parse_request_details(_build_asn1_request(ids))
+            multi, _ = OCSPService().generate_multi_response(ca=ca_obj, request_items=parsed.requests)
+            assert self._responder_id_by_key(multi) == expected
+
+    def test_key_bits_of_a_v1_certificate(self):
+        """A v1 certificate (no version field) shifts the SPKI one place left in the TBS."""
+        from asn1crypto import x509 as asn1_x509
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from services.ocsp_service import _subject_public_key_bits
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'v1 root')])
+        now = datetime.now(timezone.utc)
+        v3 = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+              .public_key(key.public_key()).serial_number(1)
+              .not_valid_before(now).not_valid_after(now + timedelta(days=1))
+              .sign(key, hashes.SHA256()))
+        loaded = asn1_x509.Certificate.load(v3.public_bytes(serialization.Encoding.DER))
+        loaded['tbs_certificate']['version'] = 'v1'
+        tbs_der = loaded['tbs_certificate'].dump(force=True)
+        v1 = x509.load_der_x509_certificate(asn1_x509.Certificate({
+            'tbs_certificate': asn1_x509.TbsCertificate.load(tbs_der),
+            'signature_algorithm': loaded['signature_algorithm'],
+            'signature_value': key.sign(tbs_der, ec.ECDSA(hashes.SHA256())),
+        }).dump())
+        assert v1.version == x509.Version.v1
+        assert _subject_public_key_bits(v1) == key.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+    def _compressed_point_ca(self, create_ca):
+        """An EC CA whose stored certificate carries its point compressed."""
+        from services.hsm.ca_key_loader import get_ca_signing_key
+        ca_obj = _ca_model(create_ca(cn='IssuerKeyHash Compressed CA', keyType='EC', keySize='P-256'))
+        ca_cert, point = self._with_compressed_point(_load_x509(ca_obj), get_ca_signing_key(ca_obj))
+        assert len(point) == 33
+        ca_obj.crt = base64.b64encode(ca_cert.public_bytes(serialization.Encoding.PEM)).decode()
+        db.session.commit()
+        return ca_obj, ca_cert, point
+
+    def test_issuer_lookup_of_a_compressed_point_ca(self, app, create_ca):
+        """issuerKeyHash covers the BIT STRING of the CA certificate (RFC 6960 4.1.1)."""
+        with app.app_context():
+            ca_obj, ca_cert, point = self._compressed_point_ca(create_ca)
+            name_hash = hashlib.sha1(ca_cert.subject.public_bytes(serialization.Encoding.DER), usedforsecurity=False).digest()
+            found = _find_ca_by_issuer_hash(name_hash, hashlib.sha1(point, usedforsecurity=False).digest(), hashes.SHA1())
+            assert found is not None and found.id == ca_obj.id
+
+    def test_unknown_serial_cert_id_of_a_compressed_point_ca(self, app, create_ca):
+        with app.app_context():
+            ca_obj, _, point = self._compressed_point_ca(create_ca)
+            der, status = OCSPService().generate_response(ca_obj, 0x7E57AB1E, hash_algorithm=hashes.SHA1())
+            assert status == 'unknown'
+            rdata = asn1_ocsp.OCSPResponse.load(der)['response_bytes']['response'].parsed['tbs_response_data']
+            cert_id = rdata['responses'][0]['cert_id']
+            assert cert_id['issuer_key_hash'].native == hashlib.sha1(point, usedforsecurity=False).digest()
+
 
 class TestDelegatedResponderIssuance:
     """A certificate issued for the responder role must be usable as one.
@@ -850,7 +969,10 @@ class TestDelegatedResponderIssuance:
             cert = self._issue(auth_client, ca['id'], 'responder-config.example.com',
                                extra_ekus=['1.3.6.1.5.5.7.3.9'])
             r = auth_client.get(f"/api/v2/cas/{ca['id']}/eligible-ocsp-responders")
-            assert cert['id'] in {c['id'] for c in json.loads(r.data)['data']}
+            offered = [c for c in json.loads(r.data)['data'] if c['id'] == cert['id']]
+            assert offered
+            # What the CRL and OCSP page's mocks answer (CRLOCSPPage.*.test.jsx)
+            assert_contract('cas_eligible_ocsp_responders', offered)
             r = auth_client.post(f"/api/v2/cas/{ca['id']}/ocsp-responder",
                                  data=json.dumps({'certificate_id': cert['id']}),
                                  content_type='application/json')
@@ -912,7 +1034,7 @@ class TestDelegatedResponderIssuance:
             assert r.status_code == 200, r.data
 
             ca_obj = _ca_model(ca)
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good'
             resp = ocsp.load_der_ocsp_response(der)
@@ -957,7 +1079,7 @@ class TestDelegatedResponderLifecycle:
             assert self._assign(auth_client, ca['id'], responder['id']).status_code == 200
             ca_obj = _ca_model(ca)
             ca_cert = _load_x509(ca_obj)
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
             responder_cert = x509.load_pem_x509_certificate(responder['pem'].encode())
 
             der, _ = OCSPService().generate_response(ca_obj, serial)
@@ -982,7 +1104,7 @@ class TestDelegatedResponderLifecycle:
             leaf = create_cert(cn='leaf-cache.example.com', ca_id=ca['id'])
             ca_obj = _ca_model(ca)
             ca_cert = _load_x509(ca_obj)
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
 
             der, _ = OCSPService().generate_response(ca_obj, serial)
             assert self._responder_id(der) == TestResponderIdRfc6960._key_hash(ca_cert)
@@ -1137,7 +1259,7 @@ class TestDelegatedResponderStrictness:
             responder = json.loads(r.data)['data']
             responder_cert = x509.load_pem_x509_certificate(responder['pem'].encode())
             assert self._assign(auth_client, ca['id'], responder['id']).status_code == 200
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
 
             # On hold: the CA signs, and that answer is cached
             r = auth_client.post(f"/api/v2/certificates/{responder['id']}/revoke",
@@ -1196,7 +1318,7 @@ class TestResponderKeyOwnership:
             # Forced into the configuration anyway: the responder still refuses it
             db.session.add(SystemConfig(key=f"ocsp_responder_cert_{ca['id']}", value=str(row.id)))
             db.session.commit()
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good'
             resp = ocsp.load_der_ocsp_response(der)
@@ -1222,7 +1344,7 @@ class TestResponderKeyOwnership:
             row = self._stored(ca_obj, cert, key, 'keyown-right')
             assert OCSPService().check_delegated_responder(ca_obj, row) is None
 
-    @pytest.mark.parametrize('bits, refused', [(1024, True), (2048, False)])
+    @pytest.mark.parametrize('bits, refused', [(1024, True), (2048, False), (2560, False)])
     def test_fips_mode_refuses_a_weak_responder_key(self, app, create_ca, monkeypatch, bits, refused):
         import fips_mode
         monkeypatch.setattr(fips_mode, 'enabled', lambda: True)
@@ -1284,7 +1406,7 @@ class TestEd25519Responder:
                                  data=json.dumps({'certificate_id': row.id}), content_type='application/json')
             assert r.status_code == 200, r.data
 
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good', status
             resp = ocsp.load_der_ocsp_response(der)
@@ -1327,7 +1449,7 @@ class TestDsaResponder:
                                  data=json.dumps({'certificate_id': row.id}), content_type='application/json')
             assert r.status_code == 200, r.data
 
-            serial = int(_cert_model(leaf).serial_number, 16)
+            serial = int(_cert_model(leaf).serial_number)
             der, status = OCSPService().generate_response(ca_obj, serial)
             assert status == 'good'
             resp = ocsp.load_der_ocsp_response(der)

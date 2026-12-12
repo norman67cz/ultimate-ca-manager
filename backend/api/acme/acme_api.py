@@ -3,7 +3,6 @@ ACME Protocol API Endpoints (RFC 8555)
 Implements the ACME server endpoints for automated certificate management
 """
 from flask import Blueprint, request, jsonify, make_response
-from datetime import datetime
 import json
 import base64
 from typing import Dict, Any, Tuple, Optional
@@ -18,6 +17,8 @@ from services.acme.account_requests import (
     consume_eab,
     require_valid_account,
 )
+from services.acme.caa_identities import directory_caa_identities
+from services.acme.mixins.issuance import SERVER_FAILURE_DETAIL
 from services.acme.jws_problems import BAD_NONCE, UNKNOWN_ACCOUNT, jws_problem
 from models.acme_models import (
     AcmeAccount,
@@ -29,7 +30,7 @@ from config.settings import Config
 import logging
 import re
 from utils.datetime_utils import utc_now
-from utils.acme_public_url import get_acme_public_origin, get_acme_public_host, get_acme_expected_urls
+from utils.acme_public_url import get_acme_public_origin, get_acme_expected_urls
 
 logger = logging.getLogger(__name__)
 
@@ -174,16 +175,6 @@ def require_jose_content_type():
     return None
 
 
-def _is_caa_failure(error: Any) -> bool:
-    """True only for a definitive CAA policy denial. A DNS lookup error is
-    transient: it must NOT terminally invalidate the order (the client may
-    retry once the resolver recovers)."""
-    text = str(error or '')
-    if 'dns error' in text.lower():
-        return False
-    return bool(re.search(r'\bcaa\b', text, re.IGNORECASE))
-
-
 # Identifier syntax is judged in `services/acme/identifiers.py`, which the
 # ACME proxy calls too: it takes the same unauthenticated `identifiers` array
 # and used to forward it unexamined. Re-exported here because this module is
@@ -249,6 +240,9 @@ ALLOWED_JWS_ALGS = frozenset({
     'RS256', 'RS384', 'RS512',
     'ES256', 'ES384', 'ES512',
 })
+
+
+_BASE64URL = re.compile(r'[A-Za-z0-9_-]+')
 
 
 def _decode_jws_protected(protected_b64: str) -> Dict[str, Any]:
@@ -332,21 +326,22 @@ def _verify_jws_signature(protected: Dict[str, Any], signing_input: bytes,
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec, utils
 
-        hash_alg, key_size = {
-            'ES256': (hashes.SHA256, 32),
-            'ES384': (hashes.SHA384, 48),
-            'ES512': (hashes.SHA512, 66),
+        hash_alg, key_size, curve = {
+            'ES256': (hashes.SHA256, 32, 'secp256r1'),
+            'ES384': (hashes.SHA384, 48, 'secp384r1'),
+            'ES512': (hashes.SHA512, 66, 'secp521r1'),
         }[alg]
         hash_alg = hash_alg()
-        # JWS EC signatures use raw R||S format (RFC 7518 §3.4); the
-        # cryptography library expects a DER-encoded signature.
+        # Each ES alg names its curve, and its signature is R||S of exactly twice the
+        # curve's size (RFC 7518 §3.4): a DER signature is not a JWS one
+        if getattr(public_key.key, 'curve', None) is None or public_key.key.curve.name != curve:
+            return f"Key curve does not match algorithm '{alg}' (RFC 7518 §3.4)"
+        if len(signature_bytes) != 2 * key_size:
+            return "Signature verification failed"
         try:
-            if len(signature_bytes) == 2 * key_size:
-                r = int.from_bytes(signature_bytes[:key_size], 'big')
-                s = int.from_bytes(signature_bytes[key_size:], 'big')
-                der_signature = utils.encode_dss_signature(r, s)
-            else:
-                der_signature = signature_bytes
+            r = int.from_bytes(signature_bytes[:key_size], 'big')
+            s = int.from_bytes(signature_bytes[key_size:], 'big')
+            der_signature = utils.encode_dss_signature(r, s)
 
             public_key.key.verify(der_signature, signing_input, ec.ECDSA(hash_alg))
         except Exception as e:
@@ -393,9 +388,12 @@ def verify_jws(jws_data: Dict[str, Any], expected_url: str, account_key: Optiona
             return False, None, None, url_error
 
         # Verify nonce
+        # RFC 8555 §6.5: an absent nonce is badNonce; one outside base64url is malformed
         nonce = protected.get('nonce')
         if not nonce:
-            return False, None, None, "Missing nonce in protected header"
+            return False, None, None, BAD_NONCE
+        if not isinstance(nonce, str) or not _BASE64URL.fullmatch(nonce):
+            return False, None, None, "Nonce is not base64url-encoded (RFC 8555 §6.5.1)"
         
         service = get_acme_service()
         if not service.validate_nonce(nonce):
@@ -429,6 +427,9 @@ def verify_jws(jws_data: Dict[str, Any], expected_url: str, account_key: Optiona
             payload = json.loads(payload_json) if payload_json else {}
         else:
             payload = {}
+        # Every ACME request payload is a JSON object (RFC 8555 §7)
+        if not isinstance(payload, dict):
+            return False, None, None, "JWS payload must be a JSON object"
         
         # Resolve the key this layer is signed with, then hand it to the
         # shared gate (algorithm allowlist, key type, signature).
@@ -504,7 +505,7 @@ def directory():
     directory_data['meta'] = {
         'termsOfService': f'{service.base_url}/acme/terms',
         'website': 'https://github.com/NeySlim/ultimate-ca-manager',
-        'caaIdentities': [get_acme_public_host(request)],
+        'caaIdentities': directory_caa_identities(request),
         'externalAccountRequired': eab_required
     }
 
@@ -602,10 +603,12 @@ def new_nonce():
     """
     service = get_acme_service()
     nonce = service.generate_nonce()
-    
-    response = make_response('', 204)
+
+    # RFC 8555 §7.2: HEAD answers 200, GET 204; §7.1: every resource links the directory
+    response = make_response('', 200 if request.method == 'HEAD' else 204)
     response.headers['Replay-Nonce'] = nonce
     response.headers['Cache-Control'] = 'no-store'
+    response.headers['Link'] = f'<{service.base_url}/acme/directory>;rel="index"'
     
     return response
 
@@ -634,7 +637,7 @@ def new_account():
         # invalid body returns None instead of raising 500.
         jws_data = request.get_json(force=True, silent=True)
 
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         # Verify JWS
@@ -654,10 +657,11 @@ def new_account():
         contact = fields['contact']
         terms_agreed = fields['terms_of_service_agreed']
 
-        # Handle onlyReturnExisting (RFC 8555 Section 7.3.1)
-        if fields['only_return_existing']:
-            thumbprint = service._compute_jwk_thumbprint(jwk)
-            existing = AcmeAccount.query.filter_by(jwk_thumbprint=thumbprint).first()
+        # RFC 8555 §7.3.1: a known key gets its account back before any EAB
+        # check, and onlyReturnExisting never creates one.
+        thumbprint = service._compute_jwk_thumbprint(jwk)
+        existing = AcmeAccount.query.filter_by(jwk_thumbprint=thumbprint).first()
+        if existing or fields['only_return_existing']:
             if not existing:
                 return acme_error('accountDoesNotExist', 'Account does not exist', 400)
             try:
@@ -724,6 +728,9 @@ def new_account():
             "termsOfServiceAgreed": account.terms_of_service_agreed,
             "orders": f"{account_url}/orders"
         }
+        # RFC 8555 §7.3.4: the new account echoes the binding it was created with
+        if eab_data and is_new:
+            response_data["externalAccountBinding"] = eab_data
         
         response = acme_response(response_data, 201 if is_new else 200)
         response.headers['Location'] = account_url
@@ -755,7 +762,7 @@ def account_info(account_id: str):
     
     # Verify JWS — RFC 8555 §6.3 requires POST-as-GET for read operations too
     jws_data = request.get_json(force=True, silent=True)
-    if not jws_data:
+    if not isinstance(jws_data, dict) or not jws_data:
         return acme_error('malformed', 'Request body must be JWS')
     
     expected_url = f"{service.base_url}/acme/acct/{account_id}"
@@ -808,7 +815,7 @@ def account_orders(account_id: str):
     
     # Verify JWS (POST-as-GET) — required, never optional
     jws_data = request.get_json(force=True, silent=True)
-    if not jws_data:
+    if not isinstance(jws_data, dict) or not jws_data:
         return acme_error('malformed', 'Request body must be JWS')
     
     expected_url = f"{service.base_url}/acme/acct/{account_id}/orders"
@@ -853,8 +860,8 @@ def new_authz():
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
-        if not jws_data:
+        jws_data = request.get_json(force=True, silent=True)
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body required')
         
         expected_url = f"{service.base_url}/acme/new-authz"
@@ -918,6 +925,67 @@ def new_authz():
         return acme_error('serverInternal', 'Internal server error', 500)
 
 
+def _order_wire_dict(service, order) -> Dict[str, Any]:
+    """The RFC 8555 §7.1.3 order object, the same for newOrder, a read and finalize."""
+    order_url = f"{service.base_url}/acme/order/{order.order_id}"
+    data = {
+        "status": order.status,
+        "expires": order.expires.isoformat() + 'Z',
+        "identifiers": json.loads(order.identifiers),
+        "authorizations": [
+            f"{service.base_url}/acme/authz/{auth.authorization_id}"
+            for auth in order.authorizations
+        ],
+        "finalize": f"{order_url}/finalize",
+    }
+    if order.not_before:
+        data["notBefore"] = order.not_before.isoformat() + 'Z'
+    if order.not_after:
+        data["notAfter"] = order.not_after.isoformat() + 'Z'
+    # RFC 9773 §5: an accepted replaces is reflected in every order object
+    if order.replaces:
+        data["replaces"] = order.replaces
+    if order.profile:
+        data["profile"] = order.profile
+    if order.error and order.status == 'invalid':
+        data["error"] = json.loads(order.error) if isinstance(order.error, str) else order.error
+    if order.certificate_url:
+        data["certificate"] = order.certificate_url
+    return data
+
+
+def _cabf_order_refusal(service, identifiers, not_before, not_after):
+    """A CA in CA/Browser Forum mode refuses at newOrder the names and dates it would refuse at
+    finalize: rejectedIdentifier per name (RFC 8555 6.7.1), malformed for the dates; None otherwise."""
+    ca = service.order_issuing_ca(identifiers)
+    if ca is None or not ca.cabf_mode:
+        return None
+    from services.cabf import names, schedule
+    from services.cabf.issuance import SUBSCRIBER_NOT_BEFORE_WINDOW
+    from utils.datetime_utils import utc_now
+    subproblems = []
+    for identifier in identifiers:
+        found = names.identifier_violations(identifier)
+        if found:
+            subproblems.append(_identifier_subproblem(identifier, 'rejectedIdentifier', '; '.join(map(str, found))))
+    if subproblems:
+        if len(subproblems) == 1:
+            return acme_error('rejectedIdentifier', subproblems[0]['detail'], subproblems=subproblems)
+        return acme_error('compound', 'Identifiers are refused by the CA/Browser Forum mode of the issuing CA',
+                          subproblems=subproblems)
+    now = utc_now()
+    if not_before is not None and abs(not_before - now) > SUBSCRIBER_NOT_BEFORE_WINDOW:
+        return acme_error('malformed', 'BR 7.1.2.7: notBefore is within 48 hours of the signature')
+    if not_after is not None:
+        # Without notBefore the certificate starts backdated, as sign_csr signs it
+        from utils.datetime_utils import CERT_NOT_BEFORE_SKEW
+        limit = schedule.validity_excess(not_before or now - CERT_NOT_BEFORE_SKEW, not_after, now)
+        if limit is not None:
+            return acme_error('malformed', f'BR 6.3.2: a certificate issued today lasts at most {limit} days, '
+                                           'notBefore and notAfter included')
+    return None
+
+
 @acme_bp.route('/new-order', methods=['POST'])
 def new_order():
     """Create new certificate order (RFC 8555 Section 7.4)
@@ -935,9 +1003,9 @@ def new_order():
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
+        jws_data = request.get_json(force=True, silent=True)
         
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         # Verify JWS
@@ -1068,9 +1136,8 @@ def new_order():
                     409,
                 )
 
-        # RFC 9773 §5 allows replacement orders to bypass rate limits. UCM
-        # currently has no ACME new-order rate limit; storing ``replaces``
-        # preserves the signal for a future limiter to exempt these orders.
+        # RFC 9773 §5 allows (MAY) replacement orders to bypass rate limits; the
+        # quotas of an EAB count every certificate issued, renewals included.
 
         # ACME Profiles Extension: an explicitly requested profile must be one
         # the directory advertises, else the order is refused (a silent
@@ -1089,15 +1156,28 @@ def new_order():
             # whatever the default is by then
             profile = acme_profiles.get_default_profile() or None
 
-        # Parse optional dates
-        not_before = payload.get('notBefore')
-        not_after = payload.get('notAfter')
-        
-        if not_before:
-            not_before = datetime.fromisoformat(not_before.replace('Z', '+00:00'))
-        if not_after:
-            not_after = datetime.fromisoformat(not_after.replace('Z', '+00:00'))
-        
+        # RFC 8555 §7.4: the requested dates are issued as asked, or refused
+        from services.acme.requested_validity import (
+            RequestedValidityError, parse_order_time, window_error,
+        )
+        try:
+            not_before = parse_order_time(payload.get('notBefore'), 'notBefore')
+            not_after = parse_order_time(payload.get('notAfter'), 'notAfter')
+        except RequestedValidityError as e:
+            return acme_error('malformed', str(e))
+        refusal = window_error(not_before, not_after,
+                               acme_profiles.issuance_params(profile)['validity_seconds'],
+                               at_order=True)
+        if refusal:
+            return acme_error('malformed', refusal)
+        refused = _cabf_order_refusal(service, identifiers, not_before, not_after)
+        if refused is not None:
+            return refused
+        if eab_cred is not None:
+            refused = _eab_order_refusal(service, eab_cred, identifiers, profile, account_id)
+            if refused is not None:
+                return refused
+
         # Create order
         order = service.create_order(
             account_id=account.account_id,
@@ -1108,31 +1188,8 @@ def new_order():
             profile=profile,
         )
         
-        # Build response
         order_url = f"{service.base_url}/acme/order/{order.order_id}"
-        
-        # Get authorization URLs
-        authz_urls = [
-            f"{service.base_url}/acme/authz/{auth.authorization_id}"
-            for auth in order.authorizations
-        ]
-        
-        response_data = {
-            "status": order.status,
-            "expires": order.expires.isoformat() + 'Z',
-            "identifiers": json.loads(order.identifiers),
-            "authorizations": authz_urls,
-            "finalize": f"{order_url}/finalize"
-        }
-        
-        if order.not_before:
-            response_data["notBefore"] = order.not_before.isoformat() + 'Z'
-        if order.not_after:
-            response_data["notAfter"] = order.not_after.isoformat() + 'Z'
-        if order.profile:
-            response_data["profile"] = order.profile
-
-        response = acme_response(response_data, 201)
+        response = acme_response(_order_wire_dict(service, order), 201)
         response.headers['Location'] = order_url
 
         _audit_acme(
@@ -1156,7 +1213,7 @@ def order_info(order_id: str):
     
     # Verify JWS (POST-as-GET: empty payload)
     jws_data = request.get_json(force=True, silent=True)
-    if not jws_data:
+    if not isinstance(jws_data, dict) or not jws_data:
         return acme_error('malformed', 'Request body must be JWS')
 
     expected_url = f"{service.base_url}/acme/order/{order_id}"
@@ -1180,39 +1237,52 @@ def order_info(order_id: str):
         return acme_error('unauthorized', 'Order does not belong to this account', 403)
 
     service.expire_order_if_needed(order)
+    from services.acme.approval import APPROVAL_RETRY_AFTER, held_by_approval
+    held = held_by_approval(order)
     order_url = f"{service.base_url}/acme/order/{order.order_id}"
-    
-    # Get authorization URLs
-    authz_urls = [
-        f"{service.base_url}/acme/authz/{auth.authorization_id}"
-        for auth in order.authorizations
-    ]
-    
-    response_data = {
-        "status": order.status,
-        "expires": order.expires.isoformat() + 'Z',
-        "identifiers": json.loads(order.identifiers),
-        "authorizations": authz_urls,
-        "finalize": f"{order_url}/finalize"
-    }
-    
-    if order.profile:
-        response_data["profile"] = order.profile
-    if order.error and order.status == 'invalid':
-        response_data["error"] = (
-            json.loads(order.error) if isinstance(order.error, str) else order.error
-        )
-    if order.certificate_url:
-        response_data["certificate"] = order.certificate_url
-
-    response = acme_response(response_data)
+    response = acme_response(_order_wire_dict(service, order))
     response.headers['Location'] = order_url
     
-    # Add Retry-After for pending/processing orders (RFC 8555 Section 7.4)
+    # Add Retry-After for pending/processing orders (RFC 8555 Section 7.4);
+    # an order awaiting a human decision is read again less often
     if order.status in ('pending', 'processing'):
-        response.headers['Retry-After'] = '3'
+        response.headers['Retry-After'] = str(APPROVAL_RETRY_AFTER) if held else '3'
     
     return response
+
+
+def rate_limited(detail: str, retry_after: int):
+    """rateLimited with the seconds until the request may succeed (RFC 8555 §6.6)."""
+    response = acme_error('rateLimited', detail, 429)
+    response.headers['Retry-After'] = str(int(retry_after))
+    return response
+
+
+def _eab_order_refusal(service, cred, identifiers, profile, account_id):
+    """The refusal of a new order by the account's EAB (#491): a validation type or a profile it
+    does not allow is unauthorized (RFC 8555 §6.7), a quota already reached rateLimited (§6.6)."""
+    from services.acme import eab_limits
+    kind = eab_limits.order_validation_type(profile, service.order_issuing_ca(identifiers))
+    detail = eab_limits.restriction_refusal(cred, profile, kind)
+    if detail:
+        _audit_acme('acme.order.rejected_eab_restriction', resource_type='acme_account',
+                    resource_id=account_id, details=f'EAB kid={cred.kid}: {detail}', success=False)
+        return acme_error('unauthorized', detail, 403)
+    quota = eab_limits.quota_refusal(cred, kind)
+    if quota is not None:
+        _audit_acme('acme.order.rejected_eab_quota', resource_type='acme_account',
+                    resource_id=account_id, details=f'EAB kid={cred.kid}: {quota.detail}', success=False)
+        return rate_limited(quota.detail, quota.retry_after)
+    return None
+
+
+def _refuse_order(service, order, error_type: str, detail: str):
+    """Answer a refusal of the order itself, which leaves it invalid (RFC 8555 §7.1.6)."""
+    if not service.refuse_ready_order(order, error_type, detail):
+        return acme_error('orderNotReady', f'Order status is {order.status}, must be ready', 403)
+    _audit_acme('acme.order.finalize', resource_type='acme_order', resource_id=order.order_id,
+                details=f'failed: {detail}', success=False)
+    return acme_error(error_type, detail)
 
 
 @acme_bp.route('/order/<order_id>/finalize', methods=['POST'])
@@ -1221,9 +1291,9 @@ def finalize_order(order_id: str):
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
+        jws_data = request.get_json(force=True, silent=True)
         
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         # Verify JWS
@@ -1257,7 +1327,9 @@ def finalize_order(order_id: str):
         except ValueError as exc:
             return acme_error('malformed', str(exc))
         csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode()
-        
+
+        # RFC 8555 §7.4: an order or authorization past its expiry is not ready
+        service.expire_order_if_needed(existing_order)
         if existing_order.status != 'ready':
             return acme_error(
                 'orderNotReady',
@@ -1266,13 +1338,23 @@ def finalize_order(order_id: str):
             )
 
         # draft-ietf-acme-profiles: a profile withdrawn since newOrder is
-        # refused, not silently replaced by the historical defaults
+        # refused, not silently replaced by the historical defaults; like any
+        # refusal of the order itself, it leaves the order invalid
         from services.acme import profiles as acme_profiles
         if existing_order.profile and not acme_profiles.is_known(existing_order.profile):
-            return acme_error(
-                'invalidProfile',
-                'The certificate profile of this order is no longer offered by this server',
-            )
+            return _refuse_order(service, existing_order, 'invalidProfile',
+                                 'The certificate profile of this order is no longer offered by this server')
+
+        # RFC 8555 §7.4: what the CSR alone refuses answers badCSR and leaves
+        # the order ready, judged before it is taken
+        refusal = service.csr_refusal(existing_order, csr)
+        if refusal:
+            _audit_acme('acme.order.finalize', resource_type='acme_order', resource_id=order_id,
+                        details=f'failed: {refusal}', success=False)
+            return acme_error('badCSR', refusal)
+        refusal = service.order_refusal(existing_order)
+        if refusal:
+            return _refuse_order(service, existing_order, 'rejectedIdentifier', refusal)
 
         # Persist the RFC 8555 processing transition before signing begins;
         # a concurrent finalize of the same order loses here
@@ -1286,31 +1368,35 @@ def finalize_order(order_id: str):
         try:
             success, error = service.finalize_order(order_id, csr_pem)
         except Exception as finalize_error:
-            if _is_caa_failure(finalize_error):
-                service.invalidate_processing_order(
-                    order_id,
-                    'caa',
-                    str(finalize_error),
-                )
-                _audit_acme(
-                    'acme.order.finalize',
-                    resource_type='acme_order',
-                    resource_id=order_id,
-                    details=f'failed: {finalize_error}',
-                    success=False,
-                )
-                return acme_error('caa', str(finalize_error), 400)
-            service.restore_processing_order(order_id)
-            raise
+            # RFC 8555 §7.1.6: an error once processing makes the order invalid; a CAA
+            # denial is a refusal finalize_order returns, so an exception is the server's
+            db.session.rollback()
+            logger.exception("ACME finalize of order %s failed", order_id)
+            service.invalidate_processing_order(order_id, 'serverInternal', SERVER_FAILURE_DETAIL)
+            _audit_acme(
+                'acme.order.finalize',
+                resource_type='acme_order',
+                resource_id=order_id,
+                details=f'failed: {finalize_error}',
+                success=False,
+            )
+            return acme_error('serverInternal', SERVER_FAILURE_DETAIL, 500)
         finally:
             service._finalizing_order_id = None
 
         if not success:
-            is_caa_failure = _is_caa_failure(error)
-            if is_caa_failure:
-                service.invalidate_processing_order(order_id, 'caa', error)
+            # The refusal's type is the one finalize named (caa only from the CAA check),
+            # never read from its text, which may name a `caa` domain label
+            error_type = getattr(service, '_last_finalize_error_type', None) or 'badCSR'
+            if error_type in ('badCSR', 'rateLimited'):
+                # RFC 8555 §7.4: the client may finalize again with an amended CSR, or once the
+                # EAB quota allows it (§6.6): nothing was issued
+                service.reopen_order_after_bad_csr(order_id)
             else:
-                service.restore_processing_order(order_id)
+                # RFC 8555 §7.1.6; the cause of a server failure is for the
+                # logs and the audit, not for the client
+                service.invalidate_processing_order(
+                    order_id, error_type, SERVER_FAILURE_DETAIL if error_type == 'serverInternal' else error)
             _audit_acme(
                 'acme.order.finalize',
                 resource_type='acme_order',
@@ -1318,21 +1404,18 @@ def finalize_order(order_id: str):
                 details=f"failed: {error}",
                 success=False,
             )
-            if is_caa_failure:
-                error_type = 'caa'
-            else:
-                # The type the service recorded on the order (badCSR when the
-                # order was invalidated, serverInternal when it went back to
-                # ready for a retry); never badCSR for a server-side fault
-                error_type = getattr(service, '_last_finalize_error_type', None) or 'badCSR'
             if error_type == 'serverInternal':
-                # The cause (key material, HSM, CA state) is for the logs,
-                # not for the client
-                error = 'Certificate signing failed on the server; retry later'
-            return acme_error(error_type, error, 500 if error_type == 'serverInternal' else 400)
+                return acme_error(error_type, SERVER_FAILURE_DETAIL, 500)
+            if error_type == 'rateLimited':
+                return rate_limited(error, getattr(service, '_last_finalize_retry_after', None) or 1)
+            return acme_error(error_type, error, 403 if error_type == 'unauthorized' else 400)
 
+        held = getattr(service, '_pending_approval', None)
         # Return updated order
         order = service.get_order(order_id)
+        if held is not None:
+            # RFC 8555 §7.4: the order stays processing while the approval is pending
+            db.session.refresh(order)
         order_url = f"{service.base_url}/acme/order/{order.order_id}"
 
         _audit_acme(
@@ -1342,24 +1425,11 @@ def finalize_order(order_id: str):
             details=f"status={order.status} cert={order.certificate_url or '(pending)'}",
         )
         
-        authz_urls = [
-            f"{service.base_url}/acme/authz/{auth.authorization_id}"
-            for auth in order.authorizations
-        ]
-        
-        response_data = {
-            "status": order.status,
-            "expires": order.expires.isoformat() + 'Z',
-            "identifiers": json.loads(order.identifiers),
-            "authorizations": authz_urls,
-            "finalize": f"{order_url}/finalize"
-        }
-        
-        if order.certificate_url:
-            response_data["certificate"] = order.certificate_url
-        
-        response = acme_response(response_data)
+        response = acme_response(_order_wire_dict(service, order))
         response.headers['Location'] = order_url
+        if held is not None:
+            from services.acme.approval import APPROVAL_RETRY_AFTER
+            response.headers['Retry-After'] = str(APPROVAL_RETRY_AFTER)
         
         return response
         
@@ -1372,19 +1442,21 @@ def finalize_order(order_id: str):
 
 @acme_bp.route('/authz/<authorization_id>', methods=['POST'])
 def authorization_info(authorization_id: str):
-    """Get authorization status (RFC 8555 Section 7.5) — POST-as-GET"""
+    """Get authorization status (RFC 8555 Section 7.5) — POST-as-GET, or
+    deactivate it with {"status": "deactivated"} (Section 7.5.2)"""
     service = get_acme_service()
     
     # Verify JWS (POST-as-GET: empty payload)
     jws_data = request.get_json(force=True, silent=True)
-    if not jws_data:
+    if not isinstance(jws_data, dict) or not jws_data:
         return acme_error('malformed', 'Request body must be JWS')
 
     expected_url = f"{service.base_url}/acme/authz/{authorization_id}"
     is_valid, payload, jwk, error = verify_jws(jws_data, expected_url)
     if not is_valid:
         return acme_error('malformed', f'Invalid JWS: {error}')
-    if payload or jws_data.get('payload') != '':
+    deactivate = isinstance(payload, dict) and payload.get('status') == 'deactivated'
+    if not deactivate and (payload or jws_data.get('payload') != ''):
         return acme_error('malformed', 'POST-as-GET must have empty payload')
 
     request_account_id = _account_id_from_jws(jws_data)
@@ -1404,6 +1476,11 @@ def authorization_info(authorization_id: str):
         return acme_error('unauthorized', 'Authorization does not belong to this account', 403)
 
     service.expire_authorization_if_needed(auth)
+    if deactivate:
+        if auth.status not in ('pending', 'valid', 'deactivated'):
+            return acme_error('malformed', f'Authorization is {auth.status}; only a '
+                              'pending or valid authorization can be deactivated')
+        service.deactivate_authorization(auth)
 
     # Build challenges list. On a valid authorization only the validated
     # challenge(s) are exposed (RFC 8555 §7.1.6; legacy rows may still carry
@@ -1467,16 +1544,17 @@ def respond_to_challenge(challenge_id: str):
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
+        jws_data = request.get_json(force=True, silent=True)
         
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         # Verify JWS
         # Challenge URLs use the challenge-specific URL, not a fixed pattern
         # Try to find the challenge first to get its URL for verification
+        # % and _ of the path are characters, not LIKE wildcards (RFC 8555 7.5.1: the URL's resource)
         challenge = AcmeChallenge.query.filter(
-            AcmeChallenge.url.endswith(f'/{challenge_id}')
+            AcmeChallenge.url.endswith(f'/{challenge_id}', autoescape=True)
         ).first()
         if not challenge:
             challenge = AcmeChallenge.query.filter_by(challenge_id=challenge_id).first()
@@ -1518,8 +1596,17 @@ def respond_to_challenge(challenge_id: str):
         # passes, or force re-checks on an already-'valid' one. Return the
         # current state unchanged. Likewise refuse if the parent authorization
         # is no longer pending (expired / deactivated / revoked).
+        # RFC 8555 §6.3, §7.5.1 (erratum 5729): an empty payload is a read; only a
+        # response object asks for validation
+        post_as_get = jws_data.get('payload') == ''
+
         authz = challenge.authorization
-        if challenge.status in ('valid', 'invalid'):
+        # A lapsed pending authorization or order turns invalid before any validation (§7.1.6)
+        if authz is not None:
+            service.expire_authorization_if_needed(authz)
+            if authz.order is not None:
+                service.expire_order_if_needed(authz.order)
+        if post_as_get or challenge.status in ('valid', 'invalid'):
             pass
         elif authz and authz.status != 'pending':
             return acme_error('malformed',
@@ -1565,83 +1652,177 @@ def respond_to_challenge(challenge_id: str):
 
 # ==================== Certificate Download ====================
 
-@acme_bp.route('/cert/<order_id>', methods=['POST'])
-def download_certificate(order_id: str):
-    """Download a certificate chain via authenticated POST-as-GET."""
-    service = get_acme_service()
-
+def _order_certificate_for_post_as_get(service, order_id, expected_url):
+    """(Certificate, None) for an authenticated POST-as-GET on an order's certificate, else (None, error response)."""
     jws_data = request.get_json(force=True, silent=True)
-    if not jws_data:
-        return acme_error('malformed', 'Request body must be JWS')
+    if not isinstance(jws_data, dict) or not jws_data:
+        return None, acme_error('malformed', 'Request body must be JWS')
 
-    expected_url = f"{service.base_url}/acme/cert/{order_id}"
     is_valid, payload, jwk, error = verify_jws(jws_data, expected_url)
     if not is_valid:
-        return acme_error('malformed', f'Invalid JWS: {error}')
+        return None, acme_error('malformed', f'Invalid JWS: {error}')
     if payload or jws_data.get('payload') != '':
-        return acme_error('malformed', 'POST-as-GET must have empty payload')
+        return None, acme_error('malformed', 'POST-as-GET must have empty payload')
 
     request_account_id = _account_id_from_jws(jws_data)
     if not request_account_id:
-        return acme_error('unauthorized', 'Account kid required', 403)
+        return None, acme_error('unauthorized', 'Account kid required', 403)
 
-    # Get order
     order = service.get_order(order_id)
     if not order:
-        return acme_error('malformed', 'Order not found', 404)
-
+        return None, acme_error('malformed', 'Order not found', 404)
     if order.account_id != request_account_id:
-        return acme_error('unauthorized', 'Certificate does not belong to this account', 403)
-    
+        return None, acme_error('unauthorized', 'Certificate does not belong to this account', 403)
     if order.status != 'valid':
-        return acme_error('orderNotReady', f'Order status is {order.status}, certificate not available', 403)
-    
+        return None, acme_error('orderNotReady', f'Order status is {order.status}, certificate not available', 403)
     if not order.certificate_id:
-        return acme_error('serverInternal', 'Certificate not generated', 500)
-    
-    # Get certificate from database
+        return None, acme_error('serverInternal', 'Certificate not generated', 500)
+
     cert = db.session.get(Certificate, order.certificate_id)
     if not cert or not cert.crt:
-        return acme_error('serverInternal', 'Certificate not found in database', 500)
-    
-    # Build certificate chain (cert + intermediate CAs + root)
-    chain_pems = []
-    
-    # Add end-entity certificate
-    cert_pem = base64.b64decode(cert.crt).decode('utf-8')
-    if not cert_pem.strip().startswith('-----BEGIN CERTIFICATE-----'):
-        # Certificate might be raw DER, wrap it
-        cert_pem = f"-----BEGIN CERTIFICATE-----\n{cert_pem}\n-----END CERTIFICATE-----"
-    chain_pems.append(cert_pem.strip())
-    
-    # Add CA chain
-    from utils.ca_chain import walk_ca_chain
-    start_ca = CA.query.filter_by(refid=cert.caref).first() if cert.caref else None
+        return None, acme_error('serverInternal', 'Certificate not found in database', 500)
+    return cert, None
 
-    for ca in walk_ca_chain(start_ca):
-        if not ca.crt:
-            break
 
-        ca_cert_pem = base64.b64decode(ca.crt).decode('utf-8')
-        if not ca_cert_pem.strip().startswith('-----BEGIN CERTIFICATE-----'):
-            # CA cert might be raw DER, wrap it
-            ca_cert_pem = f"-----BEGIN CERTIFICATE-----\n{ca_cert_pem}\n-----END CERTIFICATE-----"
-        chain_pems.append(ca_cert_pem.strip())
+def _issuing_ca(cert):
+    return CA.query.filter_by(refid=cert.caref).first() if cert.caref else None
 
-    # Join with single newline (standard PEM chain format)
-    pem_chain = '\n'.join(chain_pems) + '\n'
-    
-    # Return PEM chain
-    response = make_response(pem_chain, 200)
+
+def _certificate_chain_response(service, cert, variant, alternates=()):
+    """The leaf and its issuing chain for *variant*; one Link rel="alternate" per other chain (RFC 8555 7.4.2)."""
+    from utils.ca_chain import issuer_chain
+
+    def wrapped(pem):
+        pem = pem.decode('utf-8') if isinstance(pem, bytes) else pem
+        if not pem.strip().startswith('-----BEGIN CERTIFICATE-----'):
+            pem = f"-----BEGIN CERTIFICATE-----\n{pem}\n-----END CERTIFICATE-----"
+        return pem.strip()
+
+    chain_pems = [wrapped(base64.b64decode(cert.crt))]
+    chain_pems += [wrapped(link.pem) for link in issuer_chain(_issuing_ca(cert), variant)]
+
+    response = make_response('\n'.join(chain_pems) + '\n', 200)
     response.headers['Content-Type'] = 'application/pem-certificate-chain'
     response.headers['Replay-Nonce'] = service.generate_nonce()
     response.headers['Cache-Control'] = 'no-store'
-    response.headers['Link'] = f'<{service.base_url}/acme/directory>;rel="index"'
-    
+    response.headers.add('Link', f'<{service.base_url}/acme/directory>;rel="index"')
+    for alternate in alternates:
+        response.headers.add('Link', f'<{alternate}>;rel="alternate"')
     return response
 
 
+@acme_bp.route('/cert/<order_id>', methods=['POST'])
+def download_certificate(order_id: str):
+    """Download a certificate chain via authenticated POST-as-GET; the other chains are offered as alternates."""
+    from utils.ca_chain import AUTO, chain_variants
+    service = get_acme_service()
+    cert, error = _order_certificate_for_post_as_get(service, order_id, f"{service.base_url}/acme/cert/{order_id}")
+    if error:
+        return error
+    # Variant ids (primary, cross:<id>) are stable: they never depend on which chain is the default
+    alternates = [f"{service.base_url}/acme/cert/{order_id}/alt/{v['id']}"
+                  for v in chain_variants(_issuing_ca(cert)) if v['servable'] and not v['default']]
+    return _certificate_chain_response(service, cert, AUTO, alternates)
+
+
+@acme_bp.route('/cert/<order_id>/alt/<variant>', methods=['POST'])
+def download_certificate_alternate(order_id: str, variant: str):
+    """An alternate chain of an order's certificate (RFC 8555 7.4.2), same checks as the main route."""
+    from utils.ca_chain import AUTO, ChainVariantError, chain_variants, parse_variant
+    service = get_acme_service()
+    cert, error = _order_certificate_for_post_as_get(
+        service, order_id, f"{service.base_url}/acme/cert/{order_id}/alt/{variant}")
+    if error:
+        return error
+    try:
+        if parse_variant(variant) == AUTO:
+            raise ChainVariantError('auto is not an alternate')
+        offered = {v['id'] for v in chain_variants(_issuing_ca(cert)) if v['servable']}
+        if variant not in offered:
+            raise ChainVariantError('Chain variant not offered')
+    except ChainVariantError:
+        return acme_error('malformed', 'No such alternate chain', 404)
+    return _certificate_chain_response(service, cert, variant)
+
+
 # ==================== Certificate Revocation ====================
+
+_JWS_CURVES = frozenset({'secp256r1', 'secp384r1', 'secp521r1'})
+
+
+def _jws_incapable_key_label(cert_obj) -> Optional[str]:
+    """Name of the certificate's key when it cannot sign an ACME JWS, None when it can."""
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from utils import key_algorithms
+    try:
+        key = cert_obj.public_key()
+    except Exception:
+        # A key type this build cannot load (SLH-DSA, ML-DSA without OpenSSL 3.5)
+        oid = cert_obj.public_key_algorithm_oid
+        info = key_algorithms.post_quantum_info(oid)
+        return info.label if info is not None else oid.dotted_string
+    if isinstance(key, rsa.RSAPublicKey):
+        return None
+    if isinstance(key, ec.EllipticCurvePublicKey) and key.curve.name in _JWS_CURVES:
+        return None
+    label = key_algorithms.label_for_public_key(key) or key_algorithms.key_algo_for_public_key(key)
+    return label if label != 'Unknown' else type(key).__name__
+
+
+def _certificate_identifiers(cert_obj) -> set:
+    """(type, value, wildcard) of every dNSName and iPAddress, and of a CN outside them."""
+    import ipaddress
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    idents = set()
+
+    def dns(value):
+        value = value.lower().rstrip('.')
+        wildcard = value.startswith('*.')
+        idents.add(('dns', value[2:] if wildcard else value, wildcard))
+
+    try:
+        san = cert_obj.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        san = []
+    for name in san:
+        if isinstance(name, x509.DNSName):
+            dns(name.value)
+        elif isinstance(name, x509.IPAddress):
+            idents.add(('ip', str(name.value), False))
+    for attr in cert_obj.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+        try:
+            idents.add(('ip', str(ipaddress.ip_address(str(attr.value))), False))
+        except ValueError:
+            dns(str(attr.value))
+    return idents
+
+
+def _holds_authorizations_for(account_id: str, cert_obj) -> bool:
+    """Whether the account holds a valid, unexpired authorization for each identifier."""
+    wanted = _certificate_identifiers(cert_obj)
+    if not wanted:
+        return False
+    held = set()
+    rows = AcmeAuthorization.query.outerjoin(
+        AcmeOrder, AcmeAuthorization.order_id == AcmeOrder.order_id,
+    ).filter(
+        (AcmeAuthorization.account_id == account_id)
+        | (AcmeAuthorization.account_id.is_(None) & (AcmeOrder.account_id == account_id)),
+        AcmeAuthorization.status == 'valid',
+        AcmeAuthorization.expires > utc_now(),
+    ).all()
+    for row in rows:
+        ident = row.identifier_obj
+        value = str(ident.get('value', ''))
+        if ident.get('type') == 'dns':
+            value = value.lower().rstrip('.')
+            # An auto-approved name was granted without any challenge: it proves no control
+            if AcmeService._is_domain_auto_approved(value):
+                continue
+        held.add((ident.get('type'), value, bool(row.wildcard)))
+    return wanted <= held
+
 
 @acme_bp.route('/revoke-cert', methods=['POST'])
 def revoke_cert():
@@ -1651,13 +1832,15 @@ def revoke_cert():
       - JWS signed by an account that issued the cert (kid path), OR
       - JWS signed by the cert's own private key (jwk path, embedded JWK
         must match the cert's public key — proof of possession).
+      - JWS signed by an account holding valid authorizations for every
+        identifier of the certificate.
     """
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
+        jws_data = request.get_json(force=True, silent=True)
         
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         expected_url = f"{service.base_url}/acme/revoke-cert"
@@ -1680,11 +1863,12 @@ def revoke_cert():
             or not isinstance(reason, int)
             or reason < 0
             or reason > 10
-            or reason == 7
+            or reason in (7, 8)
         ):
+            # 7 is unassigned, 8 (removeFromCRL) belongs to delta CRLs only (RFC 5280 §5.3.1)
             return acme_error(
                 'badRevocationReason',
-                'Revocation reason must be an integer from 0 to 10, excluding 7',
+                'Revocation reason must be an integer from 0 to 10, excluding 7 and 8',
                 400,
             )
 
@@ -1702,23 +1886,19 @@ def revoke_cert():
         except Exception:
             return acme_error('malformed', 'Invalid certificate DER')
         
-        # Find certificate in database by serial number — DB stores serial in
-        # multiple formats (hex upper, hex lower, decimal) depending on the
-        # issuance path, so match against all three.
-        from models import Certificate
-        serial_int = cert_obj.serial_number
-        serial_hex_lower = format(serial_int, 'x')
-        serial_hex_upper = serial_hex_lower.upper()
-        serial_dec = str(serial_int)
-        
-        cert = Certificate.query.filter(
-            Certificate.serial_number.in_([serial_hex_lower, serial_hex_upper, serial_dec])
-        ).first()
-        
-        if not cert:
+        # The row must hold this very certificate: a serial is public, and a
+        # forged certificate reusing it would otherwise speak for the stored one
+        from services.cert import issued_lookup
+        serial_hex_lower = format(cert_obj.serial_number, 'x')
+        rows = issued_lookup.find_stored_rows(cert_obj)
+        if not rows:
             return acme_error('malformed', 'Certificate not found', 404)
+        # Stored twice (ACME row and an imported copy): the row an order names is the one revoked
+        cert = issued_lookup.acme_ordered_first(rows)[0]
         
-        if cert.revoked:
+        # A hold may be made final (RFC 5280 §5.2.4); anything else revoked stays as it is
+        from utils.revocation_reasons import REASON_BY_CODE, revocable
+        if not revocable(cert, REASON_BY_CODE.get(reason, 'unspecified')):
             return acme_error('alreadyRevoked', 'Certificate already revoked', 400)
         
         # Authorization check (RFC 8555 §7.6)
@@ -1733,6 +1913,12 @@ def revoke_cert():
                 account_id=request_account_id,
             ).first()
             if owning_order:
+                authorized = True
+            # RFC 8555 §7.6: so is an account holding authorizations for every identifier,
+            # for a certificate this ACME server issued
+            elif ((cert.source == 'acme'
+                   or AcmeOrder.query.filter_by(certificate_id=cert.id).first() is not None)
+                  and _holds_authorizations_for(request_account_id, cert_obj)):
                 authorized = True
         
         if not authorized and jwk:
@@ -1769,7 +1955,24 @@ def revoke_cert():
                 details=f"unauthorized serial={serial_hex_lower} requester_account={request_account_id or '(jwk)'}",
                 success=False,
             )
+            # A key that cannot sign a JWS, on an ACME-ordered certificate: say who can revoke it
+            label = None if request_account_id else _jws_incapable_key_label(cert_obj)
+            if label is not None:
+                from models.acme_models import AcmeOrder
+                if AcmeOrder.query.filter_by(certificate_id=cert.id).first() is not None:
+                    return acme_error(
+                        'unauthorized',
+                        f"This certificate's key ({label}) cannot sign an ACME request "
+                        '(RSA, EC P-256, P-384 and P-521 only); revoke it with the account '
+                        'that ordered it', 403)
             return acme_error('unauthorized', 'Not authorized to revoke this certificate', 403)
+
+        # RFC 8555 §7.6: a reason the issuing CA's CA/Browser Forum mode refuses (BR 7.2.2)
+        from services.cabf.revocation import subscriber_reason_violations
+        issuer = CA.query.filter_by(refid=cert.caref).first() if cert.caref else None
+        refused = subscriber_reason_violations(issuer, REASON_BY_CODE.get(reason, 'unspecified'))
+        if refused:
+            return acme_error('badRevocationReason', '; '.join(str(v) for v in refused), 400)
 
         # A client cannot wait for a human decision: a revocation a policy
         # holds for approval is refused, and left to the CA operators
@@ -1793,19 +1996,12 @@ def revoke_cert():
         # Revoke certificate
         try:
             from services.cert_service import CertificateService
-            # Map the RFC 5280 CRLReason code the client sent to UCM's reason
-            # string. Preserves the client's intent (superseded, cessation…)
-            # instead of collapsing everything but keyCompromise to unspecified.
-            _acme_revoke_reasons = {
-                0: 'unspecified', 1: 'keyCompromise', 2: 'cACompromise',
-                3: 'affiliationChanged', 4: 'superseded', 5: 'cessationOfOperation',
-                6: 'certificateHold', 8: 'removeFromCRL', 9: 'privilegeWithdrawn',
-                10: 'aACompromise',
-            }
-            CertificateService.revoke_certificate(
+            # RFC 8555 §7.6 revokes the certificate presented, not its related one
+            cert = CertificateService.revoke_certificate(
                 cert_id=cert.id,
-                reason=_acme_revoke_reasons.get(reason, 'unspecified'),
-                username='acme'
+                reason=REASON_BY_CODE.get(reason, 'unspecified'),
+                username='acme',
+                revoke_related=False,
             )
         except Exception as e:
             logger.error(f"ACME revocation failed: {e}")
@@ -1822,15 +2018,21 @@ def revoke_cert():
             )
             return acme_error('serverInternal', 'Revocation failed', 500)
 
+        # Obtained by UCM from an ACME CA: only that CA's answer reaches relying parties
+        from services.acme.upstream_revocation import NOT_ACME, propagate_acme_revocation
+        cert_id = cert.id
+        upstream, _detail = propagate_acme_revocation(cert, REASON_BY_CODE.get(reason, 'unspecified'))
         _audit_acme(
             'acme.cert.revoke',
             resource_type='certificate',
-            resource_id=cert.id,
-            details=f"serial={serial_hex_lower} reason={reason} account={request_account_id or '(jwk)'}",
+            resource_id=cert_id,
+            details=(f"serial={serial_hex_lower} reason={reason} account={request_account_id or '(jwk)'}"
+                     + ('' if upstream == NOT_ACME else f' upstream={upstream}')),
         )
 
-        # RFC 8555 §7.6: successful revocation returns 200 with proper headers
+        # RFC 8555 §7.6: 200 without a body, hence no media type
         response = make_response('', 200)
+        del response.headers['Content-Type']
         response.headers['Replay-Nonce'] = service.generate_nonce()
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Link'] = f'<{service.base_url}/acme/directory>;rel="index"'
@@ -1849,9 +2051,9 @@ def key_change():
     service = get_acme_service()
     
     try:
-        jws_data = request.get_json()
+        jws_data = request.get_json(force=True, silent=True)
         
-        if not jws_data:
+        if not isinstance(jws_data, dict) or not jws_data:
             return acme_error('malformed', 'Request body must be JWS')
         
         expected_url = f"{service.base_url}/acme/key-change"
@@ -1954,8 +2156,11 @@ def key_change():
             AcmeAccount.account_id != account.account_id,
         ).first()
         if conflict:
-            return acme_error('malformed',
-                              'New key is already in use by another account', 409)
+            response = acme_error('malformed',
+                                  'New key is already in use by another account', 409)
+            # §7.3.5: the 409 SHOULD carry the URL of the account holding the key
+            response.headers['Location'] = f"{service.base_url}/acme/acct/{conflict.account_id}"
+            return response
 
         # Update account JWK
         try:
@@ -2012,9 +2217,10 @@ def renewal_info(certid: str):
         return acme_error('malformed', 'Malformed certificate identifier', 400)
 
     aki_hex, serial_int = parsed
-    cert = ari.find_certificate(aki_hex, serial_int)
-    if cert is None:
+    rows = ari.find_certificates(aki_hex, serial_int)
+    if not rows:
         return acme_error('malformed', 'Unknown certificate', 404)
+    cert = ari.renewal_row(rows)
 
     from models import SystemConfig
     days_cfg = SystemConfig.query.filter_by(key='auto_renewal_days').first()

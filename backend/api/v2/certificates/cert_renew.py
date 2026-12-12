@@ -1,14 +1,18 @@
 """Certificate renewal route"""
 import logging
 from flask import request, g
+from auth.ca_scope import RELATED_OUT_OF_SCOPE, certificate_for, covers_certificate, with_readable_related
 from auth.unified import require_auth
 from utils.response import success_response, error_response
 from models import db, Certificate
+from services.approval_gate import PairApprovalConflict
 from services.audit_service import AuditService
 from services.cert.renewal import RenewalError, renew_certificate_in_place, check_renewable
 from utils import notices as notices_mod
-from utils.validity import MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS, coerce_validity_days, validity_days_in_range
+from utils.validity import (MAX_VALIDITY_DAYS, MIN_VALIDITY_DAYS, coerce_validity_days, requested_seconds,
+                            validity_days_in_range)
 from . import bp
+from fips_mode import FipsRestricted
 
 logger = logging.getLogger(__name__)
 
@@ -24,22 +28,31 @@ def _requested_validity(data):
     return days, None
 
 
-def _approval_for_renewal(user, cert, data, validity_days=None):
+def _requested_duration(data):
+    """``(days, seconds, error)``: *seconds* only for an exact ``validity_seconds`` (#477),
+    which must agree with the days given beside it; both None keep the original duration."""
+    days, error = _requested_validity(data)
+    if error or (data or {}).get('validity_seconds') in (None, ''):
+        return days, None, error
+    seconds, error = requested_seconds(data, days)
+    return days, seconds, error
+
+
+def _approval_for_renewal(user, cert, data, validity_days=None, validity_seconds=None):
     """Queue the renewal for approval when a policy requires it: ``(policy,
     approval)`` or ``(None, None)``. Raises on evaluation error."""
     from services.approval_gate import queue_renewal
-    return queue_renewal(user, cert, validity_days=validity_days,
-                         comment=(data or {}).get('approval_comment'))
+    from services.cert.renewal import renewal_partner
+    return queue_renewal(user, cert, validity_days=validity_days, validity_seconds=validity_seconds,
+                         comment=(data or {}).get('approval_comment'), partner=renewal_partner(cert))
 
 
 @bp.route('/api/v2/certificates/<int:cert_id>/renew', methods=['POST'])
-@require_auth(['write:certificates'])
+@require_auth(['write:certificates'], ca_scoped=True)
 def renew_certificate(cert_id):
     """Renew a certificate in place."""
     # Get original certificate
-    cert = db.session.get(Certificate, cert_id)
-    if not cert:
-        return error_response('Certificate not found', 404)
+    cert = certificate_for(cert_id, 'write:certificates')
 
     if not cert.crt:
         return error_response('Certificate data not available', 400)
@@ -47,7 +60,7 @@ def renew_certificate(cert_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = {}
-    validity_days, validity_error = _requested_validity(data)
+    validity_days, validity_seconds, validity_error = _requested_duration(data)
     if validity_error:
         return error_response(validity_error, 400)
 
@@ -55,7 +68,7 @@ def renew_certificate(cert_id):
     # locally (the issuing CA's key lives on the Windows CA) — resubmit the
     # original CSR through the connector instead.
     if cert.source == 'msca':
-        if validity_days is not None:
+        if validity_days is not None or validity_seconds is not None:
             return error_response('The Microsoft CA sets the duration of a certificate it renews', 400)
         return _renew_msca_certificate(cert)
     # Refused outright when no renewal could honour the request; only then
@@ -65,8 +78,20 @@ def renew_certificate(cert_id):
         check_renewable(cert)
     except RenewalError as refusal:
         return error_response(refusal.message, refusal.status, problem_type=refusal.problem_type)
+    # A pair renews together: across two CAs, only when the caller may renew both
+    from services.cert.renewal import renewal_partner
     try:
-        policy, approval = _approval_for_renewal(g.current_user, cert, data, validity_days)
+        partner = renewal_partner(cert)
+    except RenewalError as refusal:  # the pair could not be read
+        return error_response(refusal.message, refusal.status, problem_type=refusal.problem_type)
+    if partner is not None and not covers_certificate(partner, 'write:certificates'):
+        return error_response(RELATED_OUT_OF_SCOPE, 403)
+    try:
+        policy, approval = _approval_for_renewal(g.current_user, cert, data, validity_days, validity_seconds)
+    except PairApprovalConflict as e:
+        return error_response(str(e), 409)
+    except RenewalError as refusal:  # the pair could not be read
+        return error_response(refusal.message, refusal.status, problem_type=refusal.problem_type)
     except Exception as e:
         logger.error(f"Policy evaluation failed for renewal of {cert_id}: {e}", exc_info=True)
         return error_response('Policy evaluation failed; the certificate was not renewed', 500)
@@ -77,19 +102,29 @@ def renew_certificate(cert_id):
 
     username, actor_user_id = _actor()
     try:
-        outcome = renew_certificate_in_place(
-            cert, username=username, actor_user_id=actor_user_id, rekey=True,
-            regenerate_crl=True, trigger='manual', validity_days=validity_days)
+        # A duration the operator typed is refused beyond the CA/Browser Forum maximum, not capped
+        from services.cabf.context import requested_validity
+        with requested_validity(validity_days is not None or validity_seconds is not None):
+            outcome = renew_certificate_in_place(
+                cert, username=username, actor_user_id=actor_user_id, rekey=True,
+                regenerate_crl=True, trigger='manual', validity_days=validity_days,
+                validity_seconds=validity_seconds)
     except RenewalError as refusal:
         db.session.rollback()
         return error_response(refusal.message, refusal.status, problem_type=refusal.problem_type)
+    except FipsRestricted:
+        db.session.rollback()
+        raise  # the app handler answers 400 with its problem type and, for the CA/Browser Forum mode, each violation
     except Exception as e:
         db.session.rollback()
         logger.error(f"Failed to renew certificate {cert_id}: {e}", exc_info=True)
         return error_response('Failed to renew certificate', 500)
 
-    renewed = db.session.get(Certificate, outcome['cert_id'])
-    return success_response(data=renewed.to_dict(), message='Certificate renewed successfully',
+    renewed_row = db.session.get(Certificate, outcome['cert_id'])
+    renewed = with_readable_related(renewed_row, renewed_row.to_dict())
+    if outcome.get('related'):
+        renewed['related_renewed'] = [r['cert_id'] for r in outcome['related']]
+    return success_response(data=renewed, message='Certificate renewed successfully',
                             meta=notices_mod.meta_with_notices(outcome.get('notices')))
 
 
@@ -103,7 +138,8 @@ def _actor():
 
 def _renew_msca_certificate(cert):
     """Renew a Microsoft-CA-issued certificate through its AD CS connection."""
-    from api.v2.msca import renew_via_msca  # deferred: avoids circular import
+    from api.v2.msca import kerberos_error_response, renew_via_msca  # deferred: avoids circular import
+    from services.msca.kerberos import MSCAKerberosError
 
     username = g.current_user.username if hasattr(g, 'current_user') else 'system'
     cert_id = cert.id
@@ -112,6 +148,9 @@ def _renew_msca_certificate(cert):
         result = renew_via_msca(cert, username=username)
     except PermissionError as e:
         return error_response(str(e), 403)
+    except MSCAKerberosError as e:
+        # nothing is pending here: a rekey was already restored and committed
+        return kerberos_error_response(e)
     except ValueError as e:
         logger.error(f"Cannot renew certificate {cert_id} via Microsoft CA: {e}")
         return error_response(str(e), 400)
@@ -122,7 +161,7 @@ def _renew_msca_certificate(cert):
 
     if result.get('status') == 'pending':
         return success_response(
-            data=cert.to_dict(),
+            data=with_readable_related(cert, cert.to_dict()),
             message='Renewal submitted to Microsoft CA: pending CA manager approval',
             meta={'msca_status': 'pending'}
         )
@@ -140,13 +179,9 @@ def _renew_msca_certificate(cert):
     except Exception:
         pass
 
-    cert_dict = cert.to_dict()
-    cert_caref = cert.caref
-    from services.webhook_service import emit_cert_renewed
-    emit_cert_renewed(cert_dict, ca_refid=cert_caref, actor=username)
-
+    # certificate.renewed was fired by the import, after its commit
     return success_response(
-        data=cert_dict,
+        data=with_readable_related(cert, cert.to_dict()),
         message='Certificate renewed by Microsoft CA',
         meta={'msca_status': 'issued'}
     )

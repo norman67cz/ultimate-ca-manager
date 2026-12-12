@@ -3,6 +3,7 @@
  * Reusable SSH/SFTP targets plus certificate- and CRL-specific deployments.
  */
 import { apiClient, buildQueryString } from './apiClient'
+import { connectionTest } from './connectionTest'
 
 export const deployService = {
   // Targets
@@ -21,9 +22,9 @@ export const deployService = {
   async deleteTarget(id) {
     return apiClient.delete(`/deploy/targets/${id}`)
   },
-  async testTarget(id) {
+  testTarget: connectionTest(async (id) => {
     return apiClient.post(`/deploy/targets/${id}/test`)
-  },
+  }),
 
   // Bindings
   async getBindings(params = {}) {
@@ -40,6 +41,10 @@ export const deployService = {
   },
   async deployNow(bindingId) {
     return apiClient.post(`/deploy/bindings/${bindingId}/deploy`)
+  },
+  // A binding a renewal left on the previous certificate moves onto the renewed one
+  async reattachBinding(bindingId) {
+    return apiClient.post(`/deploy/bindings/${bindingId}/reattach`)
   },
 
   // CRL bindings

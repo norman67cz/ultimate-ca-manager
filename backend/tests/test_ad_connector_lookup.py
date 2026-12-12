@@ -15,6 +15,11 @@ import pytest
 
 from models import db, ADConnectorConfig
 from services.ad_connector import lookup
+from tests.ad_connector_support import connector_row
+
+
+def _cfg():
+    return connector_row()
 
 
 class TestParseKerberosPrincipal:
@@ -39,6 +44,10 @@ class TestParseKerberosPrincipal:
     def test_none(self):
         assert lookup.parse_kerberos_principal(None) is None
 
+    def test_an_uncanonicalized_enterprise_name_names_no_account(self):
+        """RFC 6806 §5: the realm follows the last unescaped '@'; '@' is not allowed in a sAMAccountName."""
+        assert lookup.parse_kerberos_principal('jdoe\\@corp.example@HAGLAND.DOMAIN') is None
+
 
 class TestIsMachinePrincipal:
     def test_machine_principal(self):
@@ -61,12 +70,22 @@ class TestRealmMatchesConnector:
     def test_matches(self, app, monkeypatch):
         _configure(monkeypatch, app)
         with app.app_context():
-            assert lookup.realm_matches_connector('HAGLAND.DOMAIN') is True
+            assert lookup.realm_matches_connector(_cfg(), 'HAGLAND.DOMAIN') is True
 
-    def test_case_insensitive(self, app, monkeypatch):
+    def test_realm_names_are_case_sensitive(self, app, monkeypatch):
+        """RFC 4120 §6.1: realm names are case sensitive; AD's is its domain in capitals."""
         _configure(monkeypatch, app)
         with app.app_context():
-            assert lookup.realm_matches_connector('hagland.domain') is True
+            assert lookup.realm_matches_connector(_cfg(), 'hagland.domain') is False
+            assert lookup.realm_matches_connector(_cfg(), 'Hagland.Domain') is False
+
+    def test_characterization_a_child_domain_realm_is_another_realm(self, app, monkeypatch):
+        """Characterization, true before the exact comparison too: it guards against a
+        suffix match (``realm.endswith(connector_realm)``), which would let a child domain in."""
+        _configure(monkeypatch, app)
+        with app.app_context():
+            assert lookup.realm_matches_connector(_cfg(), 'CHILD.HAGLAND.DOMAIN') is False
+            assert lookup.connector_account(_cfg(), 'host$@CHILD.HAGLAND.DOMAIN') is lookup.FOREIGN_REALM
 
     def test_different_realm_rejected(self, app, monkeypatch):
         """A ticket from a trusted-but-different realm must not be treated
@@ -75,24 +94,24 @@ class TestRealmMatchesConnector:
         is."""
         _configure(monkeypatch, app)
         with app.app_context():
-            assert lookup.realm_matches_connector('OTHER.DOMAIN') is False
+            assert lookup.realm_matches_connector(_cfg(), 'OTHER.DOMAIN') is False
 
     def test_connector_not_configured(self, app):
         with app.app_context():
             ADConnectorConfig.query.delete()
             db.session.commit()
-            assert lookup.realm_matches_connector('HAGLAND.DOMAIN') is False
+            assert lookup.realm_matches_connector(_cfg(), 'HAGLAND.DOMAIN') is False
 
     def test_connector_disabled(self, app, monkeypatch):
         _configure(monkeypatch, app, enabled=False)
         with app.app_context():
-            assert lookup.realm_matches_connector('HAGLAND.DOMAIN') is False
+            assert lookup.realm_matches_connector(_cfg(), 'HAGLAND.DOMAIN') is False
 
     def test_empty_realm(self, app, monkeypatch):
         _configure(monkeypatch, app)
         with app.app_context():
-            assert lookup.realm_matches_connector('') is False
-            assert lookup.realm_matches_connector(None) is False
+            assert lookup.realm_matches_connector(_cfg(), '') is False
+            assert lookup.realm_matches_connector(_cfg(), None) is False
 
     def test_malformed_base_dn_fails_closed(self, app):
         with app.app_context():
@@ -104,7 +123,7 @@ class TestRealmMatchesConnector:
             config.bind_password = 'irrelevant'
             db.session.add(config)
             db.session.commit()
-            assert lookup.realm_matches_connector('HAGLAND.DOMAIN') is False
+            assert lookup.realm_matches_connector(_cfg(), 'HAGLAND.DOMAIN') is False
 
 
 class _FakeAttr:
@@ -123,15 +142,22 @@ class _FakeEntry:
         return key in self._attrs
 
 
+_SUCCESS = {'result': 0, 'description': 'success'}
+
+
 class _FakeConnection:
-    def __init__(self, entries=None, search_raises=None):
+    """``result`` mirrors ldap3's ``Connection.result`` after a search (no raise_exceptions)."""
+
+    def __init__(self, entries=None, search_raises=None, result=None):
         self.entries = entries or []
         self._search_raises = search_raises
+        self.result = result or _SUCCESS
         self.unbound = False
 
     def search(self, base_dn, filter_str, attributes=None):
         if self._search_raises:
             raise self._search_raises
+        return self.result['result'] == 0
 
     def unbind(self):
         self.unbound = True
@@ -154,54 +180,105 @@ class TestLookupComputerDnsHostname:
         with app.app_context():
             ADConnectorConfig.query.delete()
             db.session.commit()
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is None
 
     def test_disabled_returns_none(self, app):
         _configure(None, app, enabled=False)
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is None
 
-    def test_bind_failure_returns_none(self, app, monkeypatch):
+    def test_bind_failure_returns_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: (_ for _ in ()).throw(RuntimeError('bind failed')))
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            result = lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$')
+            assert result is lookup.UNREACHABLE and not result
 
     def test_computer_not_found_returns_none(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[]))
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is None
 
     def test_empty_attribute_returns_none(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         entry = _FakeEntry({'dNSHostName': ''})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is None
 
     def test_missing_attribute_returns_none(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         entry = _FakeEntry({})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is None
 
-    def test_search_exception_returns_none(self, app, monkeypatch):
+    def test_search_exception_returns_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(
             lookup, '_connect',
             lambda config: _FakeConnection(search_raises=RuntimeError('search failed')),
         )
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') is None
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is lookup.UNREACHABLE
 
     def test_success_returns_dns_hostname(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         entry = _FakeEntry({'dNSHostName': 'win11.hagland.domain'})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_computer_dns_hostname('WIN11$') == 'win11.hagland.domain'
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') == 'win11.hagland.domain'
+
+
+class TestLookupUserAdIdentityNoUpn:
+    def test_an_account_without_upn_is_told_apart_from_a_missing_one(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        entry = _FakeEntry({'mail': 'alice@hagland.domain'})
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
+        with app.app_context():
+            answer = lookup.lookup_user_ad_identity(_cfg(), 'alice')
+        assert answer is lookup.NO_UPN and not answer
+
+
+class TestLookupUserAdIdentityUnreachable:
+    def test_not_found_is_none_and_unreachable_is_told_apart(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[]))
+        with app.app_context():
+            assert lookup.lookup_user_ad_identity(_cfg(), 'alice') is None
+        monkeypatch.setattr(lookup, '_connect', lambda config: (_ for _ in ()).throw(RuntimeError('bind failed')))
+        with app.app_context():
+            assert lookup.lookup_user_ad_identity(_cfg(), 'alice') is lookup.UNREACHABLE
+        monkeypatch.setattr(
+            lookup, '_connect',
+            lambda config: _FakeConnection(search_raises=RuntimeError('search failed')),
+        )
+        with app.app_context():
+            assert lookup.lookup_user_ad_identity(_cfg(), 'alice') is lookup.UNREACHABLE
+
+
+class TestEnabledWithoutServer:
+    """An enabled connector the API saved without a server or base DN cannot answer:
+    UNREACHABLE (a server fault), never the None/False of "not found"."""
+
+    @staticmethod
+    def _configure_incomplete(app, server=None, base_dn='DC=hagland,DC=domain'):
+        with app.app_context():
+            ADConnectorConfig.query.delete()
+            config = ADConnectorConfig(server=server, base_dn=base_dn, bind_dn='svc-ucm', enabled=True)
+            config.bind_password = 'irrelevant'
+            db.session.add(config)
+            db.session.commit()
+
+    @pytest.mark.parametrize('server,base_dn', [(None, 'DC=hagland,DC=domain'), ('dc1.hagland.domain', None)])
+    def test_every_lookup_is_unreachable(self, app, server, base_dn):
+        self._configure_incomplete(app, server=server, base_dn=base_dn)
+        with app.app_context():
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is lookup.UNREACHABLE
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is lookup.UNREACHABLE
+            assert lookup.lookup_user_ad_identity(_cfg(), 'alice') is lookup.UNREACHABLE
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is lookup.UNREACHABLE
 
 
 class TestSidBytesToString:
@@ -243,40 +320,40 @@ class TestSidBytesToString:
 
 
 class TestLookupObjectSid:
-    """Mirrors TestLookupComputerDnsHostname's exact fail-closed shape --
-    every failure mode returns None, never raises."""
+    """Never raises: None when unconfigured or not found, the falsy UNREACHABLE when the
+    directory could not answer."""
 
     def test_not_configured_returns_none(self, app):
         with app.app_context():
             ADConnectorConfig.query.delete()
             db.session.commit()
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is None
 
     def test_disabled_returns_none(self, app):
         _configure(None, app, enabled=False)
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is None
 
-    def test_bind_failure_returns_none(self, app, monkeypatch):
+    def test_bind_failure_is_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: (_ for _ in ()).throw(RuntimeError('bind failed')))
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is lookup.UNREACHABLE
 
     def test_not_found_returns_none(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[]))
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is None
 
-    def test_missing_attribute_returns_none(self, app, monkeypatch):
+    def test_missing_attribute_is_unusable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         entry = _FakeEntry({})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is lookup.UNUSABLE_SID
 
-    def test_empty_raw_values_returns_none(self, app, monkeypatch):
+    def test_empty_raw_values_is_unusable(self, app, monkeypatch):
         # _FakeEntry wraps every dict value in _FakeAttr itself (see its
         # __init__) -- passing b'' here (not an already-built _FakeAttr)
         # lets _FakeAttr's own default (raw_values=[value] if value else
@@ -286,16 +363,24 @@ class TestLookupObjectSid:
         entry = _FakeEntry({'objectSid': b''})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is lookup.UNUSABLE_SID
 
-    def test_search_exception_returns_none(self, app, monkeypatch):
+    def test_malformed_sid_is_unusable_not_absent(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        entry = _FakeEntry({'objectSid': b'\x01\x05\x00'})
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
+        with app.app_context():
+            result = lookup.lookup_object_sid(_cfg(), 'WIN11$')
+            assert result is lookup.UNUSABLE_SID and not result
+
+    def test_search_exception_is_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(
             lookup, '_connect',
             lambda config: _FakeConnection(search_raises=RuntimeError('search failed')),
         )
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') is None
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') is lookup.UNREACHABLE
 
     def test_success_returns_sid_string(self, app, monkeypatch):
         """Reads raw_values (the real binary SID), not .value -- ldap3
@@ -309,7 +394,7 @@ class TestLookupObjectSid:
         entry = _FakeEntry({'objectSid': raw_sid})
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry]))
         with app.app_context():
-            assert lookup.lookup_object_sid('WIN11$') == 'S-1-5-21-1608104657-630783805-1473387121-1105'
+            assert lookup.lookup_object_sid(_cfg(), 'WIN11$') == 'S-1-5-21-1608104657-630783805-1473387121-1105'
 
 
 class _FakeSequentialConnection:
@@ -318,16 +403,44 @@ class _FakeSequentialConnection:
     which searches once to resolve a plain group name to a DN and again to
     check membership.
     """
-    def __init__(self, entries_sequence):
+    def __init__(self, entries_sequence, results=None):
         self._entries_sequence = list(entries_sequence)
+        self._results = list(results or [])
         self.entries = []
+        self.result = None
         self.unbound = False
+        self.searches = []
 
     def search(self, base_dn, filter_str, attributes=None):
+        self.searches.append((base_dn, filter_str))
         self.entries = self._entries_sequence.pop(0) if self._entries_sequence else []
+        if callable(self.entries):  # a directory that answers from the filter it is sent
+            self.entries = self.entries(filter_str)
+        self.result = self._results.pop(0) if self._results else _SUCCESS
+        return self.result['result'] == 0
 
     def unbind(self):
         self.unbound = True
+
+
+def _account_entry(primary=513, dn='CN=Alice,OU=Staff,DC=hagland,DC=domain', object_sid=None):
+    """The answer of the account search, whose SID the membership search is pinned to."""
+    attrs = {'objectSid': object_sid or TestSidBytesToString._WIN11_RAW_SID}
+    if primary is not None:
+        attrs['primaryGroupID'] = primary
+    entry = _FakeEntry(attrs)
+    entry.entry_dn = dn
+    return entry
+
+
+def _member_entry(object_sid=None):
+    return _FakeEntry({'objectSid': object_sid or TestSidBytesToString._WIN11_RAW_SID})
+
+
+def _membership_filter(group_dn, object_sid=None):
+    from ldap3.utils.conv import escape_bytes, escape_filter_chars
+    return (f'(&(objectSid={escape_bytes(object_sid or TestSidBytesToString._WIN11_RAW_SID)})'
+            f'(memberOf:1.2.840.113556.1.4.1941:={escape_filter_chars(group_dn)}))')
 
 
 class TestIsMemberOfGroup:
@@ -335,48 +448,48 @@ class TestIsMemberOfGroup:
         with app.app_context():
             ADConnectorConfig.query.delete()
             db.session.commit()
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is False
 
     def test_disabled_returns_false(self, app):
         _configure(None, app, enabled=False)
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is False
 
     def test_empty_sam_account_name_returns_false(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         with app.app_context():
-            assert lookup.is_member_of_group('', 'VPN-Enroll') is False
-            assert lookup.is_member_of_group(None, 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), '', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), None, 'VPN-Enroll') is False
 
     def test_empty_group_returns_false(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         with app.app_context():
-            assert lookup.is_member_of_group('alice', '') is False
-            assert lookup.is_member_of_group('alice', None) is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', '') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', None) is False
 
-    def test_bind_failure_returns_false(self, app, monkeypatch):
+    def test_bind_failure_returns_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: (_ for _ in ()).throw(RuntimeError('bind failed')))
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            result = lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll')
+            assert result is lookup.UNREACHABLE and not result
 
     def test_group_name_not_found_returns_false(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(lookup, '_connect', lambda config: _FakeSequentialConnection([[]]))
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is False
 
     def test_member_by_group_name(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         group_entry = _FakeEntry({})
         group_entry.entry_dn = 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
-        member_entry = _FakeEntry({'sAMAccountName': 'alice'})
         monkeypatch.setattr(
             lookup, '_connect',
-            lambda config: _FakeSequentialConnection([[group_entry], [member_entry]]),
+            lambda config: _FakeSequentialConnection([[group_entry], [_account_entry()], [_member_entry()]]),
         )
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is True
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is True
 
     def test_not_member_by_group_name(self, app, monkeypatch):
         _configure(None, app, enabled=True)
@@ -384,31 +497,29 @@ class TestIsMemberOfGroup:
         group_entry.entry_dn = 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
         monkeypatch.setattr(
             lookup, '_connect',
-            lambda config: _FakeSequentialConnection([[group_entry], []]),
+            lambda config: _FakeSequentialConnection([[group_entry], [_account_entry()], []]),
         )
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is False
 
     def test_member_by_group_dn_skips_resolution_search(self, app, monkeypatch):
         _configure(None, app, enabled=True)
-        member_entry = _FakeEntry({'sAMAccountName': 'alice'})
         monkeypatch.setattr(
             lookup, '_connect',
-            lambda config: _FakeSequentialConnection([[member_entry]]),
+            lambda config: _FakeSequentialConnection([[_account_entry()], [_member_entry()]]),
         )
         with app.app_context():
-            assert lookup.is_member_of_group(
-                'alice', 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
             ) is True
 
-    def test_search_exception_returns_false(self, app, monkeypatch):
+    def test_search_exception_returns_unreachable(self, app, monkeypatch):
         _configure(None, app, enabled=True)
         monkeypatch.setattr(
             lookup, '_connect',
             lambda config: _FakeConnection(search_raises=RuntimeError('search failed')),
         )
         with app.app_context():
-            assert lookup.is_member_of_group('alice', 'VPN-Enroll') is False
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is lookup.UNREACHABLE
 
     def test_machine_principal_sam_account_name(self, app, monkeypatch):
         """A trailing '$' on a machine account's sAMAccountName is passed
@@ -416,13 +527,272 @@ class TestIsMemberOfGroup:
         _configure(None, app, enabled=True)
         group_entry = _FakeEntry({})
         group_entry.entry_dn = 'CN=Enroll-Machines,OU=Groups,DC=hagland,DC=domain'
-        member_entry = _FakeEntry({'sAMAccountName': 'WIN11$'})
-        monkeypatch.setattr(
-            lookup, '_connect',
-            lambda config: _FakeSequentialConnection([[group_entry], [member_entry]]),
-        )
+        machine = _account_entry(primary=515, dn='CN=WIN11,CN=Computers,DC=hagland,DC=domain')
+        conn = _FakeSequentialConnection([[group_entry], [machine], [_member_entry()]])
+        monkeypatch.setattr(lookup, '_connect', lambda config: conn)
         with app.app_context():
-            assert lookup.is_member_of_group('WIN11$', 'Enroll-Machines') is True
+            assert lookup.is_member_of_group(_cfg(), 'WIN11$', 'Enroll-Machines') is True
+        assert conn.searches[1][1] == '(sAMAccountName=WIN11$)'
+
+
+def _rid_sid(rid):
+    """The lab domain's SID with ``rid`` as its last sub-authority, in binary."""
+    return TestSidBytesToString._WIN11_RAW_SID[:-4] + rid.to_bytes(4, 'little')
+
+
+class TestPrimaryGroupSid:
+    def test_the_rid_replaces_the_account_rid(self):
+        sid = lookup.primary_group_sid(TestSidBytesToString._WIN11_RAW_SID, 513)
+        assert lookup._sid_bytes_to_string(sid) == 'S-1-5-21-1608104657-630783805-1473387121-513'
+
+    def test_a_textual_rid_is_read(self):
+        assert lookup.primary_group_sid(TestSidBytesToString._WIN11_RAW_SID, '515') == _rid_sid(515)
+
+    @pytest.mark.parametrize('object_sid, rid', [
+        (None, 513), (b'', 513), (b'\x01\x05', 513),
+        (TestSidBytesToString._WIN11_RAW_SID[:-4], 513),  # count says 5 sub-authorities, 4 given
+        (bytes([1, 0, 0, 0, 0, 0, 0, 5]), 513),  # no RID of its own to replace
+        (TestSidBytesToString._WIN11_RAW_SID, None), (TestSidBytesToString._WIN11_RAW_SID, ''),
+        (TestSidBytesToString._WIN11_RAW_SID, -1), (TestSidBytesToString._WIN11_RAW_SID, 2 ** 32),
+        (TestSidBytesToString._WIN11_RAW_SID, 'abc'),
+    ])
+    def test_an_unusable_value_gives_none(self, object_sid, rid):
+        assert lookup.primary_group_sid(object_sid, rid) is None
+
+
+class TestPrimaryGroupMembership:
+    """AD leaves the primary group (primaryGroupID) out of memberOf (MS-ADA2 memberOf,
+    MS-ADTS primaryGroupID): the Enroll ACL reads it from the account's SID (#478)."""
+
+    DOMAIN_USERS = 'CN=Domain Users,CN=Users,DC=hagland,DC=domain'
+    DOMAIN_COMPUTERS = 'CN=Domain Computers,CN=Users,DC=hagland,DC=domain'
+    ENROLL = 'CN=Enroll,OU=Groups,DC=hagland,DC=domain'
+
+    _account = staticmethod(_account_entry)
+
+    @staticmethod
+    def _group(dn, rid=513):
+        entry = _FakeEntry({'objectSid': _rid_sid(rid)})
+        entry.entry_dn = dn
+        return entry
+
+    @staticmethod
+    def _sid_filter(rid=513):
+        from ldap3.utils.conv import escape_bytes
+        return f'(objectSid={escape_bytes(_rid_sid(rid))})'
+
+    def _group_filter(self, group_dn, rid=513):
+        from ldap3.utils.conv import escape_filter_chars
+        dn = escape_filter_chars(group_dn)
+        return (f'(&{self._sid_filter(rid)}(|(distinguishedName={dn})'
+                f'(memberOf:1.2.840.113556.1.4.1941:={dn})))')
+
+    def _run(self, app, monkeypatch, sequence, sam, group, results=None):
+        conn = _FakeSequentialConnection(sequence, results=results)
+        monkeypatch.setattr(lookup, '_connect', lambda config: conn)
+        with app.app_context():
+            return lookup.is_member_of_group(_cfg(), sam, group), conn.searches
+
+    def test_the_primary_group_alone_is_membership(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account()], [], [self._group(self.DOMAIN_USERS)]],
+                                     'alice', self.DOMAIN_USERS)
+        assert answer is True
+        assert searches[0] == ('DC=hagland,DC=domain', '(sAMAccountName=alice)')
+        assert searches[1] == ('DC=hagland,DC=domain', _membership_filter(self.DOMAIN_USERS))
+        assert searches[2] == ('DC=hagland,DC=domain', self._group_filter(self.DOMAIN_USERS))
+        assert len(searches) == 3
+
+    def test_the_primary_group_named_by_its_name(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        resolved = _FakeEntry({})
+        resolved.entry_dn = self.DOMAIN_USERS
+        answer, _ = self._run(app, monkeypatch,
+                              [[resolved], [self._account()], [], [self._group(self.DOMAIN_USERS)]],
+                              'alice', 'Domain Users')
+        assert answer is True
+
+    def test_the_group_dn_is_compared_by_the_directory(self, app, monkeypatch):
+        """The DC matches its own DN syntax: the name goes to it as written, never compared here."""
+        _configure(None, app, enabled=True)
+        spelled = 'cn=domain users, cn=Users, dc=HAGLAND, dc=domain'
+        answer, searches = self._run(app, monkeypatch,
+                                     [[self._account()], [], [self._group(self.DOMAIN_USERS)]],
+                                     'alice', spelled)
+        assert answer is True and searches[2][1] == self._group_filter(spelled) and len(searches) == 3
+
+    def test_a_dn_equal_only_once_casefolded_is_not_the_group(self, app, monkeypatch):
+        """casefold() maps ß to ss: the DC, which does not, finds no group of that name."""
+        _configure(None, app, enabled=True)
+        strasse = self._group('CN=Strasse,OU=Groups,DC=hagland,DC=domain')
+        answer, searches = self._run(
+            app, monkeypatch,
+            [[self._account()], [], lambda f: [] if 'distinguishedName=' in f else [strasse]],
+            'alice', 'CN=Straße,OU=Groups,DC=hagland,DC=domain')
+        assert answer is False and len(searches) == 3
+
+    def test_a_machine_in_domain_computers_keeps_its_dollar(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        machine = self._account(primary=515, dn='CN=WIN11,CN=Computers,DC=hagland,DC=domain')
+        answer, searches = self._run(app, monkeypatch, [[machine], [], [self._group(self.DOMAIN_COMPUTERS, 515)]],
+                                     'WIN11$', self.DOMAIN_COMPUTERS)
+        assert answer is True
+        assert searches[0][1] == '(sAMAccountName=WIN11$)'
+        assert searches[2][1] == self._group_filter(self.DOMAIN_COMPUTERS, 515)
+
+    def test_a_group_holding_the_primary_group_is_membership(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch,
+                                     [[self._account()], [], [self._group(self.DOMAIN_USERS)]],
+                                     'alice', self.ENROLL)
+        assert answer is True and len(searches) == 3
+        assert searches[2] == ('DC=hagland,DC=domain', self._group_filter(self.ENROLL))
+
+    def test_a_primary_group_outside_the_acl_group_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(
+            app, monkeypatch,
+            [[self._account()], [], lambda f: [] if 'distinguishedName=' in f else [self._group(self.DOMAIN_USERS)]],
+            'alice', self.ENROLL)
+        assert answer is False and len(searches) == 3
+
+    def test_an_account_without_primary_group_id_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account(primary=None)], []],
+                                     'alice', self.DOMAIN_USERS)
+        assert answer is False and len(searches) == 2
+
+    def test_an_unusable_object_sid_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account(object_sid=b'\x01\x05garbage')], []],
+                                     'alice', self.DOMAIN_USERS)
+        assert answer is False and len(searches) == 2
+
+    def test_an_account_without_object_sid_is_refused_before_any_membership_search(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        account = _FakeEntry({'primaryGroupID': 513})
+        account.entry_dn = 'CN=Alice,OU=Staff,DC=hagland,DC=domain'
+        answer, searches = self._run(app, monkeypatch, [[account]], 'alice', self.DOMAIN_USERS)
+        assert answer is False and len(searches) == 1
+
+    def test_two_objects_answering_the_membership_search_are_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account()], [_member_entry(), _member_entry()]],
+                                     'alice', self.ENROLL)
+        assert answer is lookup.UNREACHABLE and len(searches) == 2
+
+    def test_an_account_not_found_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[]], 'alice', self.DOMAIN_USERS)
+        assert answer is False and len(searches) == 1
+
+    def test_a_primary_group_not_found_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, _ = self._run(app, monkeypatch, [[self._account()], [], []], 'alice', self.DOMAIN_USERS)
+        assert answer is False
+
+    def test_an_answer_carrying_another_sid_is_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, _ = self._run(app, monkeypatch, [[self._account()], [], [self._group(self.DOMAIN_USERS, 512)]],
+                              'alice', self.DOMAIN_USERS)
+        assert answer is False
+
+    def test_two_groups_with_the_primary_group_sid_are_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        twin = self._group('CN=Domain Users,OU=Lab,DC=hagland,DC=domain')
+        answer, _ = self._run(app, monkeypatch, [[self._account()], [], [twin, self._group(self.DOMAIN_USERS)]],
+                              'alice', self.DOMAIN_USERS)
+        assert not answer and answer is lookup.UNREACHABLE
+
+    def test_two_accounts_with_the_name_are_refused(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        other = self._account(dn='CN=Alice,DC=child,DC=hagland,DC=domain')
+        answer, searches = self._run(app, monkeypatch, [[self._account(), other]], 'alice', self.DOMAIN_USERS)
+        assert not answer and answer is lookup.UNREACHABLE and len(searches) == 1
+
+    @pytest.mark.parametrize('failing', [0, 1, 2])
+    def test_a_failed_search_on_the_membership_path_is_unreachable(self, app, monkeypatch, failing):
+        _configure(None, app, enabled=True)
+        busy = {'result': 51, 'description': 'busy', 'message': ''}
+        sequence = [[self._account()], [], [self._group(self.DOMAIN_USERS)]]
+        answer, searches = self._run(app, monkeypatch, sequence, 'alice', self.ENROLL,
+                                     results=[_SUCCESS] * failing + [busy])
+        assert answer is lookup.UNREACHABLE and len(searches) == failing + 1
+
+    def test_the_group_is_searched_from_the_account_domain_head(self, app, monkeypatch):
+        """Domain Users lies under CN=Users, outside a connector scoped to an OU."""
+        with app.app_context():
+            ADConnectorConfig.query.delete()
+            config = ADConnectorConfig(server='dc1.hagland.domain', base_dn='OU=Staff,DC=hagland,DC=domain',
+                                       bind_dn='svc-ucm', enabled=True)
+            config.bind_password = 'irrelevant'
+            db.session.add(config)
+            db.session.commit()
+        answer, searches = self._run(app, monkeypatch, [[self._account()], [], [self._group(self.DOMAIN_USERS)]],
+                                     'alice', self.DOMAIN_USERS)
+        assert answer is True
+        assert [base for base, _ in searches] == ['OU=Staff,DC=hagland,DC=domain', 'OU=Staff,DC=hagland,DC=domain',
+                                                  'DC=hagland,DC=domain']
+
+    def test_a_memberof_hit_reads_no_primary_group(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account()], [_member_entry()]],
+                                     'alice', self.ENROLL)
+        assert answer is True and len(searches) == 2
+        assert searches[1][1] == _membership_filter(self.ENROLL)
+
+    def test_a_memberof_answer_carrying_another_sid_is_not_membership(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        answer, searches = self._run(app, monkeypatch, [[self._account()], [_member_entry(_rid_sid(1106))], []],
+                                     'alice', self.ENROLL)
+        assert answer is False and len(searches) == 3
+
+
+class TestGlobalCatalogNamesakes:
+    """A Global Catalog answers for every domain of the forest: alice of a child domain
+    is a namesake, never a stand-in for the account the Kerberos principal names (#478)."""
+
+    ENROLL = 'CN=Enroll,OU=Groups,DC=hagland,DC=domain'
+    OURS_SID = TestSidBytesToString._WIN11_RAW_SID
+    NAMESAKE_SID = _rid_sid(2201)
+
+    def _directory(self, accounts, members):
+        """Answers each search from its filter, as a GC holding ``accounts`` would."""
+        from ldap3.utils.conv import escape_bytes
+
+        def answer(search_filter):
+            if 'memberOf:' in search_filter:
+                return [_member_entry(sid) for sid in members
+                        if f'objectSid={escape_bytes(sid)}' in search_filter
+                        or ('sAMAccountName=alice' in search_filter and sid in accounts)]
+            if 'sAMAccountName=alice' in search_filter:
+                return [_account_entry(dn=dn, object_sid=sid) for sid, dn in accounts.items()]
+            return []
+        return _FakeSequentialConnection([answer] * 6)
+
+    def _ask(self, app, monkeypatch, accounts, members):
+        _configure(None, app, enabled=True)
+        conn = self._directory(accounts, members)
+        monkeypatch.setattr(lookup, '_connect', lambda config: conn)
+        with app.app_context():
+            return lookup.is_member_of_group(_cfg(), 'alice', self.ENROLL), conn.searches
+
+    def _both(self):
+        return {self.OURS_SID: 'CN=Alice,OU=Staff,DC=hagland,DC=domain',
+                self.NAMESAKE_SID: 'CN=Alice,DC=child,DC=hagland,DC=domain'}
+
+    def test_only_the_namesake_in_the_group_is_unreachable(self, app, monkeypatch):
+        answer, searches = self._ask(app, monkeypatch, self._both(), [self.NAMESAKE_SID])
+        assert answer is lookup.UNREACHABLE and len(searches) == 1
+
+    def test_both_namesakes_in_the_group_are_unreachable(self, app, monkeypatch):
+        answer, searches = self._ask(app, monkeypatch, self._both(), [self.OURS_SID, self.NAMESAKE_SID])
+        assert answer is lookup.UNREACHABLE and len(searches) == 1
+
+    def test_the_one_account_in_the_group_is_a_member(self, app, monkeypatch):
+        answer, searches = self._ask(app, monkeypatch, {self.OURS_SID: 'CN=Alice,OU=Staff,DC=hagland,DC=domain'},
+                                     [self.OURS_SID])
+        assert answer is True and len(searches) == 2
 
 
 class TestSplitServers:
@@ -958,7 +1328,7 @@ class TestRunHealthProbe:
                              ('dc2.corp.local', True, 'ok')])
             result = h.run_health_probe()
             assert (result['status'], result['state']) == ('ok', h.STATE_DEGRADED)
-            stored = ADConnectorConfig.get_singleton().health
+            stored = connector_row().health
             assert stored['servers']['dc1.corp.local']['healthy'] is False
             assert stored['servers']['dc2.corp.local']['healthy'] is True
 
@@ -1029,7 +1399,7 @@ class TestRunHealthProbe:
             monkeypatch.setattr(lookup_mod, '_build_tls', _explode)
             result = h.run_health_probe()
             assert result['status'] == 'failed'
-            stored = ADConnectorConfig.get_singleton().health
+            stored = connector_row().health
             assert stored['state'] == 'degraded'
             assert stored['servers']['dc1.corp.local']['healthy'] is False
 
@@ -1049,4 +1419,269 @@ class TestRunHealthProbe:
             assert result['status'] == 'skipped'
             assert 'credential' in result['reason']
             # Nothing probed means nothing recorded: no verdict is invented.
-            assert ADConnectorConfig.get_singleton().health == {}
+            assert connector_row().health == {}
+
+
+# Result codes (RFC 4511 §4.1.9) a search answers with when the directory could not
+# answer: the object may exist, so none of them may read as "not found".
+_FAILED_SEARCHES = [
+    (3, 'timeLimitExceeded'), (10, 'referral'), (11, 'adminLimitExceeded'),
+    (32, 'noSuchObject'), (50, 'insufficientAccessRights'), (51, 'busy'),
+    (52, 'unavailable'), (53, 'unwillingToPerform'), (80, 'other'),
+    (4, 'sizeLimitExceeded'),
+]
+_LOOKUPS = {
+    'computer': lambda: lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$'),
+    'sid': lambda: lookup.lookup_object_sid(_cfg(), 'WIN11$'),
+    'user': lambda: lookup.lookup_user_ad_identity(_cfg(), 'alice'),
+    'group': lambda: lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll'),
+    'group-dn': lambda: lookup.is_member_of_group(_cfg(), 'alice', 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'),
+}
+
+
+class TestSearchResultCodes:
+    """ldap3 connections do not raise on an LDAP error result: the lookups read its code."""
+
+    @pytest.mark.parametrize('code, description', _FAILED_SEARCHES)
+    @pytest.mark.parametrize('name', sorted(_LOOKUPS))
+    def test_an_error_result_is_unreachable_not_absent(self, app, monkeypatch, name, code, description):
+        _configure(None, app, enabled=True)
+        failed = {'result': code, 'description': description, 'message': ''}
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[], result=failed))
+        with app.app_context():
+            assert _LOOKUPS[name]() is lookup.UNREACHABLE
+
+    def test_a_failed_membership_search_after_the_group_resolved_is_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        group_entry = _FakeEntry({})
+        group_entry.entry_dn = 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
+        busy = {'result': 51, 'description': 'busy', 'message': ''}
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeSequentialConnection(
+            [[group_entry], [_account_entry()], []], results=[_SUCCESS, _SUCCESS, busy]))
+        with app.app_context():
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is lookup.UNREACHABLE
+
+    @pytest.mark.parametrize('name, absent', [
+        ('computer', None), ('sid', None), ('user', None), ('group', False), ('group-dn', False)])
+    def test_a_successful_empty_search_is_still_not_found(self, app, monkeypatch, name, absent):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[]))
+        with app.app_context():
+            assert _LOOKUPS[name]() is absent
+
+    def test_a_size_limited_answer_that_found_the_entry_is_used(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        entry = _FakeEntry({'dNSHostName': 'win11.hagland.domain'})
+        limited = {'result': 4, 'description': 'sizeLimitExceeded', 'message': ''}
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[entry], result=limited))
+        with app.app_context():
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') == 'win11.hagland.domain'
+
+
+class TestSearchResultCodesOnLdap3:
+    """The same reading against ldap3's own mock directory, whose results have the real shape."""
+
+    @staticmethod
+    def _mock_connection(base='DC=hagland,DC=domain'):
+        import ldap3
+        conn = ldap3.Connection(ldap3.Server('mock'), user=f'CN=svc,{base}', password='pw',
+                                client_strategy=ldap3.MOCK_SYNC, check_names=False)
+        conn.strategy.add_entry(f'CN=svc,{base}', {'userPassword': 'pw', 'objectClass': 'user'})
+        conn.strategy.add_entry(f'CN=WIN11,{base}', {'objectClass': 'computer', 'sAMAccountName': 'WIN11$',
+                                                    'dNSHostName': 'win11.hagland.domain'})
+        conn.bind()
+        return conn
+
+    def test_a_base_dn_the_directory_does_not_hold_is_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: self._mock_connection(base='DC=other,DC=test'))
+        with app.app_context():
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$') is lookup.UNREACHABLE
+
+    def test_the_same_directory_still_finds_and_misses(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: self._mock_connection())
+        with app.app_context():
+            # The schema-less mock hands values back as bytes: only presence is compared
+            assert 'win11.hagland.domain' in lookup.lookup_computer_dns_hostname(_cfg(), 'WIN11$')
+            assert lookup.lookup_computer_dns_hostname(_cfg(), 'GHOST$') is None
+
+
+class TestSearchWithoutResult:
+    @pytest.mark.parametrize('name', sorted(_LOOKUPS))
+    def test_a_connection_without_a_result_is_unreachable(self, app, monkeypatch, name):
+        _configure(None, app, enabled=True)
+        class _NoResult(_FakeConnection):
+            def search(self, base_dn, filter_str, attributes=None):
+                self.result = None
+                return True
+
+        monkeypatch.setattr(lookup, '_connect', lambda config: _NoResult(entries=[]))
+        with app.app_context():
+            assert _LOOKUPS[name]() is lookup.UNREACHABLE
+
+
+class TestAmbiguousAclGroup:
+    def test_a_group_name_matching_two_groups_is_unreachable(self, app, monkeypatch):
+        """A homonymous cn in another OU must never stand in for the ACL's group."""
+        _configure(None, app, enabled=True)
+        first, second = _FakeEntry({}), _FakeEntry({})
+        first.entry_dn = 'CN=VPN-Enroll,OU=Groups,DC=hagland,DC=domain'
+        second.entry_dn = 'CN=VPN-Enroll,OU=Lab,DC=hagland,DC=domain'
+        member = _FakeEntry({'sAMAccountName': 'alice'})
+        monkeypatch.setattr(lookup, '_connect',
+                            lambda config: _FakeSequentialConnection([[second, first], [member]]))
+        with app.app_context():
+            assert lookup.is_member_of_group(_cfg(), 'alice', 'VPN-Enroll') is lookup.UNREACHABLE
+
+
+class TestBaseDnSpellings:
+    """AD accepts spaces around a DN's separators (RFC 4514 §3 lets a reader accept other forms)."""
+
+    @pytest.mark.parametrize('base_dn, realm', [
+        ('DC=hagland, DC=domain', 'HAGLAND.DOMAIN'),
+        ('OU=Users , DC=corp ,DC=example', 'CORP.EXAMPLE'),
+        ('DC = corp,DC = example', 'CORP.EXAMPLE'),
+        ('DC=corp;DC=example', 'CORP.EXAMPLE'),
+        ('  DC=corp , DC=example  ', 'CORP.EXAMPLE'),
+    ])
+    def test_a_spaced_base_dn_still_names_its_realm(self, app, base_dn, realm):
+        with app.app_context():
+            ADConnectorConfig.query.delete()
+            config = ADConnectorConfig(server='dc1', base_dn=base_dn, bind_dn='svc', enabled=True)
+            config.bind_password = 'irrelevant'
+            db.session.add(config)
+            db.session.commit()
+            try:
+                assert lookup.connector_account(_cfg(), f'WIN11$@{realm}') == 'WIN11$'
+                assert lookup.connector_config_fault(_cfg()) is None
+            finally:
+                ADConnectorConfig.query.delete()
+                db.session.commit()
+
+    def test_escaped_characters_are_kept(self):
+        assert lookup.realm_of_base_dn('OU=a\\, b ,DC=corp, DC=example') == 'CORP.EXAMPLE'
+        assert lookup.realm_of_base_dn('OU=a\\ ,DC=corp,DC=example') == 'CORP.EXAMPLE'
+        assert lookup.realm_of_base_dn('OU=Users,O=Corp') is None
+        assert lookup.realm_of_base_dn('not a dn') is None
+
+
+class TestDuplicateAccounts:
+    """Over a Global Catalog the base DN also covers child domains, whose accounts can share a
+    sAMAccountName with one of this domain: two answers must never resolve to the first."""
+
+    @staticmethod
+    def _two(attrs):
+        first, second = _FakeEntry(attrs), _FakeEntry(attrs)
+        first.entry_dn = 'CN=CHILDDC,OU=Computers,DC=hagland,DC=domain'
+        second.entry_dn = 'CN=CHILDDC,OU=Domain Controllers,DC=child,DC=hagland,DC=domain'
+        return [first, second]
+
+    @pytest.mark.parametrize('name, attrs', [
+        ('computer', {'dNSHostName': 'childdc.child.hagland.domain'}),
+        ('sid', {'objectSid': TestSidBytesToString._WIN11_RAW_SID}),
+        ('user', {'userPrincipalName': 'alice@hagland.domain', 'mail': None}),
+    ])
+    def test_two_accounts_of_the_name_are_unreachable(self, app, monkeypatch, name, attrs):
+        _configure(None, app, enabled=True)
+        entries = self._two(attrs)
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=entries))
+        with app.app_context():
+            assert _LOOKUPS[name]() is lookup.UNREACHABLE
+
+
+class _RecordingConnection(_FakeConnection):
+    def search(self, base_dn, filter_str, attributes=None):
+        self.filter_str = filter_str
+        return super().search(base_dn, filter_str, attributes)
+
+
+class TestLookupAccountBySid:
+    """The renewal check that a certificate's SID still names a directory account."""
+
+    _SID = 'S-1-5-21-1608104657-630783805-1473387121-1105'
+
+    def _entry(self, raw_sid=None, sam='WIN11$'):
+        return _FakeEntry({'objectSid': raw_sid or TestSidBytesToString._WIN11_RAW_SID, 'sAMAccountName': sam})
+
+    def test_sid_string_round_trips_to_the_directory_bytes(self):
+        assert lookup._sid_string_to_bytes(self._SID) == TestSidBytesToString._WIN11_RAW_SID
+
+    @pytest.mark.parametrize('sid', ['', 'S-1', 'S-2-5-21', 'X-1-5-21', 'S-1-5-21-x',
+                                     'S-1-281474976710656-1', 'S-1-5-4294967296', 'S-1-5' + '-1' * 16])
+    def test_malformed_sid_is_no_account_without_a_search(self, app, monkeypatch, sid):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: pytest.fail('no search for a malformed SID'))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), sid) is lookup.NO_ACCOUNT
+
+    def test_connector_off_is_none(self, app):
+        _configure(None, app, enabled=False)
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is None
+
+    def test_enabled_without_server_is_unreachable(self, app):
+        TestEnabledWithoutServer._configure_incomplete(app)
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.UNREACHABLE
+
+    def test_bind_failure_is_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+
+        def refuse(config):
+            raise RuntimeError('bind refused')
+        monkeypatch.setattr(lookup, '_connect', refuse)
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.UNREACHABLE
+
+    def test_failed_search_is_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        busy = {'result': 51, 'description': 'busy'}
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(result=busy))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.UNREACHABLE
+
+    def test_several_accounts_are_unreachable(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        entries = [self._entry(), self._entry(sam='OTHER$')]
+        for e in entries:
+            e.entry_dn = 'CN=x'
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=entries))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.UNREACHABLE
+
+    def test_not_found_is_no_account(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[]))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.NO_ACCOUNT
+
+    def test_an_answer_for_another_sid_is_no_account(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        other = lookup._sid_string_to_bytes('S-1-5-21-1608104657-630783805-1473387121-500')
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[self._entry(other)]))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.NO_ACCOUNT
+
+    @pytest.mark.parametrize('sam', [None, ''])
+    def test_an_object_without_an_account_name_is_no_account(self, app, monkeypatch, sam):
+        # e.g. a foreignSecurityPrincipal carrying the SID of another domain's account
+        attrs = {'objectSid': TestSidBytesToString._WIN11_RAW_SID}
+        if sam is not None:
+            attrs['sAMAccountName'] = sam
+        fsp = _FakeEntry(attrs)
+        fsp.entry_dn = 'CN=S-1-5-21-1608104657-630783805-1473387121-1105,CN=ForeignSecurityPrincipals,DC=lab'
+        _configure(None, app, enabled=True)
+        monkeypatch.setattr(lookup, '_connect', lambda config: _FakeConnection(entries=[fsp]))
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) is lookup.NO_ACCOUNT
+
+    def test_found_searches_the_binary_sid_and_names_the_account(self, app, monkeypatch):
+        _configure(None, app, enabled=True)
+        conn = _RecordingConnection(entries=[self._entry()])
+        monkeypatch.setattr(lookup, '_connect', lambda config: conn)
+        with app.app_context():
+            assert lookup.lookup_account_by_sid(_cfg(), self._SID) == 'WIN11$'
+        assert conn.filter_str == ('(objectSid=\\01\\05\\00\\00\\00\\00\\00\\05\\15\\00\\00\\00'
+                                   '\\d1\\ba\\d9\\5f\\3d\\ff\\98\\25\\71\\1a\\d2\\57\\51\\04\\00\\00)')
+        assert conn.unbound

@@ -8,6 +8,8 @@ import re
 import secrets
 
 from flask import Blueprint, g, request
+
+import fips_mode
 from auth.unified import require_auth
 from models import db
 from services.audit_service import AuditService
@@ -17,7 +19,8 @@ from utils.secret_target import keeps_saved_secret, retarget_error
 from utils.datetime_utils import utc_now
 from utils.decorators import require_json_body
 from utils.encryption import encrypt_if_needed
-from utils.response import created_response, error_response, no_content_response, success_response
+from utils.response import (created_response, error_response, no_content_response, success_response,
+                            test_passed_response, test_verdict_response)
 from utils.ssrf_protection import validate_url_not_cloud_metadata
 
 logger = logging.getLogger(__name__)
@@ -239,6 +242,14 @@ def get_webhook(endpoint_id):
     return success_response(data=endpoint.to_dict())
 
 
+def _name_taken(name, except_id=None):
+    """Names are unique (migration 124): a restore tells endpoints apart by name."""
+    query = WebhookEndpoint.query.filter(WebhookEndpoint.name == name)
+    if except_id is not None:
+        query = query.filter(WebhookEndpoint.id != except_id)
+    return db.session.query(query.exists()).scalar()
+
+
 @bp.route('/api/v2/webhooks', methods=['POST'])
 @require_auth(['write:settings'])
 @require_json_body
@@ -250,6 +261,9 @@ def create_webhook():
         return error_response("Webhook name is required", 400)
     if not data.get('url'):
         return error_response("Webhook URL is required", 400)
+
+    if _name_taken(data['name']):
+        return error_response(f"A webhook named {data['name']!r} already exists", 409)
 
     url = data['url']
     if not url.startswith(('http://', 'https://')):
@@ -276,6 +290,7 @@ def create_webhook():
     if isinstance(secret_in, str) and not secret_in.strip():
         return error_response('Secret cannot be empty (omit field for auto-generation)', 400)
     secret_value = secret_in or secrets.token_urlsafe(32)
+    fips_mode.refuse_short_hmac_key(secret_value.encode(), 'Webhook secret')
 
     # Validate auth fields
     auth_fields, auth_err = _validate_auth(data, is_create=True)
@@ -317,6 +332,8 @@ def update_webhook(endpoint_id):
     """Update webhook endpoint"""
     endpoint = db.get_or_404(WebhookEndpoint, endpoint_id)
     data = g.json_data
+    if 'name' in data and _name_taken(data['name'], endpoint_id):
+        return error_response(f"A webhook named {data['name']!r} already exists", 409)
 
     # The auth token and custom headers are sent; the HMAC secret only signs.
     # Switching authentication off clears the token.
@@ -345,6 +362,7 @@ def update_webhook(endpoint_id):
         secret_in = data['secret']
         if not isinstance(secret_in, str) or not secret_in.strip():
             return error_response('Secret must be a non-empty string', 400)
+        fips_mode.refuse_short_hmac_key(secret_in.encode(), 'Webhook secret')
         endpoint.secret = encrypt_if_needed(secret_in)
     if 'events' in data:
         ok, err = _validate_events(data['events'])
@@ -459,12 +477,11 @@ def toggle_webhook(endpoint_id):
 @require_auth(['write:settings'])
 def test_webhook(endpoint_id):
     """Send test event to webhook endpoint"""
-    success, message = WebhookService.test_endpoint(endpoint_id)
-    
+    db.get_or_404(WebhookEndpoint, endpoint_id)
+    success, message, reason = WebhookService.run_test(endpoint_id)
     if success:
-        return success_response(message=message)
-    else:
-        return error_response(message, 400)
+        return test_passed_response(message)
+    return test_verdict_response(message, reason=reason)
 
 
 @bp.route('/api/v2/webhooks/<int:endpoint_id>/deliveries', methods=['GET'])
@@ -533,12 +550,18 @@ def list_events():
         'descriptions': {
             'certificate.issued': 'When a new certificate is issued',
             'certificate.revoked': 'When a certificate is revoked',
+            'certificate.unheld': 'When a certificate hold is lifted',
             'certificate.renewed': 'When a certificate is auto-renewed',
             'certificate.expiring': 'When a certificate is about to expire',
+            'certificate.binding_left_behind': 'When a renewal leaves a deployment or the HTTPS '
+                                               'binding on the previous certificate (no key in UCM)',
             'ca.created': 'When a new CA is created',
             'ca.updated': 'When a CA is updated',
             'csr.submitted': 'When a CSR is submitted',
             'csr.approved': 'When a CSR is approved',
             'csr.rejected': 'When a CSR is rejected',
+            'acme.preflight': 'When an ACME preflight dry-run completes',
+            'acme_order.renewal_failed': 'When an ACME client renewal fails, scheduled or manual',
+            'acme_order.revocation_failed': 'When the CA refuses or misses the revocation of a renewed certificate',
         }
     })

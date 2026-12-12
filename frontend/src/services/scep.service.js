@@ -2,6 +2,7 @@
  * SCEP (Simple Certificate Enrollment Protocol) Service
  */
 import { apiClient, buildQueryString } from './apiClient'
+import { connectionTest } from './connectionTest'
 
 export const scepService = {
   // Config
@@ -20,6 +21,10 @@ export const scepService = {
   // Requests (enrollments)
   async getRequests(filters = {}) {
     return apiClient.get(`/scep/requests${buildQueryString(filters)}`)
+  },
+
+  async getRequest(id) {
+    return apiClient.get(`/scep/requests/${id}`)
   },
 
   async approveRequest(id) {
@@ -43,6 +48,12 @@ export const scepService = {
     return this.rejectRequest(id, reason)
   },
 
+  // The state of every CA's challenge, never the secret: no audited read
+  async getChallengeStates() {
+    return apiClient.get('/scep/challenges')
+  },
+
+  // One audited read of a CA's secret, on demand only
   async getChallenge(caId) {
     return apiClient.get(`/scep/challenge/${caId}`)
   },
@@ -72,9 +83,14 @@ export const scepService = {
     return apiClient.post(`/scep/profiles/${id}/challenge/regenerate`)
   },
 
-  async testIntuneConnection(data) {
-    return apiClient.post('/scep/profiles/test-intune-connection', data)
+  // A new RA certificate for the profile now, the former one kept as its previous RA (#481)
+  async rotateProfileRa(id) {
+    return apiClient.post(`/scep/profiles/${id}/ra/rotate`)
   },
+
+  testIntuneConnection: connectionTest(async (data) => {
+    return apiClient.post('/scep/profiles/test-intune-connection', data)
+  }),
 
   // Intune app registrations, defined once and picked per profile (#358)
   async getIntuneApps() {
@@ -93,7 +109,7 @@ export const scepService = {
     return apiClient.delete(`/scep/intune-apps/${id}`)
   },
 
-  async testIntuneApp(data) {
+  testIntuneApp: connectionTest(async (data) => {
     return apiClient.post('/scep/intune-apps/test', data)
-  }
+  })
 }

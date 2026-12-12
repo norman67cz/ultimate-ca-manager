@@ -2,6 +2,7 @@
 Role-based permissions for UCM
 """
 import logging
+from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -9,6 +10,7 @@ logger = logging.getLogger(__name__)
 ROLE_PERMISSIONS = {
     'admin': ['*'],  # Full access
     'operator': [
+        'read:dashboard',
         'read:certificates', 'write:certificates',
         'read:user_certificates', 'write:user_certificates', 'delete:user_certificates',
         'read:cas', 'write:cas',
@@ -25,13 +27,16 @@ ROLE_PERMISSIONS = {
         'read:ad_connector',
         'read:hsm',
         'read:ssh', 'write:ssh', 'delete:ssh',
+        'read:ssh_cas', 'write:ssh_cas', 'delete:ssh_cas',
         'read:policies', 'read:approvals', 'write:approvals',
         'read:key_recovery', 'write:key_recovery',
         'read:audit',
         'read:settings', 'write:settings',
         'read:groups', 'write:groups',
+        'read:apikeys', 'write:apikeys',
     ],
     'auditor': [
+        'read:dashboard',
         'read:certificates',
         'read:user_certificates',
         'read:cas',
@@ -47,20 +52,26 @@ ROLE_PERMISSIONS = {
         'read:kerberos',
         'read:ad_connector',
         'read:hsm',
-        'read:ssh',
+        'read:ssh', 'read:ssh_cas',
         'read:policies', 'read:approvals',
         'read:audit',
         'read:groups',
+        'read:apikeys', 'write:apikeys',
     ],
     'viewer': [
+        'read:dashboard',
         'read:certificates',
         'read:user_certificates',
         'read:cas',
         'read:csrs',
         'read:templates',
         'read:truststore',
-        'read:ssh',
-    ]
+        'read:ssh', 'read:ssh_cas',
+        'read:apikeys', 'write:apikeys',
+    ],
+    # No access: what an account holds comes from its custom role and groups alone, so a
+    # permission limited to some CAs is not widened by its built-in role (#464)
+    'none': [],
 }
 
 
@@ -83,7 +94,7 @@ BUILTIN_ROLES = tuple(ROLE_PERMISSIONS)
 # management or SSO config), so they're unioned into VALID_RESOURCES below. Keep in sync
 # with @require_auth usage — tests/test_apikey_valid_resources.py fails if a new enforced
 # scope is added without registering its resource here (or granting it to a role above).
-ADMIN_ONLY_RESOURCES = {'users', 'system', 'sso', 'private_keys', 'deploy'}
+ADMIN_ONLY_RESOURCES = {'users', 'system', 'sso', 'private_keys', 'deploy', 'instance', 'backups', 'updates'}
 
 # Canonical set of resources an API key can be scoped to: every resource granted to a role
 # in ROLE_PERMISSIONS PLUS the admin-only resources above. Derived from these sources of
@@ -117,11 +128,13 @@ GROUP_GRANTABLE_PERMISSIONS = sorted(
 # Every scope @require_auth checks, recorded as routes are declared.
 ENFORCED_PERMISSIONS = set()
 
-# Scopes checked inline with has_permission() rather than by the decorator.
+# Scopes checked inline with has_permission(), or through the overview's permission
+# tables, rather than by the decorator.
 INLINE_CHECKED_PERMISSIONS = frozenset({
-    'admin:key_recovery', 'admin:settings', 'admin:system', 'read:audit',
-    'read:cas', 'read:certificates', 'read:private_keys', 'read:system',
-    'read:users', 'write:approvals', 'write:cas',
+    'admin:key_recovery', 'admin:settings', 'admin:system', 'read:acme', 'read:apikeys', 'read:audit',
+    'read:cas', 'read:certificates', 'read:deploy', 'read:hsm', 'read:private_keys', 'read:scep', 'read:settings',
+    'read:system', 'read:templates', 'read:truststore', 'read:users', 'read:kerberos', 'read:wstep', 'write:approvals', 'write:cas',
+    'write:apikeys', 'write:certificates', 'write:kerberos', 'write:wstep', 'write:xcep',
 })
 
 # Kept for administrators, beyond `*`, wildcards and every `admin:*` action.
@@ -138,6 +151,9 @@ RESERVED_PERMISSIONS = {
     'delete:audit': 'erases the audit trail',
     'write:ad_connector': 'handles the bind secret of the AD service account',
     'write:hsm': 'loads native PKCS#11 modules into the UCM process',
+    'read:instance': 'shows version, cluster, backup and update state for fleet management',
+    'write:backups': 'starts a backup that holds every private key',
+    'write:updates': 'installs a new release of UCM',
 }
 
 
@@ -152,12 +168,14 @@ def is_reserved_permission(perm) -> bool:
 CUSTOM_ROLE_GRANTABLE_PERMISSIONS = sorted({
     'read:acme', 'write:acme', 'delete:acme',
     'read:ad_connector',
+    'read:apikeys', 'write:apikeys',
     'read:approvals', 'write:approvals',
     'read:audit', 'export:audit',
     'read:cas', 'write:cas', 'delete:cas',
     'read:certificates', 'write:certificates', 'delete:certificates',
     'read:crl', 'write:crl',
     'read:csrs', 'write:csrs', 'delete:csrs',
+    'read:dashboard',
     'read:est', 'write:est',
     'read:groups', 'write:groups', 'delete:groups',
     'read:hsm', 'delete:hsm',
@@ -168,6 +186,7 @@ CUSTOM_ROLE_GRANTABLE_PERMISSIONS = sorted({
     'read:scep', 'write:scep',
     'read:settings', 'write:settings', 'delete:settings',
     'read:ssh', 'write:ssh', 'delete:ssh',
+    'read:ssh_cas', 'write:ssh_cas', 'delete:ssh_cas',
     'read:templates', 'write:templates', 'delete:templates',
     'read:truststore', 'write:truststore', 'delete:truststore',
     'read:user_certificates', 'write:user_certificates', 'delete:user_certificates',
@@ -175,6 +194,34 @@ CUSTOM_ROLE_GRANTABLE_PERMISSIONS = sorted({
     'read:wstep', 'write:wstep',
     'read:xcep', 'write:xcep',
 })
+
+# What a custom role or a group may limit to some CAs (#464); every other permission is global.
+CA_SCOPABLE_PERMISSIONS = frozenset({
+    'read:certificates', 'write:certificates', 'delete:certificates', 'read:private_keys',
+    'read:csrs', 'write:csrs', 'delete:csrs', 'read:cas',
+    'read:approvals', 'write:approvals', 'read:key_recovery', 'write:key_recovery',
+})
+ROLE_SCOPABLE_PERMISSIONS = sorted(CA_SCOPABLE_PERMISSIONS & set(CUSTOM_ROLE_GRANTABLE_PERMISSIONS))
+GROUP_SCOPABLE_PERMISSIONS = sorted(CA_SCOPABLE_PERMISSIONS & set(GROUP_GRANTABLE_PERMISSIONS))
+
+# Written in every backup. An archive below 1 predates the ssh_cas scopes and
+# is restored through with_ssh_ca_scopes, as migration 116 did to the database.
+PERMISSIONS_REVISION = 1
+
+_SSH_CA_SCOPES = {f'{action}:ssh': f'{action}:ssh_cas' for action in ('read', 'write', 'delete')}
+
+
+def with_ssh_ca_scopes(perms) -> list:
+    """``perms`` with ``X:ssh_cas`` added right after each ``X:ssh`` it holds."""
+    out = []
+    for perm in perms:
+        if perm not in out:
+            out.append(perm)
+        added = _SSH_CA_SCOPES.get(perm) if isinstance(perm, str) else None
+        if added and added not in perms and added not in out:
+            out.append(added)
+    return out
+
 
 # Resource names the role editor used to store, read as the enforced ones.
 _LEGACY_RESOURCE_ALIASES = {'certs': 'certificates'}
@@ -203,9 +250,13 @@ def custom_role_chain(role):
 
 def custom_role_permissions(role) -> list:
     """Grantable permissions of ``role`` and the roles it inherits from."""
+    return _links_permissions(custom_role_chain(role))
+
+
+def _links_permissions(links) -> list:
     grantable = set(CUSTOM_ROLE_GRANTABLE_PERMISSIONS)
     granted = []
-    for link in custom_role_chain(role):
+    for link in links:
         for perm in (link.permissions or []):
             perm = normalize_permission(perm)
             if perm in grantable and perm not in granted:
@@ -225,9 +276,18 @@ def get_custom_role_permissions(user) -> list:
         from models import db
         from models.rbac import CustomRole
         return custom_role_permissions(db.session.get(CustomRole, role_id))
-    except Exception as e:  # noqa: BLE001: authorisation must not 500 on this
+    except Exception as e:  # noqa: BLE001  # authorisation must not 500 on this
         logger.warning(f"Could not resolve custom role permissions for user {getattr(user, 'id', '?')}: {e}")
         return []
+
+
+def builtin_role_shown_permissions(role: str) -> list:
+    """What Access Control shows for a built-in role: what it is granted here.
+
+    The `*` of the administrator is shown as every scope the page lists.
+    """
+    perms = ROLE_PERMISSIONS.get(role, [])
+    return list(CUSTOM_ROLE_GRANTABLE_PERMISSIONS) if '*' in perms else list(perms)
 
 
 def get_role_permissions(role: str) -> list:
@@ -235,38 +295,47 @@ def get_role_permissions(role: str) -> list:
     return ROLE_PERMISSIONS.get(role, [])
 
 
-def get_group_permissions(user) -> list:
+_UNREAD = object()  # group rows not read yet (None means unreadable)
+
+
+def _group_rows(user):
+    """(Group.id, permissions, scoped_permissions) of the groups ``user`` belongs to; None when unreadable."""
+    if user is None or getattr(user, 'id', None) is None:
+        return []
+    try:
+        from models.group import Group, GroupMember
+        return (Group.query
+                .join(GroupMember, GroupMember.group_id == Group.id)
+                .filter(GroupMember.user_id == user.id)
+                .with_entities(Group.id, Group.permissions, Group.scoped_permissions)
+                .all())
+    except Exception as e:  # noqa: BLE001 — authorisation must not 500 on this
+        logger.warning(f"Could not resolve group permissions for user {getattr(user, 'id', '?')}: {e}")
+        return None
+
+
+def get_group_permissions(user, group_rows=_UNREAD) -> list:
     """Permissions granted to ``user`` through group membership.
 
     Filtered against GROUP_GRANTABLE_PERMISSIONS on read as well as on write:
     a permission that reached the database by another route (restore of an old
     backup, direct SQL) still cannot confer more than a group is allowed to.
     Never raises — an unavailable group table degrades to "no extra rights".
+    ``group_rows`` is what _group_rows(user) returned, when the caller already read it.
     """
-    if user is None or getattr(user, 'id', None) is None:
-        return []
-    try:
-        from models.group import Group, GroupMember, permission_list
+    from models.group import permission_list
 
-        rows = (Group.query
-                .join(GroupMember, GroupMember.group_id == Group.id)
-                .filter(GroupMember.user_id == user.id)
-                .with_entities(Group.permissions)
-                .all())
-    except Exception as e:  # noqa: BLE001 — authorisation must not 500 on this
-        logger.warning(f"Could not resolve group permissions for user {getattr(user, 'id', '?')}: {e}")
-        return []
-
+    rows = _group_rows(user) if group_rows is _UNREAD else group_rows
     grantable = set(GROUP_GRANTABLE_PERMISSIONS)
     granted = []
-    for (perms,) in rows:
+    for _, perms, _ in rows or []:
         for perm in permission_list(perms):
             if perm in grantable and perm not in granted:
                 granted.append(perm)
     return granted
 
 
-def get_effective_permissions(user) -> list:
+def get_effective_permissions(user, group_rows=_UNREAD) -> list:
     """Built-in role, unioned with the user's custom role and groups.
 
     This is what authorisation and the login response must both use, so the UI
@@ -275,9 +344,109 @@ def get_effective_permissions(user) -> list:
     perms = list(get_role_permissions(getattr(user, 'role', None)))
     if '*' in perms:
         return perms  # administrator: nothing to add
-    for extra in (get_custom_role_permissions(user), get_group_permissions(user)):
+    for extra in (get_custom_role_permissions(user), get_group_permissions(user, group_rows)):
         perms += [p for p in extra if p not in perms]
     return perms
+
+
+class Access(NamedTuple):
+    """What an account holds: ``global_perms`` on every CA, ``scoped`` {permission: CA ids}.
+
+    A permission held globally never appears in ``scoped``; a scoped set is never empty."""
+    global_perms: list
+    scoped: dict
+
+
+def _scoped_list(value, allowed) -> list:
+    from models.group import permission_list
+    return [p for p in (normalize_permission(p) for p in permission_list(value)) if p in allowed]
+
+
+def _scope_rows(model, holder_column, holder_ids):
+    """{holder id: CA ids} of the scope rows of existing CAs: an orphan row names no CA."""
+    from models import CA, db
+    if not holder_ids:
+        return {}
+    rows = (db.session.query(getattr(model, holder_column), model.ca_id)
+            .join(CA, CA.id == model.ca_id)
+            .filter(getattr(model, holder_column).in_(holder_ids)).all())
+    found = {}
+    for holder_id, ca_id in rows:
+        found.setdefault(holder_id, set()).add(ca_id)
+    return found
+
+
+def inherited_role_grants(role, ca_ids_by=None):
+    """(permissions, {permission: sorted CA ids}) the links above ``role`` give, as get_access reads
+    them: a stored built-in row grants its rows. ``ca_ids_by``: {role id: CA ids} a list already read."""
+    from models.ca_scope import CustomRoleCAScope
+    links = custom_role_chain(role)[1:]
+    perms = _links_permissions(links)
+    cas = ca_ids_by if ca_ids_by is not None else _scope_rows(CustomRoleCAScope, 'role_id', [link.id for link in links])
+    scoped = {}
+    for link in links:
+        for perm in _scoped_list(link.scoped_permissions, ROLE_SCOPABLE_PERMISSIONS):
+            # Granted on every CA by another link: not a limited permission
+            if perm not in perms and cas.get(link.id):
+                scoped.setdefault(perm, set()).update(cas[link.id])
+    return perms, {perm: sorted(ids) for perm, ids in sorted(scoped.items())}
+
+
+def get_scoped_grants(user, group_rows=_UNREAD) -> dict:
+    """{permission: CA ids} each link of the custom role and each group gives on its own CAs.
+
+    Union over the sources; never raises (an unreadable table grants nothing limited).
+    ``group_rows`` is what _group_rows(user) returned, when the caller already read it."""
+    if user is None or getattr(user, 'id', None) is None:
+        return {}
+    scoped = {}
+
+    def add(perms, ca_ids):
+        for perm in perms:
+            if ca_ids:
+                scoped.setdefault(perm, set()).update(ca_ids)
+    try:
+        from models import db
+        from models.ca_scope import CustomRoleCAScope, GroupCAScope
+        from models.rbac import CustomRole
+        role_id = getattr(user, 'custom_role_id', None)
+        chain = custom_role_chain(db.session.get(CustomRole, role_id)) if role_id else []
+        cas = _scope_rows(CustomRoleCAScope, 'role_id', [link.id for link in chain])
+        for link in chain:
+            add(_scoped_list(link.scoped_permissions, ROLE_SCOPABLE_PERMISSIONS), cas.get(link.id))
+        groups = _group_rows(user) if group_rows is _UNREAD else group_rows
+        if groups is None:  # unreadable, already logged
+            return {}
+        cas = _scope_rows(GroupCAScope, 'group_id', [group_id for group_id, _, _ in groups])
+        for group_id, _, perms in groups:
+            add(_scoped_list(perms, GROUP_SCOPABLE_PERMISSIONS), cas.get(group_id))
+    except Exception as e:  # noqa: BLE001  # authorisation must not 500 on this
+        logger.warning(f"Could not resolve CA scopes for user {getattr(user, 'id', '?')}: {e}")
+        return {}
+    return scoped
+
+
+def get_access(user) -> Access:
+    """get_effective_permissions on every CA, beside the permissions held on some CAs only."""
+    if '*' in get_role_permissions(getattr(user, 'role', None)):
+        return Access(list(get_role_permissions(user.role)), {})
+    # One read of the group memberships serves both the global and the limited permissions
+    groups = _group_rows(user)
+    perms = get_effective_permissions(user, groups)
+    if '*' in perms:
+        return Access(perms, {})
+    scoped = {p: frozenset(ids) for p, ids in get_scoped_grants(user, groups).items() if p not in perms}
+    return Access(perms, scoped)
+
+
+def held_permissions(access) -> list:
+    """What ``access`` holds on at least one CA: what an API key of its owner may name."""
+    return list(access.global_perms) + sorted(p for p in access.scoped if p not in access.global_perms)
+
+
+def ca_scopes_payload(scoped) -> dict:
+    """``scoped`` as JSON: {permission: [CA id, ...]} sorted."""
+    return {perm: sorted(ids) for perm, ids in sorted((scoped or {}).items())}
 
 
 def has_permission(user_role: str, required_permission: str) -> bool:
@@ -313,9 +482,10 @@ def require_permission(permission: str):
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
-            from utils.response import error_response
+            from utils.response import error_response, AUTHENTICATION_REQUIRED_PROBLEM
             if not hasattr(g, 'current_user') or not g.current_user:
-                return error_response('Authentication required', 401)
+                return error_response('Authentication required', 401,
+                                         problem_type=AUTHENTICATION_REQUIRED_PROBLEM)
 
             user_role = g.current_user.role
             if not has_permission(user_role, permission):

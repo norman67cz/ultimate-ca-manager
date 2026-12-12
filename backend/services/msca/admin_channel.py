@@ -7,12 +7,16 @@ Opt-in per connection. ``pywinrm`` is an OPTIONAL dependency, lazy-imported
 here so the rest of UCM (and installs without AD CS) never require it — same
 rule as ``certsrv`` and ``pkilint``.
 """
+import html
 import logging
 import re
+import warnings
 
 from models import db
 from models.msca import MicrosoftCA
 from utils.datetime_utils import utc_now
+from services.msca import kerberos as _kerberos
+from services.msca.kerberos import KerberosAuth, MSCAKerberosError, gssapi_available, initiator_credential
 
 logger = logging.getLogger(__name__)
 
@@ -31,15 +35,50 @@ _CERTUTIL_REASON = {
 _CERTUTIL_UNREVOKE = -1
 
 _SERIAL_RE = re.compile(r'^[0-9a-fA-F]+$')
+# Only what PowerShell writes itself turns UTF-8: certutil writes its ANSI code page (cp1252) and
+# the WinRM console is OEM 437. Never capture certutil's output (PowerShell would decode it wrongly)
+_UTF8_OUTPUT = 'try{[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false}catch{};'
+# What the Kerberos sign-in needs of a pywinrm 0.5.0 Transport
+_PYWINRM_TRANSPORT = ('message_encryption', 'endpoint', 'build_session', 'setup_encryption', 'auth_method')
+
+
+def _decode(data):
+    """WinRM output as text: UTF-8 as asked, else the Windows ANSI code page it may still be in."""
+    try:
+        return (data or b'').decode('utf-8').lstrip('\ufeff')
+    except UnicodeDecodeError:
+        return data.decode('cp1252', errors='replace')
+
+
+def _decode_stderr(data):
+    """stderr as text: UTF-8 when pywinrm re-encoded it, else the OEM code page of the console."""
+    try:
+        return (data or b'').decode('utf-8').lstrip('\ufeff')
+    except UnicodeDecodeError:
+        return data.decode('cp437')
+
+
+# XML escapes every '<' of a text node: [^<]* keeps the match linear on a hostile stream
+_CLIXML_ERROR = re.compile(r'<S S="Error">([^<]*)</S>')
+_CLIXML_CHAR = re.compile(r'_x([0-9A-Fa-f]{4})_')
+
+
+def _clixml_char(match):
+    code = int(match.group(1), 16)
+    return '\ufffd' if 0xD800 <= code <= 0xDFFF else chr(code)  # a lone surrogate encodes nowhere
+
+
+def _clixml_errors(text):
+    """The lines of the error records in PowerShell's CLIXML stream: a parse error or an
+    exception is only there. XML entities first, then PowerShell's ``_xHHHH_`` escapes."""
+    lines = (_CLIXML_CHAR.sub(_clixml_char, html.unescape(raw))
+             for raw in _CLIXML_ERROR.findall(text))
+    return ''.join(lines).replace('\r\n', '\n').strip()
 
 
 def kerberos_transport_available() -> bool:
-    """Whether pywinrm can use Kerberos here (pykerberos installed)."""
-    try:
-        from winrm.transport import HAVE_KERBEROS
-    except ImportError:
-        return False
-    return bool(HAVE_KERBEROS)
+    """Whether the WinRM channel can sign in with Kerberos here (python-gssapi installed)."""
+    return gssapi_available()
 
 
 class MSCAAdminChannelError(Exception):
@@ -56,7 +95,8 @@ class MicrosoftCAAdminChannelMixin:
         if not msca.winrm_enabled:
             return False
         if msca.winrm_transport == 'kerberos':
-            return bool(msca.kerberos_principal or msca.winrm_username)
+            # A keytab alone signs in as its first principal
+            return bool(msca.kerberos_principal or msca.winrm_username or msca.kerberos_keytab_path)
         return bool(msca.winrm_effective_username and msca.winrm_effective_password)
 
     @staticmethod
@@ -172,6 +212,9 @@ class MicrosoftCAAdminChannelMixin:
                 '(pip install pywinrm)'
             )
         import winrm
+        # pywinrm warns on every CLIXML progress stream it cannot parse; _run_ps reads stderr itself
+        warnings.filterwarnings('ignore', message='There was a problem converting the Powershell error message',
+                                category=UserWarning, module=r'winrm(\.|$)')
 
         host = msca.winrm_effective_host
         if not host:
@@ -184,13 +227,11 @@ class MicrosoftCAAdminChannelMixin:
         server_cert_validation = 'validate' if (msca.winrm_use_ssl and msca.winrm_verify_ssl) else 'ignore'
 
         if transport == 'kerberos':
-            # Kerberos reuses the enroll keytab/principal already on the host.
-            import os
-            if msca.kerberos_keytab_path:
-                os.environ['KRB5_CLIENT_KTNAME'] = msca.kerberos_keytab_path
+            # The enrollment principal and keytab, unless the channel names its own account;
+            # _run_ps gives the session the connection's own sign-in
             return winrm.Session(
                 endpoint,
-                auth=(msca.winrm_effective_username or '', ''),
+                auth=(msca.winrm_effective_username or msca.kerberos_principal or '', ''),
                 transport='kerberos',
                 server_cert_validation=server_cert_validation,
             )
@@ -199,11 +240,16 @@ class MicrosoftCAAdminChannelMixin:
         if fips_mode.enabled():
             # NTLM hashes with MD4/MD5 outside the FIPS module
             if kerberos_transport_available():
+                problem = _kerberos.fips_crypto_problem()
+                if problem is None:
+                    raise MSCAAdminChannelError(
+                        'NTLM is not available in FIPS mode: use the Kerberos transport')
                 raise MSCAAdminChannelError(
-                    'NTLM is not available in FIPS mode: use the Kerberos transport')
+                    f'NTLM is not available in FIPS mode and Kerberos cannot replace it here ({problem}): '
+                    'turn off the WinRM channel of this connection')
             raise MSCAAdminChannelError(
                 'NTLM is not available in FIPS mode and the Kerberos transport is not '
-                'installed (pywinrm[kerberos]): turn off the WinRM channel of this connection')
+                'installed (pyspnego[kerberos]): turn off the WinRM channel of this connection')
         username = msca.winrm_effective_username
         password = msca.winrm_effective_password
         if not username or not password:
@@ -220,6 +266,41 @@ class MicrosoftCAAdminChannelMixin:
         )
 
     @staticmethod
+    def _bind_kerberos(session, msca):
+        """Give pywinrm's HTTP session the connection's own Kerberos sign-in.
+
+        pywinrm 0.5.0 signs in through pykerberos and the process' ticket cache; the session is
+        built here without any authentication, then gets a KerberosAuth on the connection's
+        credential (preemptive, mutual authentication required, as pywinrm asks), and the message
+        encryption is set up as build_session would have.
+        """
+        _kerberos.refuse_outside_fips_module()  # before the first WinRM message
+        transport = getattr(getattr(session, 'protocol', None), 'transport', None)
+        if transport is None or getattr(transport, 'session', True) is not None or not all(
+                hasattr(transport, name) for name in _PYWINRM_TRANSPORT):
+            raise MSCAAdminChannelError('This pywinrm version is not supported for the Kerberos transport')
+        wanted = transport.message_encryption
+        transport.auth_method, transport.message_encryption = 'plaintext', 'never'
+        try:
+            http = transport.build_session()
+        finally:
+            transport.auth_method, transport.message_encryption = 'kerberos', wanted
+        if transport.session is not http:
+            raise MSCAAdminChannelError('This pywinrm version is not supported for the Kerberos transport')
+        principal = msca.winrm_effective_username or msca.kerberos_principal or None
+        keytab = msca.kerberos_keytab_path or None
+        # A saved connection keeps its credential; a channel test of form values keeps nothing
+        kept = msca.id if isinstance(msca, MicrosoftCA) else None
+        http.auth = KerberosAuth(
+            lambda: initiator_credential(kept, principal, keytab, channel='winrm'),
+            mutual_required=True, preemptive=True, service=getattr(transport, 'service', 'HTTP') or 'HTTP',
+            hostname_override=getattr(transport, 'kerberos_hostname_override', None),
+            delegate=bool(getattr(transport, 'kerberos_delegation', False)),
+            send_cbt=bool(getattr(transport, 'send_cbt', True)))
+        if wanted == 'always' or (wanted == 'auto' and not transport.endpoint.lower().startswith('https')):
+            transport.setup_encryption(http)
+
+    @staticmethod
     def _run_ps(msca, script):
         """Run a PowerShell script on the CA; raise on non-zero exit.
 
@@ -228,15 +309,24 @@ class MicrosoftCAAdminChannelMixin:
         """
         session = MicrosoftCAAdminChannelMixin._build_session(msca)
         try:
-            result = session.run_ps(script)
+            if (msca.winrm_transport or 'kerberos').lower() == 'kerberos':
+                MicrosoftCAAdminChannelMixin._bind_kerberos(session, msca)
+            result = session.run_ps(_UTF8_OUTPUT + script)
+        except MSCAAdminChannelError:
+            raise
+        except MSCAKerberosError as e:
+            raise MSCAAdminChannelError(str(e)) from None
+        except ValueError as e:  # a keytab UCM manages itself
+            raise MSCAAdminChannelError(str(e)) from None
         except Exception as e:
             raise MSCAAdminChannelError(f'WinRM execution failed: {e}')
 
-        stdout = (result.std_out or b'').decode('utf-8', errors='replace')
+        stdout = _decode(result.std_out)
         if result.status_code != 0:
-            stderr = (result.std_err or b'').decode('utf-8', errors='replace')
-            # Strip the CLIXML noise for a readable error.
+            stderr = _decode_stderr(result.std_err)
+            # The CLIXML stream is dropped but for its error records, never its progress records
+            errors = _clixml_errors(stderr)
             stderr = re.sub(r'#< CLIXML.*', '', stderr, flags=re.S).strip()
-            msg = (stderr or stdout).strip()[:400]
+            msg = ('\n'.join(t for t in (stderr, errors) if t) or stdout).strip()[:400]
             raise MSCAAdminChannelError(f'certutil failed (rc={result.status_code}): {msg}')
         return stdout

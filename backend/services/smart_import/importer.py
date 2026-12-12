@@ -17,13 +17,18 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import serialization
 
 from flask import has_request_context, request
+from sqlalchemy.exc import IntegrityError
 from fips_mode import FipsRestricted
+from utils.key_codec import refuse_eddsa_key
+from utils.cert_issuer import is_self_signed
+from utils.certificate_readability import UnreadableCertificate
 from utils.trusted_proxy import client_ip
+from services.ca import labels as ca_label_rules
 from models import db, Certificate, CA, AuditLog
-from .parser import ParsedObject, ObjectType, SmartParser
+from models.ca_parent_lock import ParentGone
+from .parser import ImportParts, ParsedObject, ObjectType, SmartParser
 from .chain_builder import ChainBuilder, ChainInfo
 from security.encryption import encrypt_private_key
 
@@ -33,10 +38,65 @@ def _encrypt_prv(raw_pem: str) -> str:
     like every other import path."""
     return encrypt_private_key(base64.b64encode(raw_pem.encode()).decode())
 from .matcher import KeyMatcher
+from utils.foreign_algorithms import spki_der
+from utils.cert_issuer import signing_ca_for
 from .validator import ImportValidator, ValidationResult
+from utils import key_algorithms
 from utils.datetime_utils import utc_now
+from utils.key_type import unsignable_csr_key, weak_ca_key_refusal
 
 logger = logging.getLogger(__name__)
+
+
+def _stored_cert(ca):
+    try:
+        return x509.load_pem_x509_certificate(base64.b64decode(ca.crt), default_backend())
+    except Exception:
+        return None
+
+
+def _spki_der(cert):
+    """DER SubjectPublicKeyInfo, read from the certificate itself so any key type fits."""
+    return spki_der(cert)
+
+
+def _selected(objects: List[ParsedObject], options: Dict) -> Optional[List[ParsedObject]]:
+    """The objects ``selected_indices`` keeps (all without it), None for an invalid list.
+    Same parse as the analysis: its positions name the objects the preview kept."""
+    selected = options.get("selected_indices")
+    if selected is None:
+        return objects
+    if not isinstance(selected, list) or not all(
+            type(i) is int and 0 <= i < len(objects) for i in selected):
+        return None
+    keep = set(selected)
+    return [o for i, o in enumerate(objects) if i in keep]
+
+
+def _ca_labels(objects: List[ParsedObject], options: Dict):
+    """``ca_labels`` as {object: (name or None, description or None)}, or the reason it is refused.
+    Its keys are positions in the analysis object list, as for ``selected_indices`` (issue #459)."""
+    raw = options.get("ca_labels")
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict):
+        return None, "ca_labels must map analysis positions to {name, description}"
+    labels = {}
+    for key, value in raw.items():
+        # str.isdigit() also accepts digits such as '\u00b2' that int() refuses
+        position = int(key) if isinstance(key, str) and key.isascii() and key.isdigit() else None
+        if position is None or position >= len(objects) or not isinstance(value, dict):
+            return None, "ca_labels must map analysis positions to {name, description}"
+        name = value.get("name")
+        if name is not None and not isinstance(name, str):
+            return None, f"ca_labels[{key}]: name must be a string or null"
+        name = name or ""
+        description = value.get("description")
+        error = (name.strip() and ca_label_rules.name_error(name)) or ca_label_rules.description_error(description)
+        if error:
+            return None, f"ca_labels[{key}]: {error}"
+        labels[id(objects[position])] = (name.strip() or None, ca_label_rules.stored_description(description))
+    return labels, None
 
 
 def _is_ca_import_target(obj: ParsedObject) -> bool:
@@ -59,11 +119,14 @@ class ImportResult:
     csrs_imported: int = 0
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    warning_details: List[Dict] = field(default_factory=list)
     imported_ids: Dict[str, List[int]] = field(default_factory=lambda: {
         "certificates": [],
         "cas": [],
         "csrs": []
     })
+    # CAs left without a parent whose signature cannot be checked here, with the one proposed
+    unverifiable_parents: List[Dict] = field(default_factory=list)
     
     def to_dict(self) -> Dict:
         return {
@@ -74,7 +137,9 @@ class ImportResult:
             "csrs_imported": self.csrs_imported,
             "errors": self.errors,
             "warnings": self.warnings,
-            "imported_ids": self.imported_ids
+            "warning_details": self.warning_details,
+            "imported_ids": self.imported_ids,
+            "unverifiable_parents": self.unverifiable_parents,
         }
 
 
@@ -117,14 +182,36 @@ class SmartImporter:
         self.matcher = KeyMatcher()
         self.validator = ImportValidator()
         self._pending_audit = []
+        self._attached_cross = []
+        self._parsed = None
+
+    def _parse(self, content, password) -> List[ParsedObject]:
+        """The parse of *content*, run once for ``imports_cas`` then ``execute``: each costs key derivations."""
+        if self._parsed is not None and self._parsed[0] is content and self._parsed[1] == password:
+            objects = self._parsed[2]
+        else:
+            objects = self._parse_fresh(content, password)
+        self._parsed = None
+        return objects
     
-    def analyze(self, content: str | bytes, password: Optional[str] = None) -> AnalysisResult:
+    def _parse_fresh(self, content, password) -> List[ParsedObject]:
+        """Objects of *content*: one text, or the (file name, text) parts the import form sends."""
+        parts = content if isinstance(content, ImportParts) else [(None, content)]
+        # Before any parsing, as the other imports: the FIPS provider cannot load an EdDSA key
+        for _name, text in parts:
+            refuse_eddsa_key(text, 'the imported file')
+        objects = self.parser.parse_parts(parts, password)
+        key_algorithms.refuse_unapproved_mldsa((o.key_algorithm for o in objects), 'the imported file')
+        return objects
+
+    def analyze(self, content: str | bytes, password=None, include_pem: bool = False) -> AnalysisResult:
         """
         Analyze content without importing.
         
         Args:
-            content: PEM/DER/PKCS12 content
-            password: Optional password for encrypted content
+            content: PEM/DER/PKCS12 content, or ImportParts of (file name or None, content)
+            password: Optional password for encrypted content, or a list tried in turn
+            include_pem: add `pem` to each certificate and private key (what the caller gave, opened)
             
         Returns:
             AnalysisResult with detected objects and validation info
@@ -132,19 +219,32 @@ class SmartImporter:
         result = AnalysisResult()
         
         # Parse content
-        objects = self.parser.parse(content, password)
-        result.objects = [o.to_dict() for o in objects]
-        
+        objects = self._parse_fresh(content, password)
+
         # Build chains
         chains = self.chain_builder.build_chains(objects)
-        result.chains = [c.to_dict() for c in chains]
-        
+
         # Match keys
         matching = self.matcher.match_all(objects)
         result.matching = matching
+
+        # Serialized last: the chains set chain_position and chain_depth on the objects, the match their key indices
+        result.chains = [c.to_dict() for c in chains]
+        result.objects = [o.to_dict() for o in objects]
+        if include_pem:
+            for obj, entry in zip(objects, result.objects):
+                # A key still sealed (no password, or a wrong one) has no usable PEM to hand back
+                if obj.type == ObjectType.CERTIFICATE or (
+                        obj.type == ObjectType.PRIVATE_KEY and not obj.error
+                        and 'ENCRYPTED' not in obj.raw_pem):
+                    entry['pem'] = obj.raw_pem
         
-        # Validate
+        # Validate; what the parse could not read comes first
         validation = self.validator.validate_all(objects, chains)
+        errors = [message for kind, message in self.parser.problems if kind == 'error']
+        validation.errors[:0] = errors
+        validation.warnings[:0] = [message for kind, message in self.parser.problems if kind == 'warning']
+        validation.is_valid = validation.is_valid and not errors
         result.validation = validation.to_dict()
         
         # Summary
@@ -170,10 +270,20 @@ class SmartImporter:
         
         return result
     
+    def imports_cas(self, content: str | bytes, password=None, options: Optional[Dict] = None) -> bool:
+        """Whether ``execute`` with these options would import a CA certificate."""
+        options = options or {}
+        if not options.get("import_cas", True):
+            return False
+        objects = self._parse_fresh(content, password)
+        self._parsed = (content, password, objects)
+        objects = _selected(objects, options) or []
+        return any(o.type == ObjectType.CERTIFICATE and _is_ca_import_target(o) for o in objects)
+
     def execute(
         self,
         content: str | bytes,
-        password: Optional[str] = None,
+        password=None,
         options: Optional[Dict] = None,
         username: str = "system"
     ) -> ImportResult:
@@ -182,11 +292,13 @@ class SmartImporter:
         
         Args:
             content: PEM/DER/PKCS12 content
-            password: Optional password
+            password: Optional password, or a list tried in turn
             options: Import options:
                 - import_cas: bool (default True)
                 - import_certs: bool (default True)
                 - import_csrs: bool (default True)
+                - import_keys: bool (default True)
+                - selected_indices: positions in the analysis object list (default all)
                 - skip_duplicates: bool (default True)
                 - description_prefix: str (default "Imported: ")
             username: User performing import
@@ -203,11 +315,38 @@ class SmartImporter:
         
         result = ImportResult()
         self._pending_audit = []
+        self._attached_cross = []
 
         try:
-            # Parse
-            objects = self.parser.parse(content, password)
-            
+            # Parse; a block or a file that gave no object is reported, never skipped in silence
+            objects = self._parse(content, password)
+            result.warnings.extend(message for _kind, message in self.parser.problems)
+            labels, labels_error = _ca_labels(objects, options)
+            if labels_error:
+                result.success = False
+                result.errors.append(labels_error)
+                return result
+            objects = _selected(objects, options)
+            if objects is None:
+                result.success = False
+                result.errors.append("selected_indices must list positions of the analysed objects")
+                return result
+            if not options.get("import_keys", True):
+                objects = [o for o in objects if o.type != ObjectType.PRIVATE_KEY]
+            unusable = [o.error for o in objects if o.type == ObjectType.PRIVATE_KEY and o.error]
+            if unusable:  # importing the certificates without their key would hide it
+                result.success = False
+                result.errors.extend(f"Private key cannot be used: {e}" for e in unusable)
+                return result
+            if import_csrs:  # refused as the upload refuses it, before anything is imported
+                refused = [f"CSR '{self._get_cn(o)}' refused: {reason}" for o in objects
+                           if o.type == ObjectType.CSR
+                           and (reason := unsignable_csr_key(x509.load_pem_x509_csr(o.raw_pem.encode())))]
+                if refused:
+                    result.success = False
+                    result.errors.extend(refused)
+                    return result
+
             # Build chains
             chains = self.chain_builder.build_chains(objects)
             
@@ -216,7 +355,8 @@ class SmartImporter:
             
             # Import CAs first (respecting hierarchy)
             if import_cas:
-                self._import_cas(objects, chains, matching, result, desc_prefix, username, skip_duplicates)
+                self._import_cas(objects, chains, matching, result, desc_prefix, username, skip_duplicates,
+                                 labels)
             
             # Import certificates
             if import_certs:
@@ -227,23 +367,39 @@ class SmartImporter:
                 self._import_csrs(objects, matching, result, desc_prefix, username)
 
             self._stage_audit()
+            # Snapshotted before the commit expires the rows, announced once it holds
+            submitted = [db.session.get(Certificate, cid).to_dict()
+                         for cid in result.imported_ids.get('csrs', [])]
             db.session.commit()
+            from services.ca import cross_certs
+            for target, row in self._attached_cross:
+                cross_certs.announce(target, 'attached', row, username)
 
-            # Fire certificate.imported for each successfully imported certificate
-            # (CAs live in a separate table and have their own ca.created event)
+            # ca.created for each imported CA, certificate.imported for each certificate
             try:
-                from services.webhook_service import emit_cert_imported
-                from models import Certificate
+                from services.webhook_service import emit_ca_created, emit_cert_imported, emit_csr_submitted
+                for ca_id in result.imported_ids.get('cas', []):
+                    ca_obj = db.session.get(CA, ca_id)
+                    if ca_obj:
+                        emit_ca_created(ca_obj.to_dict(), actor=username)
                 for cid in result.imported_ids.get('certificates', []):
                     obj = db.session.get(Certificate, cid)
                     if obj:
                         emit_cert_imported(obj.to_dict(), ca_refid=obj.caref)
+                for csr in submitted:
+                    emit_csr_submitted(csr, actor=username)
             except Exception as e:
                 logger.error(f"Webhook emit (import) failed: {e}")
 
-        except FipsRestricted:
+        except (FipsRestricted, UnreadableCertificate, ParentGone):
             db.session.rollback()
             raise
+        except IntegrityError:
+            # A row stored concurrently under the same (CA, serial): no SQL reaches the user
+            db.session.rollback()
+            logger.warning("Smart import refused by a unique constraint", exc_info=True)
+            result.success = False
+            result.errors.append(f"Import failed: a certificate is {Certificate.DUPLICATE_SERIAL}")
         except Exception as e:
             db.session.rollback()
             result.success = False
@@ -259,68 +415,95 @@ class SmartImporter:
         result: ImportResult,
         desc_prefix: str,
         username: str,
-        skip_duplicates: bool
+        skip_duplicates: bool,
+        labels: Optional[Dict] = None
     ):
-        """Import CA certificates"""
+        """Import CA certificates; *labels* gives some of them a display name and a description"""
         
         # Get all CAs from objects
         ca_objects = [o for o in objects if o.type == ObjectType.CERTIFICATE and _is_ca_import_target(o)]
         
-        # Sort by chain depth (roots first)
-        ca_objects.sort(key=lambda o: o.chain_depth, reverse=True)
-        
+        # Self-signed roots first, then the deepest chain position
+        ca_objects.sort(key=lambda o: (o.is_self_signed, o.chain_depth), reverse=True)
+
         # Map old subject to new refid for parent linking
         subject_to_refid: Dict[str, str] = {}
         ski_to_refid: Dict[str, str] = {}
-        
+        bundle_roots = [o for o in ca_objects if o.is_self_signed and o.ski]
+        from services.import_service import relink_parent_caref  # imported late: import_service imports this package
+
         for ca_obj in ca_objects:
+            counterpart = self._cross_counterpart(ca_obj, bundle_roots)
+            if counterpart is not None:
+                cn = self._get_cn(ca_obj)
+                refid = counterpart or subject_to_refid.get(ca_obj.subject)
+                attached = self._attach_cross(refid, ca_obj, username)
+                if attached is True:
+                    result.warnings.append(
+                        f"Attached cross-certificate: {cn} issued by {self._get_cn(ca_obj, issuer=True)} "
+                        f"(the self-signed {cn} is kept)")
+                    result.warning_details.append({
+                        'code': 'cross_certificate_attached', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
+                else:
+                    result.warnings.append(
+                        f"Skipped cross-certificate: {cn} issued by {self._get_cn(ca_obj, issuer=True)} "
+                        f"(the self-signed {cn} is kept{'; ' + attached if attached else ''})")
+                    result.warning_details.append({
+                        'code': 'cross_certificate_skipped', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
+                if counterpart:
+                    subject_to_refid.setdefault(ca_obj.subject, counterpart)
+                continue
+
             # Check duplicate by SKI first, then (serial_number, issuer) + fingerprint (#85)
             if skip_duplicates:
                 existing = None
                 if ca_obj.ski:
-                    existing = CA.query.filter_by(ski=ca_obj.ski).first()
+                    same_ski = CA.query.filter_by(ski=ca_obj.ski).order_by(CA.id).all()
+                    existing = next((c for c in same_ski if self._is_self_signed_record(c)), None)
+                    if existing is None and not ca_obj.is_self_signed and same_ski:
+                        existing = same_ski[0]
                 if not existing and ca_obj.serial_number:
                     from services.smart_import.validator import find_existing_cert_by_identity
                     existing = find_existing_cert_by_identity(
                         CA, ca_obj.serial_number, ca_obj.issuer, ca_obj.raw_pem
                     )
                 if existing:
-                    result.warnings.append(f"Skipped duplicate CA: {self._get_cn(ca_obj.subject)}")
+                    result.warnings.append(f"Skipped duplicate CA: {self._get_cn(ca_obj)}")
                     subject_to_refid[ca_obj.subject] = existing.refid
                     if existing.ski:
                         ski_to_refid[existing.ski] = existing.refid
                     continue
-            
-            # Find parent CA: AKI→SKI first, then issuer DN fallback
-            caref = None
-            if not ca_obj.is_self_signed:
-                if ca_obj.aki:
-                    caref = ski_to_refid.get(ca_obj.aki)
-                    if not caref:
-                        parent = CA.query.filter_by(ski=ca_obj.aki).first()
-                        if parent:
-                            caref = parent.refid
-                if not caref:
-                    caref = subject_to_refid.get(ca_obj.issuer)
-                if not caref:
-                    parent = CA.query.filter(CA.subject == ca_obj.issuer).first()
-                    if parent:
-                        caref = parent.refid
-            
+
+            # The parent is the stored CA whose key signed this certificate (flushed batch CAs included)
+            caref = relink_parent_caref(x509.load_pem_x509_certificate(ca_obj.raw_pem.encode()), None)
+
             # Find matching private key
             prv = None
+            refused = None
             for key_idx, cert_idx in matching.get("matched_pairs", []):
                 if objects[cert_idx] == ca_obj:
                     key_obj = objects[key_idx]
+                    weak = weak_ca_key_refusal(key_obj.raw_pem)
+                    if weak:
+                        refused = weak
+                        break
                     prv = _encrypt_prv(key_obj.raw_pem)
                     result.keys_matched += 1
                     break
             
+            if refused:
+                cn = self._get_cn(ca_obj)
+                result.warnings.append(f"Skipped CA '{cn}': {refused}")
+                result.warning_details.append({'code': 'ca_key_refused', 'subject': ca_obj.subject, 'reason': refused})
+                continue
+
             # Create CA
             refid = secrets.token_hex(8)
+            name, description = (labels or {}).get(id(ca_obj), (None, None))
             ca = CA(
                 refid=refid,
-                descr=self._get_cn(ca_obj.subject),
+                descr=name or self._get_cn(ca_obj),
+                description=description,
                 caref=caref,
                 crt=base64.b64encode(ca_obj.raw_pem.encode()).decode(),
                 prv=prv,
@@ -348,7 +531,60 @@ class SmartImporter:
             
             # Audit log
             self._log_audit("import_ca", ca.id, ca.descr, username)
+
+        # A child listed before its parent found no parent at creation: relink once the whole batch is stored
+        unlinked = [ca for ca in CA.query.filter(CA.id.in_(result.imported_ids["cas"])).all() if not ca.caref]
+        for ca in unlinked:
+            ca.caref = relink_parent_caref(x509.load_pem_x509_certificate(base64.b64decode(ca.crt)), None,
+                                           exclude_ca_id=ca.id)
+        # BR 1.1: once every parent is known; a refusal (CabfRefused) refuses the whole import
+        from services.cabf import activation as cabf_activation
+        cabf_activation.flow_down_linked(CA.query.filter(CA.id.in_(result.imported_ids["cas"])).all())
+        db.session.flush()
+        from services.ca import parent_confirmation
+        result.unverifiable_parents = parent_confirmation.notices([ca for ca in unlinked if not ca.caref])
     
+    @staticmethod
+    def _is_self_signed_record(ca) -> bool:
+        cert = _stored_cert(ca)
+        return cert is not None and is_self_signed(cert)
+
+    def _attach_cross(self, refid, ca_obj, username):
+        """True once *ca_obj* is attached to the CA *refid*; else the reason it was not ('' if unknown)."""
+        from services.ca import cross_certs
+        target = CA.query.filter_by(refid=refid).first() if refid else None
+        if target is None:
+            return ''
+        try:
+            cert = x509.load_pem_x509_certificate(ca_obj.raw_pem.encode(), default_backend())
+            row, _ = cross_certs.attach_certificate(target, cert, username, commit=False)
+        except cross_certs.CrossCertError as e:
+            return e.message
+        self._attached_cross.append((target, row))
+        return True
+
+    def _cross_counterpart(self, ca_obj: ParsedObject, bundle_roots: List[ParsedObject]) -> Optional[str]:
+        """Refid (or '') of the self-signed CA whose key *ca_obj* cross-certifies, else None.
+
+        Looked up in the bundle's own roots, then among stored CAs sharing the SKI.
+        """
+        if ca_obj.is_self_signed or not ca_obj.ski:
+            return None
+        try:
+            mine = x509.load_pem_x509_certificate(ca_obj.raw_pem.encode(), default_backend())
+            wanted = _spki_der(mine)
+            for root in bundle_roots:
+                if root.ski == ca_obj.ski and root.subject == ca_obj.subject and _spki_der(
+                        x509.load_pem_x509_certificate(root.raw_pem.encode(), default_backend())) == wanted:
+                    return ''
+            for stored in CA.query.filter_by(ski=ca_obj.ski).order_by(CA.id).all():
+                cert = _stored_cert(stored)
+                if cert is not None and is_self_signed(cert) and _spki_der(cert) == wanted:
+                    return stored.refid
+        except Exception:
+            return None
+        return None
+
     def _import_certificates(
         self,
         objects: List[ParsedObject],
@@ -372,20 +608,23 @@ class SmartImporter:
                     Certificate, cert_obj.serial_number, cert_obj.issuer, cert_obj.raw_pem
                 )
                 if existing:
-                    result.warnings.append(f"Skipped duplicate certificate: {self._get_cn(cert_obj.subject)}")
+                    result.warnings.append(f"Skipped duplicate certificate: {self._get_cn(cert_obj)}")
                     continue
             
-            # Find issuing CA: AKI→SKI first, then issuer DN fallback
+            # The issuing CA is the stored one whose key signed it, found by AKI then DN
             caref = None
-            if cert_obj.aki:
-                ca = CA.query.filter_by(ski=cert_obj.aki).first()
-                if ca:
-                    caref = ca.refid
-            if not caref:
-                ca = CA.query.filter(CA.subject == cert_obj.issuer).first()
-                if ca:
-                    caref = ca.refid
+            try:
+                ca = signing_ca_for(x509.load_pem_x509_certificate(cert_obj.raw_pem.encode()))
+                caref = ca.refid if ca else None
+            except ValueError:
+                pass
             
+            # The unique (caref, serial_number) index holds whatever skip_duplicates says
+            if Certificate.stored_under(caref, cert_obj.serial_number):
+                result.warnings.append(f"Skipped certificate {self._get_cn(cert_obj)}: "
+                                       f"serial {cert_obj.serial_number} {Certificate.DUPLICATE_SERIAL}")
+                continue
+
             # Find matching private key
             prv = None
             key_pem = None
@@ -410,12 +649,12 @@ class SmartImporter:
                 self._log_audit("certificate_imported", pending_csr.id,
                                 pending_csr.descr, username)
                 result.warnings.append(
-                    f"Certificate {self._get_cn(cert_obj.subject)} attached to its pending CSR"
+                    f"Certificate {self._get_cn(cert_obj)} attached to its pending CSR"
                 )
                 continue
             
             # Extract CN for subject_cn
-            cn = self._get_cn(cert_obj.subject)
+            cn = self._get_cn(cert_obj)
             if not cn or cn == "Unknown":
                 cn = cert_obj.san_dns[0] if cert_obj.san_dns else None
             
@@ -444,6 +683,8 @@ class SmartImporter:
                 imported_from="smart_import",
                 created_by=username
             )
+            from services.cert.issued_lookup import apply_persisted_revocation
+            apply_persisted_revocation(cert)
             
             db.session.add(cert)
             db.session.flush()
@@ -467,7 +708,7 @@ class SmartImporter:
         csr_objects = [o for o in objects if o.type == ObjectType.CSR]
         
         for csr_obj in csr_objects:
-            cn = self._get_cn(csr_obj.subject)
+            cn = self._get_cn(csr_obj)
             if not cn or cn == "Unknown":
                 cn = csr_obj.san_dns[0] if csr_obj.san_dns else "CSR"
             
@@ -527,15 +768,12 @@ class SmartImporter:
             caref=caref, key_pem=key_pem, username=username, commit=False,
         )
 
-    def _get_cn(self, subject: str) -> str:
-        """Extract CN from subject"""
-        if not subject:
-            return "Unknown"
-        for part in subject.split(','):
-            if part.strip().upper().startswith('CN='):
-                return part.strip()[3:]
-        return "Unknown"
-    
+    def _get_cn(self, obj: ParsedObject, issuer: bool = False) -> str:
+        """The most specific CN the parser read on the subject (or issuer), else "Unknown".
+        A CN present but empty stays ''."""
+        cn = obj.issuer_cn if issuer else obj.subject_cn
+        return "Unknown" if cn is None else cn
+
     def _log_audit(self, action: str, resource_id: int, resource_name: str,
                    username: str, details: str = None):
         """Note an audit entry; `_stage_audit` stages them just before the commit.

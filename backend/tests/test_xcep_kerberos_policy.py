@@ -16,8 +16,13 @@ from lxml import etree
 
 from models import CA, CATemplatePin, CertificateTemplate, db
 from models.system_config import SystemConfig
+from tests.fixtures.templates import delete_templates
 from services.kerberos import negotiate_auth
 from services.wstep.soap_envelope import SOAP_NS
+from tests.windows_profile_support import restore, set_config, snapshot
+from tests.windows_profile_support import windows_profiles_restored  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
 
 XCEP_KRB_URL = '/ADPolicyProvider_CEP_Kerberos/service.svc'
 XCEP_USERPASS_URL = '/ADPolicyProvider_CEP_UsernamePassword/service.svc'
@@ -27,25 +32,18 @@ XCEP_PASSWORD = 'xcep-krb-password'
 
 
 def _set_config(key, value):
-    row = SystemConfig.query.filter_by(key=key).first()
-    if row is None:
-        db.session.add(SystemConfig(key=key, value=value))
-    else:
-        row.value = value
-    db.session.commit()
+    set_config(key, value)
 
 
 @pytest.fixture(scope='module')
 def xcep_kerberos_config(app, create_ca):
     ca_data = create_ca(cn='XCEP Kerberos CA')
-    keys = ('xcep_enabled', 'xcep_ca_refid', 'xcep_username', 'xcep_password')
+    keys = ('xcep_enabled', 'xcep_ca_refid', 'xcep_username', 'xcep_password', 'windows_realm')
     with app.app_context():
-        previous = {
-            key: (SystemConfig.query.filter_by(key=key).first().value
-                  if SystemConfig.query.filter_by(key=key).first() else None)
-            for key in keys
-        }
+        previous = snapshot(keys)
         ca = db.session.get(CA, ca_data['id'])
+        # The default profile serves the realm of the principals of this file
+        _set_config('windows_realm', 'HAGLAND.DOMAIN')
         _set_config('xcep_enabled', 'true')
         _set_config('xcep_ca_refid', ca.refid)
         _set_config('xcep_username', XCEP_USER)
@@ -70,28 +68,13 @@ def xcep_kerberos_config(app, create_ca):
         db.session.add(pin)
         db.session.commit()
         template_id = template.id
-        pin_id = pin.id
 
     yield {'ca': ca_data}
 
     with app.app_context():
-        pin_row = db.session.get(CATemplatePin, pin_id)
-        if pin_row:
-            db.session.delete(pin_row)
-        tmpl = db.session.get(CertificateTemplate, template_id)
-        if tmpl:
-            db.session.delete(tmpl)
+        delete_templates([template_id])
         db.session.commit()
-        for key, value in previous.items():
-            row = SystemConfig.query.filter_by(key=key).first()
-            if value is None:
-                if row is not None:
-                    db.session.delete(row)
-            elif row is None:
-                db.session.add(SystemConfig(key=key, value=value))
-            else:
-                row.value = value
-        db.session.commit()
+        restore(previous)
 
 
 def _cauri_auth_values(response_bytes):
@@ -156,6 +139,9 @@ def test_kerberos_get_policies_succeeds_and_echoes_mutual_auth_token(client, xce
     auth_values = _cauri_auth_values(r.data)
     assert '2' in auth_values  # AUTH_KERBEROS
     assert '4' in auth_values  # AUTH_USERNAME_PASSWORD, still advertised too
+    # The CA builds a machine template's subject from AD on this binding
+    flags = etree.fromstring(r.data).find(f'.//{{{XCEP_NS}}}subjectNameFlags')
+    assert int(flags.text) == 0x18000000
 
 
 def _basic_auth():
@@ -194,3 +180,15 @@ def test_kerberos_cauri_present_via_userpass_endpoint_when_configured(client, xc
     )
     assert r.status_code == 200
     assert '2' in _cauri_auth_values(r.data)  # AUTH_KERBEROS
+
+
+def test_kerberos_malformed_request_is_a_sender_fault(client, xcep_kerberos_config, monkeypatch):
+    monkeypatch.setattr(negotiate_auth, 'is_library_available', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'is_configured', lambda: True)
+    monkeypatch.setattr(negotiate_auth, 'authenticate_negotiate', lambda auth_header, connection_key:
+                        negotiate_auth.NegotiateResult(status='authenticated', client_principal='HOST$@HAGLAND.DOMAIN'))
+    r = client.post(XCEP_KRB_URL, data=b'<s:Envelope', headers={
+        'Authorization': 'Negotiate dG9rZW4=', 'Content-Type': 'application/soap+xml'})
+    assert r.status_code == 400
+    fault = etree.fromstring(r.data).find(f'.//{{{SOAP_NS}}}Fault')
+    assert fault.find(f'{{{SOAP_NS}}}Code/{{{SOAP_NS}}}Value').text == 's:Sender'

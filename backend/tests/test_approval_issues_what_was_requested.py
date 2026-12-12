@@ -11,6 +11,9 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 
 from models import Certificate, db
 from models.policy import ApprovalRequest
+import pytest
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates', 'drop_new_config_rows')
 
 UPN_OID = x509.ObjectIdentifier('1.3.6.1.4.1.311.20.2.3')
 
@@ -27,6 +30,8 @@ def test_approved_certificate_carries_every_requested_field(app, create_ca):
             'ocsp_must_staple': True,
         }))
         result = _issue_approved_certificate(approval)
+        # The approve route's answer: UTC times, named as such for the browser
+        assert result['valid_from'].endswith('Z') and result['valid_to'].endswith('Z')
         row = db.session.get(Certificate, result['id'])
         cert = x509.load_pem_x509_certificate(base64.b64decode(row.crt), default_backend())
         assert row.ocsp_must_staple is True
@@ -38,5 +43,6 @@ def test_approved_certificate_carries_every_requested_field(app, create_ca):
     cert.extensions.get_extension_for_oid(ExtensionOID.TLS_FEATURE)
     assert cert.not_valid_before_utc < datetime.now(timezone.utc)
     with app.app_context():
+        ApprovalRequest.query.filter_by(certificate_id=row_id).update({'certificate_id': None})
         db.session.delete(db.session.get(Certificate, row_id))
         db.session.commit()

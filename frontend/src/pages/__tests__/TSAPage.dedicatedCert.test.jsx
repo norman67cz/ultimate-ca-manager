@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -28,8 +28,8 @@ vi.mock('../../contexts', () => ({
   }),
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
   useTheme: () => ({ theme: 'dark', setTheme: vi.fn(), resolvedTheme: 'dark', themes: ['light', 'dark'] }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(),
+  useInspector: () => ({
+    openEntity: vi.fn(),
     closeWindow: vi.fn(),
     windows: [],
     prefs: { sameWindow: true, closeOnNav: true },
@@ -39,7 +39,7 @@ vi.mock('../../contexts', () => ({
   ThemeProvider: ({ children }) => children,
   NotificationProvider: ({ children }) => children,
   MobileProvider: ({ children }) => children,
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 // usePermission reads `permissions` from AuthContext; write:settings guards
@@ -78,7 +78,7 @@ vi.mock('../../services/tsa.service', () => ({
       },
     }),
     updateConfig: vi.fn().mockResolvedValue({ data: {} }),
-    getStats: vi.fn().mockResolvedValue({ data: { total_requests: 0 } }),
+    getStats: vi.fn().mockResolvedValue({ data: { total: 0 } }),
     getSignerCandidates: vi.fn().mockResolvedValue({
       data: [
         {
@@ -108,9 +108,8 @@ import { tsaService } from '../../services/tsa.service'
 /** Render the page and open the Settings tab (the layout starts on the
  *  mobile tab menu under jsdom's matchMedia mock). */
 async function openSettingsTab() {
-  render(<MemoryRouter><TSAPage /></MemoryRouter>)
-  const settingsTabs = await screen.findAllByText('tsa.groups.settings')
-  fireEvent.click(settingsTabs[settingsTabs.length - 1])
+  render(<MemoryRouter initialEntries={['/tsa-config?tab=config']}><TSAPage /></MemoryRouter>)
+  await screen.findByText('tsa.signingCertDesc')
 }
 
 describe('TSAPage — require_dedicated_cert toggle', () => {
@@ -129,7 +128,7 @@ describe('TSAPage — require_dedicated_cert toggle', () => {
     const label = await screen.findByText('tsa.requireDedicatedCert')
     fireEvent.click(label)
 
-    fireEvent.click(screen.getByText('common.saveConfiguration'))
+    fireEvent.click(screen.getByText('common.save'))
 
     await waitFor(() => expect(tsaService.updateConfig).toHaveBeenCalled())
     expect(tsaService.updateConfig).toHaveBeenCalledWith(

@@ -30,6 +30,8 @@ of a worker and there is no rollback between them.
 import base64
 from datetime import date, datetime
 
+import json
+
 import pytest
 from sqlalchemy import inspect as sa_inspect, text as sa_text
 from sqlalchemy.types import (
@@ -46,6 +48,11 @@ from sqlalchemy.types import (
 from models import db, User
 from services.backup import manifest
 from services.backup.export_generic import IdentityIndex, export_section, load_model
+from services.backup.restore.sso_providers import _IDP_FIELDS
+
+from tests.fresh_app import fresh_app_fixtures
+
+app, auth_client, create_ca, create_cert, create_user = fresh_app_fixtures()
 
 PASSWORD = 'Correct-Horse-Battery-9'
 MARK = 'restore-secrets'
@@ -84,7 +91,7 @@ EMPTIED_BEFORE_RESTORE = {
 
 # The secrets whose model exposes a property that encrypts: these are the ones
 # a restore must not be able to leave in the clear. `hsm_providers.config` is
-# a plain column with no such property and is deliberately not here.
+# encrypted field by field, without such a property: not here.
 SECRETS_WITH_A_PROPERTY = (
     ('sso_providers', 'oauth2_client_secret'),
     ('sso_providers', 'ldap_bind_password'),
@@ -187,8 +194,9 @@ def _seed():
     rows['hsm_providers'] = HsmProvider(
         name=f'{MARK}-hsm', type='openbao', config='{}', status='connected')
 
+    # A list, as the product writes it: JSON text is the shape migration 104 repairs
     rows['groups'] = Group(name=f'{MARK}-group', description='seeded',
-                           permissions='["read:certificates"]')
+                           permissions=['read:certificates'])
 
     rows['custom_roles'] = CustomRole(
         name=f'{MARK}-role', description='seeded',
@@ -212,7 +220,7 @@ def _seed():
     rows['auth_certificates'] = AuthCertificate(
         user_id=owner.id, cert_pem=_CERTIFICATE_PEM.encode(),
         cert_serial=f'{MARK}-cert-serial', cert_subject='CN=Restore Secrets',
-        cert_issuer='CN=Restore Secrets',
+        cert_issuer=f'{MARK}-issuer',   # the identity, marked as this file's
         cert_fingerprint=f'{MARK}-cert-fingerprint',
         name=f'{MARK}-auth-cert', enabled=True)
 
@@ -255,6 +263,9 @@ def _drift(rows):
     for section_name, instance in rows.items():
         section = manifest.SECTIONS[section_name]
         columns, attribute_of = _columns_of(type(instance))
+        # A unique index on one column makes it as much an identity as `unique` does (the SSO provider type)
+        indexed = {c.name for i in type(instance).__table__.indexes if i.unique and len(i.columns) == 1
+                   for c in i.columns}
 
         for column_name, column in columns.items():
             if column.primary_key or column_name == 'id':
@@ -263,10 +274,12 @@ def _drift(rows):
                 continue
             if column_name in section.exclude or column_name in section.handled:
                 continue
-            if column.unique or column.foreign_keys:
+            if column.unique or column_name in indexed or column.foreign_keys:
                 # Identity and links: drifting them would move the row rather
                 # than change it, and a foreign key pointing nowhere is a
                 # different test than this one.
+                continue
+            if column_name in _TELLS_ANOTHER_ROW.get(section_name, ()):
                 continue
             drifted = _drifted_value(column, getattr(instance, attribute_of[column_name]))
             if drifted is not _UNCHANGED:
@@ -283,6 +296,9 @@ def _drift(rows):
 
 
 _UNCHANGED = object()
+
+# A provider that names another IdP is another provider: the restore replaces it instead of writing it
+_TELLS_ANOTHER_ROW = {'sso_providers': frozenset(_IDP_FIELDS)}
 
 
 def _drifted_value(column, current):
@@ -367,7 +383,8 @@ def restored(app):
             measured[(section_name, column)] = {
                 'raw': _raw_secret(instance, column),
                 'column': getattr(instance, _stored_attribute(type(instance), column)),
-                'readable': getattr(instance, column),
+                'readable': (json.dumps(instance.get_config()) if section_name == 'hsm_providers'
+                             else getattr(instance, column)),
                 'before': before[(section_name, column)],
             }
 

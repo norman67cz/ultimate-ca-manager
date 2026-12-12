@@ -3,46 +3,38 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Globe, MagnifyingGlass, CheckCircle, XCircle, WarningCircle } from '@phosphor-icons/react'
-import { Button, Badge, DetailSection } from '../../components'
+import { Btn, IconBtn, Pill, Notice, RecordList, RecordRow, Section } from '../../components/atelier'
+import { SettingsGroup } from '../../components/atelier/SettingsView'
 import { useNotification } from '../../contexts'
+import { useClipboard } from '../../hooks/useClipboard'
 import { settingsService } from '../../services'
-import CopyableUrl from './CopyableUrl'
+import { useSectionLoad } from '../../hooks/useSectionLoad'
 
+// The state of one check as the mockup's badge: tone and icon, so the colour is never the only signal
+const STATUS = { ok: ['good', 'statusOk'], fail: ['bad', 'statusFail'], warn: ['warn', 'statusWarn'] }
 function StatusBadge({ status }) {
   const { t } = useTranslation()
-  if (status === 'ok') {
-    return (
-      <Badge variant="success" size="sm">
-        <CheckCircle size={12} className="mr-1 inline" />
-        {t('settings.publicEndpoints.statusOk')}
-      </Badge>
-    )
-  }
-  if (status === 'fail') {
-    return (
-      <Badge variant="danger" size="sm">
-        <XCircle size={12} className="mr-1 inline" />
-        {t('settings.publicEndpoints.statusFail')}
-      </Badge>
-    )
-  }
-  if (status === 'warn') {
-    return (
-      <Badge variant="warning" size="sm">
-        <WarningCircle size={12} className="mr-1 inline" />
-        {t('settings.publicEndpoints.statusWarn')}
-      </Badge>
-    )
+  const [tone, key] = STATUS[status] || ['muted', 'statusSkip']
+  return <Pill tone={tone} label={t(`settings.publicEndpoints.${key}`)} />
+}
+
+/** A URL to copy, as a record of the mockup's list: its name, the URL, its description, copy at the right. */
+function UrlRecord({ label, value, description }) {
+  const { showInfo } = useNotification()
+  const { t } = useTranslation()
+  const { copy } = useClipboard()
+  // Only confirm a copy that actually reached the clipboard: over plain HTTP the async clipboard API is not there
+  const handleCopy = async () => {
+    if (await copy(value)) showInfo(t('common.copiedToClipboard'))
   }
   return (
-    <Badge variant="secondary" size="sm">
-      {t('settings.publicEndpoints.statusSkip')}
-    </Badge>
+    <RecordRow title={label} meta={<span className="mono url">{value}</span>}
+      extra={description && <span className="rl-meta">{description}</span>}
+      action={<IconBtn icon="copy" label={t('common.copy')} onClick={handleCopy} />} />
   )
 }
 
-export default function PublicEndpointsPanel({ settings, updateSetting, refreshKey = 0 }) {
+export default function PublicEndpointsPanel({ settings, updateSetting, refreshKey = 0, adminLocked = false }) {
   const { t } = useTranslation()
   const { showError, showSuccess } = useNotification()
   const [effective, setEffective] = useState(null)
@@ -62,9 +54,10 @@ export default function PublicEndpointsPanel({ settings, updateSetting, refreshK
     }
   }, [showError, t])
 
+  const track = useSectionLoad()
   useEffect(() => {
-    loadEffective()
-  }, [loadEffective, refreshKey, settings.base_url, settings.acme_public_vhost])
+    track(loadEffective())
+  }, [track, loadEffective, refreshKey, settings.base_url, settings.acme_public_vhost])
 
   const runPreflight = async () => {
     setChecking(true)
@@ -89,109 +82,57 @@ export default function PublicEndpointsPanel({ settings, updateSetting, refreshK
 
   const eff = effective || {}
 
+  const checks = (c) => [
+    ['dns_local', 'dnsLocal'], ['dns_internal', 'dnsInternal'],
+  ].filter(([k]) => c[k] != null && c[k] !== 'skip').map(([k, word]) => (
+    <span key={k} className="rl-meta">{t(`settings.publicEndpoints.${word}`)} <StatusBadge status={c[k]} /></span>
+  ))
+
   return (
-    <DetailSection title={t('settings.publicEndpoints.title')} icon={Globe} iconClass="icon-bg-cyan">
-      <p className="text-sm text-text-secondary mb-4">{t('settings.publicEndpoints.subtitle')}</p>
-
-      <div className="flex flex-wrap gap-2 mb-4">
-        <Button type="button" variant="secondary" size="sm" onClick={detectFromBrowser}>
-          {t('settings.publicEndpoints.detectFromBrowser')}
-        </Button>
-        <Button type="button" variant="secondary" size="sm" onClick={runPreflight} disabled={checking}>
-          <MagnifyingGlass size={14} />
+    <SettingsGroup legend={t('settings.publicEndpoints.title')} hint={t('settings.publicEndpoints.subtitle')} grid={false}>
+      <div className="settings-actions">
+        <Btn onClick={detectFromBrowser} disabled={adminLocked}>{t('settings.publicEndpoints.detectFromBrowser')}</Btn>
+        <Btn icon="search" onClick={runPreflight} disabled={checking}>
           {checking ? t('common.loading') : t('settings.publicEndpoints.runPreflight')}
-        </Button>
-        <Button type="button" variant="ghost" size="sm" onClick={loadEffective} disabled={loading}>
-          {t('settings.publicEndpoints.refresh')}
-        </Button>
+        </Btn>
+        <Btn tone="quiet" icon="refresh" onClick={loadEffective} disabled={loading}>{t('settings.publicEndpoints.refresh')}</Btn>
       </div>
-
-      {eff.env_locked?.fqdn_env && (
-        <p className="text-xs text-amber-600 dark:text-amber-400 mb-3 flex items-center gap-1">
-          <WarningCircle size={14} />
-          {t('settings.publicEndpoints.fqdnEnvLocked')}
-        </p>
-      )}
-
+      {eff.env_locked?.fqdn_env && <Notice tone="warn">{t('settings.publicEndpoints.fqdnEnvLocked')}</Notice>}
       {eff.host_role_ok === false && (
-        <p className="text-xs text-amber-600 dark:text-amber-400 mb-3 flex items-center gap-1">
-          <WarningCircle size={14} />
-          {t('settings.publicEndpoints.wrongHost', { host: eff.request_host, admin: eff.admin?.host })}
-        </p>
+        <Notice tone="warn">{t('settings.publicEndpoints.wrongHost', { host: eff.request_host, admin: eff.admin?.host })}</Notice>
       )}
-
-      <div className="space-y-3 mb-4">
+      <ul className="record-list">
         {eff.admin?.canonical_origin && (
-          <CopyableUrl
-            label={t('settings.publicEndpoints.adminCanonical')}
-            value={eff.admin.canonical_origin}
-            description={t('settings.publicEndpoints.adminCanonicalDesc')}
-          />
+          <UrlRecord label={t('settings.publicEndpoints.adminCanonical')} value={eff.admin.canonical_origin}
+            description={t('settings.publicEndpoints.adminCanonicalDesc')} />
         )}
         {eff.protocol?.effective_url && (
-          <CopyableUrl
-            label={t('settings.publicEndpoints.protocolEffective')}
-            value={eff.protocol.effective_url}
-            description={t('settings.publicEndpoints.protocolEffectiveDesc')}
-          />
+          <UrlRecord label={t('settings.publicEndpoints.protocolEffective')} value={eff.protocol.effective_url}
+            description={t('settings.publicEndpoints.protocolEffectiveDesc')} />
         )}
-        {eff.acme?.directory_url && (
-          <CopyableUrl
-            label={t('settings.publicEndpoints.acmeDirectory')}
-            value={eff.acme.directory_url}
-          />
-        )}
-        {eff.acme?.proxy_url && (
-          <CopyableUrl
-            label={t('settings.publicEndpoints.acmeProxy')}
-            value={eff.acme.proxy_url}
-          />
-        )}
-        {eff.acme?.split_topology && (
-          <Badge variant="info" size="sm">{t('settings.publicEndpoints.splitTopology')}</Badge>
-        )}
-      </div>
-
+        {eff.acme?.directory_url && <UrlRecord label={t('settings.publicEndpoints.acmeDirectory')} value={eff.acme.directory_url} />}
+        {eff.acme?.proxy_url && <UrlRecord label={t('settings.publicEndpoints.acmeProxy')} value={eff.acme.proxy_url} />}
+      </ul>
+      {eff.acme?.split_topology && <p className="group-hint"><Pill tone="muted" icon="help" label={t('settings.publicEndpoints.splitTopology')} /></p>}
       {preflight?.checks?.length > 0 && (
-        <div className="rounded-lg border border-border p-3 space-y-2">
-          <p className="text-xs font-medium text-text-secondary">{t('settings.publicEndpoints.preflightResults')}</p>
+        <Section title={t('settings.publicEndpoints.preflightResults')}>
           {preflight.corporate_dns_servers?.length > 0 && (
-            <p className="text-xs text-text-muted">
-              {t('settings.publicEndpoints.corporateDnsServers', {
-                servers: preflight.corporate_dns_servers.join(', '),
-              })}
-            </p>
+            <p className="group-hint">{t('settings.publicEndpoints.corporateDnsServers', { servers: preflight.corporate_dns_servers.join(', ') })}</p>
           )}
-          {preflight.checks.map((c) => (
-            <div key={c.label} className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-mono text-text-primary">{c.label}</span>
-              <span className="text-text-muted">{c.host || '—'}</span>
-              {c.dns_local != null && c.dns_local !== 'skip' ? (
-                <>
-                  <span className="text-xs text-text-muted">{t('settings.publicEndpoints.dnsLocal')}</span>
-                  <StatusBadge status={c.dns_local} />
-                </>
-              ) : null}
-              {c.dns_internal != null && c.dns_internal !== 'skip' ? (
-                <>
-                  <span className="text-xs text-text-muted">{t('settings.publicEndpoints.dnsInternal')}</span>
-                  <StatusBadge status={c.dns_internal} />
-                </>
-              ) : null}
-              {c.dns_public != null && c.dns_public !== 'skip' ? (
-                <>
-                  <span className="text-xs text-text-muted">{t('settings.publicEndpoints.dnsPublic')}</span>
-                  <StatusBadge status={c.dns_public} />
-                </>
-              ) : (
-                <StatusBadge status={c.dns} />
-              )}
-              {c.tls !== 'skip' && <StatusBadge status={c.tls} />}
-              {c.detail && <span className="text-xs text-text-muted truncate max-w-full">{c.detail}</span>}
-            </div>
-          ))}
-        </div>
+          <RecordList>
+            {preflight.checks.map((c) => (
+              <RecordRow key={c.label} title={c.label} meta={[c.host || '—', c.detail].filter(Boolean).join(' · ')}
+                action={<>
+                  {checks(c)}
+                  {c.dns_public != null && c.dns_public !== 'skip'
+                    ? <span className="rl-meta">{t('settings.publicEndpoints.dnsPublic')} <StatusBadge status={c.dns_public} /></span>
+                    : <StatusBadge status={c.dns} />}
+                  {c.tls !== 'skip' && <StatusBadge status={c.tls} />}
+                </>} />
+            ))}
+          </RecordList>
+        </Section>
       )}
-    </DetailSection>
+    </SettingsGroup>
   )
 }

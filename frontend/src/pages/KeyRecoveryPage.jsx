@@ -1,182 +1,190 @@
 /**
- * KeyRecoveryPage — dual-control private-key recovery (escrow).
- * Review recovery requests, approve/reject (admin), and download the recovered
- * key as PKCS#12 after approval.
+ * Key recovery: dual-control private-key recovery (escrow). The mockup has no screen for it: the
+ * page takes its work queue template, workView() and the moduleInspector() dock of the approvals.
+ * Requests wait for an administrator's decision (another one than the requester while dual
+ * control is on), then for their recovery as a PKCS#12; the closed ones are in the folded history.
  */
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Vault, CheckCircle, XCircle, Clock, DownloadSimple, Warning } from '@phosphor-icons/react'
-import {
-  ResponsiveLayout, Card, Button, Badge, Input, Modal, LoadingSpinner, EmptyState,
-} from '../components'
+import { Zone, PageHead, WorkView, Btn, Pill, RecordRow, LoadError, LoadCause, workSpot, focusWork } from '../components/atelier'
 import { keyRecoveryService } from '../services'
 import { useNotification } from '../contexts'
 import { usePermission } from '../hooks'
-import { formatDate, downloadBlob } from '../lib/utils'
+import { useLinkedId } from '../hooks/useLinkedId'
+import { useDockParam, asId } from '../components/atelier/useDockParam'
+import { stateLabel } from '../lib/stateLabel'
+import { formatDate } from '../lib/utils'
+import { compactAgo } from '../lib/relativeTime'
+import { recoveryRights, recoveryState, recoveryGroups, recoveryName as nameOf } from './keyRecovery/recoveryRules'
+import { useRecoveryActions } from './keyRecovery/useRecoveryActions'
+import { KeyRecoveryDock, RecoveryButtons } from './keyRecovery/KeyRecoveryDetail'
+const when = (d) => formatDate(d, { time: true })
 
-const STATUS_VARIANTS = { pending: 'warning', approved: 'success', rejected: 'danger', recovered: 'info', cancelled: 'default' }
-const FILTERS = ['', 'pending', 'approved', 'recovered', 'rejected']
+const RECOVERY_SECTIONS = ['request', 'log']
 
 export default function KeyRecoveryPage() {
   const { t } = useTranslation()
-  const { showSuccess, showError } = useNotification()
-  const { hasPermission } = usePermission()
-  const isAdmin = hasPermission('admin:key_recovery')
-  const canRecover = hasPermission('write:key_recovery')
+  const { showError, showInfo } = useNotification()
+  const { hasPermission, canAny, username, userId } = usePermission()
+  const spot = useRef(-1)
+  // The open request and its section live in the URL (`item`, `section`); the work queue's ?request= opens it too
+  const recDock = useDockParam({ sections: RECOVERY_SECTIONS, fallback: 'request', aliases: ['request'] })
+  const openId = recDock.item == null ? null : asId(recDock.item)
+  const { section, setSection } = recDock
 
   const [requests, setRequests] = useState([])
   const [dualControl, setDualControl] = useState(true)
-  const [loading, setLoading] = useState(false)
-  const [statusFilter, setStatusFilter] = useState('')
-  const [busy, setBusy] = useState(null)
-  const [recoverFor, setRecoverFor] = useState(null)
-  const [password, setPassword] = useState('')
-  const [legacy, setLegacy] = useState(false)  // PKCS#12 3DES/SHA-1 profile (#331)
+  const [state, setState] = useState('loading')
+  const [failure, setFailure] = useState(null)
+  const [linked, setLinked] = useState(null)
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  const load = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) setState((s) => (s === 'ready' ? s : 'loading'))
     try {
-      const res = await keyRecoveryService.list(statusFilter || undefined)
-      const data = res.data || res
+      const res = await keyRecoveryService.list()
+      const data = res?.data || res || {}
       setRequests(data.requests || [])
       setDualControl(data.dual_control !== false)
+      setState('ready')
     } catch (e) {
-      showError(e.message || t('keyRecovery.loadFailed'))
-    } finally {
-      setLoading(false)
+      setFailure(e || null)
+      setState('error')
     }
-  }, [statusFilter, showError, t])
+  }, [])
 
   useEffect(() => { load() }, [load])
+  useEffect(() => {
+    const onChange = (e) => { if (e.detail?.type === 'key_recovery') load({ quiet: true }) }
+    window.addEventListener('ucm:data-changed', onChange)
+    return () => window.removeEventListener('ucm:data-changed', onChange)
+  }, [load])
 
-  const decide = async (req, action) => {
-    const toastKey = action === 'approve' ? 'approved' : 'rejected'
-    setBusy(req.id)
-    try {
-      await keyRecoveryService[action](req.id)
-      showSuccess(t(`keyRecovery.${toastKey}`))
-      await load()
-    } catch (e) {
-      showError(e.message || t('keyRecovery.actionFailed'))
-    } finally {
-      setBusy(null)
-    }
-  }
+  // /key-recovery?request=N shows that request, even past the 500 the list holds
+  const linkedId = useLinkedId('request')
+  useEffect(() => {
+    if (!linkedId) return undefined
+    let cancelled = false
+    keyRecoveryService.get(linkedId)
+      .then((res) => {
+        if (cancelled) return
+        const row = res?.data || res
+        setLinked(row)
+        if (row.status !== 'pending') {
+          showInfo(t('overview.link.handled', { id: row.id, status: stateLabel(t, row.status) }))
+        }
+      })
+      .catch((e) => {
+        if (cancelled) return
+        if (e?.status === 404) showInfo(t('overview.link.gone', { id: linkedId }))
+        else showError(e?.message || t('keyRecovery.loadFailed'))
+      })
+    return () => { cancelled = true }
+  }, [linkedId, showError, showInfo, t])
 
-  const doRecover = async () => {
-    if (password.length < 8) { showError(t('keyRecovery.passwordTooShort')); return }
-    setBusy(recoverFor.id)
-    try {
-      const blob = await keyRecoveryService.recover(recoverFor.id, password, legacy)
-      downloadBlob(blob, `${recoverFor.cert_cn || recoverFor.cert_refid || 'recovered'}.p12`)
-      showSuccess(t('keyRecovery.recovered'))
-      setRecoverFor(null); setPassword(''); setLegacy(false)
-      await load()
-    } catch (e) {
-      showError(e.message || t('keyRecovery.actionFailed'))
-    } finally {
-      setBusy(null)
-    }
+  // The linked request is shown even when the list does not hold it; the listed copy wins
+  const all = useMemo(() => {
+    const list = requests.map((r) => ({ ...r, dual_control: dualControl }))
+    if (!linked || list.some((r) => r.id === linked.id)) return list
+    return [{ ...linked, dual_control: dualControl }, ...list]
+  }, [requests, linked, dualControl])
+
+  const actions = useRecoveryActions({
+    onDone: () => load({ quiet: true }),
+    refocus: () => focusWork(spot.current),
+  })
+  const ask = (kind, reqs) => {
+    spot.current = workSpot(reqs.map((r) => r.id))
+    actions.open(kind, reqs)
   }
+  const who = { hasPermission, canAny, username, userId, dualControl }
+  const open = (req) => recDock.open(req.id)
+  // An open request past the 500 the list holds (a reload) is read by id; one that no longer exists leaves the URL
+  useEffect(() => {
+    if (state !== 'ready' || openId == null || linkedId || requests.some((r) => r.id === openId) || linked?.id === openId) return undefined
+    let cancelled = false
+    keyRecoveryService.get(openId).then((res) => { if (!cancelled) setLinked(res?.data || res) }, () => { if (!cancelled) recDock.close() })
+    return () => { cancelled = true }
+  }, [state, openId, linkedId, requests, linked]) // eslint-disable-line react-hooks/exhaustive-deps
+  const opened = all.find((r) => r.id === openId) || null
+
+  const groups = recoveryGroups(all, t, dualControl).map((g) => {
+    const approveSlot = g.requests.some((r) => recoveryRights(r, who).approve)
+    return {
+      ...g,
+      items: g.requests.map((req) => {
+        const at = req.status === 'approved' ? req.decided_at || req.requested_at : req.requested_at
+        return {
+          id: req.id,
+          title: nameOf(req),
+          kind: t('keyRecovery.work.kind'),
+          facts: [
+            t('keyRecovery.work.requestedBy', { user: req.requested_by, ago: compactAgo(req.requested_at, t) }),
+            req.reason && t('keyRecovery.work.reason', { reason: req.reason }),
+            req.status === 'approved' && req.decided_by && t('keyRecovery.decidedBy', { user: req.decided_by }),
+          ].filter(Boolean),
+          // No deadline: the date the request reached this step
+          due: at,
+          dueLabel: compactAgo(at, t),
+          dueDate: when(at),
+          tone: '',
+          onOpen: () => open(req),
+          // Only a request the user may decide on goes into a bulk decision
+          selectable: recoveryRights(req, who).reject,
+          // A row without Approuver… where its group has some keeps the button's place: the due dates line up
+          actions: (disabled) => <RecoveryButtons req={req} who={who} disabled={disabled} slot={approveSlot} onAsk={(kind) => ask(kind, [req])} />,
+        }
+      }),
+    }
+  })
+
+  const pendingById = new Map(all.filter((r) => r.status === 'pending').map((r) => [r.id, r]))
+  const bulk = hasPermission('admin:key_recovery') ? (ids) => {
+    const reqs = ids.map((id) => pendingById.get(id)).filter(Boolean)
+    return (
+      <>
+        <Btn icon="check" write onClick={() => ask('approve', reqs)}>{t('keyRecovery.work.approveAsk')}</Btn>
+        <Btn tone="quiet" icon="block" write onClick={() => ask('reject', reqs)}>{t('keyRecovery.work.rejectAsk')}</Btn>
+      </>
+    )
+  } : undefined
+
+  const closed = all.filter((r) => !['pending', 'approved'].includes(r.status))
+  const open_ = all.filter((r) => ['pending', 'approved'].includes(r.status)).length
+
+  const dock = opened && (
+    <KeyRecoveryDock req={opened} section={section} onSection={setSection} onClose={recDock.close}
+      onAsk={(kind) => ask(kind, [opened])} />
+  )
 
   return (
-    <ResponsiveLayout title={t('keyRecovery.title')} subtitle={t('keyRecovery.subtitle')} icon={Vault} helpPageKey="keyRecovery">
-      <div className="p-3 sm:p-4 space-y-3">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <div className="flex gap-1">
-            {FILTERS.map((s) => (
-              <Button key={s || 'all'} type="button" size="sm"
-                      variant={statusFilter === s ? 'primary' : 'secondary'}
-                      onClick={() => setStatusFilter(s)}>
-                {s ? t(`keyRecovery.status.${s}`) : t('common.all')}
-              </Button>
-            ))}
-          </div>
-          {dualControl && (
-            <Badge variant="info" size="sm">{t('keyRecovery.dualControlOn')}</Badge>
-          )}
-        </div>
-
-        {loading ? (
-          <div className="flex justify-center py-12"><LoadingSpinner /></div>
-        ) : requests.length === 0 ? (
-          <EmptyState icon={Vault} title={t('keyRecovery.empty')} description={t('keyRecovery.emptyDesc')} />
-        ) : (
-          <div className="space-y-2">
-            {requests.map((r) => (
-              <Card key={r.id} className="p-4">
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-text-primary truncate">{r.cert_cn || r.cert_refid || `#${r.cert_id}`}</span>
-                      <Badge variant={STATUS_VARIANTS[r.status] || 'default'} size="sm">{t(`keyRecovery.status.${r.status}`, r.status)}</Badge>
-                    </div>
-                    <p className="text-xs text-text-secondary mt-1">{t('keyRecovery.reason')}: {r.reason}</p>
-                    <p className="text-2xs text-text-tertiary mt-1">
-                      {t('keyRecovery.requestedBy', { user: r.requested_by })} · {formatDate(r.requested_at)}
-                      {r.decided_by && <> · {t('keyRecovery.decidedBy', { user: r.decided_by })}</>}
-                      {r.recovered_by && <> · {t('keyRecovery.recoveredBy', { user: r.recovered_by })}</>}
-                    </p>
-                    {r.decision_note && <p className="text-2xs text-text-tertiary mt-0.5 italic">“{r.decision_note}”</p>}
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {r.status === 'pending' && isAdmin && (
-                      <>
-                        <Button type="button" size="sm" variant="success-soft" disabled={busy === r.id} onClick={() => decide(r, 'approve')}>
-                          <CheckCircle size={14} /> {t('keyRecovery.approve')}
-                        </Button>
-                        <Button type="button" size="sm" variant="danger-soft" disabled={busy === r.id} onClick={() => decide(r, 'reject')}>
-                          <XCircle size={14} /> {t('keyRecovery.reject')}
-                        </Button>
-                      </>
-                    )}
-                    {r.status === 'approved' && canRecover && (
-                      <Button type="button" size="sm" variant="primary" disabled={busy === r.id} onClick={() => { setRecoverFor(r); setPassword(''); setLegacy(false) }}>
-                        <DownloadSimple size={14} /> {t('keyRecovery.recover')}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              </Card>
-            ))}
-          </div>
+    <Zone dock={dock} after={actions.dialog}>
+      <PageHead title={t('keyRecovery.title')} total={state === 'ready' ? t('keyRecovery.work.total', { count: open_ }) : ''}
+        intent={t('keyRecovery.work.intent')} />
+      <WorkView
+        state={state}
+        error={(
+          <LoadError id="key-recovery" title={t('keyRecovery.loadFailed')} onRetry={() => load()} journal={hasPermission('read:audit') && '/audit'}
+            cause={failure && <LoadCause error={{ status: failure.status, request: failure.status && 'GET /api/v2/key-recovery', message: failure.message }} />} />
         )}
-      </div>
-
-      <Modal open={!!recoverFor} onClose={() => { setRecoverFor(null); setPassword(''); setLegacy(false) }} title={t('keyRecovery.recoverTitle')}>
-        <div className="p-4 space-y-3">
-          <p className="flex items-start gap-1.5 text-xs text-text-secondary">
-            <Warning size={14} className="mt-0.5 shrink-0 text-status-warning" />
-            {t('keyRecovery.recoverWarning')}
-          </p>
-          <Input
-            type="password"
-            label={t('keyRecovery.p12Password')}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={t('keyRecovery.p12PasswordHint')}
-            autoFocus
-          />
-          <label className="flex items-center gap-2.5 px-1 py-1 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={legacy}
-              onChange={(e) => setLegacy(e.target.checked)}
-              className="w-4 h-4 rounded accent-accent-primary"
-            />
-            <div>
-              <div className="text-sm text-text-primary">{t('export.legacyPkcs12')}</div>
-              <div className="text-xs text-text-tertiary">{t('export.legacyPkcs12Desc')}</div>
-            </div>
-          </label>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="secondary" onClick={() => { setRecoverFor(null); setPassword(''); setLegacy(false) }}>{t('common.cancel')}</Button>
-            <Button type="button" variant="primary" disabled={busy === recoverFor?.id || password.length < 8} onClick={doRecover}>
-              <DownloadSimple size={16} /> {t('keyRecovery.download')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
-    </ResponsiveLayout>
+        hint={t(dualControl ? 'keyRecovery.work.hintDual' : 'keyRecovery.work.hint')}
+        groups={groups}
+        bulk={bulk}
+        openedId={openId}
+        empty={{ title: t('keyRecovery.empty'), text: t('keyRecovery.work.emptyText') }}
+        history={{
+          label: t('approvals.work.history'),
+          count: closed.length,
+          children: closed.map((req) => {
+            const s = recoveryState(req, t)
+            return (
+              <RecordRow key={req.id}
+                title={<button type="button" className="text-link" data-item={req.id} data-open={req.id} onClick={() => open(req)}>#{req.id} · {nameOf(req)}</button>}
+                meta={[req.recovered_by || req.decided_by || req.requested_by, when(req.recovered_at || req.decided_at || req.requested_at), req.decision_note].filter(Boolean).join(' · ')}
+                badge={<Pill label={s.label} tone={s.tone} />} />
+            )
+          }),
+        }}
+      />
+    </Zone>
   )
 }

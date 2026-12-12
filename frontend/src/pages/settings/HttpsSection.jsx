@@ -1,139 +1,91 @@
 import { useTranslation } from 'react-i18next'
-import { Lock, Certificate, MagnifyingGlass, ShieldCheck, ArrowsClockwise, Key, UploadSimple } from '@phosphor-icons/react'
-import { Button, Badge, DetailHeader, DetailSection, DetailGrid, DetailField, DetailContent } from '../../components'
+import { Btn, Facts, IconBtn, Notice, RecordList, RecordRow } from '../../components/atelier'
+import { SettingsGroup } from '../../components/atelier/SettingsView'
 import { formatDate, certificateLabel } from '../../lib/utils'
+import { fact } from '../../components/atelier/facts'
+import { Breakable } from '../../components/atelier/Breakable'
+
+// The API says « - » for what it could not read
+const given = (value) => (value && value !== '-' ? value : null)
+// A host name (a cloud runner's runs to 63 characters) wraps after its dots and goes under its term on a phone
+const host = (label, value) => fact(label, value && <Breakable text={value} />, { long: true })
 
 export default function HttpsSection({ httpsInfo, selectedHttpsCert, setSelectedHttpsCert, setShowCertPicker, handleApplyUcmCert, handleRegenerateHttpsCert, setShowHttpsImportModal, onUnbindHttpsCert }) {
   const { t } = useTranslation()
+  const bound = httpsInfo?.bound_certificate
+  const attention = bound?.needs_attention
+  // The listener still presents another certificate than the one on disk (#452)
+  const notServed = httpsInfo?.served?.matches === false
   return (
-    <DetailContent>
-      <DetailHeader
-        icon={Lock}
-        title={t('settings.httpsTitle')}
-        subtitle={t('settings.httpsSubtitle')}
-        badge={httpsInfo?.type && (
-          <Badge variant={httpsInfo?.type === 'CA-Signed' ? 'success' : httpsInfo?.type === 'Self-Signed' ? 'warning' : 'secondary'}>
-            {httpsInfo?.type}
-          </Badge>
+    <>
+      <SettingsGroup legend={t('settings.currentCertificate')} grid={false}>
+        <Facts items={[
+          host(t('common.commonName'), httpsInfo?.common_name || window.location.hostname),
+          host(t('common.issuer'), given(httpsInfo?.issuer)),
+          fact(t('common.validFrom'), httpsInfo?.valid_from && formatDate(httpsInfo.valid_from)),
+          fact(t('common.validUntil'), httpsInfo?.valid_to && formatDate(httpsInfo.valid_to)),
+          fact(t('settings.fingerprintSha256'), given(httpsInfo?.fingerprint), { kind: 'hex' }),
+          ...(notServed ? [fact(t('settings.httpsServedFingerprint'), httpsInfo.served.fingerprint, { kind: 'hex' })] : []),
+        ]} />
+        {notServed && (
+          <Notice tone="warn" id="https-not-served">
+            <strong>{t('settings.httpsNotServedYet')}</strong>{' '}{t('settings.httpsNotServedYetDesc')}
+          </Notice>
         )}
-      />
-      <DetailSection title={t('settings.currentCertificate')} icon={Certificate} iconClass="icon-bg-emerald">
-        <DetailGrid>
-          <DetailField
-            label={t('common.commonName')}
-            value={httpsInfo?.common_name || window.location.hostname}
-          />
-          <DetailField
-            label={t('common.issuer')}
-            value={httpsInfo?.issuer || '-'}
-          />
-          <DetailField
-            label={t('common.validFrom')}
-            value={formatDate(httpsInfo?.valid_from)}
-          />
-          <DetailField
-            label={t('common.validUntil')}
-            value={formatDate(httpsInfo?.valid_to)}
-          />
-          <DetailField
-            label={t('settings.fingerprintSha256')}
-            value={httpsInfo?.fingerprint || '-'}
-            mono
-            copyable
-            fullWidth
-          />
-        </DetailGrid>
-        {httpsInfo?.bound_certificate ? (
-          <div className="mt-3 p-3 rounded-lg border border-border bg-bg-tertiary flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-text-primary truncate">
-                {t('settings.httpsBound')}: {certificateLabel(httpsInfo.bound_certificate) || httpsInfo.bound_certificate.refid}
-              </p>
-              <p className="text-xs text-text-secondary mt-0.5">{t('settings.httpsBoundDesc')}</p>
-            </div>
-            {onUnbindHttpsCert && (
-              <Button type="button" variant="ghost" size="sm" onClick={onUnbindHttpsCert}>
-                {t('settings.httpsUnbind')}
-              </Button>
-            )}
-          </div>
+        {bound ? (
+          <RecordList>
+            <RecordRow title={<>{t('settings.httpsBound')}{t('work.sep')}{certificateLabel(bound) || bound.refid}</>}
+              meta={t('settings.httpsBoundDesc')}
+              action={onUnbindHttpsCert && <Btn onClick={onUnbindHttpsCert}>{t('settings.httpsUnbind')}</Btn>} />
+          </RecordList>
         ) : (
-          <div className="mt-3 p-3 rounded-lg border border-border bg-bg-tertiary">
-            <p className="text-xs text-text-secondary">{t('settings.httpsNotBound')}</p>
-          </div>
+          <p className="group-hint">{t('settings.httpsNotBound')}</p>
         )}
-      </DetailSection>
+        {attention && (
+          <Notice tone="bad" id="https-left-behind">
+            <strong>{t('settings.httpsLeftBehind')}</strong>{' '}
+            {attention.successor_archived
+              ? t('settings.httpsLeftBehindSuperseded')
+              : attention.successor_has_key ? t('settings.httpsLeftBehindKeyed') : t('settings.httpsLeftBehindNoKey')}
+            {attention.successor_id && (
+              <span className="row-actions notice-actions">
+                <a className="text-link" href={`/certificates/${attention.successor_id}`}>{t('settings.httpsOpenRenewed')}</a>
+                {attention.successor_has_key && !attention.successor_archived && (
+                  <Btn onClick={() => setSelectedHttpsCert({ id: attention.successor_id, common_name: attention.successor_descr || attention.successor_refid })}>
+                    {t('settings.httpsSelectRenewed')}
+                  </Btn>
+                )}
+              </span>
+            )}
+          </Notice>
+        )}
+      </SettingsGroup>
 
-      <DetailSection title={t('settings.useUCMCert')} icon={Certificate} iconClass="icon-bg-violet">
-        <div className="space-y-4">
-          <p className="text-xs text-text-secondary">
-            {t('settings.useUcmCertificateDesc')}
-          </p>
-          {selectedHttpsCert ? (
-            <div className="flex items-center gap-3 p-3 rounded-lg border border-accent-primary-op30 bg-accent-primary-op5">
-              <Certificate size={20} className="text-accent-primary shrink-0" />
-              <div className="flex-1 min-w-0">
-                <div className="text-sm font-medium text-text-primary truncate">
-                  {selectedHttpsCert.common_name || t('common.certificate')}
-                </div>
-                <div className="text-xs text-text-secondary">
-                  {t('common.expires')} {formatDate(selectedHttpsCert.valid_to)}
-                </div>
-              </div>
-              <Button type="button" variant="ghost" size="xs" onClick={() => setSelectedHttpsCert(null)} aria-label={t('common.clear')}>
-                ×
-              </Button>
-            </div>
-          ) : null}
-          <div className="flex gap-2">
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => setShowCertPicker(true)}
-            >
-              <MagnifyingGlass size={16} />
-              {t('settings.chooseCertificate')}
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={handleApplyUcmCert}
-              disabled={!selectedHttpsCert}
-            >
-              <ShieldCheck size={16} />
-              {t('settings.applySelectedCertificate')}
-            </Button>
-          </div>
+      <SettingsGroup legend={t('settings.useUCMCert')} hint={t('settings.useUcmCertificateDesc')} grid={false}>
+        {selectedHttpsCert && (
+          <RecordList>
+            <RecordRow title={selectedHttpsCert.common_name || t('common.certificate')}
+              meta={`${t('common.expires')} ${formatDate(selectedHttpsCert.valid_to)}`}
+              action={<IconBtn icon="block" label={t('common.clear')} onClick={() => setSelectedHttpsCert(null)} />} />
+          </RecordList>
+        )}
+        <div className="settings-actions">
+          <Btn icon="search" onClick={() => setShowCertPicker(true)}>{t('settings.chooseCertificate')}</Btn>
+          <Btn tone="primary" icon="shield" onClick={handleApplyUcmCert} disabled={!selectedHttpsCert}>{t('settings.applySelectedCertificate')}</Btn>
         </div>
-      </DetailSection>
+      </SettingsGroup>
 
-      <DetailSection title={t('settings.regenerateCert')} icon={ArrowsClockwise} iconClass="icon-bg-emerald">
-        <div className="space-y-3">
-          <p className="text-xs text-text-secondary">
-            {t('settings.regenerateCertificateDesc')}
-          </p>
-          <Button type="button" variant="secondary" size="sm" onClick={handleRegenerateHttpsCert}>
-            <Key size={16} />
-            {t('settings.regenerateSelfSigned')}
-          </Button>
+      <SettingsGroup legend={t('settings.regenerateCert')} hint={t('settings.regenerateCertificateDesc')} grid={false}>
+        <div className="settings-actions">
+          <Btn icon="key" onClick={handleRegenerateHttpsCert}>{t('settings.regenerateSelfSigned')}</Btn>
         </div>
-      </DetailSection>
+      </SettingsGroup>
 
-      <DetailSection title={t('settings.applyCustomCert')} icon={Lock} iconClass="icon-bg-amber">
-        <div className="space-y-3">
-          <p className="text-xs text-text-secondary">
-            {t('settings.applyCustomCertificateDesc')}
-          </p>
-          <Button
-            variant="secondary"
-            onClick={() => setShowHttpsImportModal(true)}
-          >
-            <UploadSimple size={16} className="mr-2" />
-            {t('common.importCertificate')}
-          </Button>
+      <SettingsGroup legend={t('settings.applyCustomCert')} hint={t('settings.applyCustomCertificateDesc')} grid={false}>
+        <div className="settings-actions">
+          <Btn icon="upload" write onClick={() => setShowHttpsImportModal(true)}>{t('common.importCertificate')}</Btn>
         </div>
-      </DetailSection>
-    </DetailContent>
+      </SettingsGroup>
+    </>
   )
 }

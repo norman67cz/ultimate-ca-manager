@@ -10,6 +10,8 @@ import pytest
 
 from tests.conftest import assert_success
 
+pytestmark = pytest.mark.usefixtures('drop_new_users')
+
 FACTOR_ROUTES = [
     ('post', '/api/v2/account/password', {'current_password': 'x', 'new_password': 'Xx1!xxxxxxxxxxx'}),
     ('patch', '/api/v2/account/profile', {'email': 'attacker@example.com'}),
@@ -37,7 +39,7 @@ FACTOR_ROUTES = [
 @pytest.fixture(scope='module')
 def wildcard_key(auth_client):
     r = auth_client.post('/api/v2/account/apikeys',
-                         data=json.dumps({'name': 'factors', 'permissions': ['*']}),
+                         data=json.dumps({'password': 'changeme123', 'name': 'factors', 'permissions': ['*']}),
                          content_type='application/json')
     key = assert_success(r, 201)
     yield key['key']
@@ -61,9 +63,9 @@ def test_session_still_reaches_the_password_route(auth_client):
     assert r.status_code != 403, r.data
 
 
-def test_api_key_still_reads_the_profile(app, wildcard_key):
+def test_api_key_does_not_read_the_profile(app, wildcard_key):
     r = app.test_client().get('/api/v2/account/profile', headers={'X-API-Key': wildcard_key})
-    assert r.status_code == 200, r.data
+    assert r.status_code == 403 and b'interactive session' in r.data, r.data
 
 
 def test_enable_does_not_replace_a_confirmed_secret(app, auth_client):
@@ -95,12 +97,14 @@ SELF_ADMIN_ROUTES = [
     ('put', '/api/v2/users/{id}', {'email': 'attacker@example.com'}),
     ('post', '/api/v2/users/{id}/reset-password', {}),
     ('post', '/api/v2/users/{id}/reset-2fa', {}),
-    ('post', '/api/v2/users/{id}/link-sso', {'provider_id': 1, 'external_id': 'attacker'}),
-    ('post', '/api/v2/users/{id}/unlink-sso', {}),
+    ('post', '/api/v2/users/{id}/sso-identities', {'provider_id': 1, 'external_id': 'attacker'}),
+    ('post', '/api/v2/users/{id}/sso-identities/999999/reset', {}),
+    ('delete', '/api/v2/users/{id}/sso-identities/999999', None),
     ('delete', '/api/v2/users/{id}/webauthn/999999', None),
     ('patch', '/api/v2/users/{id}/webauthn/999999', {'enabled': False}),
     ('post', '/api/v2/users/{id}/mtls/certificates', {}),
     ('delete', '/api/v2/users/{id}/mtls/certificates/999999', None),
+    ('delete', '/api/v2/users/{id}/apikeys/999999', None),
 ]
 
 

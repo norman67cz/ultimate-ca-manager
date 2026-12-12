@@ -4,27 +4,83 @@ Core restore methods mixin for BackupService
 import json
 import hashlib
 import base64
+import io
 import logging
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
+from sqlalchemy.exc import DataError, IntegrityError
 from models import db, CA, Certificate
-from utils.datetime_utils import utc_now
+from utils.datetime_utils import to_naive_utc, utc_now
 from compliance_profiles import is_valid as is_valid_profile
+from utils.port_zero import strip_port_zero_from_stored
 from utils.signing_hash import SIGNATURE_SCHEMES
 from models.acme_models import AcmeAccount
-from config.settings import Config
-from services.file_regen_service import mirror_private_key
+from services.file_regen_service import (
+    advance_generation, insert_file_writes_suspended, keep_named_paths, record_removal_candidates,
+    removals_listed, unwritable_dirs,
+)
 
-from .errors import BackupSchemaError
+from . import container, installation
+from .errors import BackupSchemaError, RestoreFilesUnwritable
+from .export_generic import REFERENCE_SUFFIX
 from .restore import RestorePlan, single_transaction
-from .restore.files import StagedFiles
+from .restore.transaction import checkpoint, expect_rows, tick, ticking
+from .restore import audit_ids
+from .restore.kept_states import held_here, put_back
 from .manifest import SECTIONS
-from .restore.apply import apply_columns, apply_section, relink_references
-from .restore.replace import replace_sections
+from .section_store import SectionStore, section_kind, section_length
+from .restore.apply import (apply_columns, apply_section, escape_nul_in_archive,
+                            refuse_containers_in_columns,
+                            relink_references)
+from .restore.names import rename_clashing_rows
+from .restore.orders import keep_newer_orders
+from .restore.sso_providers import (name_blank_providers, refuse_archived_shared_types,
+                                    settle_provider_types)
+from .restore.repairs import replay_repairs
+from .restore.conflict import conflict_from_integrity_error, is_value_too_long
+from .restore.replace import plan_replacement, remove_after_writes, remove_before_writes
+from utils import ssh_serials as SSHSerials
+from .restore.setting_refs import deferred_keys, prune_doomed_settings, restore_setting_references
 from .restore.settings import restore_encrypted_settings
+from .restore_rbac import restore_nested_webauthn, upgrade_archived_permissions
+from .restore.tsa_signer import upgrade_archived_tsa_signer
+from .restore.windows_profiles import link_restored_connectors, upgrade_archived_windows_profiles
 
 logger = logging.getLogger(__name__)
+
+
+def _revocation_key(holder):
+    """``revocation_order`` of a row or record: the gravest reason, then the earliest date."""
+    from services.cert.issued_lookup import reason_rank
+    return reason_rank(holder.revoke_reason), holder.revoked_at or datetime.max
+
+
+def _archived_publication(rs_data):
+    """``published`` as the archive says it: an archive older than upgrade step 176, or a value
+    that is not a boolean, says nothing (NULL, unknown)."""
+    value = rs_data.get('published')
+    return value if isinstance(value, bool) else None
+
+
+def _merged_publication(here, rs_data):
+    """Published if either side says so, unknown if either does not know, else local."""
+    archived = _archived_publication(rs_data)
+    if here is True or archived is True:
+        return True
+    return None if here is None or archived is None else False
+
+
+def _kept_revocation(service, here):
+    """In a merge, the revocation a certificate or CA row holds here, final or suspension, which
+    only a graver archive replaces (lifting a hold is an act of its own); None otherwise.
+    A lift in progress (removeFromCRL) is no revocation to keep."""
+    if (not getattr(service, '_merging', False) or here is None or not here.revoked
+            or here.revoke_reason == 'removeFromCRL'):
+        return None
+    return SimpleNamespace(revoked=True, revoked_at=here.revoked_at,
+                           revoke_reason=here.revoke_reason, invalidity_at=here.invalidity_at)
 
 
 def _archived_datetime(where: str, column: str, value: Any):
@@ -55,6 +111,13 @@ def _archived_datetime(where: str, column: str, value: Any):
         ) from exc
 
 
+def _archived_timestamps(row, where: str, data: Dict[str, Any]) -> None:
+    """`created_at` and `updated_at` as the archive has them, for a hand-written restorer."""
+    for column in ('created_at', 'updated_at'):
+        if data.get(column) and hasattr(row, column):
+            setattr(row, column, to_naive_utc(_archived_datetime(where, column, data[column])))
+
+
 # Sections this restore path knows how to apply. The export carries more
 # than this (the manifest is ahead of the restore), so what is not applied is
 # reported rather than passed over: an archive holding webhook endpoints and
@@ -63,19 +126,34 @@ def _archived_datetime(where: str, column: str, value: Any):
 # section comes after everything it points at: a membership needs its user and
 # its group, a binding needs its target and its certificate.
 GENERIC_SECTIONS = (
+    'compromised_keys',
+    'generated_keys',
     'role_permissions',
     'group_members',
+    'user_sso_identities',
     'webauthn_credentials',
     'ad_connector',
     'webhook_endpoints',
     'deploy_targets',
+    'ca_cross_certificates',
+    'ca_previous_certificates',
     'deploy_bindings',
     'crl_deploy_bindings',
     'intune_apps',
     'scep_profiles',
+    'scep_ra_certs',
+    'windows_enrollment_profiles',
+    'windows_profile_templates',
     'ca_template_pins',
+    # After the roles, groups and CAs they name (#464)
+    'custom_role_ca_scopes',
+    'group_ca_scopes',
     'acme_client_accounts',
-    'key_recovery_requests',
+    # After its proxy account, EAB credential and creator (users and
+    # acme_eab_credentials have their own restorers, run before these).
+    'acme_dns_update_keys',
+    # After the SSH CAs and certificates they name, restored before the generic sections
+    'ssh_hosts',
     # The history an archive carries only when it is asked for. They were
     # listed as restored and no code path ever wrote them: the export
     # collected them, the restore counted them as applied, and they went
@@ -88,17 +166,136 @@ GENERIC_SECTIONS = (
     'scep_requests',
 )
 
+# Certificates written are flushed and their PEMs let go by this many: the plan holds every
+# row it placed until the commit, and a reader of a PEM loads it again from the transaction
+PEM_RELEASE_ROWS = 1000
+_PEM_COLUMNS = ('crt', 'csr', 'prv')
+
+
+def _eab_user_link(eab: Dict, column: str, existing, plan) -> Any:
+    """The user here an EAB link names, by its identity as apply_columns resolves it.
+
+    The source's number names another account here; an archive without identities leaves a
+    new row unlinked and an existing one with its own link.
+    """
+    from .restore_extended import _target_id
+    if existing is not None and f'{column}{REFERENCE_SUFFIX}' not in eab \
+            and eab.get(column) is not None:
+        return getattr(existing, column)
+    resolved = plan.resolve('acme_eab_credentials', eab, column)
+    if resolved is None:
+        resolved = _target_id('acme_eab_credentials', eab, column)
+    return resolved
+
+
+def _release_pems(certificates) -> None:
+    db.session.flush()
+    for cert in certificates:
+        db.session.expire(cert, _PEM_COLUMNS)
+
+
 RESTORED_SECTIONS = set(GENERIC_SECTIONS) | {
     'users', 'certificate_authorities', 'certificates', 'revoked_serials',
-    'acme_accounts', 'acme_eab_credentials', 'configuration', 'groups',
+    'crl_number_counters', 'acme_accounts', 'acme_eab_credentials', 'configuration', 'groups',
     'custom_roles', 'certificate_templates', 'trusted_certificates',
     'sso_providers', 'hsm_providers', 'hsm_keys', 'api_keys', 'smtp_config',
     'notification_config', 'certificate_policies', 'auth_certificates',
     'dns_providers', 'acme_domains', 'acme_local_domains', 'ssh_cas',
     'ssh_certificates', 'microsoft_cas', 'msca_requests', 'scan_profiles',
     'scan_runs', 'discovered_certificates', 'approval_requests',
-    'scep_requests', 'acme_client_orders', 'audit_logs', 'https_server',
+    'scep_requests', 'acme_client_orders', 'key_recovery_requests', 'audit_logs',
+    'https_server',
 }
+
+
+# (section, imported_from values whose key UCM generated), as upgrade step 192 reads the rows
+_GENERATED_BY = (('certificates', ('generated', 'csr_generated')),
+                 ('certificate_authorities', ('generated', 'external_csr')))
+
+
+# Keys recorded per savepoint by _presume_archived_keys
+_PRESUME_BATCH = 500
+
+
+def _list_rows(backup_data, name):
+    """The rows of a list section, one at a time from a v4 store (never loaded whole)."""
+    if section_kind(backup_data, name) != 'list':
+        return ()
+    return backup_data.iter_rows(name) if isinstance(backup_data, SectionStore) else backup_data[name]
+
+
+def _presume_archived_keys(backup_data) -> int:
+    """An archive silent on the keys UCM generated (3.6, or the section left out): each key it brings
+    (SSH keys of SSH CAs and deployment targets included) is recorded as step 192 records a held
+    one, 'generated' when its row says so, else 'presumed'
+    (BR 6.1.1.3); a key already recorded keeps its origin, the first row naming a key gives it."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from models.generated_key import generated_key_digest, remember_generated_digests
+    found, batch = 0, {}
+
+    def keep(key, origin):
+        batch.setdefault(generated_key_digest(key), origin)
+        if len(batch) >= _PRESUME_BATCH:
+            remember_generated_digests(batch)
+            batch.clear()
+
+    for section, generated in _GENERATED_BY:
+        for row in ticking(_list_rows(backup_data, section)):
+            if not isinstance(row, dict):
+                continue
+            pem = row.get('certificate_pem') or row.get('csr_pem')
+            if not pem or not (row.get('private_key_pem_encrypted') or row.get('imported_from') in generated):
+                continue
+            try:
+                load = x509.load_pem_x509_certificate if row.get('certificate_pem') else x509.load_pem_x509_csr
+                key = load(pem.encode()).public_key()
+            except Exception:  # noqa: BLE001 - unreadable here: nothing to record
+                continue
+            keep(key, 'generated' if row.get('imported_from') in generated else 'presumed')
+            found += 1
+    for row in _list_rows(backup_data, 'hsm_keys'):
+        try:
+            key = serialization.load_pem_public_key(row['public_key_pem'].encode())
+        except Exception:  # noqa: BLE001 - no cached public key: nothing to record
+            continue
+        keep(key, 'presumed')
+        found += 1
+    for section in ('ssh_cas', 'deploy_targets'):
+        for row in _list_rows(backup_data, section):
+            try:
+                key = serialization.load_ssh_public_key((row.get('public_key') or '').strip().encode())
+            except Exception:  # noqa: BLE001 - no readable SSH public key: nothing to record
+                continue
+            keep(key, 'presumed')
+            found += 1
+    remember_generated_digests(batch)
+    return found
+
+
+def _refuse_mode_beside_older_nodes(changed) -> None:
+    """A CA restored into the CA/Browser Forum mode is refused as turning it on is while a node
+    older than the mode runs: that node would sign for it unchecked."""
+    entering = [ca for ca in changed if ca.cabf_mode]
+    if not entering:
+        return
+    from services.cabf.preflight import MIN_NODE_VERSION
+    from services.scheduler_leader import cluster_nodes_below
+    older = cluster_nodes_below(MIN_NODE_VERSION)
+    if older:
+        raise BackupSchemaError(
+            f"Cannot restore: CA '{entering[0].descr}' comes back in CA/Browser Forum mode while node(s) "
+            f"{', '.join(older)} run a version older than {MIN_NODE_VERSION} and would sign for it without "
+            "the checks. Update every node first; nothing has been changed.")
+    from models.generated_key import record_older_node_keys
+    record_older_node_keys()  # as a CA turned on: what an older node generated is recorded
+
+
+def _carries(backup_data, name: str) -> bool:
+    """Whether a section holds anything, asked of a v4 store without loading it."""
+    if isinstance(backup_data, SectionStore):
+        return backup_data.length(name) > 0
+    return bool(backup_data.get(name))
 
 
 class RestoreCoreMixin:
@@ -112,6 +309,12 @@ class RestoreCoreMixin:
         metadata = backup_data.get('metadata')
         if metadata is None:
             return
+        self._check_schema_version(metadata)
+        self._check_section_counts(backup_data, metadata.get('sections'))
+        self._check_section_digests(backup_data, metadata.get('section_digests'))
+
+    def _check_schema_version(self, metadata: Any) -> None:
+        """Refuse the metadata of an archive written for a later reader than this one."""
         if not isinstance(metadata, dict):
             raise BackupSchemaError("Invalid backup format: metadata is not an object")
 
@@ -138,9 +341,6 @@ class RestoreCoreMixin:
                     "been changed."
                 )
 
-        self._check_section_counts(backup_data, metadata.get('sections'))
-        self._check_section_digests(backup_data, metadata.get('section_digests'))
-
     @staticmethod
     def _check_section_digests(backup_data: Dict[str, Any], digests: Any) -> None:
         """Compare each section against the digest the archive recorded.
@@ -148,8 +348,8 @@ class RestoreCoreMixin:
         The payload checksum says the archive is damaged; this says which
         section, which is what decides whether a restore is worth attempting.
         """
-        if digests is None:
-            return
+        if digests is None or isinstance(backup_data, SectionStore):
+            return  # a v4 archive's digests were compared as its chunks were read
         if not isinstance(digests, dict):
             raise BackupSchemaError(
                 "Invalid backup format: section digests are not an object")
@@ -186,20 +386,19 @@ class RestoreCoreMixin:
             if name not in backup_data:
                 raise BackupSchemaError(
                     f"Incomplete backup: section '{name}' is announced but missing")
-            value = backup_data[name]
-            if not isinstance(value, (list, dict)):
+            if section_kind(backup_data, name) not in ('list', 'mapping'):
                 raise BackupSchemaError(
                     f"Invalid backup format: section '{name}' is neither a list nor "
                     "an object")
-            if len(value) != expected:
+            held = section_length(backup_data, name)
+            if held != expected:
                 raise BackupSchemaError(
-                    f"Incomplete backup: section '{name}' holds {len(value)} entries, "
+                    f"Incomplete backup: section '{name}' holds {held} entries, "
                     f"{expected} were written"
                 )
 
     def restore_backup(self, backup_bytes: bytes, password: str, *, mode: str = 'replace') -> Dict[str, Any]:
-        """
-        Restore from encrypted backup. Auto-detects format v1 (legacy) or v2.
+        """Restore from an encrypted archive held in memory, any format v1 to v4.
 
         Args:
             backup_bytes: Encrypted backup file content
@@ -208,6 +407,9 @@ class RestoreCoreMixin:
         Returns:
             Dict with restore results
         """
+        if container.format_version_of(backup_bytes) == container.FORMAT_VERSION_V4:
+            return self._restore_v4(io.BytesIO(backup_bytes), password, mode)
+
         # Detect format from magic bytes
         if len(backup_bytes) >= 4 and backup_bytes[:4] == self.MAGIC:
             master_key, backup_data = self._decrypt_framed(backup_bytes, password)
@@ -229,27 +431,95 @@ class RestoreCoreMixin:
                     "Backup checksum mismatch: the archive is corrupted. "
                     "Nothing has been changed.")
 
+        return self._restore_payload(backup_data, master_key, mode)
+
+    def restore_backup_from_path(self, path, password: str, *,
+                                 mode: str = 'replace') -> Dict[str, Any]:
+        """Restore the archive at `path`: a v4 is streamed, an older one read whole."""
+        with open(path, 'rb') as stream:
+            return self.restore_backup_from_stream(stream, password, mode=mode)
+
+    def restore_backup_from_stream(self, stream, password: str, *,
+                                   mode: str = 'replace') -> Dict[str, Any]:
+        """Restore from a seekable binary stream positioned at the archive's start.
+
+        v1 to v3 are bounded by BACKUP_MAX_UPLOAD_MB before they are read into
+        memory; a v4 never is, its chunks are bounded one by one.
+        """
+        start = stream.tell()
+        head = stream.read(container.HEADER_PREFIX_SIZE)
+        stream.seek(start)
+        if container.format_version_of(head) == container.FORMAT_VERSION_V4:
+            return self._restore_v4(stream, password, mode)
+        size = stream.seek(0, io.SEEK_END) - start
+        stream.seek(start)
+        container.refuse_oversized_size(size)
+        return self.restore_backup(stream.read(), password, mode=mode)
+
+    def _restore_v4(self, stream, password: str, mode: str) -> Dict[str, Any]:
+        """Sections land on disk as their chunks are read; the restore loads them on demand."""
+        with SectionStore() as store:
+            master_key = self._read_v4(stream, password, store)
+            return self._restore_payload(store, master_key, mode)
+
+    def _restore_payload(self, backup_data, master_key: bytes, mode: str) -> Dict[str, Any]:
+        """Everything after decryption: a payload dict, or a v4 `SectionStore`."""
+        # Nothing reaches the disk before the commit; after it, a file that cannot be written
+        # is only retried, so a directory this process cannot write refuses the restore here
+        refused = unwritable_dirs()
+        if refused:
+            raise RestoreFilesUnwritable(
+                "The restore was refused: this server cannot write to "
+                f"{', '.join(refused)}. Nothing has been changed.")
         # Everything the payload claims about itself is checked here, before
         # the first write: a schema this version cannot read, or a section
         # holding fewer rows than the archive says it holds, must not be
         # discovered halfway through a restore.
         self._check_payload_schema(backup_data)
-
-        # An archive of metadata alone restores nothing. Announcing it as a
-        # success made the caller revoke every session and ask for a restart
-        # over a file that changed not one row.
+        # Shapes first: it compares no text, and the rewrite reads identities as values
+        refuse_containers_in_columns(backup_data)
+        # PostgreSQL stores no NUL; SQLite keeps what it stored, identities included. Before
+        # every other check, plan and rename: they compare the rewritten text alone
+        nul_warnings = (escape_nul_in_archive(backup_data, set(SECTIONS) | RESTORED_SECTIONS)
+                        if db.session.get_bind().dialect.name == 'postgresql' else [])
+        self._check_serial_duplicates(backup_data)
+        upgrade_archived_permissions(backup_data)
+        windows_warnings: List[str] = []
+        # Before the profiles: their section is what marks a 3.0 archive
+        upgrade_archived_tsa_signer(backup_data)
+        upgrade_archived_windows_profiles(backup_data, windows_warnings)
+        if mode not in ('replace', 'merge'):
+            raise BackupSchemaError(
+                f"Unknown restore mode {mode!r}: use 'replace' (the archive "
+                "becomes the instance) or 'merge' (the archive is added to it)")
+        pruned = (self._sections_the_archive_replaces(backup_data)
+                  if mode == 'replace' else set())
+        # Before the plan, which finds these rows again by name.
+        ambiguous_references: List[str] = []
+        displaced: Dict[str, set] = {}
+        # An archive of metadata alone restores nothing (no session revoked, no restart).
+        # Counted before any row is left out: a provider a merge leaves out was carried.
         carried = sorted(
             name for name in SECTIONS
-            if backup_data.get(name)
+            if _carries(backup_data, name)
         )
+        # One SSO provider per type at the end, whatever the mode (restore/sso_providers.py)
+        refuse_archived_shared_types(backup_data)
+        sso_warnings: List[str] = []
+        name_blank_providers(backup_data, sso_warnings)
+        settle_provider_types(backup_data, 'sso_providers' in pruned, sso_warnings, displaced)
+        renamed_here: Dict[str, dict] = {}
+        renamed = rename_clashing_rows(backup_data, ambiguous_references,
+                                       replacing=frozenset(pruned), displaced=displaced,
+                                       renamed_here=renamed_here)
 
         # Named before anything is written, so the answer can say what this
         # version will not put back even though the archive carries it.
         not_restored = sorted(
-            name for name, value in backup_data.items()
+            name for name in backup_data.keys()
             if name not in ('metadata', 'checksum')
             and name not in RESTORED_SECTIONS
-            and value
+            and _carries(backup_data, name)
         )
         if not_restored:
             logger.warning(
@@ -280,8 +550,11 @@ class RestoreCoreMixin:
             'acme_local_domains': 0,
             'https_server': 0,
             'revoked_serials': 0,
+            'crl_number_counters': 0,
             'sections_not_restored': not_restored,
             'sections_carried': carried,
+            'renamed': renamed,
+            'ambiguous_references': ambiguous_references,
         }
 
         # A key that is not its certificate's was recorded when the archive
@@ -298,47 +571,144 @@ class RestoreCoreMixin:
         # Nothing has been written yet, and nothing will be until the plan
         # is built: it decides which row here each archived row is, and what
         # each reference resolves to on this installation.
-        plan = RestorePlan.build(backup_data)
+        # Orders this installation moved on with: kept in a merge, named in a replacement
+        order_warnings = keep_newer_orders(backup_data, mode)
+        # The progress counts the rows written from here on
+        expect_rows(sum(section_length(backup_data, name) for name in backup_data.keys()
+                        if name in RESTORED_SECTIONS and section_kind(backup_data, name) == 'list'))
+        checkpoint('plan')
+        plan = RestorePlan.build(backup_data, pruned=pruned, merging=mode == 'merge')
+        plan.warnings.extend(nul_warnings + order_warnings + windows_warnings + sso_warnings)
         for warning in plan.warnings:
             logger.warning("Restore: %s", warning)
+        built_with = len(plan.warnings)
+        from .restore_extended import refuse_archived_shared_keys
+        refuse_archived_shared_keys(backup_data, plan)
 
-        # Files are written to a staging directory during the transaction and
-        # published once it has committed, so the database and the files on
-        # disk can never disagree about whether the restore happened.
-        if mode not in ('replace', 'merge'):
-            raise BackupSchemaError(
-                f"Unknown restore mode {mode!r}: use 'replace' (the archive "
-                "becomes the instance) or 'merge' (the archive is added to it)")
+        # No file is written here: the rows commit with a new files generation and the
+        # list of paths they no longer name; each node's reconciliation then follows them.
         results['mode'] = mode
+        # A merge never lowers a revocation made here, of a certificate or a CA (_kept_revocation)
+        self._merging = mode == 'merge'
+        self._kept_revocations = []
+        # SSH certificates revoked with their serial's revoked holder: audited after the commit
+        self._ssh_aligned = {}
 
-        staged = StagedFiles()
+        aligned = []
         try:
-            with single_transaction():
-                self._apply_all(backup_data, results, master_key, plan, staged)
+            with single_transaction(results), insert_file_writes_suspended():
+                # Every file the rows have now; what they still name afterwards is struck out
+                generation = advance_generation() if carried else None
+                if generation is not None:
+                    record_removal_candidates(generation)
+                from services.hsm import key_binding
+                # A key two authorities held before the restore is not the restore's doing
+                shared_before = set(key_binding.shared_keys())
+                token_shared_before = set(key_binding.shared_token_keys())
+                # Before a replacement removes certificates issued here: their serials stay given out
+                SSHSerials.raise_counters(SSHSerials.session_run)
+                replacement = None
+                if mode == 'replace':
+                    # Removed before the writes, so what they free is free
+                    replacement = plan_replacement(backup_data, plan, pruned, displaced=displaced,
+                                                   renamed_here=renamed_here)
+                    prune_doomed_settings(replacement, plan, deferred_keys(
+                        backup_data.get('configuration') if isinstance(
+                            backup_data.get('configuration'), dict) else {}))
+                    replacement = remove_before_writes(replacement)
+                    plan.refresh()
+
+                self._apply_all(backup_data, results, master_key, plan)
 
                 # Sections are applied in an order that cannot satisfy every
                 # reference at once, so they are resolved again now that every
                 # row exists: this is where an authority finds the HSM key the
                 # same restore has just created.
+                checkpoint('relink')
                 results['relinked'] = relink_references(backup_data, plan)
+                link_restored_connectors(backup_data)
+                results['repairs'] = replay_repairs(backup_data, plan)
+                db.session.flush()
+                # The rows written take the revocation their CA records, as the hourly pass does
+                aligned = self._align_restored_revocations(plan) + self._align_kept_revocations()
+                results['revoked_from_records'] = len(aligned)
+                if plan.written.get('acme_client_orders'):
+                    results['acme_client_orders_repaired'] = results['repairs'].get(
+                        '121_acme_renewal_order_duplicates', {'reissued': 0, 'dropped': 0})
+                results['settings'] += restore_setting_references(
+                    backup_data.get('configuration'), plan)
+                results['chain_variant_fallbacks'] = list(plan.chain_variant_fallbacks)
 
-                if mode == 'replace':
-                    results['removed'] = self._remove_what_the_archive_omits(
-                        backup_data, plan)
+                if replacement is not None:
+                    results.update(remove_after_writes(replacement).report())
+                # On the final rows: an authority a replacement removes after the writes holds nothing
+                db.session.flush()
+                self._ssh_aligned.update(SSHSerials.settle_marks(SSHSerials.session_run))
+                results['ssh_revoked_with_serial'] = len(self._ssh_aligned)
+                aligned.extend(SSHSerials.revocation_entries(SSHSerials.session_run, self._ssh_aligned))
+                SSHSerials.raise_counters(SSHSerials.session_run)
+                self._settle_local_emails(backup_data)
+                for key_id, held in key_binding.shared_keys().items():
+                    if key_id not in shared_before:
+                        raise BackupSchemaError(
+                            f"Cannot restore: HSM key '{key_binding.label_of(key_id)}' would back both the "
+                            f"{held[0]} and the {held[1]}. An HSM key backs one authority only; "
+                            "nothing has been changed.")
+                # Two key rows naming one token key are one key (refuse_same_token_key)
+                for (first, second), held in key_binding.shared_token_keys().items():
+                    if (first, second) not in token_shared_before:
+                        raise BackupSchemaError(
+                            f"Cannot restore: HSM keys '{key_binding.label_of(first)}' and "
+                            f"'{key_binding.label_of(second)}' are one token key and would back both the "
+                            f"{held[0]} and the {held[1]}. An HSM key backs one authority only; "
+                            "nothing has been changed.")
+                # Lockouts are keyed by user id and name, which either mode may hand to
+                # another account; the sessions they guard are revoked after any restore
+                from models.second_factor_failure import SecondFactorFailure
+                db.session.execute(db.delete(SecondFactorFailure))
+                # Before the warnings are reported: a keytab it cannot serve is one of them
+                keytab_published = self._publish_restored_keytab(backup_data, plan)
+                results['left_out'] = list(plan.left_out)
+                # What applying the rows had to warn about reaches the log and the result
+                for warning in dict.fromkeys(plan.warnings[built_with:]):
+                    logger.warning("Restore: %s", warning)
+                results['warnings'] = list(dict.fromkeys(plan.warnings))
+                results['dropped_secrets'] = list(plan.dropped_fields)
 
-                # Published inside the transaction, so a file that cannot be
-                # placed rolls the database back with it. The window that
-                # remains is the commit itself, and it is compensated below.
-                staged.publish()
-        except Exception:
-            # The commit is the last thing the block does: if it is what
-            # failed, the files are already in place and describe a restore
-            # that did not happen.
-            staged.unpublish()
-            staged.discard()
-            raise
-        finally:
-            staged.discard()
+                if generation is not None:
+                    keep_named_paths()
+                    results['files'] = {'generation': generation,
+                                        'removals': removals_listed(generation)}
+        except (IntegrityError, DataError) as exc:
+            if isinstance(exc, DataError) and not is_value_too_long(exc):
+                raise
+            conflict = conflict_from_integrity_error(exc)
+            logger.warning("Restore refused by the database: %s", conflict)
+            raise conflict from exc
+
+        if keytab_published:
+            self._write_keytab_here()
+
+        from services.audit_service import AuditService
+        for ca in results.pop('cabf_mode_restored', None) or ():
+            change = 'off -> on' if ca.cabf_mode else 'on -> off'
+            AuditService.log_action(action='ca_updated', resource_type='ca', resource_id=ca.id,
+                                    resource_name=ca.descr, username='system', success=True,
+                                    details=f'CA {ca.descr} restored: cabf_mode {change}')
+
+        if aligned:
+            from services.audit_service import AuditService
+            for entry in aligned:
+                AuditService.log_action(username='system', **entry)
+
+        if results.get('truststore_private_keys_removed'):
+            from services.audit_service import AuditService
+            from utils.trust_pem import REMOVED_ACTION, removal_warning
+            for entry in results['truststore_private_keys_removed']:
+                AuditService.log_action(
+                    action=REMOVED_ACTION, resource_type='truststore', resource_id=entry['id'],
+                    resource_name=entry['name'], username='system', success=True,
+                    details=removal_warning(entry['id'], entry['name'], entry['fingerprint_sha256']))
 
         from utils import admin_allowlist
         admin_allowlist.invalidate_cache()
@@ -360,6 +730,75 @@ class RestoreCoreMixin:
         return results
 
     @staticmethod
+    def _publish_restored_keytab(backup_data, plan) -> bool:
+        """The profiles' section restored: the keytab file every node writes is rebuilt from
+        them and the other nodes reload it, in the restore's transaction."""
+        if section_kind(backup_data, 'windows_enrollment_profiles') != 'list':
+            return False
+        from services import cluster_commands, windows_profiles
+        db.session.flush()
+        try:
+            windows_profiles.publish_keytab(actor='restore')
+        except ValueError as exc:
+            plan.warnings.append(f"windows_enrollment_profiles: the keytab is not served: {exc}")
+            return False
+        cluster_commands.emit(cluster_commands.RELOAD_KEYTAB)
+        return True
+
+    @staticmethod
+    def _write_keytab_here() -> None:
+        from services.kerberos import negotiate_auth
+        try:
+            negotiate_auth.write_stored_keytab()
+        except (OSError, ValueError) as exc:
+            logger.error("Restore: the Kerberos keytab file was not written on this node: %s", exc)
+
+    @staticmethod
+    def _align_restored_revocations(plan) -> List[Dict[str, Any]]:
+        """Mark the certificate rows the restore wrote from their CA's records (the hourly
+        pass's function, limited to them); returns their audit entries, logged after the commit."""
+        from services.cert.issued_lookup import apply_persisted_revocations
+        from services.ski_aki_backfill import _marked_entry
+        ids = plan.written.get('certificates')
+        if not ids:
+            return []
+        return [_marked_entry(row, record) for row, record in apply_persisted_revocations(ids)]
+
+    def _align_kept_revocations(self) -> List[Dict[str, Any]]:
+        """A revocation a merge kept here takes its serial's gravest record when that one is
+        graver (``persisted_revocation``): a final row answers the CRL and OCSP with itself."""
+        from services.cert.issued_lookup import row_persisted_revocation
+        from services.ski_aki_backfill import _marked_entry
+        entries = []
+        for row in self.__dict__.get('_kept_revocations', ()):
+            record = row_persisted_revocation(row)
+            if record is not None and _revocation_key(record) < _revocation_key(row):
+                row.revoked_at, row.revoke_reason = record.revoked_at, record.revoke_reason
+                row.invalidity_at = record.invalidity_at or row.invalidity_at
+                entries.append(_marked_entry(row, record))
+        return entries
+
+    @staticmethod
+    def _check_serial_duplicates(backup_data: Dict[str, Any]) -> None:
+        """Refused before any write only when the target carries the unique
+        (caref, serial_number) index; a target whose unique serial index is pending accepts them."""
+        from sqlalchemy import inspect
+        from utils.serial_duplicates import CLEANUP, INDEX, describe, duplicates_in_rows
+        if not any(ix.get('name') == INDEX for ix in inspect(db.engine).get_indexes('certificates')):
+            return
+        if section_kind(backup_data, 'certificates') != 'list':
+            return
+        # A v4 store is read row by row: the section is never loaded for this check
+        rows = (backup_data.iter_rows('certificates') if isinstance(backup_data, SectionStore)
+                else backup_data['certificates'])
+        duplicates = duplicates_in_rows(r for r in ticking(rows) if isinstance(r, dict))
+        if duplicates:
+            raise BackupSchemaError(
+                f"The archive holds {len(duplicates)} serial number(s) shared by certificates "
+                f"of the same CA (certificate refids): {describe(duplicates)}. Nothing has been "
+                f"changed. {CLEANUP} Then take a new backup.")
+
+    @staticmethod
     def _archived_key_mismatches(backup_data: Dict[str, Any]) -> List[str]:
         """The records the archive itself flagged as key/certificate mismatches.
 
@@ -369,7 +808,8 @@ class RestoreCoreMixin:
         """
         metadata = backup_data.get('metadata') or {}
         recorded = metadata.get('key_mismatches')
-        if isinstance(recorded, list) and recorded:
+        # A v4 archive always records the list, so an empty one is an answer
+        if isinstance(recorded, list) and (recorded or isinstance(backup_data, SectionStore)):
             return [str(item) for item in recorded]
 
         found = []
@@ -380,7 +820,7 @@ class RestoreCoreMixin:
         return found
 
     @staticmethod
-    def _remove_what_the_archive_omits(backup_data, plan):
+    def _sections_the_archive_replaces(backup_data):
         """Make the restore a replacement, as the documentation says it is.
 
         Only the sections the archive claims to describe are pruned. An
@@ -395,39 +835,39 @@ class RestoreCoreMixin:
         """
         excluded = set(
             (backup_data.get('metadata') or {}).get('excluded_sections') or [])
-        sections = {name for name, value in backup_data.items()
-                    if name in SECTIONS and isinstance(value, list)
+        sections = {name for name in backup_data.keys()
+                    if name in SECTIONS and section_kind(backup_data, name) == 'list'
                     and name not in excluded}
 
-        if 'users' in sections and not backup_data.get('users'):
+        if 'users' in sections and not section_length(backup_data, 'users'):
             raise BackupSchemaError(
                 "Refusing to restore: this archive carries no users, and a "
                 "replacing restore would remove every account on this server. "
                 "Nothing has been changed."
             )
 
-        return replace_sections(backup_data, plan, sections)
+        return sections
 
-    def _apply_all(self, backup_data, results, master_key, plan, staged):
+    def _apply_all(self, backup_data, results, master_key, plan):
         """Every write of a restore, inside the one transaction."""
         # Core restores
+        checkpoint('core')
         self._restore_users(backup_data, results, plan)
         self._restore_cas(backup_data, results, master_key, plan)
         self._restore_certificates(backup_data, results, master_key, plan)
         self._restore_revoked_serials(backup_data, results, plan)
+        self._restore_crl_number_counters(backup_data, results)
         self._restore_acme_accounts(backup_data, results)
-        self._restore_acme_eab_credentials(backup_data, results)
+        self._restore_acme_eab_credentials(backup_data, results, plan)
         self._restore_settings(backup_data, results)
 
         # No commit here: the whole restore is one transaction, so a failure
         # in a later section cannot leave these entities applied on their own.
         db.session.flush()
 
-        # Regenerate CA/cert files on disk
-        self._regenerate_files(staged)
-
         # RBAC restores
-        self._restore_groups(backup_data, results)
+        checkpoint('rbac')
+        self._restore_groups(backup_data, results, plan)
         self._restore_custom_roles(backup_data, results, plan)
         self._restore_templates(backup_data, results)
         # Settings came back before the templates: point the ACME profile
@@ -436,42 +876,64 @@ class RestoreCoreMixin:
         db.session.flush()
         from services.acme import profiles as acme_profiles
         results['acme_profile_bindings'] = acme_profiles.remap_template_bindings()
-        self._restore_truststore(backup_data, results)
+        self._restore_truststore(backup_data, results, plan)
 
         # Auth restores
+        checkpoint('auth')
         self._restore_sso_providers(backup_data, results)
+        self._restore_legacy_sso_identities(results, plan)
         self._restore_hsm_providers(backup_data, results, plan)
         self._restore_api_keys(backup_data, results, plan)
         self._restore_auth_certificates(backup_data, results, plan)
 
         # Notification restores
+        checkpoint('notifications')
         self._restore_smtp_config(backup_data, results)
         self._restore_notification_config(backup_data, results)
 
         # Policy restores
+        checkpoint('policies')
         self._restore_policies(backup_data, results, plan)
         self._restore_dns_providers(backup_data, results)
         self._restore_acme_domains(backup_data, results, plan)
         self._restore_acme_local_domains(backup_data, results, plan)
 
         # Extended restores
+        checkpoint('extended')
         self._restore_ssh_cas(backup_data, results, master_key, plan)
         self._restore_ssh_certificates(backup_data, results, plan)
         self._restore_microsoft_cas(backup_data, results)
-        self._restore_scan_profiles(backup_data, results)
+        self._restore_scan_profiles(backup_data, results, plan)
         self._restore_hsm_keys(backup_data, results, plan)
         self._restore_approval_requests(backup_data, results, plan)
         self._restore_acme_client_orders(backup_data, results, plan)
-        self._restore_https_files(backup_data, results, staged)
+        self._restore_key_recovery_requests(backup_data, results, plan)
+        self._restore_https_files(backup_data, results, plan)
 
         # Sections the manifest carries and the hand-written restorers never
         # learned about: applied from the manifest, with every column and with
         # references resolved through the plan.
+        checkpoint('generic')
         for name in GENERIC_SECTIONS:
             rows = backup_data.get(name)
             if not rows:
                 continue
+            if name == 'user_sso_identities':
+                rows = self._identities_free_here(rows, plan)
+            elif name == 'discovered_certificates':
+                from services.backup.restore_extended import restored_result_protocols
+                rows = restored_result_protocols(rows, plan)
             results[name] = apply_section(name, rows, plan)
+        if 'generated_keys' not in backup_data:
+            logger.info("Restore: %s key(s) of an archive without generated_keys recorded",
+                        _presume_archived_keys(backup_data))
+        audit_ids.settle(plan)
+
+        # Rows of another installation can name user ids this one has not handed out yet
+        from services.backup import user_id_counter
+        if any(_carries(backup_data, name) for name in user_id_counter.SECTIONS):
+            db.session.flush()
+            user_id_counter.advance_users_counter()
 
     def _restore_users(self, backup_data: Dict, results: Dict, plan) -> None:
         """Restore users from backup data.
@@ -491,6 +953,9 @@ class RestoreCoreMixin:
         """
         from models import User
 
+        # An archive older than user_sso_identities carries the provider on the account row
+        legacy = not _carries(backup_data, 'user_sso_identities')
+        self._legacy_sso_identities = []
         for user_data in backup_data.get('users', []):
             existing = User.query.filter_by(
                 username=user_data['username']).first()
@@ -508,12 +973,176 @@ class RestoreCoreMixin:
 
             if not carried_hash:
                 existing.password_hash = previous_hash
+            # Out of the local e-mail index until its identity rows are back (_settle_local_emails)
+            existing.has_sso_identity = True
+            if legacy and 'auth_source' in user_data:
+                self._legacy_sso_identities.append((existing, user_data))
             results['users'] += 1
 
+        db.session.flush()
+        nested = restore_nested_webauthn(backup_data, plan)
+        if nested:
+            results['webauthn_credentials'] = nested
+
+    def _settle_local_emails(self, backup_data: Dict) -> None:
+        """On the final rows: the refusal of two local accounts on one e-mail, then the flag of
+        every account set from its identity rows, which the local e-mail index checks."""
+        from models.user import sync_sso_flags_in_session
+        self._refuse_shared_local_emails(backup_data)
+        sync_sso_flags_in_session(db.session)
+        db.session.flush()
+
     @staticmethod
-    def _apply_ca_revocation(ca, ca_data: Dict) -> None:
+    def _refuse_shared_local_emails(backup_data: Dict) -> None:
+        """E-mail is unique among local accounts (#136): a restored local account may not share
+        one with another local account here. Said before ix_users_email_local refuses it."""
+        from sqlalchemy import and_, exists
+        from sqlalchemy.orm import aliased
+        from models import User, UserSSOIdentity
+        from .restore.conflict import RestoreConflictError
+
+        mine, other = aliased(User), aliased(User)
+
+        def local(account):
+            # Local in SQL: the cached sso_identities predate the identity rows just restored
+            return ~exists().where(UserSSOIdentity.user_id == account.id)
+
+        names = [row['username'] for row in backup_data.get('users') or []]
+        for start in range(0, len(names), 500):
+            shared = (db.session.query(mine.username, other.username, mine.email)
+                      .join(other, and_(other.email == mine.email, other.id != mine.id))
+                      .filter(mine.username.in_(names[start:start + 500]), mine.email.isnot(None),
+                              mine.email != '', local(mine), local(other))
+                      .order_by(mine.id, other.id).first())
+            if shared is not None:
+                raise RestoreConflictError(
+                    f"Refusing to restore: the local accounts {shared[0]!r} and "
+                    f"{shared[1]!r} would share the e-mail {shared[2]!r}. "
+                    "Nothing has been changed.")
+
+    @staticmethod
+    def _identity_holder(user_id, provider_id, external_id):
+        """The other account here a provider's stable identity opens, if any."""
+        from models import User, UserSSOIdentity
+        if provider_id is None or not external_id:
+            return None
+        return (User.query.join(UserSSOIdentity, UserSSOIdentity.user_id == User.id)
+                .filter(UserSSOIdentity.provider_id == provider_id,
+                        UserSSOIdentity.external_id == external_id, User.id != user_id).first())
+
+    @staticmethod
+    def _skipped_identity(plan, account, provider_id, holder) -> str:
+        from models.sso import SSOProvider
+        provider = db.session.get(SSOProvider, provider_id)
+        warning = (f"user_sso_identities: the identity of account {account!r} at provider "
+                   f"{(provider.name if provider else provider_id)!r} opens the account "
+                   f"{holder.username!r} here, and an identity opens one account only: it is kept "
+                   f"as an orphan of an unknown IdP, which no sign-in takes back; attach a provider "
+                   f"to the account to let it sign in")
+        plan.warnings.append(warning)
+        logger.warning("Restore: %s", warning)
+        return warning
+
+    def _identities_free_here(self, rows, plan):
+        """The archive's identity rows, those whose identity opens another account here made
+        orphans of an unknown IdP: an account without a row nor a password is claimable by name."""
+        from models import User
+        db.session.flush()
+        plan.refresh(['users', 'sso_providers'])
+        kept = []
+        for row in rows:
+            user_id = plan.resolve('user_sso_identities', row, 'user_id')
+            provider_id = plan.resolve('user_sso_identities', row, 'provider_id')
+            row = self._expected_tenant_here(plan, row, user_id)
+            holder = self._identity_holder(user_id, provider_id, row.get('external_id'))
+            if holder is None:
+                kept.append(row)
+                continue
+            account = db.session.get(User, user_id) if user_id is not None else None
+            self._skipped_identity(plan, account.username if account else None, provider_id, holder)
+            kept.append({**row, 'provider_id': None, f'provider_id{REFERENCE_SUFFIX}': None,
+                         'orphan_of': None})
+        return kept
+
+    @staticmethod
+    def _expected_tenant_here(plan, row, user_id):
+        """``row`` with its expected tenant as a sign-in reads it, a lower-case GUID; any other
+        value binds no sign-in and is dropped with a warning."""
+        from models import User
+        from services.oidc_id_token import is_tenant_id
+        value = row.get('expected_tenant')
+        if value is None:
+            return row
+        tenant = value.strip().lower() if isinstance(value, str) else None
+        if is_tenant_id(tenant):
+            return {**row, 'expected_tenant': tenant}
+        account = db.session.get(User, user_id) if user_id is not None else None
+        warning = (f"user_sso_identities: the expected tenant of account "
+                   f"{(account.username if account else None)!r} is not a tenant id (GUID) and "
+                   f"was dropped: an attachment not bound yet without one is bound by no sign-in")
+        plan.warnings.append(warning)
+        logger.warning("Restore: %s", warning)
+        return {**row, 'expected_tenant': None}
+
+    def _restore_legacy_sso_identities(self, results: Dict, plan) -> None:
+        """The identity rows of an archive's account rows that carry their provider (2.254, or
+        3.0 before user_sso_identities), once the providers are back: the same rows an upgrade
+        gives them. A provider this installation does not hold leaves an orphan of an unknown IdP."""
+        from models import UserSSOIdentity
+        from models.sso import SSOProvider
+        from utils.sso_identity_upgrade import identity_rows
+
+        pending = getattr(self, '_legacy_sso_identities', [])
+        if not pending:
+            return
+        db.session.flush()
+        # The archive's reference to a provider, as identity_rows reads it: its number and its
+        # name, placed here by name; None only when the row names no provider at all
+        here = {}
+        accounts = []
+        merging = getattr(self, '_merging', False)
+        for user, row in pending:
+            # A merge keeps the account's own rows; a replace rebuilds them from the archive
+            held = UserSSOIdentity.query.filter_by(user_id=user.id)
+            if merging and held.first() is not None:
+                continue
+            if not merging:
+                held.delete(synchronize_session=False)
+                # The loaded collection still lists the rows the statement deleted
+                db.session.expire(user, ['sso_identities'])
+            name = (row.get('sso_provider_id_ref') or {}).get('name')
+            stored = None
+            if row.get('sso_provider_id') is not None or name:
+                stored = (row.get('sso_provider_id'), name)
+                if stored not in here:
+                    found = SSOProvider.query.filter_by(name=name).first() if name else None
+                    here[stored] = found.id if found else None
+            accounts.append((user.id, row.get('auth_source'), stored,
+                             row.get('sso_external_id'), row.get('sso_orphan_of'),
+                             user.password_hash, user.force_password_change))
+        made = []
+        names = {user.id: user.username for user, _row in pending}
+        for user_id, provider_id, orphan_of, external_id in identity_rows(sorted(accounts), here):
+            holder = self._identity_holder(user_id, provider_id, external_id)
+            if holder is not None:
+                # Kept as an orphan of an unknown IdP, as the upgrade keeps a shared identity
+                self._skipped_identity(plan, names.get(user_id), provider_id, holder)
+                provider_id, orphan_of = None, None
+            made.append((user_id, provider_id, orphan_of, external_id))
+        for user_id, provider_id, orphan_of, external_id in made:
+            identity = UserSSOIdentity(user_id=user_id, provider_id=provider_id, orphan_of=orphan_of)
+            identity.bind(external_id)
+            db.session.add(identity)
+        db.session.flush()
+        self._legacy_sso_identities = []
+        if made:
+            results['user_sso_identities'] = results.get('user_sso_identities', 0) + len(made)
+
+    @staticmethod
+    def _apply_ca_revocation(ca, ca_data: Dict, here_revocation=None) -> None:
         """Carry the CA's revocation state back (#343): a restore that drops
-        it brings a revoked CA back as active and able to sign again."""
+        it brings a revoked CA back as active and able to sign again. A merge
+        keeps ``here_revocation`` (``_kept_revocation``) over a lighter or no revocation."""
         where = f"certificate authority {ca_data.get('refid') or ca_data.get('descr')}"
 
         def _dt_or_none(column, val):
@@ -528,6 +1157,9 @@ class RestoreCoreMixin:
         ca.revoked_at = _dt_or_none('revoked_at', ca_data.get('revoked_at'))
         ca.revoke_reason = ca_data.get('revoke_reason')
         ca.invalidity_at = _dt_or_none('invalidity_at', ca_data.get('invalidity_at'))
+        if here_revocation is not None and (not ca.revoked or _revocation_key(ca) > _revocation_key(here_revocation)):
+            for field, value in vars(here_revocation).items():
+                setattr(ca, field, value)
 
     @staticmethod
     def _apply_ca_fields(ca, ca_data: Dict) -> None:
@@ -555,6 +1187,9 @@ class RestoreCoreMixin:
                                ('aia_ca_issuers_urls', 'set_aia_urls')):
             if column in ca_data and isinstance(ca_data.get(column), list):
                 getattr(ca, setter)(ca_data[column])
+        # An archive from before the upgrade brings back what its migration repaired
+        for column in ('cdp_url', 'ocsp_url', 'aia_ca_issuers_url'):
+            setattr(ca, column, strip_port_zero_from_stored(getattr(ca, column)))
         if 'offline' in ca_data:
             # An offline CA restored as online would hold a passphrase
             # protected key it cannot use and could neither take offline nor
@@ -575,6 +1210,7 @@ class RestoreCoreMixin:
         is not reached when a later section refuses the archive.
         """
         from models.revoked_serial import RevokedSerial
+        from utils.serial_format import canonical_serial
         from .restore.plan import RestorePlan
         from .restore_extended import reindex_reference_targets
 
@@ -583,13 +1219,24 @@ class RestoreCoreMixin:
 
         results.setdefault('revoked_serials', 0)
         results.setdefault('revoked_serials_skipped', 0)
+        # The archive's own leftovers of a lifted hold are not suspensions; nothing here is touched
+        from .restore.repairs import archived_lifted_holds
+        lifted = archived_lifted_holds(backup_data)
+        results['lifted_holds_skipped'] = len(lifted)
+        if lifted:
+            logger.info("Restore: %d hold record(s) an older release left behind a lifted hold "
+                        "not restored", len(lifted))
         # A record whose CA is neither in the database nor in the backup
         # would fail the foreign key on PostgreSQL and abort the whole restore
         known = {ca.refid for ca in CA.query.with_entities(CA.refid).all()}
         known.update(c.get('refid') for c in backup_data.get('certificate_authorities', []) if c.get('refid'))
         for position, rs_data in enumerate(backup_data.get('revoked_serials', [])):
+            tick(1)
+            if position in lifted:
+                continue
             caref = rs_data.get('caref')
-            serial = rs_data.get('serial_number')
+            # An older archive holds any spelling: matched and written in the stored one
+            serial = canonical_serial(rs_data.get('serial_number'))
             if not caref or not serial:
                 # Both columns are NOT NULL on the model, so no export writes
                 # such a row: it used to be dropped without a word, which for
@@ -608,10 +1255,13 @@ class RestoreCoreMixin:
                 logger.warning(f"Revoked serial {serial} skipped: CA {caref} is unknown")
                 results['revoked_serials_skipped'] += 1
                 continue
-            where = f"revoked serial {serial} of CA {caref}"
-            existing = RevokedSerial.query.filter_by(
+            # A refusal names the serial as the archive spells it
+            where = f"revoked serial {rs_data.get('serial_number')} of CA {caref}"
+            here = RevokedSerial.query.filter_by(
                 caref=caref, serial_number=serial
-            ).first()
+            ).order_by(RevokedSerial.id).all()
+            taken = plan.rank('revoked_serials', (caref, str(serial)), rs_data, [r.id for r in here])
+            existing = next((r for r in here if r.id == taken), None)
             valid_to = _archived_datetime(
                 where, 'valid_to', rs_data.get('valid_to')) or utc_now()
             revoked_at = _archived_datetime(
@@ -621,13 +1271,23 @@ class RestoreCoreMixin:
             certificate_id = plan.resolve('revoked_serials', rs_data,
                                           'certificate_id')
             if existing:
-                existing.revoked_at = revoked_at or existing.revoked_at
-                existing.revoke_reason = rs_data.get('revoke_reason')
-                existing.invalidity_at = invalidity_at
+                archived = SimpleNamespace(revoke_reason=rs_data.get('revoke_reason'),
+                                           revoked_at=revoked_at or existing.revoked_at,
+                                           invalidity_at=invalidity_at)
+                # A merge keeps the graver of the two, between equals the earlier
+                if not (getattr(self, '_merging', False)
+                        and _revocation_key(existing) <= _revocation_key(archived)):
+                    existing.revoked_at = archived.revoked_at
+                    existing.revoke_reason = archived.revoke_reason
+                    existing.invalidity_at = archived.invalidity_at
                 existing.valid_to = valid_to
                 existing.certificate_id = certificate_id
+                # An archive older than the column says nothing of the key
+                existing.public_key_sha256 = rs_data.get('public_key_sha256') or existing.public_key_sha256
+                existing.published = _merged_publication(existing.published, rs_data)
+                plan.place('revoked_serials', rs_data, existing)
             else:
-                db.session.add(RevokedSerial(
+                existing = RevokedSerial(
                     caref=caref,
                     serial_number=serial,
                     revoked_at=revoked_at or utc_now(),
@@ -635,8 +1295,30 @@ class RestoreCoreMixin:
                     invalidity_at=invalidity_at,
                     valid_to=valid_to,
                     certificate_id=certificate_id,
-                ))
+                    public_key_sha256=rs_data.get('public_key_sha256'),
+                    published=_archived_publication(rs_data),
+                )
+                db.session.add(existing)
+                plan.place('revoked_serials', rs_data, existing)
             results['revoked_serials'] += 1
+
+    def _restore_crl_number_counters(self, backup_data: Dict, results: Dict) -> None:
+        """Each issuer's CRL number, never lowered: the higher of here and the archive."""
+        from models.crl import CRLNumberCounter
+        for position, row in enumerate(backup_data.get('crl_number_counters') or []):
+            tick(1)   # every row announced by expect_rows is counted, written or left out
+            issuer_key, number = row.get('issuer_key'), row.get('last_number')
+            if (not isinstance(issuer_key, str) or not isinstance(number, int)
+                    or isinstance(number, bool)):
+                raise BackupSchemaError(
+                    f"Invalid backup: CRL number counter {position} is malformed. "
+                    "Nothing has been changed.")
+            counter = CRLNumberCounter.query.filter_by(issuer_key=issuer_key).first()
+            if counter is None:
+                db.session.add(CRLNumberCounter(issuer_key=issuer_key, last_number=number))
+            elif number > (counter.last_number or 0):
+                counter.last_number = number
+            results['crl_number_counters'] += 1
 
     def _restore_cas(self, backup_data: Dict, results: Dict, master_key: bytes,
                      plan=None) -> None:
@@ -653,6 +1335,8 @@ class RestoreCoreMixin:
         # build one, so references still land on the row the archive names
         # rather than on whatever holds that number here.
         plan = plan if plan is not None else RestorePlan.build(backup_data)
+        from .restore_extended import _refuse_a_taken_key
+        taken = {}
 
         for ca_data in backup_data.get('certificate_authorities', []):
             ca = CA.query.filter_by(refid=ca_data['refid']).first()
@@ -660,15 +1344,16 @@ class RestoreCoreMixin:
             # Decrypt private key if encrypted
             prv_pem = None
             if ca_data.get('private_key_pem_encrypted'):
-                prv_pem = self._decrypt_private_key(
-                    ca_data['private_key_pem_encrypted'],
-                    master_key
-                )
+                prv_pem = self._decrypt_archived_key(
+                    ca_data['private_key_pem_encrypted'], master_key, f"CA {ca_data['refid']}")
             prv_b64 = base64.b64encode(prv_pem.encode()).decode() if prv_pem else None
             if prv_b64:
                 from security.encryption import encrypt_private_key
                 prv_b64 = encrypt_private_key(prv_b64)
 
+            # Read before apply_columns writes the archive's revocation columns
+            here_revocation = _kept_revocation(self, ca)
+            was_in_mode = bool(ca is not None and ca.cabf_mode)
             if ca is None:
                 # descr and crt are NOT NULL; both are overwritten below
                 ca = CA(refid=ca_data['refid'], descr=ca_data.get('descr'), crt='')
@@ -692,8 +1377,12 @@ class RestoreCoreMixin:
             ca.serial_number = ca_data.get('serial_number') or ca.serial_number
             ca.ski = ca_data.get('ski') or ca.ski
             self._apply_ca_fields(ca, ca_data)
-            self._apply_ca_revocation(ca, ca_data)
+            self._apply_ca_revocation(ca, ca_data, here_revocation)
+            _refuse_a_taken_key(ca, taken)
+            if bool(ca.cabf_mode) != was_in_mode:
+                results.setdefault('cabf_mode_restored', []).append(ca)
             results['cas'] += 1
+        _refuse_mode_beside_older_nodes(results.get('cabf_mode_restored') or ())
 
     def _restore_certificates(self, backup_data: Dict, results: Dict, master_key: bytes,
                               plan=None) -> None:
@@ -706,16 +1395,17 @@ class RestoreCoreMixin:
         """
         plan = plan if plan is not None else RestorePlan.build(backup_data)
 
+        written = []
+        kept_revocations = self.__dict__.setdefault('_kept_revocations', [])
         for cert_data in backup_data.get('certificates', []):
             cert = Certificate.query.filter_by(refid=cert_data['refid']).first()
 
             # Decrypt private key if encrypted
             prv_pem = None
             if cert_data.get('private_key_pem_encrypted'):
-                prv_pem = self._decrypt_private_key(
-                    cert_data['private_key_pem_encrypted'],
-                    master_key
-                )
+                prv_pem = self._decrypt_archived_key(
+                    cert_data['private_key_pem_encrypted'], master_key,
+                    f"certificate {cert_data['refid']}")
 
             prv_b64 = None
             if prv_pem:
@@ -723,6 +1413,9 @@ class RestoreCoreMixin:
                 from security.encryption import encrypt_private_key
                 prv_b64 = encrypt_private_key(prv_b64)
 
+            here_state = None if cert is None else SimpleNamespace(
+                revoked=cert.revoked, revoked_at=cert.revoked_at,
+                revoke_reason=cert.revoke_reason, invalidity_at=cert.invalidity_at)
             if cert is None:
                 # descr is NOT NULL; overwritten by apply_columns below
                 cert = Certificate(refid=cert_data['refid'],
@@ -731,7 +1424,8 @@ class RestoreCoreMixin:
 
             # Every column of the section, references resolved through the
             # plan; the PEMs and the key are `handled` and set right after.
-            apply_columns(cert, 'certificates', cert_data, plan)
+            if not apply_columns(cert, 'certificates', cert_data, plan):
+                continue    # left out, and listed: nothing more is written for it
 
             cert.crt = (
                 base64.b64encode(cert_data['certificate_pem'].encode()).decode()
@@ -747,6 +1441,7 @@ class RestoreCoreMixin:
             if prv_b64:
                 cert.prv = prv_b64
             where = f"certificate {cert_data.get('refid')}"
+            here_revocation = _kept_revocation(self, here_state)
             cert.revoked = bool(cert_data.get('revoked', False))
             cert.revoked_at = _archived_datetime(where, 'revoked_at',
                                                  cert_data.get('revoked_at'))
@@ -754,24 +1449,41 @@ class RestoreCoreMixin:
             if 'invalidity_at' in cert_data:
                 cert.invalidity_at = _archived_datetime(
                     where, 'invalidity_at', cert_data.get('invalidity_at'))
+            if here_revocation is not None and (not cert.revoked or _revocation_key(cert) > _revocation_key(here_revocation)):
+                for field, value in vars(here_revocation).items():
+                    setattr(cert, field, value)
+                kept_revocations.append(cert)
             cert.archived = bool(cert_data.get('archived', False))
+            written.append(cert)
             results['certificates'] += 1
+            if len(written) % PEM_RELEASE_ROWS == 0:
+                _release_pems(written[-PEM_RELEASE_ROWS:])
+        db.session.flush()
+        _release_pems(written[-(len(written) % PEM_RELEASE_ROWS or PEM_RELEASE_ROWS):])
+        plan.written.setdefault('certificates', set()).update(cert.id for cert in written)
 
     def _restore_acme_accounts(self, backup_data: Dict, results: Dict) -> None:
         """Restore ACME accounts from backup data (RFC 8555)"""
         for acme_data in backup_data.get('acme_accounts', []):
+            tick(1)   # every row announced by expect_rows is counted, written or left out
             account_id = acme_data.get('account_id')
             jwk_thumbprint = acme_data.get('jwk_thumbprint')
             if not account_id or not jwk_thumbprint or not acme_data.get('jwk'):
                 continue
             existing = AcmeAccount.query.filter_by(account_id=account_id).first()
+            target = existing
+            held = held_here('acme_accounts', existing, getattr(self, '_merging', False))
             if existing:
-                existing.jwk = acme_data['jwk']
-                existing.jwk_thumbprint = jwk_thumbprint
+                # RFC 8555 §7.3.5: in a merge the account here is the truth on its key, so a key
+                # rolled over after the archive (often a compromised one) never authenticates again
+                if not getattr(self, '_merging', False):
+                    existing.jwk = acme_data['jwk']
+                    existing.jwk_thumbprint = jwk_thumbprint
                 existing.contact = acme_data.get('contact')
                 existing.status = acme_data.get('status', 'valid')
                 existing.terms_of_service_agreed = acme_data.get('terms_of_service_agreed', False)
                 existing.external_account_binding = acme_data.get('external_account_binding')
+                put_back('acme_accounts', existing, held)
             else:
                 new_acme = AcmeAccount(
                     account_id=account_id,
@@ -783,9 +1495,11 @@ class RestoreCoreMixin:
                     external_account_binding=acme_data.get('external_account_binding'),
                 )
                 db.session.add(new_acme)
+                target = new_acme
+            _archived_timestamps(target, f"ACME account {account_id}", acme_data)
             results['acme_accounts'] += 1
 
-    def _restore_acme_eab_credentials(self, backup_data: Dict, results: Dict) -> None:
+    def _restore_acme_eab_credentials(self, backup_data: Dict, results: Dict, plan=None) -> None:
         """Restore ACME EAB credentials from backup data (RFC 8555).
 
         The whole section used to sit inside one `except Exception`, so a
@@ -797,7 +1511,11 @@ class RestoreCoreMixin:
         from models.acme_models import AcmeEabCredential
 
         results.setdefault('acme_eab_credentials', 0)
-        for eab in backup_data.get('acme_eab_credentials', []):
+        rows = backup_data.get('acme_eab_credentials', [])
+        if rows and plan is None:
+            plan = RestorePlan.build(backup_data)
+        for eab in rows:
+            tick(1)   # every row announced by expect_rows is counted, written or left out
             kid = eab.get('kid')
             if not kid or not eab.get('hmac_key_b64'):
                 continue
@@ -807,7 +1525,11 @@ class RestoreCoreMixin:
             revoked_at = _archived_datetime(where, 'revoked_at', eab.get('revoked_at'))
             existing = AcmeEabCredential.query.filter_by(kid=kid).first()
             target = existing
+            held = held_here('acme_eab_credentials', existing, getattr(self, '_merging', False))
+            created_by = _eab_user_link(eab, 'created_by_user_id', existing, plan)
+            revoked_by = _eab_user_link(eab, 'revoked_by_user_id', existing, plan)
             if existing:
+                existing.created_by_user_id = created_by
                 existing.hmac_key_b64 = eab['hmac_key_b64']
                 existing.label = eab.get('label')
                 existing.notes = eab.get('notes')
@@ -815,20 +1537,21 @@ class RestoreCoreMixin:
                 existing.used_at = used_at
                 existing.used_by_account_id = eab.get('used_by_account_id')
                 existing.revoked_at = revoked_at
-                existing.revoked_by_user_id = eab.get('revoked_by_user_id')
+                existing.revoked_by_user_id = revoked_by
                 existing.expires_at = expires_at
+                put_back('acme_eab_credentials', existing, held, plan)
             else:
                 new_eab = AcmeEabCredential(
                     kid=kid,
                     hmac_key_b64=eab['hmac_key_b64'],
                     label=eab.get('label'),
                     notes=eab.get('notes'),
-                    created_by_user_id=eab.get('created_by_user_id'),
+                    created_by_user_id=created_by,
                     expires_at=expires_at,
                     used_at=used_at,
                     used_by_account_id=eab.get('used_by_account_id'),
                     revoked_at=revoked_at,
-                    revoked_by_user_id=eab.get('revoked_by_user_id'),
+                    revoked_by_user_id=revoked_by,
                     status=eab.get('status', 'active'),
                 )
                 db.session.add(new_eab)
@@ -840,6 +1563,14 @@ class RestoreCoreMixin:
                 if limits is not None and not isinstance(limits, str):
                     raise BackupSchemaError(f"{where}: allowed_domains is not JSON text")
                 target._allowed_domains = limits
+            # Validation types, profiles and quotas (#491): the same JSON text, NULL lifting nothing
+            for column in ('allowed_validation_types', 'allowed_profiles', 'quotas'):
+                if column in eab:
+                    value = eab[column]
+                    if value is not None and not isinstance(value, str):
+                        raise BackupSchemaError(f"{where}: {column} is not JSON text")
+                    setattr(target, f'_{column}', value)
+            _archived_timestamps(target, where, eab)
             results['acme_eab_credentials'] += 1
 
     def _restore_settings(self, backup_data: Dict, results: Dict) -> None:
@@ -852,7 +1583,11 @@ class RestoreCoreMixin:
         else:
             config_data = configuration.get('settings', {})
         from utils import admin_allowlist
+        # Settings naming a row by number wait for that row: see restore/setting_refs.py
+        deferred = deferred_keys(configuration if isinstance(configuration, dict) else {})
         for key, value in config_data.items():
+            if installation.is_local_setting(key) or key in deferred:
+                continue    # this database's own, never the source's
             if key == admin_allowlist.CONFIG_KEY and admin_allowlist.restored_value_locks_out(value):
                 if admin_allowlist.disabled_by_env():
                     logger.warning(
@@ -871,106 +1606,18 @@ class RestoreCoreMixin:
                 new_config = SystemConfig(key=key, value=value)
                 db.session.add(new_config)
             results['settings'] += 1
+        # The chain repair's counts described the database before the restore: none until its next pass
+        from services.ski_aki_backfill import REQUEST_KEY as REPAIR_REQUEST_KEY, STATS_KEY as REPAIR_STATS_KEY
+        SystemConfig.query.filter(SystemConfig.key.in_((REPAIR_STATS_KEY, REPAIR_REQUEST_KEY))) \
+            .delete(synchronize_session=False)
+        # An archive older than 3.7 sets EST in days alone: no seconds of this instance outlive it (#477)
+        if 'est_validity_days' in config_data and 'est_validity_seconds' not in config_data:
+            stale = SystemConfig.query.filter_by(key='est_validity_seconds').first()
+            if stale is not None:
+                stale.value = ''
 
         # Settings the archive carries in the clear because they are stored
         # encrypted: written back encrypted with this installation's key.
         results['encrypted_settings'] = restore_encrypted_settings(
             configuration if isinstance(configuration, dict) else {},
-            (configuration or {}).get('encrypted_settings') or [])
-
-    def _regenerate_files(self, staged) -> None:
-        """Write the files that materialise the restored rows on disk.
-
-        Every failure here used to be `pass`: a restore that could not write
-        a single file still reported success. Two kinds are distinguished,
-        because they do not mean the same thing.
-
-        A write that fails — no space left, a read-only directory — stops the
-        restore. It runs inside the transaction, so the rows go back with it
-        and the instance stays as it was, which is the only outcome that
-        matches what the caller is told.
-
-        The certificate and CSR files are staged rather than written in
-        place, and published with the rest once the transaction has
-        committed: written directly, a restore that failed afterwards left
-        every certificate file holding the archive's content while the rows
-        had gone back to what they were. The key mirrors are the exception
-        and stay a direct write, because mirroring is also a *removal* when
-        database encryption is on, which staging does not express; each one
-        is atomic on its own (see ``mirror_private_key``).
-
-        Material that cannot be decoded is a warning naming the row, and the
-        restore goes on. This walks every authority and certificate in the
-        database, not only the ones the archive carried: a row whose stored
-        key predates this installation's KEY_ENCRYPTION_KEY was already
-        unreadable before the restore, so nothing is lost by not mirroring
-        it, and refusing would make an instance holding one such row
-        impossible to restore at all. What the archive itself brought cannot
-        land here: it was just encoded by this process, a few lines above.
-        """
-        from utils.file_naming import ca_cert_path, ca_key_path, cert_cert_path, cert_key_path, cert_csr_path
-        from utils.key_codec import load_pem_bytes
-
-        for ca in CA.query.all():
-            if ca.crt:
-                try:
-                    cert_pem = base64.b64decode(ca.crt)
-                except (ValueError, TypeError) as exc:
-                    logger.warning(
-                        "Restore: the stored certificate of CA %s could not be "
-                        "decoded (%s); its file was not written", ca.id, exc)
-                else:
-                    Config.CA_DIR.mkdir(parents=True, exist_ok=True)
-                    staged.stage(ca_cert_path(ca), cert_pem, mode=0o644)
-            if ca.prv:
-                try:
-                    prv_pem = load_pem_bytes(ca.prv, context=f"CA {ca.id}")
-                except ValueError as exc:
-                    logger.warning(
-                        "Restore: the stored key of CA %s could not be read "
-                        "(%s); it was not mirrored on disk", ca.id, exc)
-                else:
-                    mirror_private_key(
-                        ca_key_path(ca), prv_pem, context=f"restored CA {ca.id}"
-                    )
-
-        for cert in Certificate.query.all():
-            if cert.crt:
-                try:
-                    cert_pem_bytes = base64.b64decode(cert.crt)
-                except (ValueError, TypeError) as exc:
-                    logger.warning(
-                        "Restore: the stored certificate %s could not be "
-                        "decoded (%s); its file was not written", cert.id, exc)
-                else:
-                    Config.CERT_DIR.mkdir(parents=True, exist_ok=True)
-                    staged.stage(cert_cert_path(cert), cert_pem_bytes,
-                                 mode=0o644)
-            if cert.csr:
-                try:
-                    csr_data = cert.csr
-                    if csr_data.startswith('-----BEGIN'):
-                        csr_bytes = csr_data.encode('utf-8')
-                    else:
-                        csr_bytes = base64.b64decode(csr_data)
-                except (ValueError, TypeError, AttributeError) as exc:
-                    logger.warning(
-                        "Restore: the stored CSR of certificate %s could not "
-                        "be decoded (%s); its file was not written",
-                        cert.id, exc)
-                else:
-                    staged.stage(cert_csr_path(cert), csr_bytes, mode=0o644)
-            if cert.prv:
-                try:
-                    prv_pem_bytes = load_pem_bytes(cert.prv, context=f"certificate {cert.id}")
-                except ValueError as exc:
-                    logger.warning(
-                        "Restore: the stored key of certificate %s could not "
-                        "be read (%s); it was not mirrored on disk",
-                        cert.id, exc)
-                else:
-                    mirror_private_key(
-                        cert_key_path(cert),
-                        prv_pem_bytes,
-                        context=f"restored certificate {cert.id}",
-                    )
+            (configuration or {}).get('encrypted_settings') or [], skip=deferred)

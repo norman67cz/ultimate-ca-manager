@@ -8,24 +8,26 @@ from os import environ
 import sys
 from pathlib import Path
 from flask import Flask, jsonify as flask_jsonify, redirect, request
-from flask_cors import CORS
 from flask_migrate import Migrate
 from flask_caching import Cache
 from flask_session import Session
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flasgger import Swagger
 
 # Add backend to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config.settings import get_config, BASE_DIR, redis_url as config_redis_url
+from config.settings import get_config, BASE_DIR, redis_url as config_redis_url, session_store, SESSION_TABLE
+from config.settings import rate_limit_enabled
 from config.https_manager import HTTPSManager
 from models import db, User, SystemConfig
 from websocket import socketio, init_websocket
 from utils.datetime_utils import utc_now
 from utils.key_codec import private_key_to_pem
+from utils.db_url import log_normalised_scheme
 
 # Initialize cache globally
 cache = Cache()
@@ -40,7 +42,7 @@ limiter = Limiter(
 
 @limiter.request_filter
 def _rate_limit_lan_exempt():
-    """Bypass flask-limiter for LAN/loopback/link-local peers.
+    """Bypass flask-limiter for the interface's files, and for LAN/loopback/link-local peers.
 
     UCM is a LAN-deployed PKI: RFC1918, loopback and link-local clients are
     the primary use case, not an attack vector. This mirrors the LAN-trust
@@ -62,7 +64,9 @@ def _rate_limit_lan_exempt():
     attacker-controlled, and the exemption would follow it.
     """
     try:
-        from security.rate_limiter import _is_lan_ip, _get_env_bool
+        from security.rate_limiter import _is_lan_ip, _get_env_bool, is_interface_file
+        if is_interface_file(request):
+            return True
         if not _get_env_bool('RATE_LIMIT_TRUST_LAN', True):
             return False
         return _is_lan_ip(get_remote_address())
@@ -70,9 +74,37 @@ def _rate_limit_lan_exempt():
         return False
 
 
+def run_startup_housekeeping(app):
+    """Files reconciled with the database, a restored HTTPS pair settled, ACME orders reset."""
+    try:
+        with app.app_context():
+            from services.file_regen_service import reconcile_files
+            stats = reconcile_files()
+            app.logger.info(f"File reconciliation at start: {stats}")
+    except Exception as e:
+        app.logger.error(f"File reconciliation failed, retried by its task: {e}")
+
+    try:
+        with app.app_context():
+            from services.https_binding import settle_restored_https
+            settle_restored_https()
+    except Exception as e:
+        app.logger.warning(f"Restored HTTPS certificate not settled (non-fatal): {e}")
+
+    # No auto-poll thread survives a restart: its orders go back to pending
+    try:
+        with app.app_context():
+            from services.acme.order_housekeeping import recover_interrupted_orders
+            recover_interrupted_orders()
+    except Exception as e:
+        app.logger.warning(f"Interrupted ACME orders not recovered (non-fatal): {e}")
+
+
 def create_app(config_name=None):
     """Application factory"""
-    app = Flask(__name__, 
+    # Stamps this process's start before any setting is read (HA cluster commands)
+    import services.cluster_commands  # noqa: F401
+    app = Flask(__name__,
                 static_folder=str(BASE_DIR / "frontend" / "static"),
                 template_folder=str(BASE_DIR / "frontend" / "templates"))
     
@@ -99,6 +131,11 @@ def create_app(config_name=None):
 
     root_logger = _logging.getLogger()
     root_logger.setLevel(_log_level)
+    # One set of these handlers per process: an application built again replaces them
+    for _h in [h for h in root_logger.handlers if getattr(h, '_ucm_root', False)]:
+        root_logger.removeHandler(_h)
+        _h.close()
+    _kept = list(root_logger.handlers)
 
     if _is_docker:
         # Docker: everything to stdout (captured by docker logs)
@@ -123,13 +160,23 @@ def create_app(config_name=None):
             _sh.setFormatter(_log_fmt)
             root_logger.addHandler(_sh)
 
+    for _h in root_logger.handlers:
+        if _h not in _kept:
+            _h._ucm_root = True
+
     # Quiet noisy third-party libraries
     for _lib in ('urllib3', 'gevent', 'geventwebsocket', 'engineio',
                  'socketio', 'werkzeug', 'flask_limiter', 'flask_caching'):
         _logging.getLogger(_lib).setLevel(_logging.WARNING)
 
     app.logger.setLevel(_log_level)
+
+    # Before any database work, after logging so its warnings reach the handlers
+    from utils.ha import validate_ha_config
+    validate_ha_config(config)
     # ─────────────────────────────────────────────────────────────
+    # Here, not where settings read the URL: logging did not exist yet
+    log_normalised_scheme(os.getenv('DATABASE_URL', ''), _logging.getLogger('utils.db_url'))
     
     # Reverse proxy support (handles X-Forwarded-* headers).
     #
@@ -196,24 +243,22 @@ def create_app(config_name=None):
             auto_generate=True
         )
     
-    # Run schema migrations BEFORE SQLAlchemy init (critical for upgrades).
-    # Backend-agnostic: the runner detects FRESH/LEGACY/TRACKED state and
-    # skips legacy SQL migrations on PostgreSQL or fresh installs (schema is
-    # built by SQLAlchemy create_all() instead). See migration_runner.py.
+    # Run schema migrations BEFORE SQLAlchemy init: the runner upgrades a 2.254 or 3.0 database,
+    # refuses any other existing one without writing, and leaves a fresh one to build_fresh_schema
+    # below. See migration_runner.py.
     #
     # Failure here MUST stop startup: continuing with a broken schema causes
     # silent data corruption or 500s on every request. Operators should see
     # the failure immediately and fix it before the service comes back up.
-    from migration_runner import run_all_migrations
+    from migration_runner import _get_db_url
+    from services.scheduler_leader import boot_lock
+    from startup_refusal import migrate_or_refuse
     db_path = config.DATABASE_PATH
     if db_path:
         os.environ.setdefault('DATABASE_PATH', str(db_path))
-    if not run_all_migrations(dry_run=False, verbose=False):
-        raise RuntimeError(
-            "Schema migration failed at startup. Refusing to start with an "
-            "inconsistent database. Check the migration log and fix the issue "
-            "before restarting the service."
-        )
+    # HA: once no restore holds the cluster, one node at a time migrates; the next one finds
+    # nothing left to apply
+    migrate_or_refuse(boot_lock)
     
     # A backend switch that asked for this restart has now been applied: the
     # configuration read above is the new one. Clearing the marker is what
@@ -224,6 +269,11 @@ def create_app(config_name=None):
     # Initialize extensions
     db.init_app(app)
     migrate = Migrate(app, db)
+    # SQLite in WAL from the application's first connection (a no-op on PostgreSQL)
+    from utils import sqlite_journal
+    with app.app_context():
+        for _engine in db.engines.values():
+            sqlite_journal.attach(_engine)
 
     # Write cert/CA files to disk immediately after any INSERT so they are
     # available without waiting for the next service restart.
@@ -233,16 +283,18 @@ def create_app(config_name=None):
     @sa_event.listens_for(_Certificate, 'after_insert')
     def _on_cert_insert(mapper, connection, target):
         try:
-            from services.file_regen_service import write_cert_files
-            write_cert_files(target)
+            from services.file_regen_service import insert_file_writes_enabled, write_cert_files
+            if insert_file_writes_enabled():
+                write_cert_files(target)
         except Exception as e:
             app.logger.warning(f"Could not write files for cert {target.refid}: {e}")
 
     @sa_event.listens_for(_CA, 'after_insert')
     def _on_ca_insert(mapper, connection, target):
         try:
-            from services.file_regen_service import write_ca_files
-            write_ca_files(target)
+            from services.file_regen_service import insert_file_writes_enabled, write_ca_files
+            if insert_file_writes_enabled():
+                write_ca_files(target)
         except Exception as e:
             app.logger.warning(f"Could not write files for CA {target.refid}: {e}")
 
@@ -259,12 +311,43 @@ def create_app(config_name=None):
             app.logger.info("✓ Redis session store enabled")
         except (ImportError, ValueError) as exc:
             reason = "redis library not installed" if isinstance(exc, ImportError) else "unsupported Redis URL"
-            app.logger.warning(f"⚠ {reason}, falling back to filesystem sessions")
-            app.config['SESSION_TYPE'] = 'filesystem'
+            fallback = session_store(None, config.DATABASE_TYPE)
+            app.logger.warning(f"⚠ {reason}, falling back to {fallback} sessions")
+            app.config['SESSION_TYPE'] = fallback
             app.config['SESSION_FILE_DIR'] = config.DATA_DIR / 'sessions'
+            app.config['SESSION_SQLALCHEMY_TABLE'] = SESSION_TABLE
+            app.config.pop('SESSION_REDIS', None)
+    if app.config.get('SESSION_TYPE') == 'sqlalchemy':
+        app.config['SESSION_SQLALCHEMY'] = db
+        app.config.pop('SESSION_FILE_DIR', None)  # no directory to harden
+        # Flask-Session defines its model on each call; a second app in this process must not clash
+        stale = db.metadata.tables.get(app.config['SESSION_SQLALCHEMY_TABLE'])
+        if stale is not None:
+            db.metadata.remove(stale)
     
-    Session(app)
-    
+    # Flask-Session creates its table here: under the HA boot lock, or two nodes
+    # starting on an empty schema both try to create it and one fails
+    with boot_lock(_get_db_url()):
+        Session(app)
+        if app.config.get('SESSION_TYPE') == 'sqlalchemy':
+            from utils.session_store import IsolatedSqlSessionInterface
+            # Same object and model, only the transaction handling differs
+            IsolatedSqlSessionInterface.adopt(app)
+            # The purge filters on expiry; fresh or switched installs never ran upgrade step 138
+            from sqlalchemy import Index
+            model = app.session_interface.sql_session_model
+            try:
+                with app.app_context():
+                    Index(f'ix_{model.__tablename__}_expiry', model.expiry).create(db.engine, checkfirst=True)
+            except Exception as exc:
+                app.logger.warning("Could not create the session expiry index: %s", exc)
+        elif app.config.get('SESSION_TYPE') == 'filesystem':
+            from utils.session_store import GuardedFileSystemSessionInterface
+            GuardedFileSystemSessionInterface.adopt(app)
+        elif app.config.get('SESSION_TYPE') == 'redis':
+            from utils.session_store_redis import GuardedRedisSessionInterface
+            GuardedRedisSessionInterface.adopt(app)
+
     # Ensure session directory exists with correct permissions (filesystem mode).
     # Session files contain CSRF tokens and authenticated user IDs — anyone with
     # read access to /opt/ucm/data/sessions can hijack live sessions. Pin the
@@ -304,6 +387,15 @@ def create_app(config_name=None):
         except OSError as e:
             app.logger.warning("Could not tighten perms on %s: %s", sensitive_dir, e)
 
+    # Uploads spool under DATA_DIR/tmp: the system temp dir may be a small tmpfs
+    from utils.upload_spool import SpoolingRequest, prepare_spool_dir
+    app.config['UPLOAD_SPOOL_DIR'] = prepare_spool_dir(config.DATA_DIR)
+    app.request_class = SpoolingRequest
+    from services.backup.section_store import sweep_stale_stores
+    sweep_stale_stores(spool=app.config['UPLOAD_SPOOL_DIR'])
+    from services.backup.storage import sweep_orphan_spools
+    sweep_orphan_spools()
+
     # Initialize cache
     cache.init_app(app, config={
         'CACHE_TYPE': 'SimpleCache',  # In-memory cache
@@ -311,7 +403,7 @@ def create_app(config_name=None):
     })
     
     # Initialize rate limiter
-    if config.RATE_LIMIT_ENABLED:
+    if rate_limit_enabled():
         limiter.init_app(app)
         app.logger.info("✓ Rate limiting enabled")
     
@@ -320,6 +412,8 @@ def create_app(config_name=None):
     app.logger.info("✓ WebSocket support enabled")
 
     # Flask-SocketIO answers /socket.io/ before any before_request hook runs.
+    from websocket.origin_gate import SocketIOOriginGate
+    app.wsgi_app = SocketIOOriginGate(app.wsgi_app, app)
     from utils.admin_allowlist import SocketIOAllowlistGate, disabled_by_env as _allowlist_off
     app.wsgi_app = SocketIOAllowlistGate(app.wsgi_app, app, trusted_hops=_trusted_hops)
     if _allowlist_off():
@@ -327,38 +421,43 @@ def create_app(config_name=None):
             "UCM_ADMIN_ALLOWLIST_DISABLE is set: the admin source-address "
             "allowlist is not enforced")
     
-    # CORS - dynamic origins (admin base URL + localhost + env extras)
-    class _DynamicCorsOrigins:
-        """Iterable allowlist recomputed from SystemConfig on each CORS check."""
-        def __iter__(self):
-            from utils.public_endpoints import get_cors_origins
-            return iter(get_cors_origins())
-
-        def __contains__(self, origin):
-            from utils.public_endpoints import get_cors_origins
-            return origin in get_cors_origins()
-
-        def __len__(self):
-            from utils.public_endpoints import get_cors_origins
-            return len(get_cors_origins())
-
-    _cors_origins = _DynamicCorsOrigins()
-
-    CORS(app, resources={
-        r"/api/*": {
-            "origins": _cors_origins,
+    # CORS: Flask-CORS's headers, its options resolved per request so the allowlist (admin base
+    # URL + localhost + env extras) is the one stored now; CORS(app) would freeze it at start.
+    import re
+    from urllib.parse import unquote
+    from flask_cors.core import ACL_ORIGIN, get_cors_options, probably_regex, set_cors_headers
+    _cors_resources = [
+        (re.compile(r"/api/*"), {
             "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
             "allow_headers": ["Content-Type", "Authorization", "X-CSRF-Token"],
+            "expose_headers": ["Content-Disposition", "X-Skipped-Certificates", "X-Skipped-Certificates-Count",
+                               "X-Skipped-CAs", "X-Skipped-CAs-Count", "X-Exported-Count"],
             "supports_credentials": True
-        },
-        r"/socket.io/*": {
-            "origins": _cors_origins,
+        }),
+        (re.compile(r"/socket.io/*"), {
             "methods": ["GET", "POST", "OPTIONS"],
             "allow_headers": ["Content-Type", "Authorization"],
             "supports_credentials": True
-        }
-    })
-    
+        }),
+    ]
+
+    @app.after_request
+    def _cors_headers(resp):
+        if resp.headers.get(ACL_ORIGIN):
+            return resp
+        path = unquote(request.path)
+        for pattern, options in _cors_resources:
+            if pattern.match(path):
+                if not request.headers.get('Origin'):
+                    # Not a CORS request: nothing to allow, no database read (health probes)
+                    resp.vary.add('Origin')
+                    return resp
+                from utils.public_endpoints import get_cors_origins
+                # Literal origins only (no '*', no pattern): an Origin is echoed only when listed
+                origins = [o for o in get_cors_origins() if not probably_regex(o)]
+                return set_cors_headers(resp, get_cors_options(app, options, {'origins': origins}))
+        return resp
+
     # Swagger/OpenAPI Documentation
     swagger_config = {
         "headers": [],
@@ -366,7 +465,8 @@ def create_app(config_name=None):
             {
                 "endpoint": 'apispec',
                 "route": '/api/docs/apispec.json',
-                "rule_filter": lambda rule: True,
+                # Paths come from the route table (api/route_table_spec.py), no docstring is parsed
+                "rule_filter": lambda rule: False,
                 "model_filter": lambda tag: True,
             }
         ],
@@ -383,10 +483,11 @@ def create_app(config_name=None):
             "version": config.APP_VERSION,
             "contact": {
                 "name": "UCM Support",
-                "url": "https://github.com/your-org/ucm"
+                "url": "https://github.com/NeySlim/ultimate-ca-manager"
             }
         },
         "basePath": "/api/v2",
+        "paths": {},  # filled from the route table once every blueprint is registered
         "schemes": ["https"],
         "securityDefinitions": {
             "ApiKey": {
@@ -445,7 +546,8 @@ def create_app(config_name=None):
     
     lock_file = os.path.join(DATA_DIR, '.db_init.lock')
     
-    with app.app_context():
+    # The host flock orders this node's processes, the HA boot lock the other nodes
+    with app.app_context(), boot_lock(_get_db_url()):
         # Acquire exclusive lock to ensure only one worker initializes DB
         with open(lock_file, 'w') as lock:
             app.logger.info("Waiting for database initialization lock...")
@@ -453,20 +555,13 @@ def create_app(config_name=None):
             app.logger.info("✓ Database lock acquired")
             
             try:
-                # Check if DB is already initialized by another worker
+                # Registry first, then tables, then any index a cut start left out; a failure stops the start
                 from sqlalchemy import inspect
-                inspector = inspect(db.engine)
-                tables = inspector.get_table_names()
-                
-                fresh_install = not ('users' in tables and 'certificate_authorities' in tables)
-                
-                if not fresh_install:
-                    app.logger.info("✓ Database tables already exist")
+                from migration_runner import start_schema
+                if start_schema(db.engine, db.metadata, db.create_all):
+                    app.logger.info("✓ Database tables created/verified, migration baseline marked")
                 else:
-                    # Create all tables
-                    app.logger.info("Creating database tables...")
-                    db.create_all()
-                    app.logger.info("✓ Database tables created/verified")
+                    app.logger.info("✓ Database tables already exist")
                 
                 # ===== EXTENDED TABLES =====
                 # Import models to register them with SQLAlchemy
@@ -509,19 +604,7 @@ def create_app(config_name=None):
                 
                 app.logger.info(f"✓ All critical tables verified: {', '.join(critical_tables)}")
                 
-                # On fresh install, mark all current legacy migrations as applied
-                # so future migrations from this point forward are the only ones
-                # that run. The schema we just created via SQLAlchemy already
-                # matches (or supersedes) every legacy migration.
-                if fresh_install:
-                    try:
-                        from migration_runner import mark_all_applied
-                        mark_all_applied()
-                        app.logger.info("✓ Migration baseline marked (fresh install)")
-                    except Exception as e:
-                        app.logger.warning(f"Could not mark migration baseline: {e}")
-                
-                # Migrations already run at startup before SQLAlchemy init
+                # Pending migrations ran before SQLAlchemy init; a fresh install recorded its registry above
                 
                 # Run database health check and repair
                 app.logger.info("Running database health check...")
@@ -545,16 +628,39 @@ def create_app(config_name=None):
     app.logger.info("✓ DATABASE INITIALIZATION COMPLETE - Safe to proceed")
     app.logger.info("=" * 60)
     
-    # Regenerate certificate/key files from database if missing
-    try:
+    # ===== HA NODE IDENTIFIER =====
+    # Right after the schema, before anything this node's start changes (housekeeping, scan
+    # recovery, master key): a second live process under this identifier stops here (NodeIdTaken
+    # is a SystemExit); a registry that cannot be read leaves it to the heartbeat
+    from utils.ha import ha_enabled
+    if ha_enabled():
         with app.app_context():
-            from services.file_regen_service import regenerate_all_files
-            stats = regenerate_all_files()
-            if sum(stats.values()) > 0:
-                app.logger.info(f"✓ File regeneration completed: {stats}")
-    except Exception as e:
-        app.logger.warning(f"File regeneration failed (non-fatal): {e}")
-    
+            from services.scheduler_leader import claim_node_at_start
+            try:
+                claim_node_at_start()
+            except Exception as e:
+                db.session.rollback()
+                app.logger.error(f"HA: node identifier not claimed at start: {type(e).__name__}: {e}")
+            # Secrets saved under another key (a former single instance): named, the service starts
+            if os.environ.get('UCM_SCHEDULER_PROCESS') != '1':
+                from services.db_key_rewrap import report_unreadable_at_start
+                report_unreadable_at_start()
+
+    # FIPS mode: each blocker of the readiness check as an ERROR line, on every node; the
+    # operations it names are refused at use, the service itself always starts
+    with app.app_context():
+        try:
+            from services import fips_preflight
+            fips_preflight.log_startup_blockers(app.logger)
+        except Exception as e:
+            app.logger.error(f"FIPS readiness check at startup failed: {type(e).__name__}: {e}")
+
+    # Under gunicorn the scheduler process does this before its loop: the master
+    # leaves the database alone once the workers are forked
+    from services.scheduler_service import supervised
+    if not supervised():
+        run_startup_housekeeping(app)
+
     # Initialize general task scheduler (CRL auto-regen, etc) - AFTER database is ready
     try:
         from services.scheduler_service import init_scheduler
@@ -579,10 +685,98 @@ def create_app(config_name=None):
                 name="acme_order_purge",
                 func=scheduled_purge,
                 interval=21600,
-                description="Purge expired local ACME orders, authorizations and challenges"
+                description="Purge expired local ACME orders, authorizations, challenges and spent nonces"
             )
         except ImportError:
             pass
+
+        # An order a restart cut short resumes once idle, whichever instance restarted
+        try:
+            from services.acme.order_housekeeping import scheduled_order_recovery
+            scheduler.register_task(
+                name="acme_order_recovery",
+                func=scheduled_order_recovery,
+                interval=900,
+                description="Set ACME orders interrupted by a restart back to pending, "
+                            "release proxy TXT records whose deletion a restart lost"
+            )
+        except ImportError:
+            pass
+
+        from security.dek_rotation import scheduled_retire, scheduled_sweep
+        scheduler.register_task(
+            name="dek_retire",
+            func=scheduled_retire,
+            interval=60,
+            description="End the grace period of a key change, drop old data-encryption "
+                        "keys past their retention"
+        )
+        scheduler.register_task(
+            name="dek_sweep",
+            func=scheduled_sweep,
+            interval=86400,
+            description="Rewrite under the current data-encryption key every value still "
+                        "under an old one"
+        )
+
+        from services.sso_sign_in_test_purge import scheduled_purge as purge_sign_in_tests
+        scheduler.register_task(
+            name="sso_sign_in_test_purge",
+            func=purge_sign_in_tests,
+            interval=60,
+            description="Purge OIDC and SAML sign-in tests and their reports past their expiry"
+        )
+
+        from services.ssh_host_service import REVOKED_HOST_SWEEP_SECONDS, sweep_revoked_hosts
+        scheduler.register_task(
+            name="ssh_revoked_host_sweep",
+            func=sweep_revoked_hosts,
+            interval=REVOKED_HOST_SWEEP_SECONDS,
+            description="Revoke the certificates an interrupted SSH host revocation left live"
+        )
+
+        from security.session_key import scheduled_retire as retire_session_key
+        scheduler.register_task(
+            name="session_key_retire",
+            func=retire_session_key,
+            interval=600,
+            description="Drop the previous session key once its grace period is over"
+        )
+
+        from auth.totp import scheduled_encrypt_secrets
+        scheduler.register_task(
+            name="totp_secret_encryption",
+            func=scheduled_encrypt_secrets,
+            interval=900,
+            description="Encrypt under the database key the TOTP secrets still in the clear, "
+                        "once no node older than 3.5 runs"
+        )
+
+        from services.validation_type_catch_up import scheduled_catch_up as validation_type_catch_up
+        scheduler.register_task(
+            name="validation_type_catch_up",
+            func=validation_type_catch_up,
+            interval=900,
+            description="Record the validation type of the certificates a node older than 3.7 "
+                        "wrote during a rolling update, once none runs"
+        )
+
+        from utils.ha import ha_enabled
+        if ha_enabled():
+            from services.cluster_commands import purge_old_commands
+            scheduler.register_task(
+                name="cluster_command_purge",
+                func=purge_old_commands,
+                interval=3600,
+                description="Delete HA cluster commands older than 24 hours"
+            )
+            from services.update_campaign import campaign_tick
+            scheduler.register_task(
+                name="update_campaign",
+                func=campaign_tick,
+                interval=60,
+                description="Move the HA rolling update to its next node"
+            )
 
         # Delivery history does not grow for ever (webhooks, deployments,
         # notifications) — every 6 hours, same cadence as the ACME purge
@@ -639,11 +833,11 @@ def create_app(config_name=None):
         
         # Register ACME auto-renewal task (runs every 6 hours)
         try:
-            from services.acme_renewal_service import scheduled_acme_renewal
+            from services.acme_renewal_service import RENEWAL_PASS_SECONDS, scheduled_acme_renewal
             scheduler.register_task(
                 name="acme_auto_renewal",
                 func=scheduled_acme_renewal,
-                interval=21600,  # 6 hours
+                interval=RENEWAL_PASS_SECONDS,  # 6 hours
                 description="Auto-renew Let's Encrypt certificates"
             )
             app.logger.info("Registered ACME auto-renewal task (every 6 hours)")
@@ -665,11 +859,11 @@ def create_app(config_name=None):
         
         # Register certificate auto-renewal task (runs every 12 hours)
         try:
-            from services.auto_renewal_service import run_auto_renewal_task
+            from services.auto_renewal_service import PASS_INTERVAL, run_auto_renewal_task
             scheduler.register_task(
                 name="cert_auto_renewal",
                 func=run_auto_renewal_task,
-                interval=43200,  # 12 hours
+                interval=int(PASS_INTERVAL.total_seconds()),  # 12 hours
                 description="Auto-renew certificates before expiry"
             )
             app.logger.info("Registered certificate auto-renewal task (every 12 hours)")
@@ -706,30 +900,48 @@ def create_app(config_name=None):
         # Register update check task (hourly tick; the task itself checks at
         # most daily and only installs in the configured window, #301)
         try:
-            from services.updates import scheduled_update_check
+            from services.updates import scheduled_update_check, scheduled_update_result
             scheduler.register_task(
                 name="update_check",
                 func=scheduled_update_check,
                 interval=3600,  # hourly gate for the auto-install window
                 description="Check for available UCM updates (opt-in auto-install)"
             )
+            scheduler.register_task(
+                name="update_result",
+                func=scheduled_update_result,
+                interval=3600,
+                description="Report the outcome of the last update installed on this node",
+                per_node=True
+            )
             app.logger.info("Registered update check task (hourly)")
         except ImportError:
             pass
+
+        # Every node: its certificate and key files follow the rows, after a restore anywhere
+        from services.file_regen_service import reconcile_if_behind
+        scheduler.register_task(
+            name="files_reconcile",
+            func=reconcile_if_behind,
+            interval=60,
+            description="Write and remove this node's certificate and key files after a restore",
+            per_node=True
+        )
         
+        # SQLite only: its statistics stay as the last ANALYZE left them (PostgreSQL has autovacuum)
+        if app.config.get('SQLALCHEMY_DATABASE_URI', '').startswith('sqlite'):
+            from services.sqlite_statistics import scheduled_refresh
+            scheduler.register_task(
+                name="sqlite_statistics",
+                func=scheduled_refresh,
+                interval=3600,
+                description="Refresh the SQLite planner statistics (PRAGMA optimize from 3.46, bounded ANALYZE before)"
+            )
+
         # Register discovery scheduler task (checks every 60s for due profiles)
         try:
             from services.discovery_scheduler_task import DiscoverySchedulerTask
-            # Scan runs orphaned by a crash/restart stay 'running' forever and
-            # would block future scheduled scans of their profile (#293)
-            with app.app_context():
-                DiscoverySchedulerTask.recover_stale_runs()
-            scheduler.register_task(
-                name="discovery_scan",
-                func=DiscoverySchedulerTask.execute,
-                interval=60,  # Check every minute for due profiles
-                description="Run scheduled network discovery scans"
-            )
+            DiscoverySchedulerTask.register(scheduler, app)
             app.logger.info("Registered discovery scan scheduler task (every 60s)")
         except ImportError:
             pass
@@ -794,6 +1006,7 @@ def create_app(config_name=None):
                 func=run_backup_retention,
                 interval=86400,  # 24 hours
                 description="Prune backups past their retention period"
+                # HA: the leader alone, over the archives of the database
             )
             app.logger.info("Registered backup retention task (daily)")
         except ImportError:
@@ -860,7 +1073,7 @@ def create_app(config_name=None):
                 name="session_cleanup",
                 func=SessionCleanupTask.execute,
                 interval=900,  # Every 15 minutes
-                description="Clean up expired session files"
+                description="Clean up expired sessions"
             )
             app.logger.info("Registered session cleanup task (every 15m)")
         except ImportError:
@@ -872,11 +1085,13 @@ def create_app(config_name=None):
         # a request commits raises "cannot commit transaction - SQL statements
         # in progress" intermittently. Tasks stay registered (the admin view
         # and run-now execute them synchronously).
-        if not app.config.get('TESTING'):
-            scheduler.start(app=app)
+        from services.scheduler_service import start_scheduler
+        if start_scheduler(app):
             app.logger.info("Scheduler service started with all tasks")
-        else:
+        elif app.config.get('TESTING'):
             app.logger.info("Scheduler tasks registered (background thread disabled under TESTING)")
+        else:
+            app.logger.info("Scheduler tasks registered: the loop runs in the scheduler process")
         
         # Register scheduler in app context for graceful shutdown
         app.scheduler = scheduler
@@ -885,27 +1100,38 @@ def create_app(config_name=None):
     
     # Register blueprints
     register_blueprints(app)
+    from api.route_table_spec import route_table_paths
+    swagger_template['paths'].update(route_table_paths(app))
     
-    # ===== SAFE MODE DETECTION =====
-    # If DB has encrypted keys but no master key, enter safe mode
+    # ===== MASTER KEY AND SAFE MODE =====
+    # A new installation gets its master key here; encrypted keys without one
+    # put the API in safe mode
     try:
         with app.app_context():
-            from security.encryption import key_encryption, has_encrypted_keys_in_db
-            key_encryption.reload()
-            enabled = key_encryption.is_enabled
-            has_enc = has_encrypted_keys_in_db()
-            app.logger.info(f"🔐 Encryption check: enabled={enabled}, has_encrypted_keys={has_enc}, key_source={key_encryption.key_source}")
-            if not enabled and has_enc:
-                app.config['SAFE_MODE'] = True
-                app.logger.error(
-                    "🔒 SAFE MODE: Encrypted private keys found but no encryption key available. "
-                    "Place your master.key file at /etc/ucm/master.key and restart UCM."
-                )
-            else:
-                app.config['SAFE_MODE'] = False
+            from security.master_key_bootstrap import check_master_key_at_start
+            check_master_key_at_start(app)
     except Exception as e:
         app.config['SAFE_MODE'] = False
         app.logger.warning(f"Safe mode check skipped: {e}")
+
+    # After the master key: the keytab is stored under it and written from the database
+    from services.kerberos.negotiate_auth import restore_keytab_at_start
+    restore_keytab_at_start(app)
+
+    # After the master key and before any request: the stored session key replaces the
+    # environment's when it opens (security.session_key); load() never raises
+    from security.session_key import load_keys as load_session_key, reload_if_pending
+    with app.app_context():
+        load_session_key(app, at_start=True)
+    # HA cluster maintenance: first hook, so a node in maintenance refuses before any other work
+    from services import cluster_maintenance
+    cluster_maintenance.init_app(app)
+    # After the gate (a node in maintenance refuses without a read), before a login route
+    # checks an identity; the certificate hook reads the epoch for itself
+    from auth.session_epoch import remember_request_epoch
+    app.before_request(remember_request_epoch)
+    # Before the CSRF check registered below: a failed load is retried before a token is checked
+    app.before_request(reload_if_pending)
     
     # HSM availability check at startup
     try:
@@ -914,6 +1140,22 @@ def create_app(config_name=None):
     except Exception as e:
         app.logger.debug(f"HSM check skipped: {e}")
 
+    try:
+        from utils.serial_duplicates import check_pending_serial_index
+        check_pending_serial_index(app)
+    except Exception as e:
+        app.logger.debug(f"Serial index check skipped: {e}")
+    try:
+        from utils.trust_pem import report_removed_keys
+        report_removed_keys(app)
+    except Exception as e:
+        app.logger.warning(f"Trust store key report skipped: {e}")
+    try:
+        from utils import ssh_serials
+        ssh_serials.report_marked_duplicates(app)
+    except Exception as e:
+        app.logger.warning(f"SSH serial report skipped: {e}")
+
     # Auto-register SoftHSM provider if Docker entrypoint initialized a token
     try:
         with app.app_context():
@@ -921,6 +1163,14 @@ def create_app(config_name=None):
             HsmService.auto_register_softhsm()
     except Exception as e:
         app.logger.debug(f"SoftHSM auto-register skipped: {e}")
+    # Once per node: the gunicorn master warns, the scheduler process it starts does not
+    if os.environ.get('UCM_SCHEDULER_PROCESS') != '1':
+        try:
+            with app.app_context():
+                from services.hsm.hsm_service import HsmService
+                HsmService.warn_local_softhsm()
+        except Exception as e:
+            app.logger.debug(f"SoftHSM HA warning skipped: {e}")
     
     # Load syslog forwarder config
     try:
@@ -938,14 +1188,8 @@ def create_app(config_name=None):
         app.logger.warning(f"CSRF middleware not loaded: {e}")
 
     # Enable rate-limiting middleware (auth brute-force protection, etc.)
-    try:
-        from security.rate_limiter import init_rate_limiter
-        if os.environ.get('RATE_LIMIT_ENABLED', 'true').lower() in ('true', '1', 'yes', 'on'):
-            init_rate_limiter(app)
-        else:
-            app.logger.info("Rate limiter disabled via RATE_LIMIT_ENABLED")
-    except Exception as e:
-        app.logger.warning(f"Rate limiter not loaded: {e}")
+    from security.rate_limiter import start_rate_limiting
+    start_rate_limiting(app)
     
     # Security headers and cleanup
     @app.teardown_request
@@ -955,6 +1199,11 @@ def create_app(config_name=None):
         # context (test harness, scripts) would otherwise reuse them
         from models.ca import clear_request_caches
         clear_request_caches()
+        # Likewise the settings and the identity this request read: the next one reads them again
+        from utils import request_settings
+        from auth.unified import forget_identity
+        request_settings.forget()
+        forget_identity()
 
     @app.after_request
     def _audit_approval_cancellations(response):
@@ -990,7 +1239,9 @@ def create_app(config_name=None):
         # HSTS is operator-configurable (Settings -> General, or UCM_HSTS_*
         # env vars) so instances serving self-signed certs during setup can
         # opt out entirely — see issue #154.
-        if 'Strict-Transport-Security' not in response.headers:
+        from utils.public_endpoints import PROBE_PATHS
+        # HSTS settings live in the database: a probe answers without them
+        if 'Strict-Transport-Security' not in response.headers and request.path not in PROBE_PATHS:
             from utils.hsts import build_hsts_header
             hsts_value = build_hsts_header()
             if hsts_value:
@@ -1055,10 +1306,11 @@ def create_app(config_name=None):
             return None
         
         from flask import jsonify as _jsonify
+        from security import encryption as _encryption
         return _jsonify({
             'error': True,
             'message': 'UCM is in safe mode: encryption key missing. '
-                       'Place your master.key at /etc/ucm/master.key and restart UCM.',
+                       f'Place your master.key at {_encryption.MASTER_KEY_PATH} and restart UCM.',
             'safe_mode': True
         }), 503
     
@@ -1085,6 +1337,9 @@ def create_app(config_name=None):
                 {'Content-Type': 'text/plain; charset=utf-8'})
 
     app.before_request_funcs.setdefault(None, []).insert(0, enforce_admin_allowlist)
+    # First of all: a client certificate trusted on a former CA alone reaches WSTEP renewal only
+    from utils.client_cert import set_aside_former_ca_peercert
+    app.before_request_funcs[None].insert(0, set_aside_former_ca_peercert)
 
     # ── Global error handlers ─────────────────────────────────
     # Ensure ALL errors return JSON (not HTML) for API requests
@@ -1097,27 +1352,68 @@ def create_app(config_name=None):
         response.mimetype = PROBLEM_CONTENT_TYPE
         return response, code
     
+    from api.acme.routing_problems import is_acme_path, routing_problem
+
     @app.errorhandler(400)
     def handle_400(e):
         if request.path.startswith('/api/'):
             return _json_error(400, 'Bad request')
         return e
     
+    from utils.pagination import InvalidSort
+
+    @app.errorhandler(InvalidSort)
+    def handle_invalid_sort(e):
+        from utils.response import error_response
+        return error_response(str(e), 400, details={'allowed_sort_by': e.allowed})
+
+    from auth.session_lock import SessionLocked
+
+    @app.errorhandler(SessionLocked)
+    def handle_session_locked(e):
+        from auth.session_lock import locked_refusal
+        return locked_refusal()
+
+    from auth.ca_scope import OutOfScope
+
+    @app.errorhandler(OutOfScope)
+    def handle_out_of_scope(e):
+        return e.response()
+
+    from auth.session_start import SessionNotKept
+
+    @app.errorhandler(SessionNotKept)
+    def handle_session_not_kept(e):
+        app.logger.error("Session not renewed after a committed change (path: %s)", request.path,
+                         exc_info=e.__cause__ or e)
+        from utils.response import error_response
+        from utils.sqlite_wait import keep_this_500
+        keep_this_500()
+        return error_response(e.message, 500, data=e.data)
+
     @app.errorhandler(404)
     def handle_404(e):
         if request.path.startswith('/api/'):
             return _json_error(404, 'Not found')
+        if is_acme_path(request.path):
+            return routing_problem(e)
         return e
     
     @app.errorhandler(405)
     def handle_405(e):
         if request.path.startswith('/api/'):
             return _json_error(405, 'Method not allowed')
+        if is_acme_path(request.path):
+            return routing_problem(e)
         return e
     
     @app.errorhandler(413)
     def handle_413(e):
         if request.path.startswith('/api/'):
+            from services.backup.storage import restore_body_limit, restore_body_too_large_message
+            # A restore route's body ceiling exists only when BACKUP_MAX_ARCHIVE_MB is set
+            if request.max_content_length == restore_body_limit():
+                return _json_error(413, restore_body_too_large_message())
             return _json_error(413, 'Request too large')
         return e
     
@@ -1130,10 +1426,35 @@ def create_app(config_name=None):
     
     @app.errorhandler(Exception)
     def handle_exception(e):
+        # An HTTP error without its own handler (415, 416, 429...) keeps its status and
+        # headers (Retry-After, Content-Range), under a fixed label like the handlers above
+        if isinstance(e, HTTPException):
+            if e.response is not None or not request.path.startswith('/api/'):
+                return e
+            response, code = _json_error(e.code, e.name)
+            response.headers.extend(
+                (k, v) for k, v in e.get_headers() if k.lower() != 'content-type')
+            return response, code
+        from utils.ha import HaRestricted, ha_refusal
+        if isinstance(e, HaRestricted):
+            return ha_refusal(str(e))
         from fips_mode import FipsRestricted, PROBLEM_TYPE as FIPS_PROBLEM
         if isinstance(e, FipsRestricted):
             from compliance_profiles import ProfileRestricted, PROBLEM_TYPE as PROFILE_PROBLEM
+            from utils.algorithm_refusal import UnsupportedForKeyAlgorithm
             from utils.response import build_problem, PROBLEM_CONTENT_TYPE
+            from services.cabf.errors import CabfRefused, PROBLEM_TYPE as CABF_PROBLEM
+            if isinstance(e, CabfRefused):
+                response = flask_jsonify(build_problem(
+                    str(e), 400, details=e.as_details(), problem_type=CABF_PROBLEM))
+                response.mimetype = PROBLEM_CONTENT_TYPE
+                return response, 400
+            if isinstance(e, UnsupportedForKeyAlgorithm):
+                from utils.algorithm_refusal import PROBLEM_TYPE as ALGORITHM_PROBLEM
+                response = flask_jsonify(build_problem(
+                    str(e), 400, details=e.details, problem_type=ALGORITHM_PROBLEM))
+                response.mimetype = PROBLEM_CONTENT_TYPE
+                return response, 400
             response = flask_jsonify(build_problem(
                 str(e), 400, problem_type=PROFILE_PROBLEM if isinstance(e, ProfileRestricted)
                 else FIPS_PROBLEM))
@@ -1141,6 +1462,12 @@ def create_app(config_name=None):
             return response, 400
         if isinstance(e, (OverflowError, ValueError)):
             return _json_error(400, 'Invalid parameter value')
+        # A SQLite lock this request may not wait for is a 503 with Retry-After, never a 500
+        from utils.sqlite_wait import locked_refusal
+        refused = locked_refusal(e)
+        if refused is not None:
+            app.logger.warning("Database busy on %s: answered 503", request.path)
+            return refused
         app.logger.error("Unhandled exception on %s: %s", request.path, e, exc_info=True)
         return _json_error(500, 'Internal server error')
 
@@ -1159,7 +1486,7 @@ def init_database(app):
     from datetime import datetime
     from sqlalchemy.exc import IntegrityError, OperationalError
     from sqlalchemy import inspect
-    import sqlite3
+    from utils import sqlite_journal
     
     # Verify all tables exist, create if missing
     inspector = inspect(db.engine)
@@ -1178,14 +1505,14 @@ def init_database(app):
     # Auto-detect and add missing columns (SQLAlchemy create_all doesn't add new columns to existing tables)
     def add_missing_columns():
         """Automatically add missing columns to existing tables"""
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = sqlite_journal.connect(app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         
         # Define expected columns for tables that may need migration
         # Format: (column_name, sql_type, default_value_or_None)
         expected_columns = {
             'users': [
-                ('totp_secret', 'VARCHAR(32)', None),
+                ('totp_secret', 'VARCHAR(255)', None),
                 ('totp_confirmed', 'BOOLEAN', '0'),
                 ('backup_codes', 'TEXT', None),
                 ('failed_logins', 'INTEGER', '0'),
@@ -1278,7 +1605,7 @@ def init_database(app):
     
     def create_missing_tables():
         """Create tables that SQLAlchemy might miss"""
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = sqlite_journal.connect(app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         
         # Get existing tables
@@ -1352,174 +1679,44 @@ def init_database(app):
         conn.close()
     
     try:
-        add_missing_columns()
-        create_missing_tables()
+        # These helpers speak raw sqlite3 to DATABASE_PATH: meaningless on other backends.
+        if db.engine.dialect.name == 'sqlite':
+            add_missing_columns()
+            create_missing_tables()
     except Exception as e:
         app.logger.warning(f"Schema migration check failed (may be normal): {e}")
     
-    # Create initial admin user if none exists
-    # Use try/except to handle race conditions with multiple workers
+    # Create initial admin user if none exists (auth.initial_admin: provided or generated)
+    from auth import initial_admin
     try:
         if User.query.count() == 0:
-            admin = User(
-                username=app.config["INITIAL_ADMIN_USERNAME"],
-                email=app.config["INITIAL_ADMIN_EMAIL"],
-                role="admin",
-                active=True
-            )
-            admin.set_password(app.config["INITIAL_ADMIN_PASSWORD"])
-            from auth.password_change_gate import initial_password_needs_change
-            admin.force_password_change = initial_password_needs_change(app.config["INITIAL_ADMIN_PASSWORD"])
-            # Exempt the bootstrap admin from forced 2FA enrolment (#141) so
-            # enabling global enforcement can never lock out this account.
-            admin.totp_exempt = True
-            db.session.add(admin)
+            admin = initial_admin.seed_admin(app.config)
 
-            # Add initial system config
-            configs = [
-                SystemConfig(key="app.version", value=app.config["APP_VERSION"],
-                            description="Application version"),
-            ]
-            
-            for config in configs:
-                db.session.add(config)
-            
+            # Add initial system config; an existing app.version is never rewritten here
+            if not SystemConfig.query.filter_by(key="app.version").first():
+                db.session.add(SystemConfig(key="app.version", value=app.config["APP_VERSION"],
+                                            description="Application version"))
             db.session.commit()
-            print(f"\n[SETUP] Initial admin user created: {admin.username}")
-            if initial_password_needs_change(app.config['INITIAL_ADMIN_PASSWORD']):
-                print(f"[SETUP] Using default password - CHANGE THIS IMMEDIATELY!")
-            else:
-                print(f"[SETUP] Using custom password from INITIAL_ADMIN_PASSWORD")
-            print(f"[SETUP] Login and change password in Settings > Account\n")
+            app.logger.info(f"Initial administrator '{admin.username}' created")
     except IntegrityError:
         # Another worker already created the initial data
         db.session.rollback()
-        pass
-    
+    initial_admin.sweep(app.config)
+    if os.environ.get('UCM_SCHEDULER_PROCESS') != '1':  # the web master already said it
+        initial_admin.announce(app.config)
+
     # Create system certificate templates if none exist
     try:
-        import json
         from models.certificate_template import CertificateTemplate
-        
+        from services.template_service import TemplateService
+
         if CertificateTemplate.query.count() == 0:
-            app.logger.info("Creating system certificate templates...")
-            
-            templates = [
-                {
-                    "name": "Web Server (TLS/SSL)",
-                    "description": "Standard HTTPS/TLS web server certificate",
-                    "template_type": "web_server",
-                    "key_type": "RSA-2048",
-                    "validity_days": 397,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{hostname}", "O": "Organization", "OU": "IT"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature", "keyEncipherment"],
-                        "extended_key_usage": ["serverAuth"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": ["dns", "ip"]
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                },
-                {
-                    "name": "Client Certificate",
-                    "description": "User authentication certificate for client devices",
-                    "template_type": "client_auth",
-                    "key_type": "RSA-2048",
-                    "validity_days": 365,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{username}", "emailAddress": "{email}"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature", "keyEncipherment"],
-                        "extended_key_usage": ["clientAuth"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": ["dns", "email", "upn"]
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                },
-                {
-                    "name": "VPN Server",
-                    "description": "VPN server certificate (OpenVPN, IPsec, etc.)",
-                    "template_type": "vpn_server",
-                    "key_type": "RSA-2048",
-                    "validity_days": 730,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{hostname}", "O": "Organization"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature", "keyEncipherment"],
-                        "extended_key_usage": ["serverAuth"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": ["dns", "ip"]
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                },
-                {
-                    "name": "Email (S/MIME)",
-                    "description": "Email encryption and signing certificate",
-                    "template_type": "email",
-                    "key_type": "RSA-2048",
-                    "validity_days": 365,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{username}", "emailAddress": "{email}"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature", "keyEncipherment"],
-                        "extended_key_usage": ["emailProtection"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": ["email"]
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                },
-                # CA template removed — CAs are created from the CAs page, not via templates
-                {
-                    "name": "Code Signing",
-                    "description": "Code signing certificate for software/drivers",
-                    "template_type": "code_signing",
-                    "key_type": "RSA-2048",
-                    "validity_days": 365,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{username}", "O": "Organization"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature"],
-                        "extended_key_usage": ["codeSigning"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": []
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                },
-                {
-                    "name": "Smartcard Logon",
-                    "description": "Windows smartcard / PKINIT logon certificate for Active Directory (clientAuth + msSmartcardLogin EKU, UPN otherName SAN)",
-                    "template_type": "smartcard_logon",
-                    "key_type": "RSA-2048",
-                    "validity_days": 397,
-                    "digest": "sha256",
-                    "dn_template": json.dumps({"CN": "{username}", "OU": "Users"}),
-                    "extensions_template": json.dumps({
-                        "key_usage": ["digitalSignature", "keyEncipherment"],
-                        "extended_key_usage": ["clientAuth", "msSmartcardLogin"],
-                        "basic_constraints": {"ca": False},
-                        "san_types": ["upn", "email"]
-                    }),
-                    "is_system": True,
-                    "enforce_san_types": False
-                }
-            ]
-            
-            for tmpl_data in templates:
-                tmpl = CertificateTemplate(**tmpl_data)
-                db.session.add(tmpl)
-            
-            db.session.commit()
-            app.logger.info(f"✓ Created {len(templates)} system certificate templates")
+            # One list for fresh installs and upgrades: TemplateService.SYSTEM_TEMPLATES
+            created = TemplateService.seed_system_templates()
+            app.logger.info(f"✓ Created {created} system certificate templates")
 
         # System templates added after initial install (upgraded instances
         # skip the count()==0 block above) — ensure they exist by name
-        from services.template_service import TemplateService
         for _tmpl_name in ("OCSP Signing", "Smartcard Logon"):
             if CertificateTemplate.query.filter_by(name=_tmpl_name).first():
                 continue
@@ -1563,6 +1760,7 @@ def init_database(app):
             # Generate private key
             from utils import key_algorithms
             private_key = key_algorithms.generate('RSA-2048')
+            HTTPSManager.note_generated_key(private_key.public_key())
             
             # Create certificate
             subject = issuer = x509.Name([
@@ -1606,6 +1804,12 @@ def init_database(app):
             app.logger.info("✓ HTTPS certificate already exists")
     except Exception as e:
         app.logger.error(f"Failed to generate HTTPS certificate: {e}")
+    # Apart: a failed record of the key (BR 6.1.1.3) leaves the session usable for what follows
+    try:
+        HTTPSManager.record_generated_keys()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"Failed to record the generated HTTPS key: {e}")
     
     # ===== INITIALIZE DEFAULT DATA =====
     try:
@@ -1657,6 +1861,12 @@ def init_database(app):
                         "read:dashboard", "read:certificates", "read:cas", "read:csrs",
                         "read:templates", "read:truststore"
                     ]
+                },
+                {
+                    "name": "No access",
+                    "description": "No permission of its own: a custom role or groups grant them",
+                    "is_system": True,
+                    "permissions": []
                 }
             ]
             
@@ -1752,6 +1962,8 @@ def register_blueprints(app):
         app.logger.info("✓ SSH public setup endpoint enabled (/ssh/setup)")
     except ImportError as e:
         app.logger.warning(f"⚠️ SSH setup endpoint not available: {e}")
+    from api.ssh_host_agent import bp as ssh_host_agent_bp
+    app.register_blueprint(ssh_host_agent_bp)  # SSH host enrollment and renewal (/ssh/enroll, /ssh/renew)
     
     # ACME Protocol (RFC 8555) - /acme/*
     try:
@@ -1858,6 +2070,8 @@ def main():
                     
                     try:
                         ssl_context.load_verify_locations(ca_cert_path)
+                        from boot_config import anchor_client_verification
+                        anchor_client_verification(ssl_context)
                         print(f"  mTLS CA: {ca.descr}")
                         print(f"  mTLS CA file: {ca_cert_path}")
                     except Exception as e:
@@ -1869,7 +2083,8 @@ def main():
     print(f"{'='*60}")
     print(f"  HTTPS Server: https://{config.HOST}:{config.HTTPS_PORT}")
     print(f"  Certificate: {config.HTTPS_CERT_PATH}")
-    print(f"  Database: {config.DATABASE_PATH}")
+    from utils.db_url import database_label
+    print(f"  Database: {database_label(os.getenv('DATABASE_URL'), config.DATABASE_PATH)}")
     print(f"{'='*60}\n")
     
     # Start HTTP protocol server for CDP/OCSP (dev mode, non-blocking thread)
@@ -1885,6 +2100,31 @@ def main():
             print(f"  HTTP protocol server (CDP/OCSP) on port {http_port}")
     except Exception as e:
         print(f"  ⚠ HTTP protocol server failed: {e}")
+
+    # Start the DNS UPDATE (RFC 2136) listener (dev mode). The gevent servers bind and
+    # run in one daemon thread, which owns its own hub (the dev server is not patched).
+    # With DEBUG the Werkzeug reloader also runs main() in a parent process. Only the
+    # child (which serves the API and its cache invalidations) may bind the listener.
+    try:
+        if not config.DEBUG or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+            from services.acme.dns_update.status import get_dns_update_port
+            with app.app_context():
+                dns_update_port = get_dns_update_port()
+            if dns_update_port > 0:
+                import threading
+
+                def _run_dns_update_listener():
+                    from services.acme.dns_update.server import start_dns_update_server
+                    srv = start_dns_update_server(app)
+                    if srv is None:
+                        print(f"  ⚠ DNS UPDATE listener failed to start on port {dns_update_port}")
+                        return
+                    print(f"  DNS UPDATE listener on port {dns_update_port} (UDP/TCP)")
+                    srv.serve_forever()
+
+                threading.Thread(target=_run_dns_update_listener, daemon=True).start()
+    except Exception as e:
+        print(f"  ⚠ DNS UPDATE listener failed: {e}")
 
     # Run HTTPS server
     try:

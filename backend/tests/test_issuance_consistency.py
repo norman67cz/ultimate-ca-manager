@@ -7,6 +7,8 @@ import base64
 import json
 
 import pytest
+
+from tests.seeded_rows import ensure_acme_account
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
@@ -16,6 +18,8 @@ from cryptography.x509.oid import ExtensionOID
 from models import CA, Certificate, db
 from models.certificate_template import CertificateTemplate
 from utils.key_codec import load_pem_bytes
+
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
 
 
 def _post(client, url, payload):
@@ -147,6 +151,7 @@ class TestConcurrencyGuards:
         from models.acme_models import AcmeOrder
         from services.acme.acme_service import AcmeService
         with app.app_context():
+            ensure_acme_account('race-account')
             order = AcmeOrder(order_id='race-order-1', account_id='race-account', status='ready',
                               identifiers=json.dumps([{'type': 'dns', 'value': 'race.example.test'}]))
             db.session.add(order)

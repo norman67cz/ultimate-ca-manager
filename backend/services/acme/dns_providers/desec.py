@@ -32,6 +32,8 @@ class DesecDnsProvider(BaseDnsProvider):
     def __init__(self, credentials: Dict[str, Any]):
         super().__init__(credentials)
         self._domain_cache: Dict[str, str] = {}
+        self._min_ttl: Dict[str, int] = {}
+        self._last_status: Optional[int] = None
     
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -46,6 +48,7 @@ class DesecDnsProvider(BaseDnsProvider):
         data: Optional[Any] = None
     ) -> Tuple[bool, Any]:
         """Make deSEC API request"""
+        self._last_status = None
         url = f"{self.BASE_URL}{path}"
         
         try:
@@ -57,6 +60,7 @@ class DesecDnsProvider(BaseDnsProvider):
                 timeout=30
             )
             
+            self._last_status = response.status_code
             if response.status_code >= 400:
                 try:
                     error = response.json()
@@ -94,6 +98,7 @@ class DesecDnsProvider(BaseDnsProvider):
             for d in domains:
                 if d.get('name') == domain_name:
                     self._domain_cache[domain] = domain_name
+                    self._min_ttl[domain_name] = int(d.get('minimum_ttl') or 60)
                     return domain_name
         
         return None
@@ -120,38 +125,41 @@ class DesecDnsProvider(BaseDnsProvider):
         
         subname = subname.rstrip('.')
         
-        # deSEC uses PATCH to create/update RRsets
-        data = {
-            'subname': subname,
-            'type': 'TXT',
-            'ttl': max(ttl, 60),  # deSEC minimum TTL is 60
-            'records': [f'"{record_value}"']
-        }
-        
-        # Try to create new RRset
-        success, result = self._request(
-            'POST', 
-            f'/domains/{domain_name}/rrsets/',
-            data
-        )
-        
-        if not success:
-            # If exists, try PATCH to update
-            if 'already exists' in str(result).lower():
-                success, result = self._request(
-                    'PATCH',
-                    f'/domains/{domain_name}/rrsets/{subname}/TXT/',
-                    {'records': [f'"{record_value}"'], 'ttl': max(ttl, 60)}
-                )
-                if not success:
-                    return False, f"Failed to update record: {result}"
-            else:
+        # An RRset holds all values of a name: merge into the existing one so a
+        # wildcard and its apex (same name) coexist. A failed read must not overwrite.
+        quoted = f'"{record_value}"'
+        # Each domain has a server-set minimum TTL (3600 unless support lowered it)
+        ttl = max(ttl, self._min_ttl.get(domain_name, 60))
+        rrset_path = f'/domains/{domain_name}/rrsets/{subname or "@"}/TXT/'
+        success, current = self._request('GET', rrset_path)
+        if success and isinstance(current, dict):
+            records = list(current.get('records') or [])
+            if quoted in records:
+                logger.info(f"deSEC: TXT value already present on {record_name}")
+                return True, "Record created successfully"
+            success, result = self._request(
+                'PATCH', rrset_path,
+                {'records': records + [quoted], 'ttl': current.get('ttl') or ttl}
+            )
+            if not success:
+                return False, f"Failed to update record: {result}"
+        elif self._last_status == 404:
+            data = {
+                'subname': subname,
+                'type': 'TXT',
+                'ttl': ttl,
+                'records': [quoted]
+            }
+            success, result = self._request('POST', f'/domains/{domain_name}/rrsets/', data)
+            if not success:
                 return False, f"Failed to create record: {result}"
+        else:
+            return False, f"Failed to read existing record: {current}"
         
         logger.info(f"deSEC: Created TXT record {record_name}")
         return True, "Record created successfully"
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         """Delete TXT record via deSEC API"""
         domain_name = self._get_domain_name(domain)
         if not domain_name:
@@ -167,17 +175,31 @@ class DesecDnsProvider(BaseDnsProvider):
         
         subname = subname.rstrip('.')
         
-        success, result = self._request(
-            'DELETE',
-            f'/domains/{domain_name}/rrsets/{subname}/TXT/'
-        )
+        # The RRset holds every value of the name: write back the others, delete it only when empty.
+        rrset_path = f'/domains/{domain_name}/rrsets/{subname or "@"}/TXT/'
+        success, current = self._request('GET', rrset_path)
+        if not success:
+            if self._last_status == 404:
+                return True, "Record not found (already deleted?)"
+            return False, f"Failed to read existing record: {current}"
+        records = list((current or {}).get('records') or [])
+        remaining = [r for r in records if not self.txt_matches(r, record_value)]
+        if len(remaining) == len(records):
+            return True, "Record not found (already deleted?)"
+        
+        if remaining:
+            success, result = self._request(
+                'PATCH', rrset_path, {'records': remaining, 'ttl': current.get('ttl')}
+            )
+        else:
+            success, result = self._request('DELETE', rrset_path)
         
         if not success:
-            if '404' in str(result) or 'not found' in str(result).lower():
+            if self._last_status == 404 or 'not found' in str(result).lower():
                 return True, "Record not found (already deleted?)"
             return False, f"Failed to delete record: {result}"
         
-        logger.info(f"deSEC: Deleted TXT record {record_name}")
+        logger.info(f"deSEC: Deleted TXT value from {record_name}")
         return True, "Record deleted successfully"
     
     def test_connection(self) -> Tuple[bool, str]:

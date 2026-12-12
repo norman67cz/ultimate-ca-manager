@@ -16,6 +16,8 @@ from models import db, CA, Certificate, DnsProvider
 from services.acme.dns_providers.rfc2136 import Rfc2136DnsProvider
 from services.trust_store import TrustStoreService
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 TSIG_REFUSAL = 'TSIG hmac-md5 not available in FIPS mode'
 
 
@@ -123,7 +125,7 @@ def test_existing_hmac_md5_provider_sends_nothing_in_fips_mode(fips_on, monkeypa
     provider = Rfc2136DnsProvider(_rfc2136('hmac-md5', 'x')['credentials'])
     monkeypatch.setattr(provider, '_find_zone', lambda domain: 'example.test')
     assert provider.create_txt_record('example.test', '_acme-challenge.example.test', 'v') == (False, TSIG_REFUSAL)
-    assert provider.delete_txt_record('example.test', '_acme-challenge.example.test') == (False, TSIG_REFUSAL)
+    assert provider.delete_txt_record('example.test', '_acme-challenge.example.test', 'v') == (False, TSIG_REFUSAL)
     ok, message = provider.test_connection()
     assert not ok and TSIG_REFUSAL in message
     assert sent == []

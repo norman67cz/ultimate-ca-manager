@@ -1,7 +1,7 @@
 /** The Users tile counts each user once: through the built-in role every user holds. */
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -43,8 +43,8 @@ vi.mock('../../services', () => ({
 
 import RBACPage from '../RBACPage'
 
-describe('RBACPage users tile', () => {
-  it('does not add custom-role holders a second time', async () => {
+describe('RBACPage users column', () => {
+  it('gives each role its own holders, never a sum', async () => {
     render(<MemoryRouter><RBACPage /></MemoryRouter>)
     await screen.findAllByText('Cert Team')
     expect(screen.getAllByText('7').length).toBeGreaterThan(0)

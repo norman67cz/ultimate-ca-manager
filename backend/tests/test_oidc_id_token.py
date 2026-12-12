@@ -1,5 +1,6 @@
 """OIDC ID token verification regression tests."""
 
+from tests.sso_identity_support import step_aside
 import base64
 import json
 import time
@@ -110,6 +111,18 @@ def test_rs256_id_token_is_verified(monkeypatch):
     assert claims['sub'] == 'user-123'
 
 
+def test_azp_naming_this_client_is_accepted(monkeypatch):
+    from services.oidc_id_token import verify_id_token
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(
+        'services.oidc_id_token.safe_request_get',
+        lambda *_args, **_kwargs: _Response({'keys': [_rsa_jwk(key)]}),
+    )
+    for extra in ({'azp': 'ucm-client'}, {'aud': ['ucm-client', 'api'], 'azp': 'ucm-client'}):
+        claims = verify_id_token(_token(key, _claims(**extra)), _provider(), 'session-nonce', verify=True)
+        assert claims['azp'] == 'ucm-client'
+
+
 def test_es256_id_token_is_verified(monkeypatch):
     from services.oidc_id_token import verify_id_token
     key = ec.generate_private_key(ec.SECP256R1())
@@ -177,6 +190,7 @@ def test_bad_signature_forces_one_jwks_refresh_then_rejects(monkeypatch):
     {'aud': 'other-client'},
     {'aud': ['ucm-client', 'other-client']},
     {'aud': ['ucm-client', 'other-client'], 'azp': 'other-client'},
+    {'azp': 'other-client'},
     {'exp': int(time.time()) - 120},
     {'iat': int(time.time()) + 3600},
     {'nbf': int(time.time()) + 3600},
@@ -283,12 +297,7 @@ def test_callback_rejects_invalid_id_token_and_audits(app, monkeypatch):
     from services.oidc_id_token import OIDCValidationError
 
     with app.app_context():
-        existing_states = [
-            (item.id, item.enabled)
-            for item in SSOProvider.query.filter_by(provider_type='oauth2').all()
-        ]
-        for provider_id, _enabled in existing_states:
-            db.session.get(SSOProvider, provider_id).enabled = False
+        aside = step_aside('oauth2')
         provider = SSOProvider(
             name='OIDC callback',
             provider_type='oauth2',
@@ -303,6 +312,7 @@ def test_callback_rejects_invalid_id_token_and_audits(app, monkeypatch):
         )
         db.session.add(provider)
         db.session.commit()
+        provider_id = provider.id
 
     class TokenResponse:
         ok = True
@@ -328,6 +338,7 @@ def test_callback_rejects_invalid_id_token_and_audits(app, monkeypatch):
     client = app.test_client()
     with client.session_transaction() as sso_session:
         sso_session['sso_state'] = 'state'
+        sso_session['sso_provider_id'] = provider_id
         sso_session['sso_pkce_verifier'] = 'verifier'
         sso_session['sso_nonce'] = 'nonce'
 
@@ -343,8 +354,4 @@ def test_callback_rejects_invalid_id_token_and_audits(app, monkeypatch):
             if provider:
                 SSOSession.query.filter_by(provider_id=provider.id).delete()
                 db.session.delete(provider)
-            for provider_id, enabled in existing_states:
-                existing = db.session.get(SSOProvider, provider_id)
-                if existing:
-                    existing.enabled = enabled
-            db.session.commit()
+            aside.back()

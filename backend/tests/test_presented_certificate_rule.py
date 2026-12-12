@@ -19,6 +19,8 @@ from tests.test_est_rfc7030 import (  # noqa: F401
     EST_BASE, _basic_auth, _post_csr, est_config,
 )
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 def _csr(cn, key=None):
     key = key or rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -75,7 +77,7 @@ class TestMtlsLoginRevocation:
         from services.mtls_auth_service import MTLSAuthService
         ca = create_ca(cn='mTLS login revocation CA')
         r = auth_client.post('/api/v2/mtls/certificates', data=json.dumps(
-            {'ca_id': ca['id'], 'name': 'revocable'}), content_type='application/json')
+            {'password': 'changeme123', 'ca_id': ca['id'], 'name': 'revocable'}), content_type='application/json')
         assert r.status_code == 201, r.get_json()
         data = r.get_json()['data']
         cert = x509.load_pem_x509_certificate(data['certificate'].encode(), default_backend())

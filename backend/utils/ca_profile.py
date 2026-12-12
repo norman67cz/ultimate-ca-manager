@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 
 from cryptography import x509
 
+from utils import key_algorithms
 from utils.eku_validation import normalize_extra_ekus, to_object_identifiers
 
 # Short names accepted in API/UI (aligned with cert_extensions.py labels)
@@ -42,38 +43,55 @@ DEFAULT_INTERMEDIATE_EKU = []
 ALLOWED_DIGESTS = frozenset({'sha256', 'sha384', 'sha512'})
 
 
-_CURVE_DIGESTS = {
-    'secp384r1': 'sha384', 'brainpoolp384r1': 'sha384',
-    'secp521r1': 'sha512', 'brainpoolp512r1': 'sha512',
-}
+def _signs_without_digest(key_type) -> bool:
+    alg = key_algorithms.get(key_type)
+    return alg is not None and not alg.needs_digest
 
 
-def default_digest_for_key_type(key_type: str) -> str:
+def default_digest_for_key_type(key_type: str) -> Optional[str]:
     """
-    Map key type to a hash of matching strength by curve size (NIST SP 800-57,
-    BSI TR-02102-1). RSA defaults to SHA-256 unless the caller overrides.
+    The registry digest of a key type: a hash of matching strength by curve size
+    (NIST SP 800-57, BSI TR-02102-1), SHA-256 for RSA and unknown types;
+    None for a key whose scheme takes no digest (ML-DSA).
     """
-    return _CURVE_DIGESTS.get(str(key_type).lower(), 'sha256')
+    alg = key_algorithms.get(key_type)
+    if alg is None:
+        return 'sha256'
+    return alg.default_digest
 
 
-def resolve_digest(digest: Optional[str], key_type: str) -> Tuple[str, Optional[str]]:
+def resolve_digest(digest: Optional[str], key_type: str) -> Tuple[Optional[str], Optional[str]]:
     """
     Resolve digest from API input ('auto', explicit, or None).
-    Returns (digest, error_message).
+    Returns (digest, error_message); the digest is None for a key that takes
+    none, a valid requested one being ignored rather than refused.
     """
-    if digest is None or digest == '' or digest == 'auto':
+    normalized = (digest or '').lower().strip()
+    if normalized in ('', 'auto'):
         return default_digest_for_key_type(key_type), None
-    normalized = digest.lower().strip()
     if normalized not in ALLOWED_DIGESTS:
         return '', f'digest must be one of auto, {", ".join(sorted(ALLOWED_DIGESTS))}'
+    if _signs_without_digest(key_type):
+        return None, None
     return normalized, None
 
 
-def default_key_usage_for_ca(is_root: bool) -> List[str]:
-    """RFC-aligned default Key Usage for root vs subordinate CA."""
-    if is_root:
+def default_key_usage_for_ca(is_root: bool, key=None) -> List[str]:
+    """RFC-aligned default Key Usage for root vs subordinate CA. *key* (label,
+    TrustStore id or key object): an ML-DSA CA asserts its three signature bits (RFC 9881)."""
+    if is_root and _key_family(key) != 'ML-DSA':
         return list(DEFAULT_ROOT_KEY_USAGE)
     return list(DEFAULT_INTERMEDIATE_KEY_USAGE)
+
+
+def _key_family(key) -> Optional[str]:
+    if key is None:
+        return None
+    if isinstance(key, str):
+        alg = key_algorithms.get(key)
+        return alg.family if alg else None
+    public = key.public_key() if hasattr(key, 'public_key') else key
+    return key_algorithms.family_for_public_key(public)
 
 
 def default_eku_for_ca(is_root: bool) -> List[str]:

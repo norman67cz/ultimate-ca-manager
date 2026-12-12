@@ -48,18 +48,25 @@ class Group(db.Model):
     name = db.Column(db.String(100), unique=True, nullable=False)
     description = db.Column(db.Text, default='')
     permissions = db.Column(db.JSON, default=list)  # List of permission strings
+    # Held only on the CAs of group_ca_scopes (step 184); NULL = none
+    scoped_permissions = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=utc_now)
     updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
     
     # Relationships
     members = db.relationship('GroupMember', backref='group', lazy='dynamic', cascade='all, delete-orphan')
     
-    def to_dict(self, include_members=False):
+    def to_dict(self, include_members=False, ca_ids=None):
+        """*ca_ids*: the group's CA ids when a list read them for every group (rbac_scope.ca_ids_by)."""
+        from services.rbac_scope import ca_ids_of
         result = {
             'id': self.id,
             'name': self.name,
             'description': self.description,
             'permissions': permission_list(self.permissions),
+            # Granted on ca_ids only (#464)
+            'scoped_permissions': permission_list(self.scoped_permissions),
+            'ca_ids': ca_ids if ca_ids is not None else ca_ids_of('group', self.id),
             'member_count': self.members.count(),
             'created_at': utc_isoformat(self.created_at),
             'updated_at': utc_isoformat(self.updated_at)

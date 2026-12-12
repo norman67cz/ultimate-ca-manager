@@ -1,87 +1,75 @@
+/**
+ * DNS providers of the ACME client (DNS-01), drawn as the mockup's module list with its dock: type
+ * and default per provider (the default in words, as on the upstream CAs); test, edit and delete stay on the row and in the dock.
+ */
 import { useTranslation } from 'react-i18next'
-import { Plus, Trash, Play, Gear, PlugsConnected } from '@phosphor-icons/react'
-import { Button, Badge, Card, HelpCard } from '../../components'
-import { cn } from '../../lib/utils'
+import { Btn, ListView, Dock, DockBody, Section, Facts, EmptyBlock, Pill, useClientList, useSortParam } from '../../components/atelier'
+import { useDockId } from '../../components/atelier/useDockParam'
+import { SlotDock } from '../protocols/dockSlot'
+import { Notice } from '../protocols/atelierParts'
+import { fact } from '../../components/atelier/facts'
 
-export default function DnsProvidersTab({ dnsProviders, onAddProvider, onEditProvider, onTestProvider, onDeleteProvider, canWrite, canDelete }) {
+const BY_NAME = { key: 'name', asc: true }
+const SORT_KEYS = ['name', 'type', 'default', 'state']
+// Active first, disabled last; being the default is a column of its own, never a state
+const stateRank = (p) => (p.enabled === false ? 1 : 0)
+
+export default function DnsProvidersTab({ dnsProviders, providerTypes = [], onAddProvider, onEditProvider, onTestProvider, onDeleteProvider, canWrite, canDelete }) {
   const { t } = useTranslation()
-
+  // The open object lives in the URL (`item`)
+  const { openId, setOpenId } = useDockId()
+  const open = dnsProviders.find((p) => p.id === openId)
+  // A type by the name its provider gives (« Hetzner »), its code only when the server does not know it
+  const typeName = (p) => providerTypes.find((x) => x.type === p.provider_type)?.name || p.provider_type
+  const state = (p) => (p.enabled === false
+    ? <Pill label={t('common.disabled')} tone="muted" />
+    : <Pill label={t('common.active')} tone="good" />)
+  const actions = (p) => [
+    { icon: 'send', label: t('common.test'), onClick: () => onTestProvider(p) },
+    ...(canWrite ? [{ icon: 'settings', label: t('common.edit'), onClick: () => onEditProvider(p), write: true }] : []),
+    ...(canDelete ? [{ icon: 'close', label: t('common.delete'), onClick: () => onDeleteProvider(p), write: true }] : []),
+  ]
+  // The API sends every provider: sorted and paged here, the sort kept in the address
+  const sortParam = useSortParam(BY_NAME, SORT_KEYS)
+  const list = useClientList(dnsProviders, { sortParam, sorts: { name: (p) => p.name, type: typeName, default: (p) => (p.is_default ? 0 : 1), state: stateRank } })
+  const dock = open && (
+    <Dock label={t('atelier.detailOf', { name: t('acme.dnsProviders') })} tabsLabel={t('atelier.openItem')} activeKey={open.id}
+      tabs={[{ key: open.id, title: open.name, icon: 'server' }]} onClose={() => setOpenId(null)}>
+      <DockBody icon="server" title={open.name} badge={state(open)} section="provider" onSection={() => {}}
+        sectionsLabel={t('atelier.sectionsOf', { name: open.name })} sections={[['provider', t('atelier.overview')]]}
+        actions={<>
+          <Btn icon="send" onClick={() => onTestProvider(open)}>{t('common.test')}</Btn>
+          {canWrite && <Btn icon="settings" write onClick={() => onEditProvider(open)}>{t('common.edit')}</Btn>}
+          {canDelete && <Btn icon="close" write onClick={() => { onDeleteProvider(open); setOpenId(null) }}>{t('common.delete')}</Btn>}
+        </>}>
+        <div className="module-detail">
+          <Section title={t('atelier.properties')}>
+            <Facts items={[
+              [t('common.providerType'), typeName(open)],
+              [t('common.default'), t(open.is_default ? 'common.yes' : 'common.no')],
+              fact(t('acme.credentials'), (open.credential_keys || []).join(', ')),
+            ]} />
+            <Notice>{t('acme.dnsProvidersAboutDesc')}</Notice>
+          </Section>
+        </div>
+      </DockBody>
+    </Dock>
+  )
   return (
-    <div className="p-4 space-y-4">
-      <HelpCard variant="info" title={t('acme.dnsProviders')} compact>
-        {t('acme.dnsProvidersAboutDesc')}
-      </HelpCard>
-      
-      <div className="flex flex-wrap items-center gap-2">
-        {canWrite && (
-          <Button type="button" onClick={onAddProvider}>
-            <Plus size={14} />
-            {t('common.addDnsProvider')}
-          </Button>
-        )}
-      </div>
-      
-      {dnsProviders.length === 0 ? (
-        <div className="text-center py-8 text-text-secondary">
-          <PlugsConnected size={40} className="mx-auto mb-2 opacity-40" />
-          <p>{t('acme.noDnsProviders')}</p>
-          <p className="text-sm text-text-tertiary mt-1">{t('acme.noDnsProvidersDesc')}</p>
-        </div>
-      ) : (
-        <div className="grid gap-3 sm:grid-cols-2">
-          {dnsProviders.map(provider => (
-            <Card key={provider.id} className="p-4">
-              <div className="flex items-center justify-between gap-3 mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <div className={cn(
-                    "w-8 h-8 rounded-lg flex items-center justify-center shrink-0",
-                    provider.is_default ? "icon-bg-emerald" : "icon-bg-violet"
-                  )}>
-                    <PlugsConnected size={16} />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-text-primary truncate">{provider.name}</p>
-                    <p className="text-xs text-text-tertiary">{provider.provider_type}</p>
-                  </div>
-                </div>
-                {provider.is_default && (
-                  <Badge variant="success" size="sm">{t('common.default')}</Badge>
-                )}
-              </div>
-              
-              <div className="flex gap-2 mt-3">
-                <Button 
-                  size="sm" 
-                  variant="secondary"
-                  onClick={() => onTestProvider(provider)}
-                >
-                  <Play size={12} />
-                  {t('common.test')}
-                </Button>
-                {canWrite && (
-                  <Button 
-                    size="sm" 
-                    variant="secondary"
-                    onClick={() => onEditProvider(provider)}
-                  >
-                    <Gear size={12} />
-                    {t('common.edit')}
-                  </Button>
-                )}
-                {canDelete && (
-                  <Button 
-                    size="sm" 
-                    variant="danger"
-                    onClick={() => onDeleteProvider(provider)}
-                  >
-                    <Trash size={12} />
-                  </Button>
-                )}
-              </div>
-            </Card>
-          ))}
-        </div>
-      )}
-    </div>
+    <>
+      <ListView label={t('acme.dnsProviders')} caption={t('acme.providersCaption')} icon="server" list={list} nameSort="name"
+        title={(p) => p.name} status={state} openedId={openId} onOpen={(p) => setOpenId(p.id)}
+        // « Par défaut » in words as on the upstream CAs, not in the green of a state
+        columns={[
+          { id: 'type', label: t('common.type'), labelFull: t('common.providerType'), cell: typeName, kind: 'fit', priority: 3, labelled: true, sort: 'type' },
+          { id: 'default', label: t('common.default'), cell: (p) => t(p.is_default ? 'common.yes' : 'common.no'), kind: 'fit', priority: 3, labelled: true, sort: 'default' },
+          { status: true, sort: 'state' },
+        ]}
+        rowActions={actions}
+        empty={<EmptyBlock id="acme-dns" icon="server" title={t('acme.noDnsProviders')} text={t('acme.noDnsProvidersDesc')}
+          action={canWrite ? { label: t('common.addDnsProvider'), icon: 'plus', onClick: onAddProvider, primary: true } : undefined} />}
+        footer={{ range: list.paged ? t('table.range', { start: list.start, end: list.end, total: list.total }) : t('acme.providersRange', { count: list.total }) }} />
+      <SlotDock>{dock}</SlotDock>
+    </>
   )
 }

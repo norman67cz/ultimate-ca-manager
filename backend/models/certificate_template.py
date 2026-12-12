@@ -5,13 +5,15 @@ Pre-configured certificate profiles for common use cases
 from datetime import datetime
 from models import db
 from utils.datetime_utils import utc_now, utc_isoformat
-from utils.validity import DEFAULT_TEMPLATE_VALIDITY_DAYS
+from utils.validity import DEFAULT_TEMPLATE_VALIDITY_DAYS, stored_validity
 
 
 class CertificateTemplate(db.Model):
     """Certificate Template for pre-configured certificate profiles"""
     __tablename__ = "certificate_templates"
-    
+    # A deleted template's id is never handed out again (migration 183 on upgrades)
+    __table_args__ = {'sqlite_autoincrement': True}
+
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), unique=True, nullable=False, index=True)
     description = db.Column(db.Text)
@@ -21,6 +23,8 @@ class CertificateTemplate(db.Model):
     key_type = db.Column(db.String(20), default='RSA-2048')  # RSA-2048, RSA-4096, EC-P256, EC-P384
     validity_days = db.Column(db.Integer,
                               default=DEFAULT_TEMPLATE_VALIDITY_DAYS)
+    # The exact duration (#477), validity_days then being its ceiling in days; NULL: days alone
+    validity_seconds = db.Column(db.Integer)
     digest = db.Column(db.String(20), default='sha256')
     
     # DN Template (JSON) - Can use variables like {username}, {email}, {hostname}
@@ -81,12 +85,36 @@ class CertificateTemplate(db.Model):
     # enforced value.
     pinned_subject_fields = db.Column(db.Text)
 
+    # WSTEP common name pattern (services/wstep/cn_pattern.py): fixed text and directory
+    # variables, for templates whose subject the CA builds; NULL keeps the built-in subject.
+    subject_cn_pattern = db.Column(db.String(255))
+    # With a pattern: the object's directory path follows the CN instead of the CN alone
+    subject_cn_keep_path = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+
+    # Extensions added verbatim to issued certificates (#437): JSON list of
+    # {oid, critical, value} with the DER value in hex (utils.custom_extensions)
+    custom_extensions = db.Column(db.Text)
+
     # Metadata
     created_at = db.Column(db.DateTime, default=utc_now)
     created_by = db.Column(db.String(80))
     updated_at = db.Column(db.DateTime, onupdate=utc_now)
     updated_by = db.Column(db.String(80))
     
+    def custom_extensions_list(self):
+        """The stored list as is, [] when unset or unreadable."""
+        import json
+        try:
+            value = json.loads(self.custom_extensions) if self.custom_extensions else []
+        except (TypeError, ValueError):
+            return []
+        return value if isinstance(value, list) else []
+
+    def custom_extensions_error(self):
+        """Why the stored list cannot be applied (issuance refuses it), else None."""
+        from utils.custom_extensions import validate_custom_extensions
+        return validate_custom_extensions(self.custom_extensions)[1]
+
     def to_dict(self):
         """Convert to dictionary"""
         import json
@@ -97,6 +125,7 @@ class CertificateTemplate(db.Model):
             "template_type": self.template_type,
             "key_type": self.key_type,
             "validity_days": self.validity_days,
+            "validity_seconds": stored_validity(self),
             "digest": self.digest,
             "dn_template": json.loads(self.dn_template) if self.dn_template else {},
             "extensions_template": json.loads(self.extensions_template) if self.extensions_template else {},
@@ -107,6 +136,10 @@ class CertificateTemplate(db.Model):
             "autoenroll_enabled": bool(self.autoenroll_enabled),
             "allowed_ad_group": self.allowed_ad_group,
             "pinned_subject_fields": json.loads(self.pinned_subject_fields) if self.pinned_subject_fields else {},
+            "subject_cn_pattern": self.subject_cn_pattern,
+            "subject_cn_keep_path": bool(self.subject_cn_keep_path),
+            "custom_extensions": self.custom_extensions_list(),
+            "custom_extensions_error": self.custom_extensions_error(),
             "created_at": utc_isoformat(self.created_at),
             "created_by": self.created_by,
             "updated_at": utc_isoformat(self.updated_at),

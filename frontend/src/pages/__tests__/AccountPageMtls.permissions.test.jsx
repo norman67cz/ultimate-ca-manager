@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 
 const authState = vi.hoisted(() => ({ permissions: [] }))
 const accountMocks = vi.hoisted(() => ({
@@ -37,8 +37,8 @@ vi.mock('../../contexts', () => ({
   }),
   useMobile: () => ({ isMobile: false, isTablet: false, sidebarOpen: true, setSidebarOpen: vi.fn() }),
   useTheme: () => ({ theme: 'dark', setTheme: vi.fn(), resolvedTheme: 'dark', themes: ['light', 'dark'] }),
-  useWindowManager: () => ({
-    openWindow: vi.fn(),
+  useInspector: () => ({
+    openEntity: vi.fn(),
     closeWindow: vi.fn(),
     windows: [],
     prefs: { sameWindow: true, closeOnNav: true },
@@ -48,7 +48,7 @@ vi.mock('../../contexts', () => ({
   ThemeProvider: ({ children }) => children,
   NotificationProvider: ({ children }) => children,
   MobileProvider: ({ children }) => children,
-  WindowManagerProvider: ({ children }) => children,
+  InspectorProvider: ({ children }) => children,
 }))
 
 // usePermission reads `permissions` from AuthContext directly.
@@ -97,7 +97,7 @@ import AccountPage from '../AccountPage'
 // The viewer role's scopes, verbatim from backend/auth/permissions.py.
 const VIEWER_PERMISSIONS = [
   'read:certificates', 'read:user_certificates', 'read:cas',
-  'read:csrs', 'read:templates', 'read:truststore', 'read:ssh',
+  'read:csrs', 'read:templates', 'read:truststore', 'read:ssh', 'read:ssh_cas',
 ]
 
 async function openMtlsModal() {
@@ -168,10 +168,10 @@ describe('AccountPage mTLS modal — backend authorization gates', () => {
     const securityTabs = await screen.findAllByText('common.security')
     fireEvent.click(securityTabs[0])
     await screen.findByText('Account mTLS certificate')
-    fireEvent.click(screen.getByLabelText('common.export'))
-    fireEvent.click(screen.getByText('P12 / PKCS#12'))
+    fireEvent.click(screen.getByRole('button', { name: 'common.export Account mTLS certificate' }))
+    fireEvent.click(screen.getByText('PKCS#12'))
     fireEvent.click(screen.getByText('export.includeRoot'))
-    fireEvent.change(screen.getByPlaceholderText('export.passwordLengthHint'), {
+    fireEvent.change(screen.getByLabelText(/export\.password/), {
       target: { value: 'account-export-password' },
     })
     fireEvent.click(screen.getByText('export.download'))
@@ -184,5 +184,55 @@ describe('AccountPage mTLS modal — backend authorization gates', () => {
         includeRoot: true,
       }),
     ))
+  })
+})
+
+describe('AccountPage mTLS export of a post-quantum certificate', () => {
+  beforeEach(() => { authState.permissions = ['*'] })
+
+  // Key fields as GET /mtls/certificates sends them (AuthCertificate.to_dict)
+  const KEYS = {
+    'ML-DSA-65': { key_type: 'ML-DSA-65', key_algorithm: 'ML-DSA-65', key_size: null, security_level: 3, post_quantum: true },
+    RSA: { key_type: 'RSA 2048', key_algorithm: 'RSA', key_size: 2048, security_level: null, post_quantum: false },
+  }
+  it.each([
+    ['ML-DSA-65', false],
+    ['RSA', true],
+  ])('a %s certificate is offered PKCS#12 and JKS: %s', async (keyAlgorithm, offered) => {
+    accountMocks.getMTLSCertificates.mockResolvedValue({
+      data: [{
+        id: 43, name: 'Account mTLS certificate', enabled: true, cert_serial: '2b', cert_subject: 'CN=admin',
+        valid_until: '2030-01-01T00:00:00Z', ...KEYS[keyAlgorithm],
+      }],
+    })
+    render(<MemoryRouter><AccountPage /></MemoryRouter>)
+    fireEvent.click((await screen.findAllByText('common.security'))[0])
+    await screen.findByText('Account mTLS certificate')
+    fireEvent.click(screen.getByRole('button', { name: 'common.export Account mTLS certificate' }))
+    expect(screen.getByText('PKCS#12').closest('label').querySelector('input').disabled).toBe(!offered)
+    expect(screen.getByText('JKS').closest('label').querySelector('input').disabled).toBe(!offered)
+    expect(screen.getByText('PEM').closest('label').querySelector('input')).toBeEnabled()
+  })
+})
+
+describe('AccountPage mTLS certificate state', () => {
+  beforeEach(() => { authState.permissions = ['*'] })
+
+  // A certificate past its end is said expired, never Active, whatever its switch
+  it('says an enabled certificate past its end expired, a current one active', async () => {
+    accountMocks.getMTLSCertificates.mockResolvedValue({
+      data: [
+        { id: 1, name: 'old', enabled: true, cert_subject: 'CN=old', valid_until: '2020-04-09T19:40:00Z' },
+        { id: 2, name: 'current', enabled: true, cert_subject: 'CN=current', valid_until: '2999-01-01T00:00:00Z' },
+      ],
+    })
+    render(<MemoryRouter><AccountPage /></MemoryRouter>)
+    fireEvent.click((await screen.findAllByText('common.security'))[0])
+    const row = (name) => screen.getByText(name).closest('li')
+    await screen.findByText('old')
+    expect(row('old')).toHaveTextContent('common.expired')
+    expect(row('old')).not.toHaveTextContent('common.active')
+    expect(row('current')).toHaveTextContent('common.active')
+    expect(row('current')).toHaveTextContent('common.expires')
   })
 })

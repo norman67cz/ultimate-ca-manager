@@ -3,6 +3,7 @@ Email Service for sending notifications via SMTP
 """
 import re
 import smtplib
+import ssl
 import logging
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -22,14 +23,28 @@ def _sanitize_header_value(value) -> str:
     return str(value).replace('\r', ' ').replace('\n', ' ').strip()
 
 
+def _log_instant(log_clock):
+    """The log rows' date: an unreadable caller clock never turns a sent mail into a failure.
+    The clock gets the engine, never the caller's session, so a failed read cannot end it."""
+    if log_clock is not None:
+        try:
+            return log_clock(db.engine)
+        except Exception as exc:
+            logger.warning("Mail log dated on this host's clock: %s", type(exc).__name__)
+    return utc_now()
+
+
 def _smtp_connect(config: SMTPConfig, timeout: int) -> smtplib.SMTP:
-    """Open the SMTP session: implicit TLS (port 465 style) wins over STARTTLS."""
+    """Open the SMTP session: implicit TLS (port 465 style) wins over STARTTLS.
+    Both check the relay's certificate and name against the system store: the
+    password, the OAuth2 token and the reset links go through this channel."""
     if config.smtp_use_ssl:
-        return smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=timeout)
+        return smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=timeout,
+                                context=ssl.create_default_context())
     server = smtplib.SMTP(config.smtp_host, config.smtp_port, timeout=timeout)
     if config.smtp_use_tls:
         try:
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())
         except Exception:
             server.close()
             raise
@@ -42,6 +57,8 @@ def _smtp_authenticate(server: smtplib.SMTP, config: SMTPConfig) -> None:
     Raises ``smtplib.SMTPAuthenticationError`` (or ``smtplib.SMTPException``)
     on failure — caller catches and reports.
     """
+    if getattr(config, 'smtp_auth', True) is False:
+        return  # "No authentication" is stored as smtp_auth off
     if (config.smtp_auth_method or 'password') == 'oauth2':
         if not config.smtp_user:
             raise smtplib.SMTPAuthenticationError(535, b'OAuth2 requires smtp_user (mailbox)')
@@ -57,8 +74,38 @@ def _smtp_authenticate(server: smtplib.SMTP, config: SMTPConfig) -> None:
             # attempt mints a fresh one.
             smtp_oauth.invalidate_cache(config.id)
             raise smtplib.SMTPAuthenticationError(code, resp)
-    elif config.smtp_user and config.smtp_password:
-        server.login(config.smtp_user, config.smtp_password)
+    else:
+        password = smtp_login_password(config)
+        if password:
+            server.login(config.smtp_user, password)
+
+
+def smtp_login_password(config: SMTPConfig) -> Optional[str]:
+    """The password _smtp_authenticate logs in with, None without password authentication.
+    A password this node cannot open raises SecretUnreadable: the mail is never sent unauthenticated."""
+    if getattr(config, 'smtp_auth', True) is False or (config.smtp_auth_method or 'password') == 'oauth2':
+        return None
+    if not (config.smtp_user and config._smtp_password):
+        return None
+    from utils.encryption import decrypt_required
+    return decrypt_required(config._smtp_password, 'SMTP password')
+
+
+def unreadable_smtp_secret() -> Optional[str]:
+    """Why the enabled SMTP server's saved password cannot be read, or None: a test names it."""
+    from utils.encryption import SecretUnreadable
+    config = EmailService.get_smtp_config()
+    if not config or not config.enabled:
+        return None
+    try:
+        smtp_login_password(config)
+    except SecretUnreadable as e:
+        return str(e)
+    return None
+
+
+# What send_email answers when there is no enabled SMTP server: callers name that case
+SMTP_NOT_CONFIGURED = "SMTP is not configured or disabled"
 
 
 class EmailService:
@@ -135,6 +182,7 @@ class EmailService:
         threshold_days: Optional[int] = None,
         release_session: bool = False,
         attachments: Optional[List[tuple]] = None,
+        log_clock=None,
     ) -> tuple[bool, str]:
         """
         Send email to recipients
@@ -150,6 +198,9 @@ class EmailService:
             release_session: return the session's connection to the pool before
                 the SMTP exchange (callers that own their session only)
             attachments: (filename, bytes, mimetype) tuples
+            log_clock: dates the log rows (default this host's utc_now), called with
+                db.engine, never the session; a caller whose window is read on another
+                clock passes that clock (cluster_utc_now)
 
         Returns:
             (success: bool, message: str)
@@ -157,7 +208,7 @@ class EmailService:
         config = EmailService.get_smtp_config()
         
         if not config or not config.enabled:
-            return False, "SMTP is not configured or disabled"
+            return False, SMTP_NOT_CONFIGURED
         
         recipients = [r for r in (_sanitize_header_value(r) for r in recipients) if r]
         if not recipients:
@@ -239,6 +290,7 @@ class EmailService:
                         pass
 
             # Log success for each recipient
+            logged_at = _log_instant(log_clock)
             for recipient in recipients:
                 log = NotificationLog(
                     type=notification_type,
@@ -249,7 +301,7 @@ class EmailService:
                     resource_type=resource_type,
                     resource_id=resource_id,
                     threshold_days=threshold_days,
-                    sent_at=utc_now()
+                    sent_at=logged_at
                 )
                 db.session.add(log)
 
@@ -268,6 +320,7 @@ class EmailService:
             logger.error(f"Failed to send email: {error_msg}")
             
             # Log failure for each recipient
+            logged_at = _log_instant(log_clock)
             for recipient in recipients:
                 log = NotificationLog(
                     type=notification_type,
@@ -279,7 +332,7 @@ class EmailService:
                     resource_type=resource_type,
                     resource_id=resource_id,
                     threshold_days=threshold_days,
-                    sent_at=utc_now()
+                    sent_at=logged_at
                 )
                 db.session.add(log)
             

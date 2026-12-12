@@ -20,6 +20,9 @@ TOO_LONG = ('a' * 60 + '.') * 4 + 'example.com'          # 255 chars, labels <= 
     ('localhost', (None, False, 'Invalid domain syntax: localhost')),
     ('a_b.example.com', (None, False, 'Invalid domain syntax: a_b.example.com')),
     ('example.com.', (None, False, 'Invalid domain syntax: example.com.')),
+    ('host.example.com\n', (None, False, 'Invalid domain syntax: host.example.com\n')),
+    ('host.123', (None, False, 'Invalid domain syntax: host.123')),
+    ('xn--zz.example', (None, False, 'Invalid domain syntax: xn--zz.example')),
     ('', (None, False, 'Invalid domain (empty or not a string)')),
     (5, (None, False, 'Invalid domain (empty or not a string)')),
 ])
@@ -48,7 +51,14 @@ def _domains_step(report):
     ('localhost', False),
     ('under_score.example.com', False),
 ])
-def test_preflight_and_order_agree(auth_client, domain, acceptable):
+def test_preflight_and_order_agree(auth_client, monkeypatch, domain, acceptable):
+    # The rule is all this compares: no ACME directory is reached
+    calls = []
+
+    def offline(url, *args, **kwargs):
+        calls.append(url)
+        raise ConnectionError('no network in tests')
+    monkeypatch.setattr('utils.ssrf_protection.safe_request_get', offline)
     preflight = auth_client.post(
         '/api/v2/acme/client/preflight',
         json={'domains': [domain], 'mode': 'validate_only'},
@@ -65,3 +75,4 @@ def test_preflight_and_order_agree(auth_client, domain, acceptable):
 
     assert (step['status'] == 'pass') is acceptable
     assert order_refused_the_domain is not acceptable
+    assert calls, 'the preflight no longer asks the directory: drop the stub'

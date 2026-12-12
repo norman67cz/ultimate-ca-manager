@@ -26,7 +26,9 @@ from webauthn.helpers.structs import (
     ResidentKeyRequirement,
 )
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
+from webauthn.helpers.exceptions import InvalidRegistrationResponse
 
+import fips_mode
 from models import db, User
 from models.webauthn import WebAuthnCredential, WebAuthnChallenge
 import logging
@@ -34,6 +36,22 @@ from utils.datetime_utils import utc_now
 from utils.db_transaction import commit_or_rollback
 
 logger = logging.getLogger(__name__)
+
+# A key that opens a session alone must verify its user (W3C WebAuthn L2 7.2 step 17);
+# after the password ('2fa') it is the second factor and stays 'preferred'
+_KEY_ALONE = frozenset({'authentication', 'unlock'})
+
+# Offered in pubKeyCredParams and enforced at registration (W3C WebAuthn L3 7.1 step 20)
+OFFERED_PUB_KEY_ALGS = (
+    COSEAlgorithmIdentifier.ECDSA_SHA_256,
+    COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+)
+
+
+def _user_verification(challenge_type: str) -> UserVerificationRequirement:
+    if challenge_type in _KEY_ALONE:
+        return UserVerificationRequirement.REQUIRED
+    return UserVerificationRequirement.PREFERRED
 
 
 def base64url_decode(data: str) -> bytes:
@@ -137,18 +155,17 @@ class WebAuthnService:
                 user_verification=UserVerificationRequirement.PREFERRED,
                 resident_key=ResidentKeyRequirement.PREFERRED,  # PREFERRED allows non-discoverable credentials too
             ),
-            supported_pub_key_algs=[
-                COSEAlgorithmIdentifier.ECDSA_SHA_256,
-                COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
-            ],
+            supported_pub_key_algs=list(OFFERED_PUB_KEY_ALGS),
         )
         
         return json.loads(options_to_json(options))
     
     @staticmethod
-    def verify_registration(user_id: int, credential_data: dict, hostname: str, credential_name: str = None) -> Tuple[bool, str, Optional[WebAuthnCredential]]:
+    def verify_registration(user_id: int, credential_data: dict, hostname: str, credential_name: str = None,
+                            second_factor_of=None) -> Tuple[bool, str, Optional[WebAuthnCredential]]:
         """
-        Verify registration response and create credential
+        Verify registration response and create credential; ``second_factor_of`` (the
+        owner's User row) gets webauthn_2fa set in the credential's own commit.
         """
         rp_id = get_rp_id(hostname)
         
@@ -176,6 +193,7 @@ class WebAuthnService:
                 expected_challenge=base64url_decode(challenge_record.challenge),
                 expected_rp_id=rp_id,
                 expected_origin=f"https://{hostname}",
+                supported_pub_key_algs=list(OFFERED_PUB_KEY_ALGS),
             )
             
             # Mark challenge as used and delete it
@@ -202,11 +220,19 @@ class WebAuthnService:
             )
             
             db.session.add(credential)
+            if second_factor_of is not None:
+                second_factor_of.webauthn_2fa = True
             db.session.commit()
             
             logger.info(f"WebAuthn credential registered: user_id={user_id}, cred_id={verification.credential_id.hex()[:16]}...")
             return True, "Credential registered successfully", credential
             
+        except InvalidRegistrationResponse as e:
+            db.session.rollback()
+            logger.error(f"WebAuthn registration error: {str(e)}", exc_info=True)
+            if 'public key alg' in str(e):
+                return False, "Registration failed: the security key uses an algorithm UCM did not offer (ES256 or RS256)", None
+            return False, f"Registration failed: {str(e)}", None
         except Exception as e:
             db.session.rollback()
             logger.error(f"WebAuthn registration error: {str(e)}", exc_info=True)
@@ -272,7 +298,7 @@ class WebAuthnService:
             rp_id=rp_id,
             challenge=challenge_bytes,
             allow_credentials=allow_credentials,
-            user_verification=UserVerificationRequirement.PREFERRED,
+            user_verification=_user_verification(challenge_type),
         )
         return json.loads(options_to_json(options)), challenge_b64
 
@@ -289,16 +315,20 @@ class WebAuthnService:
         """
         rp_id = get_rp_id(hostname)
         challenge_bytes = secrets.token_bytes(32)
-        decoy_id = hmac.new(
-            secret or b'ucm-webauthn-decoy',
+        key = secret or b'ucm-webauthn-decoy'
+        # The FIPS module refuses a key under 14 bytes: condensed, or a 500 would name the phantom
+        if fips_mode.enabled() and len(key) < fips_mode.MIN_HMAC_KEY_BYTES:
+            key = hashlib.sha256(key).digest()
+        decoy_id = hmac.digest(
+            key,
             b'webauthn-decoy:' + username.strip().lower().encode('utf-8'),
-            hashlib.sha256,
-        ).digest()
+            'sha256',
+        )
         options = generate_authentication_options(
             rp_id=rp_id,
             challenge=challenge_bytes,
             allow_credentials=[PublicKeyCredentialDescriptor(id=decoy_id)],
-            user_verification=UserVerificationRequirement.PREFERRED,
+            user_verification=_user_verification('authentication'),
         )
         return json.loads(options_to_json(options))
 
@@ -361,6 +391,7 @@ class WebAuthnService:
                 expected_origin=f"https://{hostname}",
                 credential_public_key=credential.public_key,
                 credential_current_sign_count=0,  # enforced below instead
+                require_user_verification=challenge_type in _KEY_ALONE,
             )
 
             stored_count = credential.sign_count or 0

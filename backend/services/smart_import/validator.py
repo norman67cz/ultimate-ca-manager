@@ -14,9 +14,17 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from sqlalchemy import or_ as db_or
 
 from .parser import ParsedObject, ObjectType
-from .chain_builder import ChainInfo
+from .chain_builder import ChainInfo, find_ca_by_ski
+from utils.csr_diagnostics import weak_csr_hash_error
+from utils.key_type import unsignable_csr_key
+
+
+def _trusted_dict(row) -> Dict:
+    return {'id': row.id, 'name': row.name, 'certificate_pem': row.certificate_pem,
+            'subject': row.subject, 'fingerprint_sha256': row.fingerprint_sha256}
 
 
 def _compute_cert_fingerprint(pem_or_b64: Optional[str]) -> Optional[str]:
@@ -57,6 +65,10 @@ def find_existing_cert_by_identity(model_cls, serial_number: Optional[str],
     """
     if not serial_number:
         return None
+    from models import Certificate
+    from utils.serial_format import canonical_serial
+    if model_cls is Certificate:
+        serial_number = canonical_serial(serial_number)
     candidates = model_cls.query.filter_by(serial_number=serial_number).all()
     if not candidates:
         return None
@@ -168,11 +180,11 @@ class ImportValidator:
                 
                 if expiry < now:
                     result.add_warning(
-                        f"Certificate '{self._get_cn(obj.subject)}' is expired (expired {obj.not_after})"
+                        f"Certificate '{self._get_cn(obj)}' is expired (expired {obj.not_after})"
                     )
                 elif (expiry - now).days < 30:
                     result.add_warning(
-                        f"Certificate '{self._get_cn(obj.subject)}' expires in {(expiry - now).days} days"
+                        f"Certificate '{self._get_cn(obj)}' expires in {(expiry - now).days} days"
                     )
             except Exception:
                 pass
@@ -185,7 +197,7 @@ class ImportValidator:
                 
                 if not_before > now:
                     result.add_warning(
-                        f"Certificate '{self._get_cn(obj.subject)}' is not yet valid (valid from {obj.not_before})"
+                        f"Certificate '{self._get_cn(obj)}' is not yet valid (valid from {obj.not_before})"
                     )
             except Exception:
                 pass
@@ -193,7 +205,7 @@ class ImportValidator:
         # Check for weak keys
         if obj.key_algorithm == "RSA" and obj.key_size < 2048:
             result.add_warning(
-                f"Certificate '{self._get_cn(obj.subject)}' uses weak RSA key ({obj.key_size} bits)"
+                f"Certificate '{self._get_cn(obj)}' uses weak RSA key ({obj.key_size} bits)"
             )
         
         # Check for duplicates
@@ -201,13 +213,15 @@ class ImportValidator:
             duplicate = self._check_duplicate_cert(obj)
             if duplicate:
                 result.add_warning(
-                    f"Certificate '{self._get_cn(obj.subject)}' already exists in database (ID: {duplicate})"
+                    f"Certificate '{self._get_cn(obj)}' already exists in database (ID: {duplicate})"
                 )
     
     def _validate_key(self, obj: ParsedObject, result: ValidationResult):
         """Validate a private key"""
         
-        if obj.is_encrypted and obj.key_algorithm == "unknown (encrypted)":
+        if obj.error:
+            result.add_error(f"Private key cannot be used: {obj.error}")
+        elif obj.is_encrypted and obj.key_algorithm == "unknown (encrypted)":
             result.add_error(
                 f"Private key is encrypted and no password was provided"
             )
@@ -224,16 +238,19 @@ class ImportValidator:
         # Check for weak keys
         if obj.key_algorithm == "RSA" and obj.key_size < 2048:
             result.add_warning(
-                f"CSR '{self._get_cn(obj.subject)}' uses weak RSA key ({obj.key_size} bits)"
+                f"CSR '{self._get_cn(obj)}' uses weak RSA key ({obj.key_size} bits)"
             )
         
         # Verify CSR signature
         try:
             csr = x509.load_pem_x509_csr(obj.raw_pem.encode(), default_backend())
-            if not csr.is_signature_valid:
-                result.add_error(
-                    f"CSR '{self._get_cn(obj.subject)}' has invalid signature"
-                )
+            unsignable = unsignable_csr_key(csr)
+            if unsignable:
+                result.add_error(f"CSR '{self._get_cn(obj)}' refused: {unsignable}")
+            elif not csr.is_signature_valid:
+                weak = weak_csr_hash_error(csr)
+                result.add_error(f"CSR '{self._get_cn(obj)}' refused: {weak}" if weak
+                                 else f"CSR '{self._get_cn(obj)}' has invalid signature")
         except Exception as e:
             result.add_error(f"Failed to validate CSR: {str(e)}")
     
@@ -254,13 +271,13 @@ class ImportValidator:
                 # 1. Look for issuer in managed CAs (by AKI→SKI first, then subject)
                 existing_ca = None
                 if top_cert.aki:
-                    existing_ca = CA.query.filter(CA.ski == top_cert.aki).first()
+                    existing_ca = find_ca_by_ski(top_cert.aki)
                 if not existing_ca:
                     existing_ca = CA.query.filter(CA.subject == issuer).first()
                 
                 if existing_ca:
                     result.add_info(
-                        f"Chain for '{self._get_cn(chain.leaf.subject)}' will be linked to existing CA '{existing_ca.common_name}'"
+                        f"Chain for '{self._get_cn(chain.leaf)}' will be linked to existing CA '{existing_ca.common_name}'"
                     )
                     chain.trust_source = 'managed_ca'
                     chain.trust_anchor = existing_ca.common_name
@@ -269,89 +286,66 @@ class ImportValidator:
                     trusted = self._find_in_trust_store(top_cert)
                     if trusted:
                         result.add_info(
-                            f"Chain for '{self._get_cn(chain.leaf.subject)}' verified against Trust Store CA '{trusted['name']}'"
+                            f"Chain for '{self._get_cn(chain.leaf)}' verified against Trust Store CA '{trusted['name']}'"
                         )
                         chain.is_complete = True
                         chain.trust_source = 'trust_store'
                         chain.trust_anchor = trusted['name']
                     else:
                         result.add_warning(
-                            f"Chain for '{self._get_cn(chain.leaf.subject)}' is incomplete - issuing CA not found in managed CAs or Trust Store"
+                            f"Chain for '{self._get_cn(chain.leaf)}' is incomplete - issuing CA not found in managed CAs or Trust Store"
                         )
                         chain.trust_source = None
                         chain.trust_anchor = None
         else:
             chain.trust_source = 'self_contained'
-            chain.trust_anchor = self._get_cn(chain.root.subject) if chain.root else None
+            chain.trust_anchor = self._get_cn(chain.root) if chain.root else None
         
         if chain.errors:
             for error in chain.errors:
                 result.add_error(error)
     
     def _find_in_trust_store(self, cert) -> Optional[Dict]:
-        """Look for the issuer of a certificate in the Trust Store"""
-        import sqlite3
-        from flask import current_app
+        """Look for the issuer of a certificate in the Trust Store, through the application's
+        database (SQLite or PostgreSQL); a candidate counts only if its SKI or key matches."""
         from cryptography import x509 as x509_mod
-        from cryptography.hazmat.backends import default_backend as dfb
-        
+        from models.truststore import TrustedCertificate
+        from services.smart_import.chain_builder import ChainBuilder
+
+        rows = TrustedCertificate.query.filter(TrustedCertificate.subject == cert.issuer) \
+            .order_by(TrustedCertificate.id).all() if cert.issuer else []
+        if not rows:
+            cn = self._get_cn(cert, issuer=True)
+            rows = TrustedCertificate.query.filter(db_or(
+                TrustedCertificate.name.contains(cn, autoescape=True),
+                TrustedCertificate.subject.contains(cn, autoescape=True),
+            )).order_by(TrustedCertificate.id).all()
         try:
-            db_path = current_app.config.get('DATABASE', '/opt/ucm/data/ucm.db')
-            conn = sqlite3.connect(db_path)
-            conn.row_factory = sqlite3.Row
-            
-            # Search by issuer subject match
-            rows = conn.execute(
-                "SELECT id, name, certificate_pem, subject, fingerprint_sha256 FROM trusted_certificates WHERE subject = ?",
-                (cert.issuer,)
-            ).fetchall()
-            
-            if not rows:
-                # Fallback: broader search
-                cn = self._get_cn(cert.issuer)
-                rows = conn.execute(
-                    "SELECT id, name, certificate_pem, subject, fingerprint_sha256 FROM trusted_certificates WHERE name LIKE ? OR subject LIKE ?",
-                    (f'%{cn}%', f'%{cn}%')
-                ).fetchall()
-            
-            # Verify AKI→SKI match if available
-            for row in rows:
-                try:
-                    trusted_cert = x509_mod.load_pem_x509_certificate(
-                        row['certificate_pem'].encode(), dfb()
-                    )
-                    # Check AKI→SKI
-                    if cert.aki:
-                        try:
-                            ski_ext = trusted_cert.extensions.get_extension_for_class(
-                                x509_mod.SubjectKeyIdentifier
-                            )
-                            trusted_ski = ski_ext.value.digest.hex()
-                            if trusted_ski == cert.aki:
-                                conn.close()
-                                return dict(row)
-                        except x509_mod.ExtensionNotFound:
-                            pass
-                    
-                    # Verify signature as fallback
-                    if cert.raw_pem:
-                        child_cert = x509_mod.load_pem_x509_certificate(
-                            cert.raw_pem.encode(), dfb()
-                        )
-                        from services.smart_import.chain_builder import ChainBuilder
-                        builder = ChainBuilder()
-                        builder._verify_signature(child_cert, trusted_cert.public_key())
-                        conn.close()
-                        return dict(row)
-                except Exception:
-                    continue
-            
-            conn.close()
-        except Exception:
-            pass
-        
+            child_cert = (x509_mod.load_pem_x509_certificate(cert.raw_pem.encode(), default_backend())
+                          if cert.raw_pem else None)
+        except ValueError:
+            child_cert = None
+
+        for row in rows:
+            try:
+                trusted_cert = x509_mod.load_pem_x509_certificate(
+                    row.certificate_blocks.encode(), default_backend())
+                if cert.aki:
+                    try:
+                        ski = trusted_cert.extensions.get_extension_for_class(
+                            x509_mod.SubjectKeyIdentifier).value.digest.hex()
+                        if ski == cert.aki:
+                            return _trusted_dict(row)
+                    except x509_mod.ExtensionNotFound:
+                        pass
+                # Else the signature: raises when the trusted key did not sign the certificate
+                if child_cert is not None:
+                    ChainBuilder()._verify_signature(child_cert, trusted_cert.public_key())
+                    return _trusted_dict(row)
+            except Exception:
+                continue
         return None
-    
+
     def _check_duplicate_cert(self, obj: ParsedObject) -> Optional[int]:
         """Check if certificate already exists in database (issue #85).
 
@@ -374,11 +368,12 @@ class ImportValidator:
 
         return None
     
-    def _get_cn(self, subject: str) -> str:
-        """Extract CN from subject"""
-        if not subject:
+    def _get_cn(self, obj: ParsedObject, issuer: bool = False) -> str:
+        """The most specific CN the parser read on the subject (or issuer), else the DN cut at 30."""
+        cn = obj.issuer_cn if issuer else obj.subject_cn
+        if cn is not None:  # a CN present but empty stays ''
+            return cn
+        dn = obj.issuer if issuer else obj.subject
+        if not dn:
             return "Unknown"
-        for part in subject.split(','):
-            if part.strip().upper().startswith('CN='):
-                return part.strip()[3:]
-        return subject[:30] + "..." if len(subject) > 30 else subject
+        return dn[:30] + "..." if len(dn) > 30 else dn

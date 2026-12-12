@@ -50,10 +50,12 @@ def list_saml_certificates():
 
     # Option 2+: Valid certificates from database
     try:
+        from utils.kept_keys import not_kept
         db_certs = Certificate.query.filter(
             Certificate.revoked == False,
             Certificate.valid_to > utc_now(),
-            Certificate.crt.isnot(None)
+            Certificate.crt.isnot(None),
+            not_kept(),
         ).order_by(Certificate.subject_cn).all()
 
         for c in db_certs:
@@ -95,8 +97,8 @@ def get_sp_metadata():
 
     base = saml_sp.sp_base_url(request)
     endpoints = saml_sp.sp_endpoints(base)
-    provider = (SSOProvider.query.filter_by(provider_type='saml', enabled=True).first()
-                or SSOProvider.query.filter_by(provider_type='saml').first())
+    provider = (SSOProvider.query.filter_by(provider_type='saml', enabled=True).order_by(SSOProvider.id).first()
+                or SSOProvider.query.filter_by(provider_type='saml').order_by(SSOProvider.id).first())
     sign = bool(provider and provider.saml_sign_requests)
 
     sp_cert = sp_key = None
@@ -198,15 +200,11 @@ def _parse_saml_metadata(xml_text):
                 result['sso_url'] = sso.get('Location')
                 break
 
-        # SLO URL
-        for binding in ['urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect',
-                        'urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST']:
-            slo = idp.find(f'md:SingleLogoutService[@Binding="{binding}"]', NS)
-            if slo is None:
-                slo = idp.find(f'{{urn:oasis:names:tc:SAML:2.0:metadata}}SingleLogoutService[@Binding="{binding}"]')
-            if slo is not None:
-                result['slo_url'] = slo.get('Location')
-                break
+        # SLO URL: UCM only sends its LogoutResponse there, by HTTP-Redirect, so
+        # ResponseLocation, else Location, of that binding (SAML Metadata §2.2.2).
+        slo = idp.find('md:SingleLogoutService[@Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"]', NS)
+        if slo is not None:
+            result['slo_url'] = slo.get('ResponseLocation') or slo.get('Location')
 
         # Certificate (first X509Certificate found)
         cert = idp.find('.//ds:X509Certificate', NS)

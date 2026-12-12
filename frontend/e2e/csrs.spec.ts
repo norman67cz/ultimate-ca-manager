@@ -1,75 +1,70 @@
-import { test, expect } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { test, expect, createCA, uid, BUSY_MESSAGE } from './support/fixtures'
 
-test.describe('CSRs', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.goto('/csrs')
-    await page.waitForLoadState('networkidle')
-  })
+const en = JSON.parse(readFileSync(new URL('../src/i18n/locales/en.json', import.meta.url), 'utf8'))
+const SIGN = /\/api\/v2\/csrs\/\d+\/sign$/
 
-  test('page loads with heading', async ({ page }) => {
-    await expect(page.locator('h1')).toBeVisible()
-  })
+test('a CSR imported on screen is signed by a CA', async ({ page, api }) => {
+  const ca = await createCA(api)
+  // A request made elsewhere: generated, exported, then removed from UCM
+  const cn = `${uid('csr')}.example.com`
+  const made = await api.post('/csrs', { cn, key_type: 'RSA 2048' })
+  const pem = (await api.call('GET', `/csrs/${made.id}/export`)).body as string
+  expect(pem).toContain('BEGIN CERTIFICATE REQUEST')
+  await api.del(`/csrs/${made.id}`)
 
-  test('has data table or empty state', async ({ page }) => {
-    const table = page.locator('table')
-    const empty = page.locator('h3:has-text("No Pending"), h3:has-text("Aucun")')
-    const hasTable = await table.count() > 0
-    const hasEmpty = await empty.count() > 0
-    expect(hasTable || hasEmpty).toBeTruthy()
-  })
+  await page.goto('/csrs')
+  await page.getByRole('main').getByRole('button', { name: 'Import', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Smart Import' })
+  await dialog.getByRole('textbox').fill(pem)
+  await dialog.getByRole('button', { name: 'Analyze' }).click()
+  await dialog.getByRole('button', { name: /^Import 1 object/ }).click()
+  await dialog.getByRole('button', { name: 'Done' }).click()
 
-  test('has stats bar', async ({ page }) => {
-    const stats = page.locator('[class*="stat"], [class*="indicator"], [class*="badge"]')
-    expect(await stats.count()).toBeGreaterThan(0)
-  })
+  // The row opens from its name (CSR-<id>); the subject is a cell of that row, the request opens in the dock
+  await page.getByRole('main').getByRole('row').filter({ hasText: cn }).locator('.entity-name').click()
+  const panel = page.locator('#inspector')
+  await expect(panel.getByText(cn).first()).toBeVisible()
+  await panel.getByRole('button', { name: 'Sign', exact: true }).click()
+  const sign = page.getByRole('dialog', { name: 'Sign CSR' })
+  // A native select, as the mockup's: the option is picked by its value
+  const picker = sign.getByLabel('Certificate Authority')
+  const value = await picker.locator('option', { hasText: ca.common_name }).first().getAttribute('value')
+  await picker.selectOption(value!)
+  // The first press meets the server's busy answer, as when another write holds SQLite; any later
+  // one may meet it for real. The page says the server is busy, keeps the dialog, the operator signs again
+  await page.route(SIGN, (route) => route.fulfill({
+    status: 503, contentType: 'application/problem+json', headers: { 'Retry-After': '1' },
+    body: JSON.stringify({ type: 'about:blank', title: 'Service Unavailable', status: 503, detail: BUSY_MESSAGE, message: BUSY_MESSAGE, error: true, code: 503 }),
+  }), { times: 1 })
+  for (let attempt = 1; ; attempt += 1) {
+    const answer = page.waitForResponse((r) => r.request().method() === 'POST' && SIGN.test(r.url()))
+    await sign.getByRole('button', { name: 'Sign CSR' }).click()
+    const r = await answer
+    if (r.status() !== 503 || attempt === 5) break
+    await expect(page.getByText(en.messages.errors.serverBusy).first()).toBeVisible()
+    await expect(sign).toBeVisible()
+    await page.waitForTimeout(1000 * Math.min(Number(r.headers()['retry-after']) || 1, 2))
+  }
+  await expect(sign).toBeHidden()
 
-  test('has search input', async ({ page }) => {
-    const search = page.locator('input[type="search"], input[placeholder]').first()
-    await expect(search).toBeVisible()
-    await search.fill('test')
-    await page.waitForTimeout(500)
-  })
+  await expect.poll(async () => {
+    const data = await api.get(`/certificates?search=${encodeURIComponent(cn)}`)
+    const list = (Array.isArray(data) ? data : data.items || []) as any[]
+    return list.find(c => c.common_name === cn)?.issuer
+  }).toBe(`CN=${ca.common_name}`)
+})
 
-  test('has tab buttons for Pending and History', async ({ page }) => {
-    const nav = page.locator('nav button, [role="tablist"] button, button')
-    expect(await nav.count()).toBeGreaterThanOrEqual(2)
-  })
-
-  test('can switch tabs', async ({ page }) => {
-    // Click second tab (History)
-    const tabs = page.locator('nav button')
-    if (await tabs.count() >= 2) {
-      await tabs.nth(1).click()
-      await page.waitForTimeout(1000)
-      await expect(page.locator('table')).toBeVisible({ timeout: 10000 })
-    }
-  })
-
-  test('has import button', async ({ page }) => {
-    const importBtn = page.locator('button:has-text("Import"), button:has-text("Importer")')
-    if (await importBtn.count() > 0) {
-      await expect(importBtn.first()).toBeVisible()
-    }
-  })
-
-  test('table rows are clickable for detail', async ({ page }) => {
-    const rows = page.locator('table tbody tr')
-    if (await rows.count() > 0) {
-      await rows.first().click()
-      await page.waitForTimeout(500)
-      // Detail panel or floating window should appear
-      const detail = page.locator('[data-testid="floating-detail-window"], h3:has-text("Details"), h3:has-text("CSR")')
-      expect(await detail.count()).toBeGreaterThan(0)
-    }
-  })
-
-  test('has row action buttons', async ({ page }) => {
-    const rows = page.locator('table tbody tr')
-    if (await rows.count() > 0) {
-      await rows.first().hover()
-      await page.waitForTimeout(300)
-      const actions = page.locator('button[title], [class*="action"] button')
-      expect(await actions.count()).toBeGreaterThan(0)
-    }
-  })
+test('a request\'s details grey what it lacks and name its signature by its hash', async ({ page, api }) => {
+  const cn = `${uid('csr')}.example.com`
+  await api.post('/csrs', { cn, key_type: 'RSA 2048' })
+  await page.goto('/csrs')
+  await page.getByRole('main').getByRole('searchbox').fill(cn)
+  await page.getByRole('main').getByRole('row').filter({ hasText: cn }).locator('.entity-name').click()
+  const panel = page.locator('#inspector')
+  await panel.getByRole('tab', { name: 'Details' }).click()
+  const row = (label: string) => panel.locator('dl.kv > .row', { has: page.locator('dt', { hasText: new RegExp(`^${label}$`) }) })
+  await expect(row('Organization').locator('dd.absent')).toHaveText('—')
+  await expect(row('Signature').locator('dd.v')).toHaveText('SHA-256')
+  await expect(panel.locator('dl.props')).toHaveCount(0)
 })

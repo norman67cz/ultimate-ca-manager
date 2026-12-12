@@ -3,10 +3,13 @@ from typing import Optional
 from models import db
 from models.msca import MicrosoftCA, MSCARequest
 from utils.datetime_utils import utc_now
+from .kerberos import MSCAKerberosError, MSCAKerberosUnverifiedAnswer
 from .connection import MicrosoftCAConnectionMixin
 from .requests import MicrosoftCARequestsMixin
 
 logger = logging.getLogger(__name__)
+
+PENDING_MESSAGE = 'Pending approval on the CA'
 
 
 class MicrosoftCACertsMixin:
@@ -94,6 +97,12 @@ class MicrosoftCACertsMixin:
                     'cert_pem': cert_pem,
                 }
 
+            except MSCAKerberosUnverifiedAnswer as e:
+                # An answer UCM cannot trust came back: the CA may hold the request, unrecorded here
+                raise MSCAKerberosUnverifiedAnswer(f'{e}; the CA may hold the request: check it on the CA '
+                                                   'before submitting again') from None
+            except MSCAKerberosError:
+                raise  # refused before the CA took the request: nothing to record
             except Exception as submit_err:
                 # Locale-independent classification. certsrv only understands
                 # the English "Certificate Pending" page, so on a localized
@@ -112,7 +121,8 @@ class MicrosoftCACertsMixin:
                             request_id=ms_request_id,
                             template=template,
                             status='pending',
-                            disposition_message=str(submit_err)[:500],
+                            # certsrv's text for a page it cannot read is no disposition
+                            disposition_message=PENDING_MESSAGE,
                             submitted_at=utc_now(),
                             submitted_by=submitted_by,
                             enrollee_name=enrollee_name,
@@ -132,7 +142,7 @@ class MicrosoftCACertsMixin:
                         'status': 'pending',
                         'request_id': getattr(req, 'id', None),
                         'ms_request_id': ms_request_id,
-                        'message': 'Request pending manager approval',
+                        'message': PENDING_MESSAGE,
                     }
 
                 if is_denied:

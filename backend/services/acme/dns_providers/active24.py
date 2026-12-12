@@ -172,10 +172,9 @@ class Active24DnsProvider(BaseDnsProvider):
                                        {"type": "TXT", "name": name, "content": record_value, "ttl": max(300, int(ttl))})
         return (True, "TXT record created") if ok else (False, message)
 
-    def delete_txt_record(self, domain, record_name):
-        return False, "ACTIVE24 cleanup requires the DNS TXT challenge value"
-
-    def delete_txt_record_exact(self, domain, record_name, record_value=None):
+    def delete_txt_record(self, domain, record_name, record_value=None):
+        if not record_value:
+            return False, "ACTIVE24 cleanup requires the DNS TXT challenge value"
         resolved = self._resolve(domain)
         if not resolved:
             return True, "TXT record is already absent"

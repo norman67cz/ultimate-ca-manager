@@ -12,6 +12,8 @@ import pytest
 from models import CA, User, db
 from models.rbac import CustomRole
 
+pytestmark = pytest.mark.usefixtures('drop_new_users', 'drop_new_cas_and_certificates')
+
 ROLES = '/api/v2/rbac/roles'
 
 
@@ -50,6 +52,25 @@ def _issue(client, ca_id, cn):
     return client.post('/api/v2/certificates',
                        data=json.dumps({'cn': cn, 'ca_id': ca_id, 'validity_days': 30}),
                        content_type='application/json')
+
+
+@pytest.fixture(autouse=True)
+def _drop_created_roles(app):
+    """Remove the roles a test made, links first: a stored cycle left behind
+    is a row pointing forward, which a copy to PostgreSQL inserts before its parent."""
+    with app.app_context():
+        before = {role_id for (role_id,) in db.session.query(CustomRole.id)}
+    yield
+    with app.app_context():
+        db.session.rollback()
+        made = [role_id for (role_id,) in db.session.query(CustomRole.id) if role_id not in before]
+        if made:
+            User.query.filter(User.custom_role_id.in_(made)).update(
+                {'custom_role_id': None}, synchronize_session=False)
+            CustomRole.query.filter(CustomRole.id.in_(made)).update(
+                {'inherits_from': None}, synchronize_session=False)
+            CustomRole.query.filter(CustomRole.id.in_(made)).delete(synchronize_session=False)
+            db.session.commit()
 
 
 @pytest.fixture
@@ -195,16 +216,16 @@ class TestChainIsBounded:
 class TestStoredPermissionsAreKept:
     def test_a_save_keeps_an_ignored_permission(self, app, auth_client):
         with app.app_context():
-            role = CustomRole(name='Kept Ignored Probe', permissions=['*', 'read:dashboard'])
+            role = CustomRole(name='Kept Ignored Probe', permissions=['*', 'read:retired_widget'])
             db.session.add(role)
             db.session.commit()
             role_id = role.id
         r = auth_client.put(f'{ROLES}/{role_id}',
-                            data=json.dumps({'permissions': ['*', 'read:dashboard', 'read:certs']}),
+                            data=json.dumps({'permissions': ['*', 'read:retired_widget', 'read:certs']}),
                             content_type='application/json')
         assert r.status_code == 200, r.data
         data = json.loads(r.data)['data']
-        assert data['permissions'] == ['*', 'read:dashboard', 'read:certificates']
+        assert data['permissions'] == ['*', 'read:retired_widget', 'read:certificates']
         assert data['all_permissions'] == ['read:certificates']
 
     def test_a_save_cannot_add_a_reserved_permission(self, auth_client):

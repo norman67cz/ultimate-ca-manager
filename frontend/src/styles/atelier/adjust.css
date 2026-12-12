@@ -1,0 +1,653 @@
+/*
+ * Deviations from the Atelier mockup asked by the maintainer, common to every zone; not copies.
+ * Each selector starts with :root so it outranks the copied rule it amends whatever the order
+ * in which the zones' stylesheets load.
+ */
+
+/* A short fixed-format column (time, user, result, state, actions, chevron) takes the width of
+   its content; the free-text columns share the rest. */
+:root .atl .table-container :is(th,td).fit,:root .ui-table :is(th,td).fit{width:1px;white-space:nowrap}
+/* The product's own tables (.ui-table) shorten a long value by an ellipsis: a fitted column stops
+   at 320 px, a shared one takes its share and no more. */
+:root .ui-table :is(th,td).fit{max-width:320px}
+:root .ui-table :is(th,td).share{max-width:0}
+/* In a list, free text short of room ends in an ellipsis, its whole text in a title (DataTable): a cell's text never
+   runs under its neighbour. The name keeps its marks (the key, the pair) beside it as it gives way. */
+:root .atl .table-container td.text-cell{overflow:hidden;text-overflow:ellipsis}
+:root .atl .table-container .entity-line{display:flex;align-items:center;min-width:0}
+:root .atl .table-container .entity-line>.entity-name{min-width:0;flex:0 1 auto}
+:root .atl .table-container .entity-line>:not(.entity-name){flex-shrink:0}
+:root .atl .table-container .entity-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+/* A group of badges (the mockup's .ca-badges, a block) keeps its own line under the name, as in the flow. */
+:root .atl .table-container .entity-line:has(>.ca-badges){flex-wrap:wrap}
+:root .atl .table-container .entity-line>.ca-badges{flex-basis:100%}
+/* A growing column's header keeps its whole label: the copied ceiling stays on its cells only. */
+:root .atl .table-container th.col-description{max-width:none}
+
+/* The columns of the lists (DataTable, columnShare.js). While DataTable measures, one render never
+   painted, every column takes its natural width; then one column takes the room left, the others are fitted. */
+:root .atl .table-container table.measuring{width:max-content}
+:root .atl .table-container table.measuring :is(td.description-cell,th.col-description){width:auto;max-width:none}
+/* A number reads at the right of its column, digits aligned, its header too. */
+:root .atl .table-container :is(th,td).num{text-align:right;font-variant-numeric:tabular-nums}
+/* The checkbox column is 40 px in every list, module lists and journals included. */
+:root .atl .table-container :is(th,td).check-col{width:40px;min-width:40px;padding:0 6px}
+/* A separator between two data headers, 1 by 16 px at rest; the grip that sets a width shows 2 px of accent. */
+:root .atl{--col-sep:color-mix(in srgb,var(--control) 80%,var(--text))}
+:root .atl .table-container th:has(>.col-sep,>.col-resize,>.col-resize-lead){position:relative}
+:root .atl .table-container th>.col-sep:not(.col-resize){position:absolute;top:0;bottom:0;right:0;width:1px;pointer-events:none}
+:root .atl .table-container th>:is(.col-sep,.col-resize):before{content:'';position:absolute;right:0;top:calc(50% - 8px);width:1px;height:16px}
+:root .atl .table-container th>.col-sep:before{background:var(--col-sep)}
+/* The separator is the handle that sets a column's width: the same line at rest, 12 px to grab at the right of its
+   header (inside it, so that it neither clips nor widens anything), the accent on hover, focus and drag. */
+:root .atl .table-container th>.col-resize{position:absolute;top:0;bottom:0;right:0;width:12px;z-index:1;cursor:col-resize;touch-action:none;background:none;outline:none}
+:root .atl .table-container th>.col-resize:is(:hover,:focus-visible,.dragging):before,:root .atl .table-container th:has(+th>.col-resize-lead:hover)>.col-resize:before{top:0;height:100%;width:2px;background:var(--accent)}
+/* The other half of the zone, 12 px in the next header over its label's margin: 24 px across the line (WCAG 2.5.8). */
+:root .atl .table-container th>.col-resize-lead{position:absolute;top:0;bottom:0;left:0;width:12px;z-index:1;cursor:col-resize;touch-action:none}
+@media(max-width:1100px){:root .atl .table-container th>:is(.col-resize,.col-resize-lead){width:10px}}
+:root .atl #app.dock-right .table-container th>:is(.col-resize,.col-resize-lead){width:10px}
+/* The keyboard focus of a handle reads apart from its hover: a ring inside the header around the line. */
+:root .atl .table-container th>.col-resize:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+:root body.col-resizing,:root body.col-resizing *{cursor:col-resize!important;user-select:none}
+/* Réinitialiser les colonnes sits after the range and the folded columns, the page controls at the right. */
+:root .atl .table-footer .folded-note:has(+.reset-columns){margin-right:0}
+:root .atl .table-footer .reset-columns{margin-right:auto;width:auto;min-height:26px;padding:3px 8px;color:var(--muted)}
+:root .atl .table-footer .reset-columns:is(:hover,:focus-visible){color:var(--text)}
+/* The sorted column says so in the text colour and the weight 600, its arrow has a shaft; a sortable one shows
+   a solid sign in its label's colour. Its width is measured with that weight: DataTable measures again on a sort. */
+:root .atl .table-container th:is([aria-sort=ascending],[aria-sort=descending]){color:var(--text);font-weight:600}
+:root .atl .table-container th .sort-idle{color:inherit;fill:currentColor;stroke:none}
+:root .atl .table-container th .sort-arrow{width:14px;height:14px}
+/* A sorted header without a button draws its arrow as a button would. */
+:root .atl .table-container th>.icon{margin-left:8px}
+/* A sort button fills its cell, the cell's padding inside it, 33 px over the header's rule; hover and focus turn
+   its label and sign to the text colour; its focus ring stays inside the 34 px header. */
+:root .atl .table-container th:has(>button[data-sort]),:root .atl #app .table-container th:has(>button[data-sort]){padding:0}
+:root .atl .table-container th>button[data-sort]{width:100%;height:33px;min-height:0;padding:0 14px;justify-content:flex-start}
+:root .atl .table-container th.num>button[data-sort]{justify-content:flex-end}
+@media(max-width:1100px){:root .atl .table-container .cert-table th>button[data-sort]{padding:0 10px}}
+:root .atl #app.dock-right .table-container .cert-table th>button[data-sort]{padding:0 10px}
+/* The first header of a module list or a journal starts on its cells' text: 14 and 16 px at every width. */
+@media(max-width:1100px){:root .atl .table-container .module-table th:first-child:not(.check-col)>button[data-sort]{padding-left:14px}}
+:root .atl #app.dock-right .table-container .module-table th:first-child:not(.check-col)>button[data-sort]{padding-left:14px}
+:root .atl .table-container .audit-table th:first-child>button[data-sort]{padding-left:16px}
+:root .atl .table-container th>button[data-sort]:is(:hover,:focus-visible){color:var(--text);background-color:transparent}
+:root .atl .table-container th>button:focus-visible{outline-offset:-2px}
+/* A number at the right keeps 28 px from the data column after it, a date reads apart from it. */
+:root .atl .table-container td.num:has(+td:not(:last-child)),:root .atl .table-container th.num:has(+th:not(:last-child)):not(:has(>button[data-sort])),:root .atl .table-container th.num:has(+th:not(:last-child))>button[data-sort]{padding-right:28px}
+/* A row brought into view stops under the sticky header, not behind it. */
+:root .atl .table-container .table-scroll{scroll-padding-top:34px}
+/* While rows are ticked a row's name does not open, but stays readable. */
+:root .atl button.entity-name:disabled{opacity:1;cursor:default}
+/* The chevron and every row action stay at any width: the copied rule hiding a row's first button was written
+   for the Certificates' Export, the one action that gives way short of room (data-spare). */
+:root .atl .table-container .table-actions .icon-btn:first-child,:root .atl #app .table-container .table-actions .icon-btn:first-child{display:inline-flex}
+@media(max-width:1250px){:root .atl .table-container td .table-actions .icon-btn[data-spare],:root .atl #app .table-container td .table-actions .icon-btn[data-spare]{display:none}}
+:root .atl #app.dock-right .table-container td .table-actions .icon-btn[data-spare]{display:none}
+/* The number of folded columns follows the range in the footer. */
+:root .atl .table-footer .folded-note{margin-right:auto}
+
+/* On a phone a row that opens a detail is a record (the mockup's mobile list): the whole record
+   opens it, and its chevron stays on screen at the right, a 44 px target. */
+:root .atl .mobile-record.opens{cursor:pointer}
+:root .atl .mobile-record .row-top>.icon-btn{width:44px;min-height:44px;flex-shrink:0}
+/* A fact named by its column: the name muted on one line, the value in the text colour, folding when long. */
+:root .atl .mobile-record .row-meta>span:has(>.fact-label){color:var(--text)}
+:root .atl .mobile-record .fact-label{color:var(--muted);white-space:nowrap}
+/* Without a checkbox the record starts at its left edge, as the mockup's module records do. */
+:root .atl .mobile-record:not(:has(.check-hit)) :is(.row-meta,.row-status){margin-left:0}
+
+/* On a phone a toolbar of a search field and one icon button (ACME, CRL / OCSP) keeps the button on the
+   field's line; the copied rule gives the field the whole line, written for the Certificates toolbar. */
+@media(max-width:800px){:root .atl .toolbar:not(:has(>:not(.search,.search-status,.icon-btn))):has(>.icon-btn:only-of-type) .search{flex-basis:0}}
+
+/* Above the phone a toolbar's search field stops at 540 px: the filters follow it, the tools (from their divider,
+   or the first button of a toolbar without one) go to the right edge. A folded toolbar keeps the field on its line. */
+@media not all and (max-width:800px){
+  :root .atl .toolbar:not(.folded)>.search{max-width:540px}
+  :root .atl .toolbar:not(.folded)>.search~.tools-divider{margin-left:auto}
+  :root .atl .toolbar:not(.folded,:has(>.tools-divider))>.search~:is(.btn,.icon-btn):not(:is(.btn,.icon-btn)~*){margin-left:auto}
+}
+
+/* Beside the dock at the right (from 1200 px), a toolbar short of room folds as the mockup's phone toolbar
+   (components/atelier/Toolbar.jsx): the search on its own line, the filters and tools on the next. */
+:root .atl .toolbar.folded{flex-wrap:wrap}
+:root .atl .toolbar.folded .search{flex-basis:100%}
+:root .atl .toolbar.folded .search-status{min-width:0}
+:root .atl .toolbar.folded .search-status:empty{display:none}
+
+/* The bar's links read larger from 1000 px (13 px, 14 px from 1200 px); the bar's height and their own do not change. */
+@media(min-width:1000px){:root .atl .main-nav>:is(a,button){font-size:13px}}
+@media(min-width:1200px){:root .atl .main-nav>:is(a,button){font-size:14px}}
+/* The bar never grows past the window and its tools never give way: the links take what is left. */
+@media not all and (max-width:800px){:root .atl .masthead{min-width:0}:root .atl .masthead .global-tools{flex-shrink:0}:root .atl .main-nav{min-width:0}}
+/* The shell's layers on one scale (index.css, --z-*): its bars and the menus they open, then its panels, stand over the
+   detached windows; the session alert over the panels. The status bar gets a stacking of its own for its menu. */
+:root .atl .masthead{z-index:var(--z-shell)}
+:root .atl .statusbar{position:relative;z-index:var(--z-shell)}
+:root .atl .notif-panel{z-index:var(--z-shell-panel)}
+:root .atl .session-banner{z-index:var(--z-session)}
+:root .atl #toast{z-index:var(--z-toast)}
+/* Short of room (shell/useNavRoom.js) the links' side padding tightens, the underline with it; */
+:root .atl .main-nav[style*="--nav-pad"]>:is(a,button){padding-left:var(--nav-pad,12px);padding-right:var(--nav-pad,12px)}
+:root .atl .main-nav[style*="--nav-pad"] .active:after{left:var(--nav-pad,12px);right:var(--nav-pad,12px)}
+/* then the pinned labels end in an ellipsis, then the pinned links fold away into the Modules menu, */
+:root .atl .main-nav>.pinned-link,:root .atl .main-nav .pin-label{min-width:0}
+:root .atl .main-nav[data-room~=fold]>.pinned-link{display:none}
+/* last the other links drop their icons, as they do under 1000 px. */
+:root .atl .main-nav[data-room~=bare]>:not(.pinned-link)>.icon{display:none}
+/* While useNavRoom measures, every link takes its natural width. */
+:root .atl .main-nav[data-room=measure]>*{flex-shrink:0}
+
+/* On a phone the language leaves the bar for the account menu, the page picker keeping its room. */
+@media(max-width:800px){:root .atl .global-tools .language-wrap{display:none}}
+@media not all and (max-width:800px){:root .atl .user-menu .user-lang{display:none}}
+:root .atl .user-menu .user-lang select{min-height:32px;padding:4px 8px;font-size:13px}
+
+/* The theme menu holds two radio groups (family, mode), each under a muted title, a line between them. */
+:root .atl .pop-menu ul[role=group]{list-style:none;margin:0;padding:0}
+:root .atl .pop-group-title{display:block;padding:6px 10px 4px;font-size:12px;color:var(--muted)}
+:root .atl .pop-sep{height:1px;margin:6px 4px;background:var(--line)}
+:root .atl .theme-menu .swatch{margin:0 2px}
+/* A table row that opens its object opens from anywhere on it (DataTable): the pointer says so. */
+:root .atl tbody tr.opens{cursor:pointer}
+/* The account menu opens on the lock screen's account card, the known facts under it in two columns. */
+:root .atl .user-menu .user-id{gap:10px}
+
+/* From 1001 px the authorities and their side panel scroll apart, as the certificates and their inspector:
+   the view keeps the window's height, the hierarchy (or list) and the panel each scroll inside it. */
+@media(min-width:1001px){:root .atl .scroll-view:has(>.ca-layout){display:flex;flex-direction:column;overflow:hidden}:root .atl .ca-layout{flex:1;min-height:0;align-items:stretch}:root .atl .ca-layout>:is(.ca-tree-panel,.ca-side){min-height:0;overflow:auto;scrollbar-width:thin}}
+
+/* Aurore set apart from Atelier: Atelier stays flat and tints its state pills on the box of Aurore's pills, so a change of
+   theme moves nothing; Aurore's accents change no box either (auroreAccents.test.js, e2e/theme-geometry.spec.ts). */
+/* Atelier: a pill takes Aurore's box (its padding, a 1 px border), the badge the radius of Atelier's chips. */
+:root:not([data-theme|=aurore]) .atl .badge{padding:1px 8px 1px 6px;border:1px solid transparent;border-radius:4px}
+:root:not([data-theme|=aurore]) .atl .counter{padding:1px 7px}
+:root:not([data-theme|=aurore]) .atl .chip:not(.filter-chip){padding-left:8px;padding-right:8px}
+/* Atelier: a state pill on the discreet ground of its state, as the mockup's state chips (text 4.5:1, atelierContrast). */
+:root:not([data-theme|=aurore]) .atl .badge.good{background-color:var(--goodbg)}
+:root:not([data-theme|=aurore]) .atl .badge.warn{background-color:var(--warnbg)}
+:root:not([data-theme|=aurore]) .atl .badge.bad{background-color:var(--badbg)}
+/* Aurore: a 3 px gradient under the active page or protocol tab (its 2 px transparent border and 1 px of padding), a reflection above. */
+:root[data-theme|=aurore] .atl .view-btn.active{border-bottom-color:transparent;background:linear-gradient(90deg,var(--grad-a),var(--grad-b)) left bottom/100% 3px no-repeat border-box,linear-gradient(0deg,color-mix(in srgb,var(--grad-a) 16%,transparent),transparent 14px) border-box;box-shadow:0 10px 16px -10px var(--grad-b)}
+/* Aurore: the gradient under the sorted column's header, over the header row's raised ground and rule. */
+:root[data-theme|=aurore] .atl .table-container th:is([aria-sort=ascending],[aria-sort=descending]){background-image:linear-gradient(90deg,var(--grad-a),var(--grad-b));background-size:100% 3px;background-position:left bottom;background-repeat:no-repeat;background-origin:border-box}
+/* Aurore: the open work row edged and tinted as the open table row (below). */
+:root[data-theme|=aurore] .atl .work-row.opened{box-shadow:none;background:linear-gradient(180deg,var(--grad-a),var(--grad-b)) left/3px 100% no-repeat,linear-gradient(90deg,color-mix(in srgb,var(--grad-a) 12%,var(--selected)),var(--selected) 70%)}
+/* Aurore: the focus ring keeps its outline and halo and gains a glow; a field in error keeps its red ring. */
+:root[data-theme|=aurore] .atl :focus-visible:not([aria-invalid=true]){box-shadow:0 0 0 5px var(--halo),0 0 18px 2px var(--glow)}
+/* Aurore: the module icons tinted by family (data-family) in the bar, the Modules menu and the palette, 3:1 on every ground. */
+:root[data-theme|=aurore] .atl [data-family=pki]{--fam:var(--fam-pki)}
+:root[data-theme|=aurore] .atl [data-family=protocols]{--fam:var(--fam-protocols)}
+:root[data-theme|=aurore] .atl [data-family=governance]{--fam:var(--fam-governance)}
+:root[data-theme|=aurore] .atl [data-family=admin]{--fam:var(--fam-admin)}
+:root[data-theme|=aurore] .atl .main-nav a[data-family]>.icon,:root[data-theme|=aurore] .atl .menu-item a[data-family]>.icon,:root[data-theme|=aurore] .atl .command-result[data-family]>.icon{color:var(--fam)}
+/* Aurore: hovers on the tabs, the Modules menu and the palette ease in 140 ms (stopped with motion reduced, maquette.css). */
+:root[data-theme|=aurore] .atl :is(.view-btn,.detail-tabs button,.open-tab,.menu-item,.command-result){transition:color .14s ease,background-color .14s ease,box-shadow .14s ease}
+/* Aurore clair: no glow under the active tab, a smaller one around the focus ring. */
+:root[data-theme="aurore"][data-mode="light"] .atl .view-btn.active{box-shadow:none}
+:root[data-theme="aurore"][data-mode="light"] .atl :focus-visible:not([aria-invalid=true]){box-shadow:0 0 0 4px var(--halo),0 0 10px 1px var(--glow)}
+
+/* Aurore made plain at a glance: these rules amend the mockup's Aurore block, which loads after this sheet, so their root
+   carries [data-mode][data-theme] (one attribute more than its light rules); no box moves (e2e/theme-geometry.spec.ts). */
+/* Glass surfaces: the panels, the table and the dock let the aurora through (no backdrop filter, they repeat); text 7:1 and
+   muted text 4.5:1 over the worst point of the glow (atelierContrast.test.js); a bright edge, a coloured shadow. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.panel,.table-container,.inspector,.tile,.hier-card,.ca-card):not(.state-revoked):not(.active){--surf:color-mix(in srgb,var(--panel) 66%,transparent);border-color:color-mix(in srgb,var(--grad-a) 62%,transparent) color-mix(in srgb,var(--grad-b) 40%,transparent) color-mix(in srgb,var(--grad-b) 26%,transparent) color-mix(in srgb,var(--grad-a) 46%,transparent);background:var(--surf) padding-box;box-shadow:inset 0 1px 0 color-mix(in srgb,var(--grad-b) 28%,transparent),0 22px 48px -30px var(--frame-shade),0 16px 40px -26px color-mix(in srgb,var(--grad-a) 50%,transparent)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(a.tile,.hier-card,.ca-card,.dash-card):not(.state-revoked):not(.active):hover{--surf:color-mix(in srgb,var(--hover) 80%,transparent);border-color:color-mix(in srgb,var(--grad-a) 85%,transparent) color-mix(in srgb,var(--grad-b) 60%,transparent) color-mix(in srgb,var(--grad-b) 40%,transparent) color-mix(in srgb,var(--grad-a) 65%,transparent)}
+/* The inspector covers the page on a phone: opaque there. */
+@media(max-width:800px){:root[data-theme|=aurore][data-mode][data-theme] .atl .inspector:not(.state-revoked):not(.active){--surf:var(--panel)}}
+/* The bars: a lighter glass over the band of light, edged with the full gradient, which glows. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.masthead,.statusbar):before{background:color-mix(in srgb,var(--bg) 52%,transparent)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.masthead,.statusbar):after{background:linear-gradient(90deg,transparent,var(--grad-a) 12%,var(--grad-b) 50%,var(--fam-governance) 88%,transparent);box-shadow:0 0 10px color-mix(in srgb,var(--grad-b) 55%,transparent)}
+/* Tabs: 3 px gradients with a reflection, on the inspector's tabs, the dock's open tab and the page link of the bar. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl .detail-tabs button[aria-selected=true]{background:linear-gradient(90deg,var(--grad-a),var(--grad-b)) left bottom/100% 3px no-repeat border-box,linear-gradient(0deg,color-mix(in srgb,var(--grad-a) 14%,transparent),transparent 12px) border-box}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .open-tab.active{background:linear-gradient(90deg,var(--grad-a),var(--grad-b)) left top/100% 3px no-repeat,linear-gradient(180deg,color-mix(in srgb,var(--grad-a) 14%,transparent),transparent 14px),var(--panel)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .main-nav .active:after{height:3px;background:linear-gradient(90deg,var(--grad-a),var(--grad-b));box-shadow:0 0 12px color-mix(in srgb,var(--grad-b) 60%,transparent)}
+/* Rows: hovered and open rows tinted from the accent; the open row's edge 3 px wide and glowing. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl tbody tr:not(.opened):not(.checked):hover,:root[data-theme|=aurore][data-mode][data-theme] .atl .queue-row:hover{background:linear-gradient(90deg,color-mix(in srgb,var(--grad-a) 20%,transparent),transparent 70%)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl tbody tr.opened{background:linear-gradient(90deg,color-mix(in srgb,var(--grad-a) 12%,var(--selected)),var(--selected) 70%)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl tbody tr.opened td:first-child:before{width:3px;box-shadow:0 0 10px color-mix(in srgb,var(--grad-a) 70%,transparent)}
+/* The primary button: a reflection on its upper half when hovered, a brighter coloured glow (the focus ring keeps its own). */
+:root[data-theme|=aurore][data-mode][data-theme] .atl .btn.primary:hover:not(:disabled){background:linear-gradient(180deg,color-mix(in srgb,var(--paper) 16%,transparent),transparent 45%),linear-gradient(135deg,var(--grad-a),var(--grad-b))}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .btn.primary:not(:focus-visible){box-shadow:inset 0 1px 0 color-mix(in srgb,var(--paper) 30%,transparent),0 0 0 1px var(--glow),0 8px 24px -8px var(--glow)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .btn.primary:hover:not(:disabled):not(:focus-visible){box-shadow:inset 0 1px 0 color-mix(in srgb,var(--paper) 45%,transparent),0 0 0 1px var(--glow),0 10px 30px -6px var(--grad-a)}
+/* Pills and counters in frank colours with a slight glow; the tab counters keep the page's ground under their tint. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.chip:not(.filter-chip),.badge,.counter,.queue-kind){background:color-mix(in srgb,currentColor 20%,transparent);border-color:color-mix(in srgb,currentColor 55%,transparent);box-shadow:0 0 10px -3px color-mix(in srgb,currentColor 55%,transparent)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .views .counter{background:color-mix(in srgb,currentColor 20%,var(--bg))}
+/* The brand word in one colour, the accent (3:1 as large text over the bar's glass); the avatar keeps the gradient. */
+:root[data-theme|=aurore][data-mode][data-theme] .atl .brand strong{color:var(--accent);background:none;-webkit-text-fill-color:currentColor}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .avatar{background:linear-gradient(135deg,var(--grad-a),var(--grad-b));border-color:transparent;color:var(--on-accent)}
+/* Data: plain key figures from the accent to cyan (dark; the light ground keeps the mockup's; a toned figure keeps its tone
+   whatever the order the sheets load in), the horizon's fills and the
+   sparkline glowing; the product draws no #paint-neutral gradient, so the sparkline falls back on --grad-b. */
+:root[data-theme|=aurore][data-mode="dark"] .atl :is(.metric .value,.tile-value strong,.validity-head strong):not(.warn,.bad,.good):not(.tile-value:is(.warn,.bad,.good) *){--fig-a:var(--accent);--fig-b:var(--fam-protocols)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.horizon-seg.auto,.swatch.auto){background-image:linear-gradient(90deg,var(--grad-a),var(--grad-b))}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .horizon-seg{box-shadow:0 0 8px -2px color-mix(in srgb,var(--grad-b) 60%,transparent)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl :is(.spark-line,.spark-dot:not(.last)){stroke:url(#paint-neutral) var(--grad-b)}
+:root[data-theme|=aurore][data-mode][data-theme] .atl .spark{filter:drop-shadow(0 0 4px color-mix(in srgb,var(--grad-b) 50%,transparent))}
+/* Aurore clair: the same in pastel, softer edges, a whiter glass on the bars. */
+:root[data-theme|=aurore][data-mode="light"][data-theme] .atl :is(.panel,.table-container,.inspector,.tile,.hier-card,.ca-card):not(.state-revoked):not(.active){border-color:color-mix(in srgb,var(--grad-a) 42%,transparent) color-mix(in srgb,var(--grad-b) 30%,transparent) color-mix(in srgb,var(--grad-b) 20%,transparent) color-mix(in srgb,var(--grad-a) 32%,transparent)}
+:root[data-theme|=aurore][data-mode="light"][data-theme] .atl :is(.masthead,.statusbar):before{background:color-mix(in srgb,var(--panel) 58%,transparent)}
+:root[data-theme|=aurore][data-mode="light"][data-theme] .atl tbody tr:not(.opened):not(.checked):hover,:root[data-theme|=aurore][data-mode="light"][data-theme] .atl .queue-row:hover{background:linear-gradient(90deg,color-mix(in srgb,var(--grad-a) 12%,transparent),transparent 70%)}
+:root[data-theme|=aurore][data-mode="light"][data-theme] .atl :is(.chip:not(.filter-chip),.badge,.counter,.queue-kind){background:color-mix(in srgb,currentColor 14%,transparent)}
+:root[data-theme|=aurore][data-mode="light"][data-theme] .atl .views .counter{background:color-mix(in srgb,currentColor 14%,var(--bg))}
+
+/* Blocks of terms and values, a deviation from the mockup's .props: the value in 13 px weight 500,
+   the term in 12 px, a section title in 13 px weight 600; a rule between rows; the term column as wide as its longest term,
+   44 % at most (42 % in a CA's side panel, shared by its sections); a word breaks only where nothing else can. */
+:root .atl :is(.props,.kv){--kv-rule:color-mix(in srgb,var(--line) 70%,var(--panel))}
+:root[data-theme|=aurore] .atl :is(.props,.kv){--kv-rule:color-mix(in srgb,var(--grad-a) 24%,var(--panel))}
+:root .atl .section-title{font-size:13px;font-weight:600;color:var(--text)}
+:root .atl .props{grid-template-columns:fit-content(44%) minmax(0,1fr);gap:0;line-height:1.45}
+:root .atl .props>:is(dt,dd){padding:5px 0;border-top:1px solid var(--kv-rule)}
+:root .atl .props>dt{padding-right:14px;overflow-wrap:break-word}
+:root .atl .props>dt:first-of-type,:root .atl .props>dt:first-of-type+dd{border-top:0;padding-top:0}
+:root .atl .props>dd{font-size:13px;font-weight:500;line-height:1.4;overflow-wrap:break-word;text-wrap:pretty;font-variant-numeric:tabular-nums}
+:root .atl .props>dd :is(.muted,p,small,.small){font-weight:400}
+:root .atl .props>dd.mono{font-size:12px;font-weight:400}
+:root .atl .props>dd p{margin-top:4px;line-height:1.5}
+/* An action written in the value takes its own line; a term's second value stays in the value column, under the first. */
+:root .atl .props>dd .text-link[data-write]{display:block;width:fit-content;margin-top:2px;text-align:left}
+:root .atl .props>dd+dd{grid-column:2;border-top:0;padding-top:0;color:var(--muted);font-size:12px;font-weight:400}
+/* A narrow panel: a technical value or a value with its help goes under its term, on the whole width. */
+@container (max-width:380px){
+  :root .atl .props>dt:is(:has(+dd.mono),:has(+dd>.mono),:has(+dd>p)){grid-column:1/-1;padding-bottom:0}
+  :root .atl .props>dt:is(:has(+dd.mono),:has(+dd>.mono),:has(+dd>p))+dd{grid-column:1/-1;border-top:0;padding-top:2px}
+}
+/* The panels a block of terms sizes itself on. */
+:root .atl :is(.ca-side,.user-id,.float-body,.modal-body){container-type:inline-size}
+/* The CA panel's facts fold by their section's width, on one column of the panel as on two */
+:root .atl .ca-side>:is(.kvg,section){container-type:inline-size}
+
+/* Facts (Detail.jsx): a row per fact, its term, its value (or the absence), its action apart, its help folded; rows on a
+   subgrid so a group's sections share the term column; long values under their term below 380 px, a list below 260 px. */
+:root .atl .kv,:root .atl .kvg{display:grid;grid-template-columns:fit-content(42%) minmax(auto,1fr) auto;column-gap:14px}
+:root .atl .kv{margin:0;font-size:12px;line-height:1.45}
+/* The issue form's hint: each term over its value, on the hint's width, the mockup's 14 px around the block and 6 px under a term */
+:root .atl .field-hint .kv{margin:14px 0}
+:root .atl .field-hint .kv>.row{row-gap:6px}
+:root .atl .field-hint .kv>.row>:is(dt,dd.v,dd.absent){grid-column:1/-1}
+/* The mockup's margin of .event-detail .props, on the Facts of a journal entry */
+:root .atl .event-detail>.kv{margin:22px 0}
+:root .atl .kvg>*,:root .atl :is(.kvg,.kvg-col)>section>*,:root .atl .kvg-col>*{grid-column:1/-1;min-width:0}
+:root .atl :is(.kvg,.kvg-col)>section{display:grid;grid-template-columns:subgrid}
+/* A column of a group adds no box of its own until a wide panel gives it a column (CASide) */
+:root .atl .kvg>.kvg-col{display:contents}
+:root .atl .kvg .kv{grid-template-columns:subgrid}
+:root .atl .kv>.row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:baseline;padding:5px 0;border-top:1px solid var(--kv-rule)}
+:root .atl .kv>.row:first-child{border-top:0;padding-top:1px}
+:root .atl .kv>.row:last-child{padding-bottom:1px}
+/* A term never narrower than its longest word: it wraps between its words */
+:root .atl .kv>.row>dt{grid-column:1;min-width:min-content;color:var(--muted);overflow-wrap:break-word}
+:root .atl .kv>.row>dd{margin:0;min-width:0}
+:root .atl .kv>.row>:is(dd.v,dd.absent){grid-column:2/-1}
+:root .atl .kv>.row>dd.v{font-size:13px;font-weight:500;line-height:1.4;overflow-wrap:break-word;text-wrap:pretty;font-variant-numeric:tabular-nums}
+:root .atl .kv>.row>dd.v :is(.muted,small,p){font-weight:400}
+:root .atl .kv>.row>dd.absent{color:var(--muted)}
+:root .atl .kv>.row>dd.v>.sub{display:block;margin-top:1px;color:var(--muted);font-size:12px;font-weight:400}
+:root .atl .kv>.row:has(>dd.act)>:is(dd.v,dd.absent){grid-column:2}
+/* Beside an action, a value keeps its longest word up to 8rem, past which the word folds inside the value; the action
+   keeps its own width first, its buttons wrapping only when the value would fall under its floor */
+:root .atl .kv>.row:has(>dd.act):not(.long)>:is(dd.v,dd.absent){min-width:min-content;min-width:calc-size(min-content,min(size,8rem))}
+/* Without calc-size (Firefox, Safari, Chromium before 129): such a row takes the narrow panel's layout at every width, the action under the
+   value, the value on the whole column, a word too long for it folding anywhere */
+@supports not (min-width:calc-size(min-content,size)){
+  :root .atl .kv>.row:has(>dd.act):not(.long)>:is(dd.v,dd.absent){grid-column:2/-1;min-width:0;overflow-wrap:anywhere}
+  :root .atl .kv>.row:has(>dd.act):not(.long)>dd.act{grid-column:2/-1;justify-self:start;margin-top:5px}
+  @container (max-width:260px){:root .atl .kv>.row:has(>dd.act):not(.long)>dd.act{margin-top:0}}
+}
+:root .atl .kv>.row>dd.act{grid-column:3;justify-self:end;display:flex;flex-wrap:wrap;gap:6px}
+:root .atl .kv>.row>dd.help{grid-column:1/-1;margin-top:6px;max-width:62ch;color:var(--muted);font-size:12px;line-height:1.55}
+/* The bottom dock's height is bounded by script (helpers.js listRoom), down to its own floor: no fixed minimum here. */
+:root .atl #app:not(.dock-right) .inspector:not(.collapsed){min-height:0}
+/* Compact in the dock under the list, short of height: 3 px above and below a row. */
+:root .atl #app:not(.dock-right) .inspector .kv>.row:not(:first-child){padding-top:3px}
+:root .atl #app:not(.dock-right) .inspector .kv>.row:not(:last-child){padding-bottom:3px}
+:root .atl .kv>.row.wide>dt{grid-column:1/3}
+:root .atl .kv>.row.wide>:is(dd.v,dd.absent){grid-column:1/-1;margin-top:4px}
+/* A long value beside an action reads on the column's whole width, under its term; the action on the term's line */
+@container (width>380px){
+  :root .atl .kv>.row.long:has(>dd.act)>dt{grid-row:1}
+  :root .atl .kv>.row.long:has(>dd.act)>dd.act{grid-column:2/-1;grid-row:1}
+  :root .atl .kv>.row.long:has(>dd.act)>:is(dd.v,dd.absent){grid-column:1/-1;grid-row:2;margin-top:4px}
+}
+/* A link of a value starts at its left, on two lines too; a count stands apart from the list under it */
+:root .atl .kv>.row>dd.v .text-link{text-align:left}
+:root .atl .kv .counter+.link-list{margin-top:6px}
+@container (max-width:380px){
+  :root .atl .kv>.row.long>dt{grid-column:1/-1}
+  :root .atl .kv>.row.long>:is(dd.v,dd.absent){grid-column:1/-1;margin-top:4px}
+  :root .atl .kv>.row>dd.act{grid-column:2/-1;justify-self:start;margin-top:5px}
+  :root .atl .kv>.row:has(>dd.act)>:is(dd.v,dd.absent){grid-column:2/-1}
+  :root .atl .kv>.row.long:has(>dd.act)>:is(dd.v,dd.absent){grid-column:1/-1}
+}
+@container (max-width:260px){
+  :root .atl .kv{display:block}
+  :root .atl .kv>.row{display:flex;flex-wrap:wrap;justify-content:space-between;column-gap:14px;row-gap:2px}
+  :root .atl .kv>.row>dd.v{text-wrap:balance}
+  :root .atl .kv>.row>dd.act{margin-top:0}
+  :root .atl .kv>.row>dd.help{flex-basis:100%}
+  /* The last resort: a word wider than the block breaks at a syllable, with its hyphen (the document's lang) */
+  :root .atl .kv>.row>dt{min-width:0;hyphens:auto}
+}
+/* The help button after a term: 24 px, the accent on the selection while its help is open. */
+:root .atl .kv .tip{display:inline-grid;place-items:center;width:24px;height:24px;margin:-5px 0 -5px 2px;border-radius:50%;color:var(--muted);vertical-align:middle}
+:root .atl .kv .tip .icon{width:14px;height:14px}
+:root .atl .kv .tip[aria-expanded=true]{color:var(--accent);background:var(--selected)}
+/* A row's action: a small outlined button, 24 px high. */
+:root .atl .btn-sm{display:inline-flex;align-items:center;gap:5px;min-height:24px;padding:2px 9px;border:1px solid var(--control);border-radius:4px;font-size:12px;font-weight:500;line-height:1.3;color:var(--text);text-align:left}
+:root .atl .btn-sm:hover:not(:disabled){background:var(--hover)}
+:root .atl .btn-sm:disabled{opacity:.6;cursor:default}
+/* A technical value: mono on the raised ground, its copy button; a digest in equal lines, a URL cut in its middle. */
+:root .atl .code-value{display:inline-flex;max-width:100%;align-items:flex-start;gap:4px;padding:3px 2px 3px 8px;background:var(--raised);border-radius:4px;font-family:Fira,monospace;font-size:12px;font-weight:400;line-height:1.5;vertical-align:top}
+:root .atl .code-value>.val{flex:1;min-width:0;overflow-wrap:break-word}
+:root .atl .code-value>.val>.line{display:block}
+/* A digest's line never wraps: CodeValue sizes its lines to the column, measuring them at their own width */
+:root .atl .code-value>.val.hex>.line{width:max-content;white-space:nowrap}
+:root .atl .code-value>.val.mid{display:flex;white-space:nowrap;cursor:pointer}
+:root .atl .code-value>.val.mid>.head{min-width:3ch;overflow:hidden;text-overflow:ellipsis}
+:root .atl .code-value>.val.mid>.tail{flex-shrink:0}
+:root .atl .code-value>.val.mid.open{display:block;white-space:normal}
+/* Closed, a URL cut in its middle keeps one line: its break points only serve once opened */
+:root .atl .code-value>.val.mid:not(.open) wbr{display:none}
+:root .atl .code-value>.cp{display:grid;place-items:center;width:24px;height:24px;margin:-2px 0;border-radius:4px;color:var(--muted);flex-shrink:0}
+:root .atl .code-value>.cp:hover{background:var(--hover);color:var(--text)}
+:root .atl .code-value>.cp .icon{width:14px;height:14px}
+/* Aurore: the chip and the action button take a veil and an edge of the accent, rounder. */
+:root[data-theme|=aurore] .atl .code-value{background:color-mix(in srgb,var(--accent) 9%,var(--panel));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent);border-radius:6px}
+:root[data-theme|=aurore] .atl .btn-sm{border-radius:6px;border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 9%,transparent)}
+:root[data-theme|=aurore] .atl .btn-sm:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 18%,transparent)}
+
+/* The measures of the page: past a 1920 px window the bars' contents and the stage keep the 1920 px layout, centred,
+   the bars' grounds edge to edge. A form card takes its whole column at every width; what it holds keeps its own
+   measure: a help reads on 62ch, a notice on 78ch, a field on --field-*. */
+:root .atl{--page-max:1852px;--measure:62ch;--notice-measure:78ch;--field-max:640px;--field-mid:452px;--field-short:220px}
+@media(min-width:1921px){:root .atl :is(.masthead,.statusbar,.stage){padding-left:calc((100% - var(--page-max))/2);padding-right:calc((100% - var(--page-max))/2)}}
+:root .atl .settings-body :is(small,p:not(.field-error,.notice)),:root .atl .settings-section .panel-heading p{max-width:var(--measure)}
+/* A card of 1280 px or more: its groups of fields in two independent columns, 48 px apart, balanced by the browser.
+   The rest keeps the whole card: what is not a group of fields (a table, a notice, a test line), a group marked .wide
+   or .stacked, and a group alone in its run (no other group of fields beside it, a dialog, out of the flow, not counted).
+   The query reads the card's content box, its 1 px borders off: 1278 px is a card on a column of 1280 px (1277.99 for a fractional zoom). */
+@container (min-width:1277.99px){
+  :root .atl .settings-body{display:block;columns:2;column-gap:48px}
+  :root .atl .settings-body>:not(dialog){break-inside:avoid}
+  :root .atl .settings-body>:not(:first-child,dialog){margin-top:20px}
+  :root .atl .settings-body>:not(dialog,.settings-group:not(.wide,.stacked):is(.settings-group:not(.wide,.stacked)+*,.settings-group:not(.wide,.stacked)+dialog+*,:has(+.settings-group:not(.wide,.stacked),+dialog+.settings-group:not(.wide,.stacked)))){column-span:all}
+  /* The first block of a column loses its top margin: what follows a block on the whole card takes it from that block. */
+  :root .atl .settings-body>:not(dialog,.settings-group:not(.wide,.stacked):is(.settings-group:not(.wide,.stacked)+*,.settings-group:not(.wide,.stacked)+dialog+*,:has(+.settings-group:not(.wide,.stacked),+dialog+.settings-group:not(.wide,.stacked)))):not(:last-child){margin-bottom:20px}
+  :root .atl .settings-body>:not(dialog,.settings-group:not(.wide,.stacked):is(.settings-group:not(.wide,.stacked)+*,.settings-group:not(.wide,.stacked)+dialog+*,:has(+.settings-group:not(.wide,.stacked),+dialog+.settings-group:not(.wide,.stacked))))+:not(dialog){margin-top:0}
+  /* A group on half a card: two columns of fields under 700 px of group, four from there. On the whole card: four
+     columns 48 px apart, a long field on a half. */
+  :root .atl .settings-body{--sg-cols:2;--sg-gap:16px;--sg-span:1;--sg-full:1/-1;--sg-short-help:1;--sg-short-max:var(--field-short)}
+  :root .atl .settings-body>:not(dialog,.settings-group:not(.wide,.stacked):is(.settings-group:not(.wide,.stacked)+*,.settings-group:not(.wide,.stacked)+dialog+*,:has(+.settings-group:not(.wide,.stacked),+dialog+.settings-group:not(.wide,.stacked)))){--sg-cols:4;--sg-gap:48px;--sg-span:2;--sg-full:span 2;--sg-short-help:2;--sg-short-max:var(--field-short)}
+  :root .atl .settings-body .settings-grid{grid-template-columns:repeat(var(--sg-cols),minmax(0,1fr));column-gap:var(--sg-gap)}
+  :root .atl .settings-body .settings-grid>.field{grid-column:span var(--sg-span)}
+  :root .atl .settings-body .settings-grid>.field.short{grid-column:span 1}
+  :root .atl .settings-body .settings-grid>.field.full{grid-column:var(--sg-full)}
+  :root .atl .settings-body .settings-grid>.field.short:has(>small){grid-column:span var(--sg-short-help)}
+}
+/* No field grows with its card, above a phone: a long one stops at 640 px, an ordinary one at 452, a short one at 220. */
+@media not all and (max-width:800px){
+  :root .atl .settings-body .settings-grid>.field.short:has(>small)>:is(input,select){max-width:var(--sg-short-max,var(--field-short))}
+  :root .atl .settings-body .field>:is(input:not([type=checkbox],[type=radio]),select,textarea){max-width:var(--field-max)}
+  :root .atl .settings-body .field:not(.full,.short)>:is(input,select){max-width:var(--field-mid)}
+  :root .atl .settings-body .field.short>:is(input,select){max-width:var(--field-short)}
+}
+@container (min-width:1488px){:root .atl .settings-body{--sg-cols:4;--sg-span:2;--sg-short-help:2;--sg-short-max:calc(50% - 8px)}}
+/* A notice keeps its ground on the width it is given, its words on 78ch; a command in it wraps instead of scrolling. */
+:root .atl .notice>span{max-width:var(--notice-measure)}
+:root .atl .notice .command-line code{white-space:pre-wrap;overflow-wrap:anywhere}
+/* A history that is a catalog (the reports not scheduled): two abreast, 48 px apart, in a panel of 1500 px or more
+   (a 1550 px window), so a row's buttons stay near its name; the last row draws no rule under it. */
+:root .atl .work-history.catalog{container-type:inline-size}
+@container (min-width:1500px){
+  :root .atl .work-history.catalog .record-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:48px}
+  :root .atl .work-history.catalog .record-list>li:nth-last-child(2):nth-child(odd){border-bottom:0}
+}
+/* A wide inspector (1100 px or more): an extension's value sits beside its name instead of at the far edge of its
+   column, the names of a column sharing one width (280 px at most). */
+@container (min-width:1100px){
+  :root .atl .extensions{grid-template-columns:repeat(2,fit-content(280px) minmax(0,1fr))}
+  :root .atl #app.dock-right .extensions{grid-template-columns:fit-content(280px) minmax(0,1fr)}
+  :root .atl .extension{display:grid;grid-column:span 2;grid-template-columns:subgrid}
+  :root .atl .extension dd{max-width:none;text-align:left}
+}
+/* A dialog's helps (under a field, a group or its title) read on 78ch too, whatever the dialog's width. */
+:root .atl dialog :is(small,p:is(.small,.muted,.group-hint),.modal-head p){max-width:var(--notice-measure)}
+/* A help held to the measure in a centred empty block stays centred under its title. */
+:root .atl .settings-body .empty p{margin-left:auto;margin-right:auto}
+/* Graphic review: PKI and protocols. */
+/* The page actions menu opens inside the page head's actions: its buttons escape the phone rule that hides all but the main one. */
+@media(max-width:800px){:root .atl .page-head .actions dialog .btn:not(.primary){display:inline-flex}}
+/* A filters aside that carries a setting or the page's only summary stays on a phone, on its own line above the chips. */
+@media(max-width:800px){:root .atl .filters-row:has(>.active-filters>.phone-aside){flex-wrap:wrap}:root .atl .active-filters:has(>.phone-aside){display:flex;flex-basis:100%;order:-1;padding:8px 0 0}}
+/* The registered upstream account URL breaks anywhere, so the proxy card keeps the width of its neighbours on a phone. */
+:root .atl .acme-proxy .notice .mono{overflow-wrap:anywhere}
+/* A hierarchy name wraps beside its icon instead of dropping under it. */
+:root .atl .hier-head>strong{min-width:0;max-width:calc(100% - 23px)}
+/* A folded subject grid stays folded: its display rule must not undo [hidden]. */
+:root .atl .subject-grid[hidden]{display:none}
+/* Template form: each section opens on a rule and a heading heavier than a field label. */
+:root .atl .template-form>.form-fields>fieldset.field.full{padding-top:14px;margin-top:6px;border-top:1px solid var(--line)}
+:root .atl .template-form>.form-fields>fieldset.field.full>legend{font-size:13px;font-weight:600;color:var(--text);margin-bottom:6px}
+:root .atl .template-form .choice-grid{gap:2px 10px}
+/* Every dialog: the actions closing its body (or its form) stay in view at its foot while the dialog scrolls. */
+:root .atl dialog .modal-body>.modal-actions:last-child,:root .atl dialog .modal-body>form>.modal-actions:last-child{position:sticky;bottom:0;z-index:1;background:var(--panel);padding-bottom:4px}
+/* Lone roots: boxes of one width in as many columns as the panel holds, the count and date aligned at the right. */
+:root .atl .ca-tree>:is(.ca-compact,.ca-bundle){align-self:stretch}
+:root .atl .ca-lines{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));align-items:stretch}
+:root .atl .ca-lines>.ca-more{grid-column:1/-1}
+:root .atl .ca-lines>.ca-node>.ca-line{flex:1;min-width:0}
+:root .atl .ca-line>.ca-badges{flex:1 1 auto}
+:root .atl .ca-line .ca-line-end{display:inline-flex;gap:9px;margin-left:auto}
+/* An empty search status takes no room in the toolbar (it stays rendered: it is a live region). */
+:root .atl .toolbar .search-status:empty{min-width:0}
+/* No hover tint on the empty-state row, nor on a name inside the open row; a touch leaves no hover behind. */
+:root .atl tbody tr:has(>td[colspan]:only-child):hover{background:none}
+:root .atl tr.opened .entity-name:hover:not(:disabled){background-color:transparent}
+@media(hover:none){:root .atl .entity-name:hover:not(:disabled){background-color:transparent}}
+/* The profile and scan forms take one column on a phone: two columns of 150 px cut their lists and stretch their help. */
+@media(max-width:560px){:root .atl :is(.scep-profile-form,#scan-form)>.form-fields{grid-template-columns:1fr}}
+/* ACME issued certificates on a phone: the two lists share a line at half width each, the export on the next. */
+@media(max-width:560px){:root .atl .toolbar:has(>#acme-history-export){flex-wrap:wrap}:root .atl .toolbar:has(>#acme-history-export)>.filter-select{flex:1 1 40%;max-width:none}:root .atl .toolbar>#acme-history-export{margin-left:auto}}
+/* An expired authority's life bar and share in red, in both themes (Aurore's gradient included). */
+:root .atl .life b.bad{color:var(--bad)}
+:root .atl .life .track.expired i{background:var(--bad)}
+/* Aurore dark: a pill or count on the selection ground tints at 14 %, so its text keeps 4.5:1 (measured 4.99 and 4.81). */
+:root[data-theme|=aurore][data-mode="dark"][data-theme] .atl :is(tr.checked,tr.opened,.chain-box,.queue-chip[aria-pressed=true]) :is(.badge,.counter){background:color-mix(in srgb,currentColor 14%,transparent)}
+/* Protocol settings built of stacked blocks (proxy, profiles, labels, examples, TSA signer): 12 px between blocks, buttons apart. */
+:root .atl :is(.settings-group.stacked,.acme-proxy,.tsa-signer){display:grid;gap:12px;min-width:0}
+:root .atl :is(.settings-group.stacked,.acme-proxy,.tsa-signer)>:is(h3,h4){margin:4px 0 0}
+:root .atl :is(.acme-proxy,.tsa-signer) .copy-url{display:flex;flex-wrap:wrap;gap:8px}
+:root .atl .module-detail .summary+.tsa-usage-title{margin-top:16px}
+/* A block's help reads as a field's help: 12 px on 19. */
+:root .atl :is(.settings-group.stacked,.acme-proxy,.tsa-signer)>p.muted.small{line-height:19px}
+/* A read-only setting (an endpoint URL) is a copyable chip under its label, as wide as its text. */
+:root .atl .readonly-value>.code-value{align-self:flex-start;max-width:100%}
+/* Compliance on a wide card: one label column for all rules, as wide as its longest label (420 px at most), the bars beside it. */
+@container (min-width:761px){:root .atl .card-compliance .meters{grid-template-columns:fit-content(420px) minmax(64px,1fr) 96px 16px;column-gap:10px}:root .atl .card-compliance .meters>li,:root .atl .card-compliance .meter{display:grid;grid-column:1/-1;grid-template-columns:subgrid}}
+/* Hierarchy roots in columns: a short tree no longer leaves the height of its tall neighbour empty under it. */
+:root .atl .hier-columns:has(>.hier-tree+.hier-tree){display:block;columns:250px;column-gap:18px}
+:root .atl .hier-columns>.hier-tree{break-inside:avoid;margin-bottom:14px}
+/* Aurore: the preset switch keeps the frame of the buttons beside it. */
+:root[data-theme|=aurore] .atl .segmented{border-color:var(--control);border-radius:6px}
+/* The folds that close a CA panel follow one another without a rule and a gap each. */
+:root .atl .ca-fold+.ca-fold{border-top:0;margin-top:0;padding-top:0}
+/* A lone SAN row has no remove button: its value takes the button's place. */
+:root .atl .san-row.lone>input{grid-column:2/-1}
+/* A wide settings grid: a short field with a help takes two quarters, so the help reads on a half; its input keeps its own cap. */
+@container (min-width:900px){:root .atl .settings-grid>.field.short:has(>small){grid-column:span 2}}
+/* One height for every filters row: a chip without a counter, or a setting beside the chips, moves no rule by a pixel. */
+:root .atl .filters-row>.views .view-btn{min-height:38px}
+@media not all and (max-width:800px){:root .atl .filters-row>.active-filters>.checkbox-line{min-height:0}}
+/* A dock's two or three tabs keep together on a phone instead of spreading to its edges. */
+@media(max-width:800px){:root .atl .detail-tabs:not(:has(>:nth-child(4))){justify-content:flex-start;gap:24px}}
+/* A missing name (a credential without a label) reads in the grey of a missing value. */
+:root .atl .entity-label>.absent-name{color:var(--muted);font-weight:400}
+/* A figure's gap or pill held to the word after it (KeepWith): no separator or lone delta starts a narrow line. */
+:root .atl .keep-with{white-space:nowrap}
+/* Graphic review: governance, settings and shell. */
+/* The secondary actions of a page head: buttons above 800 px, a « ⋯ » menu on a phone (the mockup hides the buttons). */
+:root .atl .page-head .page-more{display:none}
+@media(max-width:800px){:root .atl .page-head .page-more{display:flex}:root .atl .page-head .page-more>.icon-btn{width:40px;min-height:40px}:root .atl .page-head .page-more .pop-menu{min-width:200px}}
+:root .atl .page-head .actions{display:flex;align-items:center;gap:8px}
+/* On a phone a page title of one long word (German) folds, hyphenated in the page's language, instead of running under
+   the actions; wider, it keeps its min-content so that the actions wrap first. */
+@media(max-width:800px){:root .atl .page-head h1{overflow-wrap:anywhere;hyphens:auto}}
+/* The phone's module picker: a label longer than the select ends in an ellipsis; its title names it whole. */
+:root .atl .mobile-nav{text-overflow:ellipsis}
+/* A head's main action named in full, a short verb on a phone. */
+:root .atl .phone-label{display:none}
+@media(max-width:800px){:root .atl .wide-label{display:none}:root .atl .phone-label{display:inline}}
+/* A removal beside a filled red button stays quiet, its text red. */
+:root .atl .btn.quiet[data-danger]{color:var(--bad)}
+/* Under 1000 px the bar has no help button: the account menu gives the page's help. */
+@media(min-width:1001px){:root .atl .user-menu .user-help{display:none}}
+/* A checkbox's help under its label, its box on the first line of a label of several. */
+:root .atl .checkbox-line>span>small{display:block;margin-top:2px}
+:root .atl .checkbox-line:has(>span>small){align-items:flex-start}
+:root .atl .checkbox-line:has(>span>small)>input{margin-top:1px}
+/* A format card's radio keeps its size beside a long description (flex would squeeze it to a dot). */
+:root .atl .format-option>input{flex-shrink:0}
+/* A notice titled by its first words in bold: the title on a line of its own, the steps under it. */
+:root .atl .notice>span>strong:has(+.pre-line){display:block;margin-bottom:6px}
+/* Atelier: a neutral pill keeps the box of the tinted ones and takes a ground of its own, so a state column lines up. */
+:root:not([data-theme|=aurore]) .atl .badge:not(.good,.warn,.bad){background-color:color-mix(in srgb,var(--muted) 12%,transparent)}
+/* Aurore: a dialog is opaque on its veil, the ground of its sticky actions (var(--panel)); the mode attribute outranks maquette.css. */
+:root[data-theme|=aurore][data-mode] .atl dialog[open]{background:var(--panel)}
+/* Dark modes: the browser draws its own controls (check boxes, scroll bars) dark. */
+:root[data-mode="dark"] .atl:not(.guide-app){color-scheme:dark}
+/* A block left empty: its title and its action apart. */
+:root .atl .empty>h3+.btn{margin-top:14px}
+/* Phone, narrow: a dialog's paired fields one under the other, so no value is cut under its chevron;
+   the column holds to the dialog (minmax(0,…)): a one-line value scrolls in its box, its copy button stays in view. */
+@media(max-width:480px){:root .atl dialog .form-fields{grid-template-columns:minmax(0,1fr)}:root .atl dialog .form-fields>.field.full{grid-column:auto}:root .atl dialog .settings-grid{grid-template-columns:1fr}}
+/* A definition row holding a pill keeps the 25 px step: centred, the pill without vertical room. */
+:root .atl .kv>.row:has(>dd .badge){align-items:center}
+:root .atl .kv>.row>dd .badge{margin-block:-2px}
+/* The open row: its name keeps the row's ground under the pointer. */
+:root .atl :is(tr.opened,.mobile-record.checked,.work-row.opened) :is(.entity-name,.resource,.work-subject):hover:not(:disabled){background-color:transparent}
+/* Aurore: the rule between a title and its count drawn in the control colour, visible on the glass. */
+:root[data-theme|=aurore] .atl .title-line .total{border-left-color:var(--control)}
+/* A refresh beside the toolbar's buttons takes their ground. */
+:root .atl .toolbar .icon-btn[data-action=refresh]{background:var(--panel)}
+/* The row of an empty table is no data row: no hover ground, no pointer. */
+:root .atl tbody tr:has(>td>.empty):hover{background:transparent;cursor:default}
+/* A policy's operations in columns, each box on the first line of its label. */
+:root .atl #policy-form .eku-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:2px 20px}
+:root .atl #policy-form .eku-list>:not(.checkbox-line){grid-column:1/-1}
+/* Composing a PDF: the sections on the title's left edge, no rule under the last; select all or none above them. */
+:root .atl .columns-list>label{padding-left:0}
+:root .atl .columns-list>label:last-of-type{border-bottom:0}
+:root .atl .pdf-select{display:flex;gap:8px;margin:0 0 10px}
+/* Phone, narrow: the page size on a line of its own, previous, page and next together on the next. */
+@media(max-width:480px){:root .atl .table-footer .controls{flex-wrap:wrap;row-gap:8px}:root .atl .table-footer .page-size{flex-basis:100%}}
+/* The settings' contents mark the section read, as the guide's. */
+:root .atl .settings-toc:not(.guide-toc) a[aria-current]{background:var(--selected);color:var(--text)}
+/* The guide page reads a quick help as an article: one column, the article's type sizes (the help dialog keeps its grid). */
+:root .atl .guide-article .help-grid{display:block;max-width:72ch}
+:root .atl .guide-article .help-grid>section+section{margin-top:30px}
+:root .atl .guide-article .help-grid>section>h3{font-size:16px;font-weight:600;margin:0 0 8px}
+:root .atl .guide-article .help-grid :is(p,li){font-size:15px;line-height:1.75;color:var(--text)}
+/* The system logs read as a list: 36 px rows, as the other tables of the settings. */
+:root .atl #logs-scroll .audit-table td{height:36px}
+/* Phone, narrow: two filters share a line, the buttons go to the next one. */
+@media(max-width:480px){:root .atl .toolbar #ops-selection-only{flex-basis:100%}:root .atl .toolbar :is(#log-level,#log-lines){flex:1 1 calc(50% - 4px);max-width:none}}
+/* A legend's badge stands apart from its title. */
+:root .atl legend>.badge{margin-left:6px}
+/* A heading's sentence and the help of a row breathe as the fields' help. */
+:root .atl :is(.settings-section .panel-heading p,.record-list small,.empty p){line-height:1.5}
+/* The palette: a result's name stays whole on one line; a long hint gives way, cut, its full text in a tooltip. */
+:root .atl .command-result .name{flex:0 1 auto;min-width:0;max-width:60%;overflow-wrap:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:root .atl .command-result .hint{flex:1 1 0;min-width:0;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* A certificate's state badge stays whole beside its name, on a phone too */
+:root .atl .command-result .badge{flex:none}
+/* A notification: the kind takes the room, the time stays on the kind's line, the unread mark follows the kind. */
+:root .atl .notif-meta{flex-wrap:nowrap;align-items:flex-start}
+:root .atl .notif-meta .notif-kind{flex:0 1 auto;min-width:0}
+:root .atl .notif-meta :is(time,.notif-new){flex-shrink:0;white-space:nowrap}
+/* Phone: the bell's count keeps clear of the avatar. */
+@media(max-width:480px){:root .atl .global-tools .notif-count{right:-2px}}
+/* The Modules menu's foot link: a 24 px target in the foot's line. */
+:root .atl .modules-menu .menu-foot>.text-link{padding-block:5px;margin-block:-5px}
+/* The approvals link's warning sign in the warning colour, its words in the accent; a count of certificates due in the warning fill,
+   its ink above the mockup's white count of Aurore light (4.5:1 in every palette). */
+:root .atl .statusbar .status-link[data-dashboard-link=queue]>.icon{color:var(--warn)}
+:root .atl .masthead .main-nav>a>.notif-count.nav-count{background:var(--warn-fill);color:var(--ink)}
+/* Dashboard cards on a phone: a card's links are 24 px targets. */
+@media(max-width:800px){:root .atl .card-tools .text-link{min-height:24px}}
+/* Aurore: a floating window edged as the glass panels, with their glow. */
+:root[data-theme|=aurore] .atl .float-window{border-color:color-mix(in srgb,var(--grad-a) 62%,transparent);box-shadow:0 18px 50px color-mix(in srgb,var(--ink) 40%,transparent),0 0 24px -8px var(--grad-a)}
+/* Aurore, dark: menus and floating windows nearly opaque, the aurora no longer a stain under their text. */
+:root[data-theme="aurore"][data-mode="dark"] .atl :is(.modules-menu,.pop-menu,.float-window){background-color:color-mix(in srgb,var(--panel) 92%,transparent)}
+/* Aurore, dark: a read-only field on its own ground, its text muted. */
+:root[data-theme="aurore"][data-mode="dark"] .atl input[readonly]{background:var(--hover);color:var(--muted)}
+/* The theme menu: a family's swatch centred in the room of a mode's icon, the two groups' labels on one edge. */
+:root .atl .theme-menu [data-theme-family]>.swatch{margin:0 3.5px}
+/* The account menu: its separators on the edge of the account card's rule. */
+:root .atl .user-menu>.pop-sep{margin-inline:0}
+/* Backup planning: the size ceiling, its long label and help, on a line of its own at a field's width. */
+@container (min-width:900px){:root .atl .settings-grid>.field:has(#set-backup_max_total_mb){grid-column:1/span 2}}
+/* A record list in columns: its states and actions line up from row to row; on a phone the actions take a line of their own. */
+@media not all and (max-width:800px){:root .atl .record-list.rl-cols{display:grid;grid-template-columns:minmax(0,1fr) auto auto;column-gap:16px}:root .atl .record-list.rl-cols>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center}:root .atl .record-list.rl-cols>li>.rl-action{grid-column:3;justify-content:flex-end}}
+@media(max-width:800px){:root .atl .record-list.rl-cols>li>.rl-action{flex-basis:100%}}
+/* A group made of its test alone draws no rule under its legend; a test after its field lines its button up on the field. */
+:root .atl .settings-stack>.settings-test:first-child{border-top:0;padding-top:0}
+:root .atl .settings-test:has(>.field){align-items:flex-end}
+/* Phone: a row of tabs wider than the screen fades at its right edge; scrolled to, the last tab stands clear of the fade. */
+@media(max-width:800px){:root .atl .views{padding-right:28px;-webkit-mask-image:linear-gradient(to right,var(--text) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,var(--text) calc(100% - 28px),transparent)}}
+/* Beside the right dock the list's column is narrow: the views wrap under the filters as under 1000 px, then scroll in the column with the same fade. */
+:root .atl #app.dock-right .filters-row{flex-wrap:wrap;row-gap:0}
+:root .atl #app.dock-right .filters-row>.active-filters:empty{display:none}
+:root .atl #app.dock-right .filters-row>.views{min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:thin;padding-right:28px;-webkit-mask-image:linear-gradient(to right,var(--text) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,var(--text) calc(100% - 28px),transparent)}
+/* Phone records: a labelled fact on a line of its own; the detail chevron on the card's right edge. */
+:root .atl .mobile-record .row-meta>span:has(>.fact-label){flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+:root .atl .mobile-record .row-top>.icon-btn.quiet:last-child{margin-right:-14px}
+/* An empty block in a table: its action at a button's full height, as the page head's. */
+:root .atl .module-table td .empty .btn{min-height:32px}
+/* A digest or a serial compared: its equal lines of bytes one under the other. */
+:root .atl .compare-table .hex-lines>.line{display:block}
+/* An empty table keeps room for its sortable columns past the name, so their headers do not pile up at its right edge. */
+:root .atl .module-table:has(>tbody>tr>td>.empty)>thead th[aria-sort]:not(:first-child,.check-col+th){width:10em}
+/* Dark modes: a muted pill's words lifted toward the text, so they keep 4.5:1 on its tint over an opened or hovered row. */
+:root[data-mode="dark"] .atl .badge.muted{color:color-mix(in srgb,var(--muted) 70%,var(--text))}
+/* A notice's console link on a line of its own under the steps, not on the last step's line. */
+:root .atl .notice>span>.pre-line+.text-link{display:block;width:fit-content;margin-top:6px}
+/* Overview density: a card's width follows its neighbours, the line still wrapping greedily so no order leaves a hole. */
+/* Compliance takes 62 % only before revocation (38 %), 44 % before any other card. */
+@media(min-width:1001px){:root .atl .card-compliance:not(:has(+.card-revocation)){flex-basis:calc(44% - 10px)}}
+/* Up to 1400 px health and its wide neighbour share the line in halves, so its mirrors keep their row. */
+@media(min-width:1001px) and (max-width:1399px){:root .atl .dash-cards>:is(.card-health,.card-health+:is(.card-issuance,.card-hierarchy),:is(.card-issuance,.card-hierarchy):has(+.card-health)){flex-basis:calc(50% - 10px)}}
+/* From 1400 px a wide card after a half card (or first, before one) shares that line instead of leaving it alone; */
+/* the horizon keeps the full line for more than half a year of weeks, the queue for more than four rows. */
+@media(min-width:1400px){
+  :root .atl .dash-cards>:is(.card-health,.card-compliance,.card-revocation,.card-activity)+:is(.card-horizon,.card-authorities,:where(.card-queue:not(:has(.queue-list:not([hidden])>li:nth-child(5):not([hidden]))))),
+  :root .atl .dash-cards>:first-child:is(.card-horizon,.card-authorities):has(+:is(.card-health,.card-compliance,.card-revocation,.card-activity)){flex-basis:calc(56% - 10px)}
+  /* Compliance beside the horizon or the authorities narrows to 38 %: its gauges grow taller, nearer their height. */
+  /* :has() never nests in :has() (Selectors 4): « compliance not before revocation » is « last, or before another card ». */
+  :root .atl .dash-cards>.card-compliance:has(+:is(.card-horizon,.card-authorities)),
+  :root .atl .dash-cards>.card-authorities:first-child+.card-compliance:not(:has(+.card-revocation)){flex-basis:calc(38% - 10px)}
+  :root .atl .dash-cards>.card-compliance+:is(.card-horizon,.card-authorities),
+  :root .atl .dash-cards>.card-authorities:first-child:is(:has(+.card-compliance:last-child),:has(+.card-compliance+:not(.card-revocation))){flex-basis:calc(62% - 10px)}
+  :root .atl .dash-cards>.card-horizon:has(.wk-row>.wk:nth-child(27)){flex-basis:100%}
+}
+
+/* Wide screens: the save state and its buttons are text of the page head, which does not scroll, centred over the form
+   column (past the contents and their gutter) or, short of room, just right of the title; no frame (#455).
+   The title keeps its width up to half the window; a long state is cut to two lines, whole in its title. Short of room
+   for the state (10em) beside its buttons, the two buttons pass together under it. */
+:root .atl{--toc-col:200px;--toc-gap:24px}
+@media not all and (max-width:800px){:root .atl .settings-layout:not(.guide-layout){grid-template-columns:var(--toc-col) minmax(0,1fr);gap:var(--toc-gap)}}
+:root .atl .page-head:has(>.settings-savebar){display:grid;grid-template-columns:1fr auto 1fr;gap:0;padding-left:calc(var(--toc-col) + var(--toc-gap))}
+:root .atl .page-head:has(>.settings-savebar)>div:first-child{grid-column:1;justify-self:start;width:max-content;max-width:50vw;margin-left:calc(-1*(var(--toc-col) + var(--toc-gap)))}
+:root .atl .page-head>.settings-savebar{grid-column:2;position:static;flex-wrap:wrap;margin:0 20px;padding:0;background:none;border:0;border-radius:0;box-shadow:none}
+:root .atl .page-head>.settings-savebar .settings-state{flex:1 1 0;min-width:min(100%,10em);margin-top:0}
+:root .atl .page-head>.settings-savebar .settings-save-buttons{display:flex;gap:inherit;flex-shrink:0}
+:root .atl .page-head>.settings-savebar .settings-state-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden}
+:root .atl .page-head>.settings-savebar .btn{flex-shrink:0}
+/* Phone: the document's scroll padding (index.css) already clears the sticky masthead, a section adds nothing to it. */
+@media(max-width:800px){:root .atl .settings-section{scroll-margin-top:0}}
+
+/* A found host: its name, then its address under it in grey, as a fact's .sub (#461) */
+:root .atl .host-cell>.host-name{display:block;overflow:hidden;text-overflow:ellipsis}
+:root .atl .host-cell>.sub{display:block;margin-top:1px;color:var(--muted);font-size:12px;font-weight:400;overflow:hidden;text-overflow:ellipsis}

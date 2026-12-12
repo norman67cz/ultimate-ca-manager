@@ -8,6 +8,7 @@ total-probe cap, windowed execution with selective result retention, scheduler
 re-trigger protection, and stale-run recovery at boot.
 """
 import json
+import time
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -72,7 +73,7 @@ def test_do_scan_windowed_execution(app, service, monkeypatch, quiet_emitters):
     jobs = [(f'192.0.2.{i}', 443) for i in range(1, 40)]
     cert_target, tls_err_target, timeout_target = '192.0.2.1', '192.0.2.2', '192.0.2.3'
 
-    def fake_probe(self, host, port, timeout=None, resolve_dns=False, sni_hostname=None):
+    def fake_probe(self, host, port, timeout=None, resolve_dns=False, sni_hostname=None, protocol='auto'):
         r = {'target': host, 'port': port}
         if sni_hostname:
             r['sni_hostname'] = sni_hostname
@@ -201,11 +202,25 @@ def test_probe_refused_does_no_ptr_lookup(app, service, monkeypatch):
     def refuse(*a, **k):
         raise ConnectionRefusedError()
 
-    def no_ptr(*a, **k):
-        raise AssertionError('gethostbyaddr must not be called for a dead host')
-
+    # Recorded, not raised: a lookup runs in a thread of its own, where a raise is swallowed
+    asked = []
     monkeypatch.setattr(socket_mod, 'create_connection', refuse)
-    monkeypatch.setattr(socket_mod, 'gethostbyaddr', no_ptr)
+    monkeypatch.setattr(socket_mod, 'gethostbyaddr', lambda a: asked.append(a) or ('x', [], [a]))
 
     result = service.probe_tls('192.0.2.99', 443, timeout=1)
+    time.sleep(0.2)
     assert result['error_type'] == 'refused'
+    assert asked == [], 'gethostbyaddr must not be called for a dead host'
+
+
+def test_a_failed_run_still_ends_with_scan_complete(app, service, monkeypatch):
+    """A retry chain waits on scan_complete: a run that fails must send it too (#496)."""
+    sent = []
+    monkeypatch.setattr('websocket.emitters.on_discovery_scan_complete', lambda rid, summary: sent.append((rid, summary)))
+    with app.app_context():
+        run = ScanRun(status='running', triggered_by='manual')
+        db.session.add(run)
+        db.session.commit()
+        service._fail_run(run.id, 'boom')
+        assert db.session.get(ScanRun, run.id).status == 'failed'
+        assert sent == [(run.id, {'status': 'failed'})]

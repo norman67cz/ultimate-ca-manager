@@ -13,6 +13,8 @@ import pytest
 
 from utils.pagination import parse_request_pagination, parse_request_limit
 
+pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
+
 
 # The three routes that had no ceiling at all.
 UNBOUNDED_BEFORE = (
@@ -267,7 +269,8 @@ class TestNoWidgetHandsBackTheWholeTable:
     """
 
     @pytest.fixture(scope='class')
-    def several_rows(self, create_ca, create_cert):
+    @classmethod
+    def several_rows(cls, create_ca, create_cert):
         for i in range(3):
             create_ca(cn=f'Ceiling Guard CA {i}')
             create_cert(cn=f'ceiling-guard-{i}.example.com')

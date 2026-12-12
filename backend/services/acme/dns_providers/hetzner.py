@@ -32,6 +32,7 @@ class HetznerDnsProvider(BaseDnsProvider):
     def __init__(self, credentials: Dict[str, Any]):
         super().__init__(credentials)
         self._zone_cache: Dict[str, Dict] = {}
+        self._last_status: Optional[int] = None
     
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -46,6 +47,7 @@ class HetznerDnsProvider(BaseDnsProvider):
         data: Optional[Dict] = None,
     ) -> Tuple[bool, Any]:
         """Make Hetzner Cloud API request"""
+        self._last_status = None
         url = f"{self.BASE_URL}{path}"
         
         try:
@@ -57,6 +59,7 @@ class HetznerDnsProvider(BaseDnsProvider):
                 timeout=30
             )
             
+            self._last_status = response.status_code
             if response.status_code >= 400:
                 try:
                     error = response.json()
@@ -117,36 +120,29 @@ class HetznerDnsProvider(BaseDnsProvider):
         # Cloud API requires value to be quoted for TXT records
         quoted_value = f'"{record_value}"'
         
-        # First check if rrset already exists
+        # add_records creates the RRset or appends to it; a TTL must match the existing one
         success, result = self._request('GET', f'/zones/{zone_id}/rrsets/{relative_name}/TXT')
-        
-        if success and result.get('rrset'):
-            # RRset exists, add record to it via PATCH
-            existing_records = result['rrset'].get('records', [])
-            existing_records.append({'value': quoted_value})
-            
-            data = {
-                'records': existing_records,
-                'ttl': ttl,
-            }
-            success, result = self._request('PATCH', f'/zones/{zone_id}/rrsets/{relative_name}/TXT', data)
-        else:
-            # Create new rrset
-            data = {
-                'name': relative_name,
-                'type': 'TXT',
-                'ttl': ttl,
-                'records': [{'value': quoted_value}],
-            }
-            success, result = self._request('POST', f'/zones/{zone_id}/rrsets', data)
-        
+        if not success and self._last_status != 404:
+            return False, f"Failed to read existing record: {result}"
+        existing = result.get('rrset') if success and result else None
+        if existing and any(r.get('value') == quoted_value for r in existing.get('records', [])):
+            return True, "Record already present"
+
+        data = {'records': [{'value': quoted_value}]}
+        if not existing:
+            data['ttl'] = ttl
+        success, result = self._request(
+            'POST', f'/zones/{zone_id}/rrsets/{relative_name}/TXT/actions/add_records', data)
+
+        if success and ((result or {}).get('action') or {}).get('status') == 'error':
+            success, result = False, result['action'].get('error')
         if not success:
             return False, f"Failed to create record: {result}"
         
         logger.info(f"Hetzner: Created TXT record {record_name}")
         return True, f"Record created successfully"
     
-    def delete_txt_record(self, domain: str, record_name: str) -> Tuple[bool, str]:
+    def delete_txt_record(self, domain: str, record_name: str, record_value: str) -> Tuple[bool, str]:
         """Delete TXT record via Hetzner Cloud API"""
         zone = self._get_zone(domain)
         if not zone:
@@ -155,8 +151,20 @@ class HetznerDnsProvider(BaseDnsProvider):
         zone_id = zone['id']
         relative_name = self.get_relative_record_name(record_name, zone['name'])
         
-        # Delete the entire TXT rrset for this name
-        success, result = self._request('DELETE', f'/zones/{zone_id}/rrsets/{relative_name}/TXT')
+        # remove_records takes values exactly as stored and drops the RRset once it is empty
+        path = f'/zones/{zone_id}/rrsets/{relative_name}/TXT'
+        success, result = self._request('GET', path)
+        if not success:
+            if self._last_status == 404:
+                return True, "Record not found (already deleted?)"
+            return False, f"Failed to read existing record: {result}"
+        records = ((result or {}).get('rrset') or {}).get('records') or []
+        targets = [{'value': r['value']} for r in records if self.txt_matches(r.get('value'), record_value)]
+        if not targets:
+            return True, "Record not found (already deleted?)"
+        success, result = self._request('POST', f'{path}/actions/remove_records', {'records': targets})
+        if success and ((result or {}).get('action') or {}).get('status') == 'error':
+            success, result = False, result['action'].get('error')
         
         if not success:
             if 'not found' in str(result).lower():
