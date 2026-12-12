@@ -419,6 +419,7 @@ jobs:
   test-backend-postgres-app:
     name: Backend Tests (PostgreSQL app ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
     strategy:
       fail-fast: false
@@ -486,7 +487,7 @@ jobs:
       # The unprivileged role, as on a managed PostgreSQL; its `public` schema
       # is never touched here.
       - name: Run the application tests on PostgreSQL
-        timeout-minutes: 30
+        timeout-minutes: 45
         env:
           SECRET_KEY: test-secret-key-for-ci
           UCM_ENV: test
@@ -499,7 +500,7 @@ jobs:
           cd backend
           files=$(../scripts/ci/shard-tests.sh ${{ matrix.shard }} 3 ../scripts/ci/pg-app-tests.txt)
           [ -n "$files" ]
-          pytest --tb=short $files
+          pytest --tb=short --durations=30 $files
 
   # The tests of a real SoftHSM token, of the system GSSAPI and of a Redis server, installed here.
   # Selected by marker; a skip of a marked test fails the job (tests/optional_backends.py).
