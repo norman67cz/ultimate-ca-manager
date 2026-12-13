@@ -1,5 +1,8 @@
 # ACTIVE24 fork: publikace image a upgrade 2.245 → 2.254.9 → 3.8
 
+Pro opravu WebAuthn v plánovaném vydání **active24-v3.8.3** viz
+[analýzu, testy, postup nasazení a rollbacku](ACTIVE24_WEBAUTHN_3.8.3.md).
+
 Návod pro fork `norman67cz/ultimate-ca-manager`, službu Docker Compose `ucm`
 a původní produkční image
 `ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v2.245.1`.

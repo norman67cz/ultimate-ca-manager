@@ -5,6 +5,9 @@
 
 import { apiClient } from './apiClient'
 
+const DEFAULT_WEBAUTHN_TIMEOUT_MS = 60_000
+const ABORT_GRACE_PERIOD_MS = 2_000
+
 class AuthMethodsService {
   /**
    * Detect available authentication methods
@@ -161,10 +164,13 @@ class AuthMethodsService {
    * @returns {Promise<Object>} Assertion with base64url fields
    */
   async getAssertion(options) {
+    const timeout = typeof options.timeout === 'number' &&
+      Number.isFinite(options.timeout) && options.timeout > 0
+      ? options.timeout : DEFAULT_WEBAUTHN_TIMEOUT_MS
     // Convert base64url strings to ArrayBuffers
     const publicKeyOptions = {
       ...options,
-      timeout: 10000, // 10 second timeout for WebAuthn prompt
+      timeout,
       challenge: this.base64urlToBuffer(options.challenge),
       allowCredentials: options.allowCredentials?.map(cred => ({
         ...cred,
@@ -172,9 +178,9 @@ class AuthMethodsService {
       }))
     }
 
-    // Get credential from authenticator (with AbortController for timeout fallback)
+    // The browser timeout is a hint; allow a grace period before our fallback abort.
     const abortController = new AbortController()
-    const timeoutId = setTimeout(() => abortController.abort(), 12000)
+    const timeoutId = setTimeout(() => abortController.abort(), timeout + ABORT_GRACE_PERIOD_MS)
     
     let credential
     try {
@@ -182,6 +188,12 @@ class AuthMethodsService {
         publicKey: publicKeyOptions,
         signal: abortController.signal
       })
+    } catch (error) {
+      // Only our deadline proves a timeout. NotAllowedError can also mean cancellation.
+      if (abortController.signal.aborted) {
+        throw new DOMException('Security key authentication timed out', 'TimeoutError')
+      }
+      throw error
     } finally {
       clearTimeout(timeoutId)
     }
