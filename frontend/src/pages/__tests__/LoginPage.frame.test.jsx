@@ -5,7 +5,7 @@ import { MemoryRouter, Routes, Route, useLocation } from 'react-router'
 
 const s = vi.hoisted(() => ({
   loginPassword: vi.fn(), loginMTLS: vi.fn(), authenticateWebAuthn: vi.fn(), login: vi.fn(), getSsoProviders: vi.fn(),
-  detectMethods: vi.fn(), isEmailConfigured: vi.fn(), supported: true,
+  detectMethods: vi.fn(), isEmailConfigured: vi.fn(), supported: true, showInfo: vi.fn(),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -14,7 +14,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('../../i18n', () => ({ languages: [{ code: 'en', name: 'English', flag: 'EN' }] }))
 vi.mock('../../contexts', () => ({
   useAuth: () => ({ login: s.login, sessionChecked: true }),
-  useNotification: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showInfo: vi.fn() }),
+  useNotification: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showInfo: s.showInfo }),
 }))
 vi.mock('../../contexts/ThemeContext', () => ({
   useTheme: () => ({ themeFamily: 'atelier', setThemeFamily: vi.fn(), mode: 'dark', setMode: vi.fn(), resolvedMode: 'dark', themes: [] }),
@@ -46,6 +46,7 @@ const renderLogin = (entry = '/login') => render(
 describe('LoginPage form', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    s.authenticateWebAuthn.mockReset()
     localStorage.clear()
     sessionStorage.clear()
     s.supported = true
@@ -155,5 +156,34 @@ describe('LoginPage form', () => {
     await screen.findByText('auth.page.keyButton')
     const doors = [...document.querySelectorAll('.auth-alt')].map(b => b.textContent)
     expect(doors[0]).toContain('auth.page.keyButton')
+    expect(s.authenticateWebAuthn).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['TimeoutError', 'auth.securityKeyTimeout'],
+    ['AbortError', 'auth.securityKeyInterrupted'],
+    ['NotAllowedError', 'auth.securityKeyNotCompleted'],
+  ])('reports %s on key login and allows another attempt', async (name, message) => {
+    s.authenticateWebAuthn.mockRejectedValueOnce(new DOMException('browser message', name))
+    renderLogin()
+    fireEvent.change(await screen.findByLabelText('auth.page.username'), { target: { value: 'alice' } })
+    fireEvent.click(screen.getByText('auth.page.keyButton'))
+    await waitFor(() => expect(s.showInfo).toHaveBeenCalledWith(message))
+    expect(s.login).not.toHaveBeenCalled()
+    const user = { user: { username: 'alice' } }
+    s.authenticateWebAuthn.mockResolvedValueOnce(user)
+    fireEvent.click(screen.getByText('auth.page.keyButton'))
+    await waitFor(() => expect(s.login).toHaveBeenCalledWith('alice', null, user))
+  })
+
+  it('does not describe a server refusal containing "aborted" as user cancellation', async () => {
+    s.authenticateWebAuthn.mockRejectedValue(Object.assign(new Error('Verification aborted by server'), { status: 401 }))
+    renderLogin()
+    fireEvent.change(await screen.findByLabelText('auth.page.username'), { target: { value: 'alice' } })
+    fireEvent.click(screen.getByText('auth.page.keyButton'))
+    expect(await findAlert()).toHaveTextContent('Verification aborted by server')
+    expect(s.showInfo).not.toHaveBeenCalled()
+    expect(s.login).not.toHaveBeenCalled()
+  })
+
 })

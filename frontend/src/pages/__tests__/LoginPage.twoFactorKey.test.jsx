@@ -12,6 +12,7 @@ const services = vi.hoisted(() => ({
   login2FAWebAuthn: vi.fn(),
   login: vi.fn(),
   showError: vi.fn(),
+  showInfo: vi.fn(),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -27,7 +28,7 @@ vi.mock('../../i18n', () => ({ languages: [{ code: 'en', name: 'English', flag: 
 
 vi.mock('../../contexts', () => ({
   useAuth: () => ({ login: services.login, sessionChecked: true }),
-  useNotification: () => ({ showError: services.showError, showSuccess: vi.fn(), showInfo: vi.fn() }),
+  useNotification: () => ({ showError: services.showError, showSuccess: vi.fn(), showInfo: services.showInfo }),
 }))
 
 vi.mock('../../contexts/ThemeContext', () => ({
@@ -101,4 +102,19 @@ describe('LoginPage: security key at the 2FA step', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('auth.twoFactorKeyFailed'))
     expect(services.login).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['TimeoutError', 'auth.securityKeyTimeout'],
+    ['AbortError', 'auth.securityKeyInterrupted'],
+    ['NotAllowedError', 'auth.securityKeyNotCompleted'],
+  ])('reports %s without completing the second factor', async (name, message) => {
+    services.login2FAWebAuthn.mockRejectedValue(new DOMException('browser message', name))
+    await reachSecondFactor(['totp', 'webauthn'])
+    fireEvent.click(screen.getByText('auth.twoFactorUseSecurityKey'))
+    await waitFor(() => expect(services.showInfo).toHaveBeenCalledWith(message))
+    expect(services.login).not.toHaveBeenCalled()
+    expect(screen.getByPlaceholderText('000000')).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'auth.twoFactorUseSecurityKey' })).toBeEnabled()
+  })
+
 })

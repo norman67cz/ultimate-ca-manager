@@ -124,7 +124,7 @@ describe('LoginPage 429 banner across methods', () => {
     fireEvent.click(screen.getByText('auth.twoFactorUseSecurityKey'))
     await findAlert()
     fireEvent.click(screen.getByText('auth.twoFactorUseSecurityKey'))
-    await waitFor(() => expect(s.showInfo).toHaveBeenCalledWith('auth.twoFactorKeyCancelled'))
+    await waitFor(() => expect(s.showInfo).toHaveBeenCalledWith('auth.securityKeyNotCompleted'))
     expect(screen.queryByRole('alert')).toBeEmptyDOMElement() // the live region stays, empty
   })
 
