@@ -1,7 +1,7 @@
 # ACTIVE24 3.8.3: WebAuthn timeout, ověření a nasazení
 
-Stav: implementace opravy připravena; fyzická akceptace a schválení vydání čekají
-na uživatele. Navržený image:
+Stav: PR s opravou je sloučený. Uživatel potvrdil otestování Firefoxu, Safari,
+timeoutu a YubiKey; ostatní manuální scénáře nebyly otestovány. Navržený image:
 `ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v3.8.3`.
 Interní UCM `VERSION` zůstává `3.8`. Tag ani finální image tento dokument nevydává.
 
@@ -97,7 +97,7 @@ Nové zprávy jsou doplněny do všech deseti existujících jazyků UI.
 | Browserové E2E s virtuálním autentizátorem | LOKÁLNĚ BLOKOVÁNO: download Chromium 159.0.8154.6 opakovaně překročil 30 s; testy se nespustily. Izolovaná aplikace předtím byla healthy. Ověřit výsledek E2E v CI. |
 | Standardní Docker build | PASS: lokální `ucm-active24:webauthn-timeout-test`, bez push do registru. |
 | Izolovaná zkouška rollbacku | PASS: 3.8.2 → kandidát → 3.8.2 se stejnou DB, konfigurací a ES256 registrací; health a kryptografické přihlášení prošly ve všech třech krocích. |
-| Safari/Firefox s fyzickým YubiKey | NEPROVEDENO; viz akceptační protokol. |
+| Safari/Firefox s fyzickým YubiKey | OTESTOVÁNO uživatelem; potvrzen také test timeoutu. Ostatní manuální scénáře netestovány; viz protokol. |
 
 Rollback byl ověřen s novou SQLite DB a softwarovým ES256 klíčem registrovaným
 přes skutečné API původního image 3.8.2. V každém kroku `start` vracel timeout
@@ -248,6 +248,22 @@ Nikdy nepoužívejte `down -v` ani nemažte registrace klíčů jako součást r
 
 ## 9. Manuální akceptační protokol
 
+Aktualizace podle zprávy uživatele ze **13. 12. 2026**:
+„otestováno firefox, safari, timeout, yubikey ostatní netestováno“.
+
+| Oblast | Stav potvrzený uživatelem |
+|---|---|
+| Firefox | OTESTOVÁNO |
+| Safari | OTESTOVÁNO |
+| Timeout | OTESTOVÁNO |
+| Fyzický YubiKey | OTESTOVÁNO |
+| Ostatní manuální scénáře | NETESTOVÁNO |
+
+Konkrétní prodlevy při zadání PIN (15/30/45 s), přesný naměřený timeout ani
+síťový záznam `verify` nebyly samostatně doloženy. Souhrnné potvrzení výše proto
+neoznačuje všechny podrobné scénáře za PASS. Automatizované výsledky v sekci 4
+zůstávají samostatným záznamem.
+
 Prostředí podle zadání: AlmaLinux 10.2, nginx:alpine, macOS 26.7.3,
 Safari 27.2 a Firefox, fyzický YubiKey FIDO2, RP ID `ucm.homeland`.
 Doplňte skutečnou verzi Firefoxu, model/firmware klíče, commit/digest kandidáta,
@@ -260,15 +276,15 @@ assertion nevkládejte do reportu.
 
 | ID | Test | Očekávání | Skutečný výsledek / důkaz |
 |---|---|---|---|
-| YK.11.01 | Safari, PIN okamžitě | Úspěch + verify | NEPROVEDENO |
+| YK.11.01 | Safari, PIN okamžitě | Úspěch + verify | Safari/YubiKey OTESTOVÁNO; okamžité zadání PIN a verify samostatně nepotvrzeny |
 | YK.11.02 | Safari, PIN po 15 s | Úspěch + verify | NEPROVEDENO |
 | YK.11.03 | Safari, PIN po 30 s | Úspěch + verify | NEPROVEDENO |
 | YK.11.04 | Safari, PIN po 45 s | Úspěch + verify | NEPROVEDENO |
-| YK.11.05 | Firefox, PIN okamžitě | Úspěch + verify | NEPROVEDENO |
+| YK.11.05 | Firefox, PIN okamžitě | Úspěch + verify | Firefox/YubiKey OTESTOVÁNO; okamžité zadání PIN a verify samostatně nepotvrzeny |
 | YK.11.06 | Firefox, PIN po 15 s | Úspěch + verify | NEPROVEDENO |
 | YK.11.07 | Firefox, PIN po 30 s | Úspěch + verify | NEPROVEDENO |
 | YK.11.08 | Firefox, PIN po 45 s | Úspěch + verify | NEPROVEDENO |
-| YK.11.09 | Vypršení času | Ukončení, odpovídající hlášení, bez verify | NEPROVEDENO |
+| YK.11.09 | Vypršení času | Ukončení, odpovídající hlášení, bez verify | OTESTOVÁNO uživatelem; konkrétní čas, hlášení a verify samostatně nezaznamenány |
 | YK.11.10 | Ruční zrušení | Návrat, možnost opakovat, bez verify | NEPROVEDENO |
 | YK.11.11 | Opakování po timeoutu | Nová challenge, úspěch + verify | NEPROVEDENO |
 | YK.11.12 | Automaticky zahájený login | Prověřit skutečnou cestu; aktuální UI jej samo nespouští | NEPROVEDENO; případné N/A musí potvrdit uživatel |
@@ -284,5 +300,6 @@ assertion nevkládejte do reportu.
 Doplňkové provozní kontroly: LDAP přihlášení; izolovaný návrat na image 3.8.2;
 počty a funkčnost registrací před/po návratu; dostupnost zálohy.
 
-Schválení uživatele: **ČEKÁ**. Manuální akceptace: **ČEKÁ**.
-Celá Definition of Done je splněna až po skutečné akceptaci a schválení.
+PR s opravou: **SLOUČENÝ**. Manuální akceptace: **ČÁSTEČNĚ OTESTOVÁNO**
+v rozsahu Firefox, Safari, timeout a YubiKey. Ostatní manuální testy jsou
+**NETESTOVÁNY**; úplná manuální Definition of Done tímto záznamem není potvrzena.
