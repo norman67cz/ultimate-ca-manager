@@ -18,7 +18,7 @@ IMAGE = 'sha256:' + 'b' * 64
 
 
 @pytest.mark.parametrize('path,level', [
-    ('docs/ACTIVE24_CI.md', 'L3'), ('CHANGELOG.md', 'L1'),
+    ('docs/ACTIVE24_CI.md', 'L3'), ('CHANGELOG.md', 'L3'),
     ('README.md', 'L3'), ('docs/LOG_ROTATION.md', 'L3'),
     ('docs/testing/test.sh', 'L3'), ('SECURITY.md', 'L3'),
     ('frontend/src/components/Button.jsx', 'L2'),
@@ -65,8 +65,19 @@ def test_every_missing_or_unsuccessful_full_requirement_blocks(job, bad):
 
 
 def release_results():
-    return {k: {'result': 'success', 'outputs': {'context': json.dumps(ci.execution_context(SHA))}}
+    return {k: {'result': 'success', 'outputs': {'context': json.dumps(ci.execution_context(SHA)), 'scan_sha': 'd' * 64}}
             for k in ['policy', 'regression', 'candidate', 'smoke']}
+
+
+@pytest.mark.parametrize('scan_sha', ['', None, 'wrong', 'a' * 63, 'A' * 64])
+def test_missing_or_malformed_scan_digest_blocks_release_gate(scan_sha):
+    state = release_results()
+    if scan_sha is None:
+        state['candidate']['outputs'].pop('scan_sha')
+    else:
+        state['candidate']['outputs']['scan_sha'] = scan_sha
+    with pytest.raises((ValueError, TypeError)):
+        ci.release_gate(SHA, state, SHA, 'L3', SHA, IMAGE, IMAGE)
 
 
 @pytest.mark.parametrize('job', ['policy', 'regression', 'candidate', 'smoke'])
@@ -242,7 +253,7 @@ def test_no_validation_write_token_or_unpinned_action():
     release = load('build-active24-image.yml')
     assert release['permissions'] == {'contents': 'read'}
     for name, job in release['jobs'].items():
-        assert (job.get('permissions', {}).get('packages') == 'write') == (name == 'publish')
+        assert job.get('permissions', {}).get('packages') != 'write'
     assert not {'pull_request', 'pull_request_target'} & set(triggers(release))
     pub = release['jobs']['publish']
     assert set(pub['needs']) == {'policy', 'regression', 'candidate', 'smoke', 'gate'}
@@ -252,7 +263,9 @@ def test_no_validation_write_token_or_unpinned_action():
 
 @pytest.mark.parametrize('case,allowed', [('valid', True), ('dirty', False), ('rehearsal', False),
     ('missing-gate', False), ('wrong-smoke', False), ('wrong-loaded-image', False),
-    ('wrong-run', False), ('wrong-attempt', False), ('wrong-policy', False), ('moved-tag', False)])
+    ('wrong-run', False), ('wrong-attempt', False), ('wrong-policy', False), ('moved-tag', False),
+    ('wrong-staging', False), ('staging-failure', False), ('production-failure', False), ('wrong-production', False), ('tampered-scan', False),
+    ('existing-production', False), ('existing-staging', False), ('registry-auth', False), ('registry-network', False)])
 def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, case, allowed):
     """The real publisher with a real OCI tar and inert transport; no registry write."""
     import os
@@ -270,6 +283,15 @@ def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, c
     (out / 'candidate.json').write_text(json.dumps(data))
     jobs = {k: {'result': 'success', 'outputs': {'context': json.dumps(ci.execution_context(SHA))}}
             for k in ['policy', 'regression', 'candidate', 'smoke']}
+    from tests.test_active24_scan import write_scan_fixture
+    from active24_scan import seal
+    data['inputs'] = {'frontend/package-lock.json': ci.file_hash(ROOT / 'frontend/package-lock.json')}
+    (out / 'candidate.json').write_text(json.dumps(data))
+    write_scan_fixture(out, data)
+    seal(out, ROOT / 'frontend/package-lock.json')
+    jobs['candidate']['outputs']['scan_sha'] = ci.file_hash(out / 'security-evidence.json')
+    if case == 'tampered-scan':
+        (out / 'image-scan.json').write_text('{}')
     jobs['policy']['outputs']['publish'] = 'false' if case == 'rehearsal' else 'true'
     jobs['regression']['outputs'].update(validated_sha=SHA, level='L3')
     jobs['smoke']['outputs'].update(validated_sha='c' * 40 if case == 'wrong-smoke' else SHA, image_id=image)
@@ -295,10 +317,17 @@ a=sys.argv[1:]
 with open(os.environ['DOCKER_CALLS'],'a') as f:f.write(json.dumps(a)+'\\n')
 if a[:2] == ['image','inspect']: print(json.dumps([{descriptor!r}]))
 elif '--raw' in a: print({raw!r} if '@' in a[-1] else {root_raw!r})
-elif '--format' in a: print({identity['root_digest']!r})
+elif '--format' in a:
+    bad=({case!r}=='wrong-staging' and '-candidates:' in a[-1]) or ({case!r}=='wrong-production' and '-active24:' in a[-1])
+    print('sha256:'+'f'*64 if bad else {identity['root_digest']!r})
 elif a[:3] == ['buildx','imagetools','inspect']:
+    if ({case!r}=='existing-production' and '-active24:' in a[-1]) or ({case!r}=='existing-staging' and '-candidates:' in a[-1]):sys.exit(0)
+    if {case!r} in ['registry-auth','registry-network']:
+        print('unauthorized' if {case!r}=='registry-auth' else 'connection timeout',file=sys.stderr);sys.exit(1)
     print('ERROR: manifest unknown',file=sys.stderr);sys.exit(1)
-elif a[0] not in ['load','tag','push']: sys.exit(99)
+elif a[0]=='push':
+    if ({case!r}=='staging-failure' and '-candidates:' in a[-1]) or ({case!r}=='production-failure' and '-active24:' in a[-1]):sys.exit(2)
+elif a[0] not in ['load','tag']: sys.exit(99)
 '''
     (bindir / 'docker').write_text(docker)
     for path in bindir.iterdir(): path.chmod(0o755)
@@ -310,7 +339,13 @@ elif a[0] not in ['load','tag','push']: sys.exit(99)
                           env=env, capture_output=True, text=True)
     assert (proc.returncode == 0) is allowed, proc.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    assert sum(call[0] == 'push' for call in calls) == (1 if allowed else 0)
+    production_pushes = [call for call in calls if call[0] == 'push' and '-active24:' in call[-1]]
+    assert len(production_pushes) == (1 if allowed or case in {'production-failure', 'wrong-production'} else 0)
+    if allowed:
+        assert len([c for c in calls if c[0] == 'push']) == 2
+        assert json.loads((out / 'publication-state.json').read_text())['phase'] == 'completed'
+    if case in {'production-failure', 'wrong-production'}:
+        assert json.loads((out / 'publication-state.json').read_text())['phase'] == 'production_started'
     assert not any('build' in call for call in calls)
 
 

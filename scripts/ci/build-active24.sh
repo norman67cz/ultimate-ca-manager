@@ -40,9 +40,14 @@ args=(--pull --no-cache --platform linux/amd64 --load --tag "$ref" --metadata-fi
   --build-arg OCI_SOURCE=https://github.com/norman67cz/ultimate-ca-manager)
 # Release builds never import a PR/default-branch cache. Use an ephemeral builder.
 [[ -z "${UCM_CACHE_FROM:-}${UCM_CACHE_TO:-}" ]] || { echo 'Release cache import/export is prohibited' >&2; exit 2; }
-docker buildx build "${args[@]}" .
+BUILDX_METADATA_PROVENANCE=max docker buildx build "${args[@]}" .
 docker image inspect "$ref" > "$out/image-inspect.json"
 docker image save --output "$out/image.tar" "$ref"
+# Record the resolved runtime, without maintaining a fork-owned dependency lock.
+docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --entrypoint /opt/ucm/venv/bin/python "$ref" \
+  -c 'import importlib.metadata as m,json; print(json.dumps(sorted([{"name":d.metadata["Name"],"version":d.version} for d in m.distributions()],key=lambda d:d["name"].lower()),indent=2))' \
+  > "$out/runtime-python.json"
 python3 - "$out" "$sha" "$version" "$created" <<'PY'
 import json, sys, subprocess
 from pathlib import Path
@@ -60,6 +65,8 @@ data = dict(schema=2, sha=sha, version=version, created=created, image_id=image[
             source='https://github.com/norman67cz/ultimate-ca-manager',
             tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
             dirty=bool(subprocess.check_output(['git', 'status', '--porcelain'])),
+            runtime_python_sha256=file_hash(out / 'runtime-python.json'),
+            build_metadata_sha256=file_hash(out / 'build-metadata.json'),
             inputs={p: file_hash(p) for p in ['Dockerfile', 'VERSION', 'frontend/package-lock.json',
                                              'backend/requirements.txt', 'backend/requirements-dev.txt']})
 (out / 'candidate.json').write_text(json.dumps(data, indent=2) + '\n')

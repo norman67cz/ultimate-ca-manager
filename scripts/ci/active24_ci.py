@@ -24,6 +24,10 @@ STANDARD = {'lint', 'security', 'test-backend', 'test-backend-postgres',
 REGRESSION = {'test-backend-faults', 'test-backend-sequential',
               'test-backend-postgres-app', 'test-ha-bench', 'build-test-fips'}
 COMMON = {'scope', 'documentation', 'metadata'}
+# These documents are executable specifications consumed by upstream tests.
+# Route them through that existing suite, rather than duplicating its assertions.
+TESTED_DOCS = {'CHANGELOG.md', 'docs/LOG_ROTATION.md', 'docs/HSM_DOCKER.md',
+               'docs/HA.md', 'docs/ADMIN_GUIDE.md', 'docs/API_REFERENCE.md', 'docs/README.md'}
 
 
 def git(*args):
@@ -40,24 +44,24 @@ def classify(paths, *, full=False, branch='', modes=None):
         return 'L3'
     def prose(p):
         return (p.startswith('docs/') and p.endswith('.md')
-                and p not in {'docs/LOG_ROTATION.md'}
-                and not re.search(r'security|policy|policies|ruleset|codeowners|(^|[/_.-])(ci|agents)([/_.-]|$)', p, re.I)) or p == 'CHANGELOG.md'
+                and p not in TESTED_DOCS and not p.startswith('docs/installation/')
+                and not re.search(r'security|policy|policies|ruleset|codeowners|(^|[/_.-])(ci|agents)([/_.-]|$)', p, re.I))
     if modes is not None and any(prose(p) and modes.get(p) != '100644' for p in paths):
         return 'L3'
     if all(prose(p) for p in paths):
         return 'L1'
-    risk = re.compile(r'auth|webauthn|fido|login|session|totp|ldap|permission|rbac|'
+    risk = re.compile(r'auth|webauthn|fido|login|session|totp|ldap|permission|rbac|2fa|mfa|csrf|token|credential|'
                       r'policy|policies|crypto|certificate|(^|[/_.-])ca([/_.-]|$)|'
                       r'backup|restore|migration|database|scheduler|lock|secret|security', re.I)
     for path in paths:
         if prose(path):
             continue
-        if risk.search(path):
+        if (risk.search(path) or path in {'frontend/src/services/apiClient.js', 'frontend/src/pages/AccountPage.jsx'}
+                or path.startswith('backend/services/acme/dns_providers/')):
             return 'L3'
         # Deliberately small allowlist: infrastructure/config/dependency changes
         # and unfamiliar application paths always receive the complete suite.
-        if not (path.startswith('frontend/src/') or path.startswith('backend/tests/')
-                or path.startswith('backend/services/acme/dns_providers/')):
+        if not (path.startswith('frontend/src/') or path.startswith('backend/tests/')):
             return 'L3'
     return 'L2'
 
@@ -88,6 +92,8 @@ def release_gate(sha, results, regression_sha, regression_level, smoke_sha, smok
         value = results[job]
         if not isinstance(value, dict) or json.loads(value.get('outputs', {}).get('context', 'null')) != context:
             raise ValueError('release prerequisite belongs to a different run, attempt or policy revision')
+    if not re.fullmatch(r'[0-9a-f]{64}', results['candidate'].get('outputs', {}).get('scan_sha', '')):
+        raise ValueError('missing or invalid security evidence digest')
     if regression_sha != sha or smoke_sha != sha or regression_level != 'L3' or smoke_image != image_id:
         raise ValueError('release evidence belongs to a different source/profile/image')
     return {'schema': 2, 'sha': sha, 'image_id': image_id, 'result': 'success', 'jobs': results,
@@ -146,6 +152,9 @@ def verify_artifact(directory, sha, expected_image='', expected_archive=''):
         raise ValueError('invalid candidate image ID')
     if data.get('archive_sha256') != file_hash(directory / 'image.tar'):
         raise ValueError('candidate archive checksum mismatch')
+    for field, name in [('runtime_python_sha256', 'runtime-python.json'), ('build_metadata_sha256', 'build-metadata.json')]:
+        if field in data and data[field] != file_hash(directory / name):
+            raise ValueError('candidate dependency evidence checksum mismatch')
     if expected_image and data['image_id'] != expected_image:
         raise ValueError('candidate image differs from build output')
     if expected_archive and data['archive_sha256'] != expected_archive:
@@ -172,6 +181,27 @@ def verify_registry_manifest(manifest, image_id, resolve):
         manifest = resolve(images[0]['digest'])
     if manifest.get('config', {}).get('digest') != image_id:
         raise ValueError('published configuration differs from the tested image')
+
+
+def registry_identity(reference, candidate):
+    """Verify registry bytes against the archive before promotion, and afterwards."""
+    def raw(ref, expected=None):
+        value = subprocess.check_output(['docker', 'buildx', 'imagetools', 'inspect', '--raw', ref])
+        variants = [value, value[:-1]] if value.endswith(b'\n') else [value]
+        if expected and not any('sha256:' + hashlib.sha256(v).hexdigest() == expected for v in variants):
+            raise ValueError('Registry manifest bytes differ from the verified archive')
+        return json.loads(value)
+    digest = subprocess.check_output(['docker', 'buildx', 'imagetools', 'inspect',
+                                     '--format', '{{.Manifest.Digest}}', reference], text=True).strip()
+    if digest != candidate['oci']['root_digest']:
+        raise ValueError('Registry root differs from tested candidate')
+    manifest = raw(reference, digest)
+    repository = reference.rsplit(':', 1)[0]
+    verify_registry_manifest(manifest, candidate['oci']['config_digest'],
+                             lambda d: raw(repository + '@' + d, d))
+    return {'reference': reference, 'root_digest': digest, 'context': candidate['context'],
+            'manifest_digest': candidate['oci']['manifest_digest'],
+            'config_digest': candidate['oci']['config_digest']}
 
 
 def check_docs(paths):
@@ -227,6 +257,24 @@ def check_attribution(base, head):
             raise ValueError(f'bot attribution in commit {commit}')
 
 
+def attribution_evidence(event, sha, base='', head='', ref=''):
+    if event == 'pull_request':
+        check_attribution(base, head)
+    elif event == 'push' or (event == 'workflow_dispatch' and ref.startswith('refs/tags/active24-v')):
+        if not SHA.fullmatch(sha):
+            raise ValueError('release attribution requires a full SHA')
+        # Exclude the current tag by starting at its first parent. Missing previous
+        # release history fails closed; initial bootstrapping needs explicit review.
+        tag = git('describe', '--tags', '--abbrev=0', '--match', 'active24-v[0-9]*', sha + '^')
+        if not TAG.fullmatch(tag):
+            raise ValueError('invalid previous ACTIVE24 release tag')
+        base, head = git('rev-parse', tag + '^{commit}'), sha
+        check_attribution(base, head)
+    else:
+        return {'result': 'not_applicable', 'reason': 'No PR or release commit range', 'event': event}
+    return {'result': 'success', 'base': base, 'head': head, 'event': event}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['plan', 'docs', 'attribution', 'validation-gate',
@@ -266,15 +314,17 @@ def main():
             for entry in git('ls-tree', '-r', '-z', revision).split('\0'):
                 if entry:
                     meta, path = entry.split('\t', 1)
-                    modes[path] = meta.split()[0]
+                    # Preserve a non-regular old mode too: link/executable -> prose
+                    # is a type change, even if the resulting file is 100644.
+                    if modes.get(path, '100644') == '100644':
+                        modes[path] = meta.split()[0]
         result = {'schema': 1, 'sha': args.sha, 'level': classify(paths, full=args.full, branch=args.branch, modes=modes),
                   'paths': paths, 'base': args.base, 'head': args.head}
     elif args.command == 'docs':
         check_docs(json.loads(args.plan.read_text())['paths'])
         result = {'result': 'success', 'markdown_linter': 'repository structural/local-link checks'}
     elif args.command == 'attribution':
-        check_attribution(args.base, args.head)
-        result = {'result': 'success'}
+        result = attribution_evidence(args.event or 'pull_request', args.sha, args.base, args.head, args.ref)
     elif args.command == 'validation-gate':
         plan = json.loads(args.plan.read_text())
         result = validation_gate(plan['level'], plan['sha'], git('rev-parse', 'HEAD'), json.loads(args.results.read_text()))

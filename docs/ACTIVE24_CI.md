@@ -57,7 +57,7 @@ Rozpočty nejsou důvodem k vynechání nezbytných testů. Workflow, Dockerfile
 | `scripts/ci/active24_ci.py`, `scripts/ci/active24_oci.py` | Klasifikace, dokumentace, atribuce, gate, run kontext a kontrola OCI grafu bez extrakce taru. |
 | `scripts/ci/validate-active24.sh` | Sdílené testovací profily a jednotlivé části. |
 | `scripts/ci/build-active24.sh` | Standardní build/export a ověření kandidáta. |
-| `scripts/ci/scan-active24.sh` | Scanner/SBOM a bezpečnostní gate. |
+| `scripts/ci/scan-active24.sh`, `scripts/ci/active24_scan.py` | Scanner/SBOM, kontrola identity, pokrytí a integrity bezpečnostní evidence. |
 | `scripts/ci/smoke-active24.sh` | Izolované SQLite/PostgreSQL a ACTIVE24 kontroly image. |
 | `scripts/ci/publish-active24.sh` | Samostatná publikační část. Nespouštět při revizi. |
 | `backend/tests/test_active24_ci.py`, `backend/tests/test_workflow_*.py` | Automatizované testy implementace; nepovažovat je za náhradu nezávislé revize. |
@@ -75,10 +75,34 @@ Skripty nesmějí vyžadovat konkrétní hostname, host cestu nebo trvalé služ
 
 - Schéma evidence 2 obsahuje source SHA, repository, workflow SHA, run ID a attempt. Částečné reruny nejsou publikační cesta; začít nový kompletní run. Gate i publisher odmítají cizí kontext.
 - Rozlišovat root/index digest, platform manifest digest, config digest, daemon ID a checksum archivu. Před publikací ověřit celý OCI graf, rootfs a štítky; po publikaci přesný root digest. Plný index i BuildKit attestace zůstávají zachovány.
-- Publikuje se pouze `active24-vX.Y.Z`; automatický SHA alias se nepíše. Git tag a main se znovu dereferencují před zápisem. Nejistý výsledek síťové operace vyžaduje čtecí ověření, nikoliv automatické přepsání či mazání.
+- Nejprve se kandidát přenese do samostatného neprodukčního balíčku `ultimate-ca-manager-active24-candidates` pod `run-RUN_ID-ATTEMPT`. Po ověření jeho registry digestů se stejný lokální OCI graf přenese do produkčního balíčku pod jediným `active24-vX.Y.Z`; automatický SHA alias se nepíše. Oba cíle odmítají přepsání existujícího tagu. Git tag a main se znovu dereferencují po stagingu před produkčním zápisem. Nejistý výsledek síťové operace vyžaduje čtecí ověření, nikoliv automatické přepsání či mazání.
 - Kandidát se sestavuje bez importu/exportu sdílené cache, s `--pull --no-cache`, čistým stromem a dočasným Buildx builderem. OCI export vyžaduje Docker containerd image store; skript nekompatibilní runtime odmítne před buildem. Lokálně ověřen Docker 29.9.2; vzdálená akceptace ještě neproběhla.
-- Security gate zahrnuje frontend lockfile včetně dev závislostí a runtime OS/Python balíčky. HIGH/CRITICAL včetně neopravitelných nálezů blokují vydání. Chyba scanneru, chybějící report nebo nedostatečné pokrytí nejsou PASS. Konfigurace Trivy v repozitáři ani zděděné filtry `TRIVY_*` nejsou release politikou.
+- Security gate zahrnuje frontend lockfile včetně dev závislostí a runtime OS/Python balíčky. HIGH/CRITICAL včetně neopravitelných nálezů blokují vydání. Chyba scanneru, chybějící/cizí report, prázdné inventury nebo nedostatečné pokrytí nejsou PASS. DB se stáhne jednou a všechny scany používají tutéž kopii bez aktualizace. JSON metadata zaznamenají verzi scanneru a verzi/časy DB. Security evidence váže hashe reportů a SBOM na candidate.json, archiv, lockfile a run kontext; její hash předává úspěšný candidate job a vyžaduje jej gate i publisher. Konfigurace Trivy v repozitáři ani zděděné filtry `TRIVY_*` nejsou release politikou.
 - Tato zdrojová implementace sama nezajišťuje důvěryhodnost editovatelné PR politiky ani výhradní přístup do produkčního GHCR balíčku. Tyto hranice vyžadují samostatně schválenou konfiguraci a vzdálenou akceptaci. Publikační přepínač zůstává vypnutý.
 - Pro tento fork se nepoužívají žádné ze tří upstream scheduled `dev` checkoutů: upstream workflow je podmínkami vypnutý a generátor všechny checkouty nahrazuje přesným vybraným SHA. Upstream soubor si zachovává vlastní chování pro originální projekt.
 
 [Pravidelná upstream synchronizace a patch inventory](ACTIVE24_UPSTREAM_SYNC.md). [Akceptační osnova](ACTIVE24_CI_ACCEPTANCE.md). Připravenost implementace, nezávislá bezpečnostní revize a povolení produkčního vydání jsou oddělené kroky.
+
+## Provoz publisheru a zotavení
+
+Publisher má pouze `contents: read` pro GitHub token. Login používá výhradně environment secrets `ACTIVE24_GHCR_USER` a `ACTIVE24_GHCR_TOKEN`; nemá fallback na `GITHUB_TOKEN`. Před prvním použitím musí vlastník samostatně schválit a založit chráněný environment `active24-production`, oba registry balíčky a odpovídající minimální ACL. Běžným repository Actions odebrat write přístup k produkčnímu i staging balíčku a zkontrolovat dědění oprávnění. Přístup do stagingu nesmí sám opravňovat k produkčnímu release.
+
+GitHub dokumentuje pro samostatnou GHCR autentizaci PAT classic s `write:packages`; fine-grained PAT ani GitHub App token zde nepovažovat za ověřenou náhradu. Credential nesmí být repository secret dostupný jiným jobům. Žádný credential tato implementace nevytváří. [GHCR autentizace](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry).
+
+`publication-state.json` zaznamenává před každou mutací stav `staging_started`, po ověření `staging_verified`, před produkčním push `production_started` a po jeho ověření `completed`. Obsahuje očekávaný root digest, oba cíle a run kontext. `staging-verification.json` a `publication.json` obsahují ověřené identity. Evidence se ukládá i při selhání jobu; násilné ukončení runneru může zabránit jejímu uploadu.
+
+Při selhání zastavit automatické opakování. Bez zápisu přečíst oba registry tagy a porovnat je s očekávaným OCI rootem z původní evidence:
+
+- Pouze staging existuje a odpovídá: produkce se nepovažuje za publikovanou; další úplný run vyžaduje schválený release postup. Starý staging zůstává auditním podkladem do schváleného úklidu.
+- Produkční tag existuje a odpovídá: push mohl uspět i přes síťovou chybu. Zaznamenat stav a po schválení dokončit akceptaci; nepřepisovat tag a nevytvářet nový build jako náhradu důkazů.
+- Produkční tag neodpovídá, nebo nelze identitu ověřit: bezpečnostní incident, publikace zůstává blokována. Nic automaticky nemažte ani nepřetagovávejte.
+
+Registry operace nejsou transakce. Kontrola existence neodstraňuje závod s jiným writerem; výhradní publikační oprávnění a chráněné Git tagy musí vynutit externí konfigurace.
+
+## Atribuce, concurrency a auditní evidence
+
+PR kontroluje celý `base..head`; tag release včetně ručního spuštění na tagu kontroluje rozsah od předchozího dosažitelného stabilního Active24 tagu k release SHA. Chybějící historie blokuje kontrolu, nejde o implicitní PASS. Ruční běh větve a schedule ukládají `not_applicable`, protože nemají PR/release rozsah. Změny CSRF, 2FA, AccountPage, DNS providerů a známých dokumentů čtených upstream bezpečnostními testy používají L3; obyčejná prose zůstává L1.
+
+Release concurrency `active24-release` má `cancel-in-progress: false`: chrání běžící run, ale není FIFO fronta. GitHub udržuje nejvýše jeden čekající run a další požadavek jej může nahradit. Zrušený run není zdroj použitelných release důkazů; neprovádět částečný rerun. [GitHub concurrency](https://docs.github.com/en/actions/using-jobs/using-concurrency).
+
+Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Před vypršením uchovat schválenou release evidenci mimo dočasné Actions artefakty. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek; neprokazují shodu samostatně resolvovaných regresních závislostí. Úplná determinističnost Python/base image vstupů zůstává upstream úlohou, případné dočasné řešení vyžaduje samostatné rozhodnutí. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.

@@ -67,6 +67,12 @@ is published; the former automatic SHA alias is discontinued. A failed network
 response during the final registry write is ambiguous and requires read-only
 inspection, never an automatic overwrite or deletion.
 
+The publisher first verifies the same candidate in the separate
+`ultimate-ca-manager-active24-candidates` staging package. Only then can it write
+the production version tag. Both packages require explicitly approved ACLs;
+authentication comes only from the protected production environment credential.
+See the [publisher recovery procedure](ACTIVE24_CI.md#provoz-publisheru-a-zotavení).
+
 The editable workflow-policy boundary and production GHCR access control require
 separate configuration acceptance. Source assertions cannot replace those controls.
 The publication enable flag must remain disabled until that acceptance completes.

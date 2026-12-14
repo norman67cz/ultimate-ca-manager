@@ -36,5 +36,10 @@ Připravenost CI implementace, výsledky runtime testů, bezpečnost produktu a 
 - Ověřit plný publikovaný OCI index, platform manifest, config a zachování attestace.
 - Ověřit zamítnutí zápisu do produkčního GHCR balíčku z nepovoleného workflow.
 - Ověřit důvěryhodný původ klasifikátoru, gate a spouštěče proti změnám v PR.
+- Scanner se správným exit kódem, ale cizím image/lockfile, prázdnou inventurou nebo chybějící DB metadata nesmí projít. Změna reportu nebo candidate.json po zapečetění evidence musí být odmítnuta.
+- Neúspěšný staging push nebo nesoulad staging digestu nesmí vyvolat produkční push. Selhání produkčního push musí zachovat očekávanou identitu a stav pro čtecí zotavení.
+- Ověřit odmítnutí chybějícího environment credentialu a nepřítomnost GITHUB_TOKEN fallbacku.
+- Tag release musí provést atribuci předchozí release..SHA; běh bez rozsahu musí evidovat not_applicable.
+- Rozlišit připravenou zdrojovou konfiguraci od aktivních rulesetů, environment ochrany a package ACL. Žádný pojmenovaný status sám neprokazuje důvěryhodné workflow.
 
 Tyto vzdálené scénáře jsou NOT TESTED; lokální testy nenahrazují konfiguraci GitHubu/GHCR ani její akceptaci.

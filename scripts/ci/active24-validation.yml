@@ -41,7 +41,7 @@ jobs:
       level: ${{ steps.plan.outputs.level }}
       sha: ${{ steps.plan.outputs.sha }}
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ inputs.source_sha || github.sha }}
         fetch-depth: 0
@@ -63,7 +63,7 @@ jobs:
         jq -r ''"level=\(.level)\nsha=\(.sha)"'' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
 
         '
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/plan.json
@@ -75,12 +75,12 @@ jobs:
     - scope
     timeout-minutes: 5
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ needs.scope.outputs.sha }}
         fetch-depth: 1
         persist-credentials: false
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/plan
@@ -89,17 +89,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ needs.scope.outputs.sha }}
         fetch-depth: 0
         persist-credentials: false
-    - name: Check every PR commit; fail on missing history
-      if: github.event_name == 'pull_request'
+    - name: Check commit attribution and record applicability
       env:
-        BASE: ${{ github.event.pull_request.base.sha }}
-        HEAD: ${{ github.event.pull_request.head.sha }}
-      run: python3 scripts/ci/active24_ci.py attribution --base "$BASE" --head "$HEAD"
+        BASE: ${{ github.event.pull_request.base.sha || '' }}
+        HEAD: ${{ github.event.pull_request.head.sha || '' }}
+        SOURCE_SHA: ${{ needs.scope.outputs.sha }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+      run: python3 scripts/ci/active24_ci.py attribution --event "$EVENT" --ref "$REF" --sha "$SOURCE_SHA" --base "$BASE" --head "$HEAD" --output "$RUNNER_TEMP/attribution.json"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: attribution-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/attribution.json
+        if-no-files-found: error
+        retention-days: 90
     needs:
     - scope
   build-test:
@@ -110,12 +118,12 @@ jobs:
     - scope
     - test-frontend
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ needs.scope.outputs.sha }}
         fetch-depth: 1
         persist-credentials: false
-    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - name: Build source and smoke the same image
       env:
         SOURCE_SHA: ${{ needs.scope.outputs.sha }}
@@ -151,12 +159,12 @@ jobs:
       level: ${{ steps.gate.outputs.level }}
       context: ${{ steps.gate.outputs.context }}
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ inputs.source_sha || github.sha }}
         fetch-depth: 1
         persist-credentials: false
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/plan
@@ -173,7 +181,7 @@ jobs:
         printf ''context=%s\n'' "$(jq -c .context "$RUNNER_TEMP/validation.json")" >> "$GITHUB_OUTPUT"
 
         '
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/validation.json

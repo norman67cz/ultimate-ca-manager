@@ -15,6 +15,7 @@ import json,sys
 from pathlib import Path
 sys.path.insert(0, 'scripts/ci')
 from active24_ci import release_gate, execution_context
+from active24_scan import verify as verify_security
 data=json.loads(Path(sys.argv[1], 'candidate.json').read_text())
 if data['version'] != sys.argv[2] or data['dirty'] is not False:
     raise SystemExit('Only a clean candidate of the approved version can be published')
@@ -28,6 +29,7 @@ jobs=gate['jobs']
 for job in ('regression', 'candidate', 'smoke'):
     if json.loads(jobs.get(job, {}).get('outputs', {}).get('context', 'null')) != context:
         raise SystemExit('Evidence from a different workflow run or attempt')
+verify_security(sys.argv[1], data, jobs.get('candidate', {}).get('outputs', {}).get('scan_sha', ''))
 if jobs.get('policy', {}).get('outputs', {}).get('publish') != 'true':
     raise SystemExit('A rehearsal is not publication authorization')
 release_gate(data['sha'], jobs, jobs['regression']['outputs']['validated_sha'],
@@ -36,48 +38,58 @@ release_gate(data['sha'], jobs, jobs['regression']['outputs']['validated_sha'],
 PY
 image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$out/candidate.json")
 repo=ghcr.io/norman67cz/ultimate-ca-manager-active24
-# A single version tag is the commit point. There is no second mutable alias.
+# Separate non-production package; must be provisioned with approved ACLs first.
+staging="ghcr.io/norman67cz/ultimate-ca-manager-active24-candidates:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 target="$repo:$tag"
-if docker buildx imagetools inspect "$target" > "$out/registry-check.log" 2>&1; then
-    echo "Refusing to overwrite existing image tag: $target" >&2; exit 1
-fi
-# A network/authentication failure is not proof that the tag is absent.
-grep -Ei 'manifest unknown|name unknown' "$out/registry-check.log" >/dev/null || {
+absent() {
+  if docker buildx imagetools inspect "$1" > "$out/registry-check.log" 2>&1; then
+    echo "Refusing to overwrite existing image tag: $1" >&2; exit 1
+  fi
+  # Authentication and network errors are not evidence of absence.
+  grep -Ei 'manifest unknown|name unknown' "$out/registry-check.log" >/dev/null || {
     cat "$out/registry-check.log" >&2; exit 1;
+  }
 }
-# Re-resolve lightweight AND annotated tags just before the only registry write.
+record() {
+  python3 - "$out" "$1" "$staging" "$target" <<'PYSTATE'
+import json,sys
+from pathlib import Path
+out=Path(sys.argv[1]); candidate=json.loads((out/'candidate.json').read_text())
+(out/'publication-state.json').write_text(json.dumps(dict(phase=sys.argv[2], staging=sys.argv[3],
+    target=sys.argv[4], root_digest=candidate['oci']['root_digest'], context=candidate['context']),indent=2)+'\n')
+PYSTATE
+}
+verify_registry() {
+  python3 - "$out" "$1" "$2" <<'PYVERIFY'
+import json,sys
+from pathlib import Path
+sys.path.insert(0, 'scripts/ci')
+from active24_ci import registry_identity
+out=Path(sys.argv[1]); candidate=json.loads((out/'candidate.json').read_text())
+identity=registry_identity(sys.argv[2], candidate)
+(out/sys.argv[3]).write_text(json.dumps(identity,indent=2)+'\n')
+PYVERIFY
+}
+absent "$target"
+absent "$staging"
+record staging_started
+docker tag "$image" "$staging"
+docker push "$staging"
+verify_registry "$staging" staging-verification.json
+record staging_verified
+# Recheck destination and Git refs after staging, immediately before production write.
+absent "$target"
 refs=$(git ls-remote origin refs/heads/main "refs/tags/$tag" "refs/tags/$tag^{}")
-python3 - "$refs" "$sha" "$tag" <<'PY'
+python3 - "$refs" "$sha" "$tag" <<'PYREF'
 import sys
 rows = dict(line.split()[::-1] for line in sys.argv[1].splitlines())
 tag = 'refs/tags/' + sys.argv[3]
 if rows.get('refs/heads/main') != sys.argv[2] or rows.get(tag + '^{}', rows.get(tag)) != sys.argv[2]:
     raise SystemExit('Release tag/main changed before publication')
-PY
+PYREF
+record production_started
+# Same local verified OCI graph, never a new build or a pull of a mutable tag.
 docker tag "$image" "$target"
 docker push "$target"
-docker buildx imagetools inspect --raw "$repo:$tag" > "$out/published-manifest.json"
-docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$repo:$tag" > "$out/published-digest.txt"
-python3 - "$out" "$image" "$repo" <<'PY'
-import re,json,sys,subprocess,hashlib
-from pathlib import Path
-sys.path.insert(0, 'scripts/ci')
-from active24_ci import verify_registry_manifest
-out=Path(sys.argv[1]); raw=(out/'published-manifest.json').read_bytes()
-manifest=json.loads(raw)
-def resolve(digest):
-    return json.loads(subprocess.check_output(['docker', 'buildx', 'imagetools', 'inspect',
-                                               '--raw', sys.argv[3] + '@' + digest]))
-candidate=json.loads((out/'candidate.json').read_text())
-verify_registry_manifest(manifest, candidate['oci']['config_digest'], resolve)
-digest=(out/'published-digest.txt').read_text().strip()
-raw_digest='sha256:' + hashlib.sha256(raw).hexdigest()
-# imagetools may append one display newline to the registry response.
-raw_digests={raw_digest}
-if raw.endswith(b'\n'):
-    raw_digests.add('sha256:' + hashlib.sha256(raw[:-1]).hexdigest())
-if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest) or digest not in raw_digests or digest != candidate['oci']['root_digest']:
-    raise SystemExit('Registry root manifest differs from the verified archive; do not retry automatically')
-(out/'publication.json').write_text(json.dumps(dict(image_id=sys.argv[2],
-    manifest_digest=digest),indent=2)+'\n')
-PY
+verify_registry "$target" publication.json
+record completed
