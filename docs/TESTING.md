@@ -1,5 +1,8 @@
 # UCM Testing Guide
 
+ACTIVE24 fork: [CI/CD profily, release gate a přenosné skripty](ACTIVE24_CI.md), [akceptační protokol](ACTIVE24_CI_ACCEPTANCE.md).
+
+
 ## Overview
 
 UCM uses a comprehensive testing strategy with unit tests and E2E tests.

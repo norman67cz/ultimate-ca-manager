@@ -60,6 +60,7 @@ permissions:
 
 jobs:
   smoke-sqlite:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: Smoke (SQLite)
     runs-on: ubuntu-latest
 
@@ -149,6 +150,7 @@ jobs:
   # artifacts, or the published asset by hand. Debian 12 is not covered: the packages
   # need python3 >= 3.12.
   smoke-packages:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: Package ${{ matrix.image }} (${{ matrix.label }})
     runs-on: ubuntu-latest
     permissions:
@@ -217,6 +219,7 @@ jobs:
             "$IMAGE" sh -c 'sh /smoke.sh $(ls /pkg/*.deb /pkg/*.rpm 2>/dev/null | head -n 1)'
 
   smoke-postgres:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: Smoke (PostgreSQL)
     runs-on: ubuntu-latest
 
@@ -321,6 +324,7 @@ jobs:
         run: docker rm -f ucm-smoke || true
 
   smoke-fips:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: Smoke (SQLite, FIPS)
     runs-on: ubuntu-latest
 

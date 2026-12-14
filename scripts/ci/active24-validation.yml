@@ -1,0 +1,181 @@
+# ACTIVE24-only control jobs; application test jobs come from upstream tests.yml.
+name: ACTIVE24 validation
+'on':
+  pull_request:
+    branches:
+    - main
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Complete regression (L3)
+        type: boolean
+        default: true
+  schedule:
+  - cron: 17 4 * * 1
+  workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+      full:
+        type: boolean
+        default: true
+    outputs:
+      validated_sha:
+        value: ${{ jobs.required.outputs.sha }}
+      level:
+        value: ${{ jobs.required.outputs.level }}
+      context:
+        value: ${{ jobs.required.outputs.context }}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ format('active24-tests-{0}-{1}', github.event_name, github.event.pull_request.number || inputs.source_sha ||
+    github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      level: ${{ steps.plan.outputs.level }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.source_sha || github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - id: plan
+      env:
+        SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        SOURCE_BRANCH: ${{ github.head_ref || github.ref_name }}
+        FULL: ${{ inputs.full || github.event_name == 'schedule' }}
+      run: 'args=()
+
+        if [ "$FULL" = true ]; then args+=(--full); fi
+
+        python3 scripts/ci/active24_ci.py plan --sha "$SOURCE_SHA" --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$SOURCE_BRANCH"
+        "${args[@]}" --output "$RUNNER_TEMP/plan.json"
+
+        jq -r ''"level=\(.level)\nsha=\(.sha)"'' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+
+        '
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/plan.json
+        if-no-files-found: error
+        retention-days: 14
+  documentation:
+    runs-on: ubuntu-latest
+    needs:
+    - scope
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.scope.outputs.sha }}
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/plan
+    - run: python3 scripts/ci/active24_ci.py docs --plan "$RUNNER_TEMP/plan/plan.json"
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.scope.outputs.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Check every PR commit; fail on missing history
+      if: github.event_name == 'pull_request'
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+      run: python3 scripts/ci/active24_ci.py attribution --base "$BASE" --head "$HEAD"
+    needs:
+    - scope
+  build-test:
+    name: Docker Build Test
+    runs-on: ubuntu-latest
+    if: needs.scope.outputs.level != 'L1'
+    needs:
+    - scope
+    - test-frontend
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.scope.outputs.sha }}
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Build source and smoke the same image
+      env:
+        SOURCE_SHA: ${{ needs.scope.outputs.sha }}
+      run: 'scripts/ci/build-active24.sh build "$RUNNER_TEMP/candidate" "$SOURCE_SHA" "sha-${SOURCE_SHA:0:12}"
+
+        scripts/ci/smoke-active24.sh "$RUNNER_TEMP/candidate" "$SOURCE_SHA"'
+    timeout-minutes: 60
+  required:
+    name: ACTIVE24 / required
+    needs:
+    - scope
+    - documentation
+    - metadata
+    - lint
+    - security
+    - test-backend
+    - test-backend-faults
+    - test-backend-sequential
+    - test-backend-postgres
+    - test-backend-postgres-app
+    - test-optional-backends
+    - test-ha-bench
+    - test-helm
+    - test-frontend
+    - test-e2e
+    - build-test
+    - build-test-fips
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+      level: ${{ steps.gate.outputs.level }}
+      context: ${{ steps.gate.outputs.context }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.source_sha || github.sha }}
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/plan
+    - id: gate
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: 'printf ''%s'' "$RESULTS" > "$RUNNER_TEMP/results.json"
+
+        python3 scripts/ci/active24_ci.py validation-gate --plan "$RUNNER_TEMP/plan/plan.json" --results "$RUNNER_TEMP/results.json"
+        --output "$RUNNER_TEMP/validation.json"
+
+        jq -r ''"sha=\(.sha)\nlevel=\(.level)"'' "$RUNNER_TEMP/validation.json" >> "$GITHUB_OUTPUT"
+
+        printf ''context=%s\n'' "$(jq -c .context "$RUNNER_TEMP/validation.json")" >> "$GITHUB_OUTPUT"
+
+        '
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/validation.json
+        if-no-files-found: error
+        retention-days: 14
