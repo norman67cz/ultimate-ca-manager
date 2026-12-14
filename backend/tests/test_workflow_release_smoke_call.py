@@ -64,7 +64,7 @@ def test_the_call_happens_on_a_tag_build_and_in_a_rehearsal():
 
 
 def test_every_checkout_of_the_smoke_takes_the_tag_of_its_version():
-    jobs = load('release-smoke.yml')['jobs']
+    jobs = {n: j for n, j in load('release-smoke.yml')['jobs'].items() if n != 'active24'}
     checkouts = [(name, step) for name, job in jobs.items() for step in job['steps']
                  if str(step.get('uses', '')).startswith('actions/checkout@')]
     assert len(checkouts) == len(jobs) == 4
@@ -75,12 +75,12 @@ def test_every_checkout_of_the_smoke_takes_the_tag_of_its_version():
 
 
 def test_no_smoke_job_is_gated_on_a_triggering_run():
-    for name, job in load('release-smoke.yml')['jobs'].items():
-        assert 'if' not in job, name
+    for name, job in ((n, j) for n, j in load('release-smoke.yml')['jobs'].items() if n != 'active24'):
+        assert job['if'] == "github.repository == 'NeySlim/ultimate-ca-manager' && !inputs.active24", name
 
 
 def _resolve_steps():
-    for name, job in load('release-smoke.yml')['jobs'].items():
+    for name, job in ((n, j) for n, j in load('release-smoke.yml')['jobs'].items() if n != 'active24'):
         steps = [s for s in job['steps'] if s.get('name') == 'Resolve version']
         assert len(steps) == 1, name
         yield name, steps[0]

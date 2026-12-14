@@ -39,8 +39,12 @@ upstream renewal, locking, identifier and upgrade tests. The fork migration test
 upgrades a populated synthetic 2.254 database and verifies encrypted credentials,
 Local ACME CA mapping and EAB suffix restrictions survive repeated startup.
 
-`build-active24-image.yml` tests and builds on fork pull requests and branch pushes.
-Only an `active24-v*` tag or a manual run with `publish=true` publishes to GHCR.
-The workflow refreshes Debian packages per build and keeps actions pinned by SHA.
+PR validation now selects documentation, standard or complete regression profiles.
+`build-active24-image.yml` runs complete regression for the exact release SHA,
+builds one candidate, and requires image security and SQLite/PostgreSQL smoke checks.
+Only a new `active24-v*` stable tag at the tip of `main` can publish the tested artifact;
+manual branch runs are rehearsals. Publication remains disabled until G09 approval
+and configuration of `ACTIVE24_PUBLICATION_ENABLED` and the protected environment.
+See [ACTIVE24 CI/CD](ACTIVE24_CI.md) for gates, evidence and portable commands.
 See [the upgrade guide](ACTIVE24_UPGRADE_3.8.md) for the mandatory 2.254 bridge,
 backup and rollback requirements.

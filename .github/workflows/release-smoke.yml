@@ -43,6 +43,26 @@ on:
         required: false
         default: ''
         type: string
+      active24:
+        type: boolean
+        default: false
+      candidate-artifact:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
+      candidate-image-id:
+        type: string
+        default: ''
+      candidate-archive-sha:
+        type: string
+        default: ''
+    outputs:
+      validated_sha:
+        value: ${{ jobs.active24.outputs.sha }}
+      image_id:
+        value: ${{ jobs.active24.outputs.image_id }}
   workflow_dispatch:
     inputs:
       version:
@@ -60,6 +80,7 @@ permissions:
 
 jobs:
   smoke-sqlite:
+    if: github.repository == 'NeySlim/ultimate-ca-manager' && !inputs.active24
     name: Smoke (SQLite)
     runs-on: ubuntu-latest
 
@@ -149,6 +170,7 @@ jobs:
   # artifacts, or the published asset by hand. Debian 12 is not covered: the packages
   # need python3 >= 3.12.
   smoke-packages:
+    if: github.repository == 'NeySlim/ultimate-ca-manager' && !inputs.active24
     name: Package ${{ matrix.image }} (${{ matrix.label }})
     runs-on: ubuntu-latest
     permissions:
@@ -217,6 +239,7 @@ jobs:
             "$IMAGE" sh -c 'sh /smoke.sh $(ls /pkg/*.deb /pkg/*.rpm 2>/dev/null | head -n 1)'
 
   smoke-postgres:
+    if: github.repository == 'NeySlim/ultimate-ca-manager' && !inputs.active24
     name: Smoke (PostgreSQL)
     runs-on: ubuntu-latest
 
@@ -321,6 +344,7 @@ jobs:
         run: docker rm -f ucm-smoke || true
 
   smoke-fips:
+    if: github.repository == 'NeySlim/ultimate-ca-manager' && !inputs.active24
     name: Smoke (SQLite, FIPS)
     runs-on: ubuntu-latest
 
@@ -405,3 +429,36 @@ jobs:
       - name: Cleanup
         if: always()
         run: docker rm -f ucm-smoke || true
+
+  active24:
+    name: ACTIVE24 candidate smoke
+    if: github.repository == 'norman67cz/ultimate-ca-manager' && inputs.active24
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.smoke.outputs.sha }}
+      image_id: ${{ steps.smoke.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source-sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.candidate-artifact }}
+          path: ${{ runner.temp }}/candidate
+      - id: smoke
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          EXPECTED_IMAGE_ID: ${{ inputs.candidate-image-id }}
+          EXPECTED_ARCHIVE_SHA: ${{ inputs.candidate-archive-sha }}
+        run: |
+          scripts/ci/smoke-active24.sh "$RUNNER_TEMP/candidate" "$SOURCE_SHA"
+          jq -r '"sha=\(.sha)\nimage_id=\(.image_id)"' "$RUNNER_TEMP/candidate/smoke.json" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-smoke-evidence
+          path: ${{ runner.temp }}/candidate/smoke*
+          if-no-files-found: error
+          retention-days: 14

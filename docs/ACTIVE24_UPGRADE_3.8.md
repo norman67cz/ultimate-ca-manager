@@ -54,9 +54,12 @@ Pokud kterýkoliv příkaz selže, nejprve vyřešte chybu. Nepoužívejte `--fo
 GitHub Release není pro publikaci image nutný.
 
 Workflow [Validate and build ACTIVE24 image](https://github.com/norman67cz/ultimate-ca-manager/actions/workflows/build-active24-image.yml)
-se spustí při pushi tagu odpovídajícího `active24-v*`. Nejprve provede cílené
-testy, potom sestaví a publikuje image. Vyčkejte na zelený výsledek tohoto
-konkrétního běhu. Úspěšný běh nad `main` sám o sobě publikaci nepotvrzuje.
+se spustí při pushi tagu odpovídajícího `active24-v*`. Nová CI implementace vyžaduje
+kompletní regresi stejného SHA, build jednoho kandidáta, image scan a jeho SQLite/PG smoke.
+Publikace je uzavřena do schválení G09 a konfigurace publikační brány; podrobnosti jsou
+v [provozním postupu CI/CD](ACTIVE24_CI.md). Historické tagy a SHA v příkladech této
+migrační kapitoly znovu nevytvářejte. Nový release musí odkazovat na aktuální `main`
+a použít nové schválené číslo. Zelený rehearsal není potvrzením publikace.
 
 Výsledkem budou tagy image:
 
@@ -65,9 +68,9 @@ ghcr.io/norman67cz/ultimate-ca-manager-active24:active24-v3.8.1
 ghcr.io/norman67cz/ultimate-ca-manager-active24:sha-4613abf68982
 ```
 
-Běžný push do `main` a pull request spouštějí testy a sestavení bez publikace.
-Alternativní ruční spuštění workflow s `publish=true` z větve publikuje
-`sha-<prvních 12 znaků commitu>`; nevytvoří automaticky tag `active24-v3.8.1`.
+PR spouští validaci podle rozsahu změny; běžný push do `main` ji neduplikuje.
+Ruční spuštění z větve je pouze rehearsal (`publish=false`). `publish=true` z větve
+je odmítnuto; publikovat lze jen ze schváleného nového ACTIVE24 tagu po všech gates.
 Podrobnosti jsou v [definici workflow](../.github/workflows/build-active24-image.yml).
 Současný workflow sestavuje pouze **linux/amd64**. Pro ARM server je potřeba
 nejdříve doplnit a ověřit odpovídající build.

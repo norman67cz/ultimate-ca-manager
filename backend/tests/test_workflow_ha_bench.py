@@ -40,13 +40,10 @@ def test_the_shards_together_are_every_bench_file_once():
 
 
 def test_the_workflow_runs_each_shard_and_no_other():
-    job = _job()
-    matrix = re.search(r'shard: \[([^\]]+)\]', job)
-    assert matrix, 'the HA bench job has no shard matrix'
-    assert sorted(s.strip() for s in matrix.group(1).split(',')) == sorted(_names())
-    assert 'ha-bench-shard.sh ${{ matrix.shard }}' in job
-    # A shard that fails or times out never cancels the others
-    assert 'fail-fast: false' in job
+    job = load('tests.yml')['jobs']['test-ha-bench']
+    assert sorted(job['strategy']['matrix']['shard']) == sorted(_names())
+    assert job['strategy']['fail-fast'] is False
+    assert any('validate-active24.sh ha' in s.get('run', '') for s in job['steps'])
 
 
 def test_the_bench_is_never_run_whole_in_one_job():
@@ -69,18 +66,13 @@ def test_a_test_file_in_a_subfolder_of_the_bench_lands_in_the_rest_shard(tmp_pat
                                    'tests/ha/test_top.py']
 
 
-@pytest.mark.parametrize('event, ha, runs', [
-    ('schedule', False, True), ('workflow_dispatch', True, True), ('workflow_dispatch', False, False),
-    ('push', False, False), ('pull_request', False, False)])
-def test_the_bench_runs_every_night_and_on_a_manual_run_with_ha(event, ha, runs):
+@pytest.mark.parametrize('level,runs', [('L1', False), ('L2', False), ('L3', True)])
+def test_the_bench_runs_for_full_regression(level, runs):
     job = load('tests.yml')['jobs']['test-ha-bench']
-    ctx = {'github': github_context(event, 'refs/heads/main'), 'inputs': {'ha': ha, 'full': False}}
-    assert bool(evaluate(job['if'], ctx)) is runs
+    assert bool(evaluate(job['if'], {'needs': {'scope': {'outputs': {'level': level}}}})) is runs
 
 
-def test_the_nightly_bench_plays_the_tip_of_dev():
+def test_the_bench_checks_out_the_planned_sha():
     job = load('tests.yml')['jobs']['test-ha-bench']
     checkout = next(s for s in job['steps'] if 'actions/checkout' in s.get('uses', ''))
-    ref = checkout.get('with', {}).get('ref', '')
-    assert render(ref, {'github': github_context('schedule', 'refs/heads/main', sha='abc')}) == 'dev'
-    assert render(ref, {'github': github_context('workflow_dispatch', 'refs/heads/test', sha='abc')}) == 'abc'
+    assert render(checkout['with']['ref'], {'needs': {'scope': {'outputs': {'sha': 'a' * 40}}}}) == 'a' * 40

@@ -112,15 +112,18 @@ def _every_test_file():
 
 
 def _job_shards(name):
-    """The file list of each part of job `name`, as its own `files=$(...)` line deals it."""
     job = load('tests.yml')['jobs'][name]
-    run = next(s['run'] for s in job['steps'] if 'shard-tests.sh' in s.get('run', ''))
-    line = next(line.strip() for line in run.splitlines() if line.strip().startswith('files=$('))
+    modes = {'test-backend': ('backend', ''), 'test-backend-faults': ('faults', 'fault-scenario-tests.txt'),
+             'test-backend-postgres-app': ('pg-app', 'pg-app-tests.txt')}
+    mode, file = modes[name]
+    assert any(f'validate-active24.sh {mode}' in s.get('run', '') for s in job['steps'])
+    n = len(job['strategy']['matrix']['shard'])
+    env = dict(os.environ)
+    if name == 'test-backend': env['SHARD_EXCLUDE'] = '../scripts/ci/fault-scenario-tests.txt'
     out = []
     for k in job['strategy']['matrix']['shard']:
-        script = line.replace('${{ matrix.shard }}', str(k)) + '\nprintf "%s\\n" "$files"\n'
-        done = subprocess.run(['bash', '-e', '-c', script], cwd=ROOT / 'backend',
-                              capture_output=True, text=True, check=True)
+        args = [str(SHARD), str(k), str(n)] + ([f'../scripts/ci/{file}'] if file else [])
+        done = subprocess.run(args, cwd=ROOT / 'backend', env=env, text=True, capture_output=True, check=True)
         out.append(done.stdout.split())
     return out
 
@@ -137,22 +140,18 @@ def test_the_fault_scenarios_are_their_own_jobs_and_nothing_else():
     assert sorted(faults + backend) == _every_test_file()
 
 
-@pytest.mark.parametrize('event, ref, full', [
-    ('push', 'refs/heads/dev', False), ('push', 'refs/heads/feature/x', False), ('pull_request', 'refs/pull/1/merge', False),
-    ('workflow_dispatch', 'refs/heads/dev', True), ('workflow_dispatch', 'refs/heads/dev', False), ('schedule', 'refs/heads/main', False)])
-def test_the_fault_jobs_run_when_the_backend_shards_run(event, ref, full):
-    jobs = load('tests.yml')['jobs']
-    ctx = {'github': github_context(event, ref), 'inputs': {'ha': False, 'full': full}}
-    assert evaluate(jobs['test-backend']['if'], ctx) <= evaluate(jobs[FAULTS]['if'], ctx)
-    assert jobs[FAULTS]['strategy'].get('fail-fast') is False
+@pytest.mark.parametrize('level', ['L1', 'L2', 'L3'])
+def test_full_regression_includes_backend_and_faults(level):
+    jobs = load('tests.yml')['jobs']; ctx = {'needs': {'scope': {'outputs': {'level': level}}}}
+    assert bool(evaluate(jobs[FAULTS]['if'], ctx)) == (level == 'L3')
+    assert bool(evaluate(jobs['test-backend']['if'], ctx)) == (level != 'L1')
+    assert jobs[FAULTS]['strategy']['fail-fast'] is False
 
 
 def test_the_fault_jobs_deal_test_by_test():
-    """A file of these is twenty minutes on one worker: --dist load spreads its tests."""
-    job = load('tests.yml')['jobs'][FAULTS]
-    run = next(s['run'] for s in job['steps'] if 'pytest' in s.get('run', ''))
-    words = next(line.split() for line in run.splitlines() if line.strip().startswith('pytest '))
-    assert words[words.index('--dist') + 1] == 'load' and words[words.index('-n') + 1] == '4', words
+    script = (ROOT / 'scripts/ci/validate-active24.sh').read_text()
+    assert 'faults) sharded 7 ../scripts/ci/fault-scenario-tests.txt load' in script
+    assert '--dist "$distribution"' in script and 'UCM_TEST_WORKERS:-4' in script
 
 
 def test_the_sqlite_shards_are_within_ten_percent_of_each_other():
@@ -230,14 +229,9 @@ def test_the_durations_are_read_from_a_shard_jobs_log():
 
 
 def _sharded_jobs():
-    import yaml
-    jobs = yaml.safe_load((ROOT / '.github' / 'workflows' / 'tests.yml').read_text())['jobs']
-    found = {}
-    for name, job in jobs.items():
-        runs = [step['run'] for step in job.get('steps', []) if 'shard-tests.sh' in step.get('run', '')]
-        if runs:
-            found[name] = (job, runs)
-    return found
+    jobs = load('tests.yml')['jobs']
+    return {name: (job, [s['run'] for s in job['steps'] if 'validate-active24.sh' in s.get('run', '')][:1])
+            for name, job in jobs.items() if name in {'test-backend', 'test-backend-postgres-app', FAULTS}}
 
 
 def test_the_workflow_runs_every_shard_it_cuts():
@@ -248,7 +242,9 @@ def test_the_workflow_runs_every_shard_it_cuts():
         assert set(matrix) == {'shard'}, (name, matrix)  # no include or exclude
         n = len(matrix['shard'])
         assert matrix['shard'] == list(range(1, n + 1)), (name, matrix)
-        assert len(runs) == 1 and f'shard-tests.sh ${{{{ matrix.shard }}}} {n}' in runs[0], (name, runs)
+        assert len(runs) == 1 and 'validate-active24.sh' in runs[0], (name, runs)
+        expected = {'test-backend': 2, 'test-backend-postgres-app': 3, FAULTS: 7}
+        assert n == expected[name]
 
 
 @pytest.mark.parametrize('job', ['test-backend', 'test-backend-postgres-app', FAULTS])
@@ -259,9 +255,11 @@ def test_the_workflow_runs_every_shard_it_cuts():
 ])
 def test_a_failed_or_empty_shard_list_stops_the_step(tmp_path, job, shard_out, shard_rc, runs_pytest):
     # The step as GitHub runs it (bash -e), with stand-ins for the script and pytest
-    run = _sharded_jobs()[job][1][0].replace('${{ matrix.shard }}', '1')
+    run = _sharded_jobs()[job][1][0].replace('$SHARD', '1')
     (tmp_path / 'backend').mkdir()
     (tmp_path / 'scripts' / 'ci').mkdir(parents=True)
+    import shutil
+    shutil.copy(ROOT / 'scripts/ci/validate-active24.sh', tmp_path / 'scripts/ci/validate-active24.sh')
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     called = tmp_path / 'pytest-args'
@@ -271,7 +269,7 @@ def test_a_failed_or_empty_shard_list_stops_the_step(tmp_path, job, shard_out, s
         path.write_text('#!/bin/sh\n' + body)
         path.chmod(0o755)
     result = subprocess.run(['bash', '-e', '-c', run], cwd=tmp_path, capture_output=True, text=True,
-                            env={'PATH': f'{bin_dir}:/usr/bin:/bin'})
+                            env={'PATH': f'{bin_dir}:/usr/bin:/bin', 'PYTHON': str(bin_dir / 'pytest'), 'UCM_TEST_APP_PG_URL': 'postgresql://test'})
     assert (result.returncode == 0) is runs_pytest, result.stderr
     assert called.exists() is runs_pytest
     if runs_pytest:

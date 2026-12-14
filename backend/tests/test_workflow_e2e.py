@@ -17,37 +17,20 @@ def _job():
     return load('tests.yml')['jobs'][JOB]
 
 
-def _runs(event, ref, **inputs):
-    return bool(evaluate(_job()['if'], {'github': github_context(event, ref), 'inputs': inputs}))
+@pytest.mark.parametrize('level,expected', [('L1', False), ('L2', True), ('L3', True)])
+def test_e2e_runs_for_every_code_profile(level, expected):
+    assert bool(evaluate(_job()['if'], {'needs': {'scope': {'outputs': {'level': level}}}})) is expected
 
 
-@pytest.mark.parametrize('event,ref,expected', [
-    ('push', 'refs/heads/dev', True),
-    ('push', 'refs/heads/retired', False),
-    ('pull_request', 'refs/pull/12/merge', True),
-    ('push', 'refs/heads/feature/x', False),
-    ('schedule', 'refs/heads/main', False),
-])
-def test_the_job_runs_on_integration_pushes_pull_requests_and_by_hand(event, ref, expected):
-    assert _runs(event, ref) is expected
-
-
-def test_a_manual_run_plays_it_only_when_full():
-    assert _runs('workflow_dispatch', 'refs/heads/feature/x', full=True) is True
-    assert _runs('workflow_dispatch', 'refs/heads/dev', full=False) is False
-
-
-def test_the_workflow_is_triggered_by_those_events():
+def test_the_workflow_is_triggered_by_pr_schedule_manual_and_release_call():
     on = triggers(load('tests.yml'))
-    assert 'dev' in on['push']['branches']
-    assert 'test' not in on['push']['branches']  # the commit was already run by its push of dev
-    assert 'pull_request' in on and 'workflow_dispatch' in on
+    assert set(on) == {'pull_request', 'workflow_dispatch', 'schedule', 'workflow_call'}
 
 
 def test_the_job_is_bounded_and_reads_only():
     job = _job()
     assert job['name'] == 'End-to-end (browser)'
-    assert 0 < job['timeout-minutes'] <= 30
+    assert 0 < job['timeout-minutes'] <= 45
     assert job['permissions'] == {'contents': 'read'}
 
 
@@ -72,6 +55,7 @@ def test_the_job_installs_the_browser_libraries_then_runs_the_script(tmp_path):
     for name in ('e2e.sh', 'apt-install.sh'):
         (stub / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n')
         (stub / name).chmod(0o755)
+    shutil.copy(ROOT / 'scripts/ci/validate-active24.sh', stub / 'validate-active24.sh')
     (tmp_path / 'frontend').mkdir()
     for step in _job()['steps']:
         if 'run' in step:

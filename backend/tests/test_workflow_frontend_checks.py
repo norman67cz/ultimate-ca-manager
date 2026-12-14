@@ -12,6 +12,9 @@ def test_the_frontend_job_runs_tests_lint_and_the_i18n_check(tmp_path):
     assert {'test', 'lint', 'check:i18n'} <= set(scripts)
     steps = load('tests.yml')['jobs']['test-frontend']['steps']
     (tmp_path / 'frontend').mkdir()
+    import shutil
+    (tmp_path / 'scripts/ci').mkdir(parents=True)
+    shutil.copy(ROOT / 'scripts/ci/validate-active24.sh', tmp_path / 'scripts/ci/validate-active24.sh')
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     log = tmp_path / 'npm'

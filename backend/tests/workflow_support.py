@@ -193,6 +193,6 @@ def render(text, context):
 def github_context(event_name, ref, **extra):
     """The `github` context of a run for `event_name` on `ref` (refs/heads/x or refs/tags/x)."""
     name = ref.split('/', 2)[2] if ref.startswith('refs/') else ref
-    ctx = {'event_name': event_name, 'ref': ref, 'ref_name': name, 'event': {}}
+    ctx = {'repository': 'NeySlim/ultimate-ca-manager', 'event_name': event_name, 'ref': ref, 'ref_name': name, 'event': {}}
     ctx.update(extra)
     return ctx
