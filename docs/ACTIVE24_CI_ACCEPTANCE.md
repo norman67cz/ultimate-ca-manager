@@ -32,7 +32,7 @@ Připravenost CI implementace, výsledky runtime testů, bezpečnost produktu a 
 - Generátor přebírá upstream aplikační příkazy a matice, odmítá neznámé joby a stale výstup.
 - Cizí run/attempt/policy SHA a částečný rerun blokují publikaci.
 - Chyba scanneru, nulový/neúplný výstup a chybějící Python pokrytí blokují vydání.
-- Ověřit containerd image store na skutečném runneru.
+- Ověřit containerd image store na skutečném runneru podle postupu níže.
 - Ověřit plný publikovaný OCI index, platform manifest, config a zachování attestace.
 - Ověřit zamítnutí zápisu do produkčního GHCR balíčku z nepovoleného workflow.
 - Ověřit důvěryhodný původ klasifikátoru, gate a spouštěče proti změnám v PR.
@@ -43,3 +43,18 @@ Připravenost CI implementace, výsledky runtime testů, bezpečnost produktu a 
 - Rozlišit připravenou zdrojovou konfiguraci od aktivních rulesetů, environment ochrany a package ACL. Žádný pojmenovaný status sám neprokazuje důvěryhodné workflow.
 
 Tyto vzdálené scénáře jsou NOT TESTED; lokální testy nenahrazují konfiguraci GitHubu/GHCR ani její akceptaci.
+
+
+## Cílená vzdálená akceptace dokončení CI/CD
+
+| Oblast | Kontrola | Výchozí stav |
+|---|---|---|
+| Registry absence | Skutečná runner verze Buildx + GHCR: existující tag odmítnut, chybějící tag potvrzen; 401/403, obecná 404 a nedostupnost blokují. Ověřit připravený staging balíček. | NOT TESTED |
+| Python parity | L3: 21 inventářů, přesné verze proti kandidátu; chybějící shard/úplná Kerberos sada, drift verzí, cizí run/attempt/SHA a změněný hash blokují release. L1 inventáře nevyžaduje. | NOT TESTED |
+| Owner policy | Kontrola přesného SHA a CI diffu, sole-writer předpokladu, rulesetů a schválení environmentu dle [postupu](ACTIVE24_CI.md). | NOT TESTED |
+| GHCR ACL | Nepovolený workflow token nemá write; environment credential není dostupný před schválením. Testovací cíl a oprávnění musí být schváleny před negativním pokusem. | NOT TESTED |
+| Containerd store | Níže uvedený preflight na build i publish runneru a průchod skutečného OCI archivu celou cestou bez rebuild. | NOT TESTED |
+
+Containerd preflight provést čtecími příkazy `docker version`, `docker buildx version` a `docker info --format '{{json .DriverStatus}}'`. Výstup musí obsahovat `io.containerd.snapshotter.v1`; samotné označení `overlay2` ani úspěšný jednoduchý Docker build nejsou důkaz. Zaznamenat image/verzi GitHub runneru a Docker/Buildx. Na kandidátu ověřit uchování OCI indexu i attestací přes build/load/save, artifact download, smoke a staging; porovnat root, platform manifest a config digesty s evidencí.
+
+Pokud některý runner používá legacy image store, stav je BLOCKED. Bez samostatného schválení neměnit Docker daemon konfiguraci ai-build ani GitHub runnerů a nepřepínat kontrolu na slabší porovnání image ID. Lokální průchod nenahrazuje tento vzdálený test. Akceptace nesmí sama publikovat produkční image. Podpisy/distribuce provenance a související SEC-13 zůstávají odloženy.

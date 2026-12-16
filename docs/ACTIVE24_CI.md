@@ -59,6 +59,8 @@ Rozpočty nejsou důvodem k vynechání nezbytných testů. Workflow, Dockerfile
 | `scripts/ci/build-active24.sh` | Standardní build/export a ověření kandidáta. |
 | `scripts/ci/scan-active24.sh`, `scripts/ci/active24_scan.py` | Scanner/SBOM, kontrola identity, pokrytí a integrity bezpečnostní evidence. |
 | `scripts/ci/smoke-active24.sh` | Izolované SQLite/PostgreSQL a ACTIVE24 kontroly image. |
+| `scripts/ci/active24_python.py` | Inventáře regresních Python prostředí a kontrola verzí proti skutečnému runtime kandidáta. |
+| `scripts/ci/active24_registry.py` | Potvrzení absence tagu; samotná obecná odpověď Buildx 404 nestačí. |
 | `scripts/ci/publish-active24.sh` | Samostatná publikační část. Nespouštět při revizi. |
 | `backend/tests/test_active24_ci.py`, `backend/tests/test_workflow_*.py` | Automatizované testy implementace; nepovažovat je za náhradu nezávislé revize. |
 | [Návrh rulesetu](testing/active24-main-ruleset.json) | Neaktivní návrh ochrany main. |
@@ -105,4 +107,56 @@ PR kontroluje celý `base..head`; tag release včetně ručního spuštění na 
 
 Release concurrency `active24-release` má `cancel-in-progress: false`: chrání běžící run, ale není FIFO fronta. GitHub udržuje nejvýše jeden čekající run a další požadavek jej může nahradit. Zrušený run není zdroj použitelných release důkazů; neprovádět částečný rerun. [GitHub concurrency](https://docs.github.com/en/actions/using-jobs/using-concurrency).
 
-Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Před vypršením uchovat schválenou release evidenci mimo dočasné Actions artefakty. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek; neprokazují shodu samostatně resolvovaných regresních závislostí. Úplná determinističnost Python/base image vstupů zůstává upstream úlohou, případné dočasné řešení vyžaduje samostatné rozhodnutí. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
+Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Před vypršením uchovat schválenou release evidenci mimo dočasné Actions artefakty. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek. Povinná kontrola níže navíc porovnává skutečně instalované Python verze; shoda verzí neprokazuje bitovou reprodukovatelnost, shodu wheelů, nativního ABI, OS knihoven ani základního image. Tyto rozdíly nadále pokrývají samostatné build, scan a smoke kontroly; deterministické zamčení upstream závislostí nepřebíráme. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
+
+
+## Shoda regresních a runtime Python závislostí
+
+Autoritou je `runtime-python.json` z `/opt/ucm/venv/bin/python` skutečného kandidáta, nikoli odhad z requirements. Každý níže uvedený úspěšný job ukládá inventář svého testovacího interpreteru po testech. Generátor odvodí očekávané sloty z upstream matice; současné L3 vyžaduje všech 21 inventářů, L2 šest. Změnu neznámé struktury matice generátor odmítne.
+
+| Autoritativní job | Profil | L3 sloty | Požadavek |
+|---|---|---:|---|
+| `test-optional-backends` | full | 1 | Úplná runtime sada včetně Kerberos extras a jejich tranzitivních závislostí. |
+| `test-backend` | base | 2 | Všechny runtime balíčky kromě nepřítomných Kerberos extras níže. |
+| `test-backend-faults` | base | 7 | Stejný požadavek pro každý fault shard. |
+| `test-backend-sequential` | base | 1 | Stejný požadavek; testovací doplňky mohou být navíc. |
+| `test-backend-postgres` | base | 2 | Oba upstream testovací profily. |
+| `test-backend-postgres-app` | base | 3 | Každý aplikační PostgreSQL shard. |
+| `test-ha-bench` | base | 4 | Každý HA shard. |
+| `test-e2e` | base | 1 | Python prostředí serveru browser testů. |
+
+Base profil z upstreamu neinstaluje `pyspnego[kerberos]`: smí proto postrádat jen `gssapi`, `krb5` a `decorator`. Pokud je má, musejí také mít stejnou verzi. Jakákoli nová chybějící tranzitivní závislost vyžaduje posouzení změny upstream profilu; nedochází k automatickému rozšiřování této množiny. Nejde o výjimku ze security scanu. Full profil nesmí postrádat žádný runtime balíček. Inventáře obsahují i `pip`, `setuptools` a `wheel`; jejich instalaci adaptér sjednocuje s existujícím Dockerfile příkazem `pip install --upgrade pip setuptools wheel`, bez nových pinů. Testovací balíčky navíc nejsou požadovány v produkčním image.
+
+Helm, frontend, lint a scanner nejsou autoritativní aplikační runtime prostředí. FIPS sestavení má jiný účel a nativní závislosti; není důkazem parity běžného produkčního image. Jeho původní povinné testy zůstávají zachovány.
+
+Souhrnný check vyžaduje přesnou sadu inventářů a sváže je s SHA, workflow SHA, run ID, attempt a slotem matice ve `validation.json`. Jeho hash předává regression job. Candidate job ověří hash, kontext, úplnost, úspěch L3 a verze proti inventáři svázanému s `candidate.json`; stejný hash vyžaduje release gate a kontrolu před zápisem opakuje publisher. Chybějící nebo změněná evidence, nesoulad verzí či cizí kontext blokují publikaci. L1 nevyžaduje aplikační inventáře. Není přidán ručně udržovaný lockfile a upstream requirements se nemění. Při legitimním driftu resolveru zahájit nový úplný běh, nikoli opravit evidenci nebo přeskočit gate.
+
+## Praktická konfigurace GitHubu a GHCR vlastníkem
+
+Jde o postup k samostatně schválenému provedení, nikoli o tvrzení, že je konfigurace aktivní. Do úspěšné vzdálené akceptace ponechat `ACTIVE24_PUBLICATION_ENABLED` vypnuté.
+
+1. **Přístupy:** v Settings → Collaborators, Deploy keys a Integrations ověřit, že write/admin má výhradně vlastník; žádný další uživatel, bot, App ani zapisovatelný deploy key. Prověřit existující tokeny. Actions token má výchozí read-only oprávnění. Přístup k release credentialu mají pouze chráněné environment secrets.
+2. **Main:** Settings → Rules → Rulesets; vyjít z [neaktivního návrhu](testing/active24-main-ruleset.json). Po ověření skutečného názvu checku aktivovat pravidla pro `main`: PR, `ACTIVE24 / required` od GitHub Actions, aktuální základ větve, vyřešené diskuse, zákaz force push a smazání; počet povinných nezávislých PR approvals 0. Bez trvalého administrátorského bypassu. Nouzovou změnu pravidel vlastník předem schválí a zaznamená, poté obnoví ochranu a provede novou validaci.
+3. **Release tagy:** pravidla pro `active24-v*` zakazují aktualizaci a smazání bez bypassu. Samostatné pravidlo omezení vytváření tagů dovolí vytvoření pouze vlastníkovi; výjimka pro vytvoření nesmí obcházet zákaz změny existujících tagů. Release tag musí odpovídat přesnému schválenému SHA aktuální main.
+4. **Environment:** vytvořit `active24-production`; required reviewer = vlastník, povolit pouze tagy `active24-v*`, zakázat bypass protection rules administrátorem. V modelu jediného vlastníka ponechat `Prevent self-review` vypnuté: vlastník může schválit vlastní spuštění, nejde o nezávislé schválení druhým člověkem. Založit pouze environment secrets `ACTIVE24_GHCR_USER` a `ACTIVE24_GHCR_TOKEN` s expirací/rotací; žádnou kopii v repository/organization secrets. Schvalovat až po kontrole přesného SHA a důkazů níže.
+5. **Oba GHCR balíčky:** v Package settings u produkčního i `ultimate-ca-manager-active24-candidates` vypnout dědění oprávnění z repozitáře, odebrat nepotřebný write/admin a prověřit Manage Actions access. Běžnému repository `GITHUB_TOKEN` nesmí být umožněn zápis; samotné `permissions: read` ve workflow nestačí. Ponechat jen potřebné čtení. Oddělený PAT classic s `write:packages` a minimálními dalšími scopes používá environment publisher; nepřidávat `delete:packages` ani automaticky `repo`. PAT classic není omezen na jedno workflow a může zasahovat další balíčky svého vlastníka; evidovat jeho dosah a chránit jej jako publikační credential. GitHub App/fine-grained PAT nepovažovat za ověřenou GHCR náhradu. [Přístupy a dědění GHCR](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+6. **Provisioning a ověření:** oba balíčky musejí již existovat s čitelným seznamem tagů (staging bootstrap vyžaduje samostatné schválení). Absence konkrétního tagu se ověřuje přesným výsledkem Buildx a autentizovaným registry API: čitelný seznam tagů, následně HTTP 404 s pouze `MANIFEST_UNKNOWN`. Chybějící balíček, 401/403, obecná/HTML 404, redirect, síťová chyba nebo neznámý výstup blokují publikaci. Ověřit tuto cestu na GHCR v oddělené schválené akceptaci. Pro negativní ACL test nepoužívat produkční tag ani nespoléhat na to, že hypoteticky zakázaný push skutečně selže; nejprve ověřit oprávnění a použít schválený neprodukční cíl se stejnými ACL.
+
+Veřejný repozitář může použít branch/tag rulesets a environment s required reviewer i na současném GitHub Free. Skutečný tarif účtu zde není zjišťován; nejde o potvrzení funkcí legacy tarifů či soukromých repozitářů. Zdrojově řízený required check nepředstavuje nezávisle vynucenou validační politiku. Silnější organizační pravidla nebo externí validátor by vyžadovaly samostatné posouzení tarifu/infrastruktury; nyní je nezavádíme. [Dostupnost rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets), [environment a schvalování](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments).
+
+### Ruční kontrola CI politiky před schválením environmentu
+
+Dočasná kompenzační kontrola je přijatelná pouze při výhradním write/admin přístupu vlastníka, účinné ochraně main/tagů, chráněném environmentu a uzavřených GHCR ACL. Neprokazuje nezávislost politiky od vlastníka. Pokud kterýkoli předpoklad přestane platit, zastavit publikaci a znovu posoudit model důvěry.
+
+- Otevřít **neměnný commit SHA** release a celý diff od poslední schválené politiky; zkontrolovat workflow, generátor, `scripts/ci`, Dockerfile, vstupy závislostí a testy těchto kontrol. Posoudit změny permissions, triggers, `if/needs`, klasifikátoru, rozsahu L3, scanneru, artefaktů a publikační cesty. Neřídit se pouze zeleným názvem checku.
+- Ověřit main SHA = dereferencovaný tag SHA = regression/build/smoke source SHA; run/attempt/workflow SHA se shodují, attempt je 1. Všechny povinné výsledky i Python inventáře jsou přítomné, scan nezakrývá HIGH/CRITICAL, testovaný OCI root a archiv odpovídají kandidátu. Žádné částečné reruny ani pozdější rebuild.
+- Zkontrolovat aktuální rulesets, environment reviewer a ACL, nepřítomnost dalších writerů a otevřené publikační operace; před schválením nechat znovu ověřit tag/main. Změna SHA ruší předchozí souhlas.
+- Souhlas vlastníka zaznamenat u environment deploymentu s přesným SHA, run ID/attempt, OCI root digestem, odkazem na evidenci a datem. Uchovat soukromou evidenci kontroly a konfigurace; credentials ani neveřejné reporty nezapisovat do veřejného PR.
+
+## Posouzení zranitelností bez dostupné opravy
+
+HIGH/CRITICAL zůstávají blokující i při chybějící opravě. Stav `no fix` není false positive a nízká pravděpodobnost zneužití neznamená absenci zranitelnosti. Vlastník odpovídá za triage a rozhodnutí o release; při nejasnosti využije bezpečnostního recenzenta. Upstream opravu či aktualizaci upstream verze upřednostnit před vlastní správou závislostí.
+
+V neveřejné evidenci pro každý nález uchovat CVE, scanner a datum/verzi DB, image digest a SHA, balíček/verzi/cestu, runtime/build původ, dostupnost opravy, dosažitelnost z UCM, dopad a kompenzační opatření. Doložit upstream advisory/issue a argumenty včetně nejistot. Zapsat odpovědnou osobu, datum dalšího přezkumu a plán opravy/odstranění komponenty. Pravidelně ověřovat novou opravu i změny závažnosti.
+
+Případný návrh výjimky musí uvádět přesné CVE + balíček/verzi + digest/release, zdůvodnění, zbytkové riziko, schvalovatele a konec platnosti (nejvýše 30 dní, bez automatického prodlužování). Nová oprava, exploit, změna rozsahu nebo expirace vyvolá nový přezkum; souhlas se nepřenáší na jiný image. Vlastník musí výjimku explicitně schválit a recenzent posoudit její dopad. Samotný tento dokument ani záznam přijatého rizika gate nemění: pokud by se výjimka měla technicky uplatnit, je nutné zvlášť schválit cílenou změnu politiky a její testy. Do té doby zůstává vydání blokované. Žádná konkrétní výjimka není nyní aktivována a ignore-unfixed/allowlist se nezavádí.
