@@ -464,3 +464,11 @@ On a narrow screen the top bar shows a single list of pages in place of the link
 - [Installation Guide](installation/README.md)
 - [Docker Guide](installation/docker.md)
 - [Changelog](../CHANGELOG.md)
+
+## ACTIVE24 fork additions
+
+See [ACTIVE24 DNS provider](ACTIVE24_DNS_PROVIDER.md) for DNS-01 setup.
+A single-label Local ACME domain or EAB allowed-domain entry such as `homeland`
+permits `pve01.homeland`, `host.lab.homeland` and `*.homeland`. It does not
+permit `evilhomeland` or make bare `homeland` a Local ACME certificate identifier.
+The external ACME client and proxy retain upstream identifier rules.

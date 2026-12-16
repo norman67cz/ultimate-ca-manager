@@ -1,5 +1,9 @@
 # Ultimate Certificate Manager
 
+This fork adds native ACTIVE24 DNS-01 support and single-label suffix policy
+for Local ACME to UCM 3.8. See the [provider guide](docs/ACTIVE24_DNS_PROVIDER.md)
+and [fork upgrade guide](docs/ACTIVE24_UPGRADE_3.8.md).
+
 [English](README.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Português (Brasil)](README.pt.md) · [Русский](README.ru.md) · [Українська](README.uk.md) · [日本語](README.ja.md) · [中文](README.zh.md)
 
 ![Version](https://img.shields.io/github/v/release/NeySlim/ultimate-ca-manager?label=version&color=brightgreen)
@@ -14,6 +18,8 @@
 > **UCM is a young and actively developed project.** Feedback, bug reports, and feature requests are very welcome! Feel free to [open an issue](https://github.com/NeySlim/ultimate-ca-manager/issues): every report helps make UCM better.
 
 > See the [latest release notes](https://github.com/NeySlim/ultimate-ca-manager/releases/latest) and the full [CHANGELOG](CHANGELOG.md) for what's new.
+
+> Active24 fork changes: [fork changelog](docs/ACTIVE24_CHANGELOG.md).
 
 ![Dashboard](docs/screenshots/dashboard-dark.png)
 

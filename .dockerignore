@@ -4,6 +4,9 @@
 .git
 .gitignore
 .gitattributes
+.agents/
+.codex/
+.aws/
 
 # Python. A pattern without a slash is anchored at the context root, unlike
 # git: **/ is what reaches backend/venv and the like.
@@ -21,9 +24,9 @@
 **/.mypy_cache/
 **/build/
 develop-eggs/
-# Root-anchored on purpose: **/dist/ would exclude frontend/dist, the built
-# interface the image serves, and the image would come out without a UI
+# Vite assets are built from source inside Docker, never copied from a local build.
 dist/
+frontend/dist/
 downloads/
 eggs/
 .eggs/

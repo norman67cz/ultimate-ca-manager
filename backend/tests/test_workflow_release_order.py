@@ -82,7 +82,7 @@ def test_a_red_fips_smoke_also_holds_the_standard_image():
     called = load('release-smoke.yml')['jobs']
     assert 'smoke-fips' in called
     for name, job in called.items():
-        assert not job.get('continue-on-error') and 'if' not in job, name
+        assert not job.get('continue-on-error') and job.get('if') in (None, "github.repository != 'norman67cz/ultimate-ca-manager'"), name
 
 
 def _simulate(github, smoke_result, inputs=None):

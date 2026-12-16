@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   build-deb-sanity:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: DEB Build Sanity (no publish)
     runs-on: ubuntu-latest
     outputs:

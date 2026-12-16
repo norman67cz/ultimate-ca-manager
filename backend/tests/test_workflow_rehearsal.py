@@ -223,7 +223,7 @@ def test_the_mode_check(event, ref, inputs, ok):
 def test_the_mode_check_runs_before_anything_else():
     jobs = _jobs()
     first = jobs['validate-tag']['steps'][0]
-    assert first['name'] == 'Check the run mode' and 'if' not in first and 'if' not in jobs['validate-tag']
+    assert first['name'] == 'Check the run mode' and 'if' not in first and jobs['validate-tag'].get('if') in (None, "github.repository != 'norman67cz/ultimate-ca-manager'")
     for name, job in jobs.items():
         if name != 'validate-tag' and not _needs(job):
             pytest.fail(f'{name} does not wait for the mode check')
