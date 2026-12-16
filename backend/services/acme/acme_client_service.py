@@ -2085,6 +2085,7 @@ class AcmeClientService:
                     )
                 if isinstance(result, tuple) and not result[0]:
                     logger.warning("DNS cleanup of %s failed: %s", challenge['dns_txt_name'], result[1])
+                    return False, result[1]
             
             return True, "DNS records cleaned up"
             
