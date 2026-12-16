@@ -20,7 +20,6 @@ import base64
 import json
 import logging
 import uuid
-from datetime import timedelta
 
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
@@ -43,7 +42,7 @@ DEFAULT_VALIDITY_DAYS = 397
 DEFAULT_KEY_TYPE = 'rsa'
 _MIN_RSA_BITS = 3072  # a TSA signer outlives a leaf: never below this
 from utils.signing_ca import chain_refusal
-from utils.validity import MAX_VALIDITY_DAYS  # noqa: F401  (re-exported here)
+from utils.validity import days_rule, validity_days_in_range
 
 from security.encryption import encrypt_private_key
 
@@ -130,16 +129,22 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         raise TsaSignerIssueError('validity_days must be an integer', 400)
     if raw_validity < 1:
         raise TsaSignerIssueError('validity_days must be positive', 400)
-    validity_days = min(raw_validity, MAX_VALIDITY_DAYS)
+    if not validity_days_in_range(raw_validity):
+        raise TsaSignerIssueError(f'validity_days must be {days_rule()}', 400)
+    validity_days = raw_validity
 
     ca_cert = x509.load_pem_x509_certificate(
         base64.b64decode(ca.crt), default_backend())
     now = utc_now()
     not_before = cert_not_before()
-    from utils.ca_signing_window import check_issuer_window, clamp_not_after
+    from utils.ca_signing_window import check_issuer_window, granted_not_after
+    from utils.validity import SECONDS_PER_DAY
     try:
         # Refused before the CA key is loaded (HSM included) or a key generated
         check_issuer_window(ca_cert, now)
+        # The operator did not choose the validity in the one-click flow: clamped to the CA's own
+        # expiry, not refused; under a CA without expiry the end stays before 9999-12-31T23:59:59Z
+        not_after = granted_not_after(now, validity_days * SECONDS_PER_DAY, ca_cert, now)
     except ValueError as exc:
         raise TsaSignerIssueError(str(exc), 400)
     from services.hsm.ca_key_loader import get_ca_signing_key
@@ -154,9 +159,6 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
     new_key = _generate_key(key_type, key_size, curve, ca.id)
     from models.generated_key import remember_generated_key
     remember_generated_key(new_key.public_key())  # a key pair UCM generated (BR 6.1.1.3)
-    # The operator did not choose the validity in the one-click flow, so clamp
-    # to the CA's own expiry instead of refusing (cert_create.py 400s here).
-    not_after = clamp_not_after(now + timedelta(days=validity_days), ca_cert)
 
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     try:

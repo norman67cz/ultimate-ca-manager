@@ -20,22 +20,13 @@ import { copyRow, fact } from '../components/atelier/facts'
 import { PhoneMoreActions } from './pki/PhoneMoreActions'
 import { CertMenu } from './certificates/inspector/CertMenu'
 import { formatDate, downloadBlob } from '../lib/utils'
+import { SSH_VALIDITY_PRESETS, sshCustomRange, sshLastLocalEnd, sshPresetWithin, sshPresetsFor } from '../lib/sshValidity'
 import { serverMs } from '../lib/serverTime'
 import { sanitizeDownloadName } from '../lib/filename'
 import { SSH_EDDSA_KEY_TYPES, SSH_FIPS_DEFAULT_KEY_TYPE, sshEddsaRefused, sshKeyOptions, useKeyPlatform } from '../lib/policyAlgorithms'
 
 // ============= CONSTANTS =============
 
-const VALIDITY_PRESETS = [
-  { value: '1h', seconds: 3600 },
-  { value: '8h', seconds: 28800 },
-  { value: '24h', seconds: 86400 },
-  { value: '7d', seconds: 604800 },
-  { value: '30d', seconds: 2592000 },
-  { value: '90d', seconds: 7776000 },
-  { value: '365d', seconds: 31536000 },
-  { value: 'custom', seconds: 0 },
-]
 
 const KEY_ALGORITHMS = [
   { value: 'ed25519', label: 'Ed25519' },
@@ -468,6 +459,7 @@ function IssueCertificateForm({ cas, canListCas = true, onSubmit, onCancel }) {
   const [validityPreset, setValidityPreset] = useState('24h')
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
+  const [rangeError, setRangeError] = useState(null)
   const [extensions, setExtensions] = useState([...DEFAULT_EXTENSIONS])
   const [showCriticalOptions, setShowCriticalOptions] = useState(false)
   const [forceCommand, setForceCommand] = useState('')
@@ -491,15 +483,25 @@ function IssueCertificateForm({ cas, canListCas = true, onSubmit, onCancel }) {
     if (ca?.ca_type && ca.ca_type !== certType) setCertType(ca.ca_type)
   }, [caId, cas]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The presets follow the CA's max_ttl (#497)
+  useEffect(() => {
+    if (selectedCa) setValidityPreset((v) => sshPresetWithin(v, selectedCa))
+  }, [selectedCa?.id, selectedCa?.max_ttl]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const toggleExtension = (ext) => setExtensions((prev) => (prev.includes(ext) ? prev.filter((e) => e !== ext) : [...prev, ext]))
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (!caId) return
     if (mode === 'sign' && !publicKey.trim()) return
+    // West of UTC a local 9999-12-31 can fall in year 10000: refused here, never sent as "+010000-…".
+    // The instants sent below are the ones this check read
+    const range = validityPreset === 'custom' ? sshCustomRange(customFrom, customTo) : null
+    setRangeError(range?.refused ? t('sshCertificates.endPastLast') : null)
+    if (range?.refused) return
     setLoading(true)
     try {
-      const preset = VALIDITY_PRESETS.find((p) => p.value === validityPreset)
+      const preset = SSH_VALIDITY_PRESETS.find((p) => p.value === validityPreset)
       const data = {
         mode,
         ca_id: parseInt(caId, 10),
@@ -509,12 +511,13 @@ function IssueCertificateForm({ cas, canListCas = true, onSubmit, onCancel }) {
       }
       if (customKeyId && keyId.trim()) data.key_id = keyId.trim()
       if (preset?.seconds) data.validity_seconds = preset.seconds
+      if (preset?.noExpiry) data.no_expiry = true
       if (mode === 'sign') data.public_key = publicKey.trim()
       else data.key_type = keyAlgorithm
-      if (validityPreset === 'custom') {
+      if (range) {
         // The inputs hold local time without an offset: the server reads UTC
-        if (customFrom) data.valid_from = new Date(customFrom).toISOString()
-        if (customTo) data.valid_to = new Date(customTo).toISOString()
+        if (range.valid_from) data.valid_from = range.valid_from
+        if (range.valid_to) data.valid_to = range.valid_to
       }
       const critical = {}
       if (certType === 'user' && forceCommand.trim()) critical['force-command'] = forceCommand.trim()
@@ -566,10 +569,13 @@ function IssueCertificateForm({ cas, canListCas = true, onSubmit, onCancel }) {
         <Input label={t('sshCertificates.principals')} value={principalsText} onChange={(e) => setPrincipalsText(e.target.value)}
           placeholder={t('sshCertificates.modal.principalsPlaceholder')} />
         <Select label={t('sshCertificates.validityPreset')} value={validityPreset} onChange={setValidityPreset}
-          options={VALIDITY_PRESETS.map((p) => ({ value: p.value, label: t(`sshCertificates.presets.${p.value}`) }))} />
+          options={sshPresetsFor(selectedCa).map((p) => ({ value: p.value, label: p.noExpiry ? t('common.noExpiryOption') : t(`sshCertificates.presets.${p.value}`) }))} />
+        {validityPreset === 'never' && (
+          <p className="notice warn full" role="note"><Icon name="warning" /><span>{t('sshCertificates.noExpiryWarning')}</span></p>
+        )}
         {validityPreset === 'custom' && <>
-          <Input type="datetime-local" label={t('sshCertificates.validFrom')} value={customFrom} onChange={(e) => setCustomFrom(e.target.value)} />
-          <Input type="datetime-local" label={t('sshCertificates.validTo')} required value={customTo} onChange={(e) => setCustomTo(e.target.value)} />
+          <Input type="datetime-local" label={t('sshCertificates.validFrom')} value={customFrom} max={sshLastLocalEnd()} onChange={(e) => { setRangeError(null); setCustomFrom(e.target.value) }} />
+          <Input type="datetime-local" label={t('sshCertificates.validTo')} required value={customTo} max={sshLastLocalEnd()} error={rangeError || undefined} onChange={(e) => { setRangeError(null); setCustomTo(e.target.value) }} />
         </>}
 
         {/* Extensions: user certificates only */}

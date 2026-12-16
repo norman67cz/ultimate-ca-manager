@@ -9,6 +9,7 @@ import { MemoryRouter, Routes, Route } from 'react-router'
 import { ROLES, tStub } from './shellTestUtils'
 
 const perms = vi.hoisted(() => ({ list: ['*'] }))
+const auth = vi.hoisted(() => ({ checked: true, authed: true }))
 const probe = vi.hoisted(() => ({ showWarning: vi.fn(), getStats: vi.fn() }))
 
 vi.mock('react-i18next', () => ({
@@ -16,7 +17,7 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
 vi.mock('../../../contexts/AuthContext', () => ({
-  useAuth: () => ({ user: { username: 'probe', role: 'admin' }, logout: vi.fn(), permissions: perms.list, authMethod: null, isAuthenticated: true }),
+  useAuth: () => ({ user: { username: 'probe', role: 'admin' }, logout: vi.fn(), permissions: perms.list, authMethod: null, isAuthenticated: auth.authed, sessionChecked: auth.checked }),
 }))
 vi.mock('../../../contexts/MobileContext', () => ({ useMobile: () => ({ isMobile: false }) }))
 vi.mock('../../../contexts/ThemeContext', () => ({
@@ -54,23 +55,28 @@ import { InspectorProvider } from '../../../contexts/InspectorContext'
 beforeAll(async () => { await loadEnglishHelp() })
 beforeEach(() => {
   perms.list = ROLES.admin
+  auth.checked = true
+  auth.authed = true
   probe.getStats.mockReset().mockResolvedValue({ data: {} })
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'ok', version: '3.0.0' }) }))
 })
 
+const tree = () => (
+  <InspectorProvider>
+    <MemoryRouter initialEntries={['/certificates']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route path="*" element={<p>page body <button type="button">outside</button></p>} />
+        </Route>
+      </Routes>
+    </MemoryRouter>
+  </InspectorProvider>
+)
+
 function setup() {
   const user = userEvent.setup()
-  render(
-    <InspectorProvider>
-      <MemoryRouter initialEntries={['/certificates']}>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route path="*" element={<p>page body <button type="button">outside</button></p>} />
-          </Route>
-        </Routes>
-      </MemoryRouter>
-    </InspectorProvider>
-  )
+  const { rerender } = render(tree())
+  user.rerender = () => rerender(tree())
   return user
 }
 
@@ -91,6 +97,43 @@ const POPOVERS = ['modules', 'language', 'theme', 'notifications', 'account']
 // The help and the palette are modal dialogs: the bar behind them is inert, only the other dialog follows them
 const MODALS = ['help', 'palette']
 const pairs = names.flatMap((a) => names.filter((b) => b !== a && !(MODALS.includes(a) && POPOVERS.includes(b))).map((b) => [a, b]))
+
+describe('the palette and the session check', () => {
+  // Rights unknown until the check answers: the request waits for it, then the palette opens
+  it('neither Ctrl K nor the search button shows it before the session is checked', async () => {
+    auth.checked = false
+    const user = setup()
+    await user.keyboard('{Control>}k{/Control}')
+    await user.click(button('shell-search'))
+    expect(screen.getByTestId('palette').dataset.open).toBe('false')
+  })
+
+  it('a Ctrl K pressed before the check opens it once the session is checked', async () => {
+    auth.checked = false
+    const user = setup()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(screen.getByTestId('palette').dataset.open).toBe('false')
+    auth.checked = true
+    user.rerender()
+    await waitFor(() => expect(screen.getByTestId('palette').dataset.open).toBe('true'))
+  })
+
+  it('a Ctrl K pressed before a check that finds no session never shows it', async () => {
+    auth.checked = false
+    auth.authed = false
+    const user = setup()
+    await user.keyboard('{Control>}k{/Control}')
+    auth.checked = true
+    user.rerender()
+    expect(screen.getByTestId('palette').dataset.open).toBe('false')
+  })
+
+  it('Ctrl K opens it once the session is checked', async () => {
+    const user = setup()
+    await user.keyboard('{Control>}k{/Control}')
+    await waitFor(() => expect(screen.getByTestId('palette').dataset.open).toBe('true'))
+  })
+})
 
 describe('the panels of the shell', () => {
   it.each(pairs)('opening %s then %s leaves only the second open', async (a, b) => {

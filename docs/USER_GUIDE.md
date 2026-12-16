@@ -64,7 +64,7 @@ In the **Modules** menu, the arrow keys, `Home` and `End` move between pages.
 
 Open **Certificates** in the top bar.
 
-**Issuing.** Click **Issue**, fill in the common name, subject alternative names, issuing CA, template and validity, then confirm. Certificates can also be imported (PEM, DER or PKCS#12). A hybrid pair (a classical certificate and an ML-DSA one, RFC 9763) is issued from the same form.
+**Issuing.** Click **Issue**, fill in the common name, subject alternative names, issuing CA, template and validity, then confirm. Certificates can also be imported (PEM, DER or PKCS#12). A hybrid pair (a classical certificate and an ML-DSA one, RFC 9763) is issued from the same form. A validity has no ceiling of ten years: it lasts at least 60 seconds and ends before 31 December 9999. Under a CA without expiry, **Without expiry** issues a certificate whose expiry reads "No expiry" (notAfter 9999-12-31, RFC 5280); only its revocation ends it.
 
 **Exporting.** Select a certificate and use **Export** in its details: PEM, DER, PKCS#12 or JKS. Set a password for PKCS#12.
 
@@ -88,7 +88,7 @@ Open **Certificates** in the top bar.
 
 Open **Authorities** in the top bar.
 
-**Creating a CA.** Click **Create CA**. The dialog chooses what to make: a self-signed root, an intermediate signed by a parent CA, or a CA signed by an external CA (CSR). Set the common name, organization, key type and validity. RSA 4096 or ECDSA P-384 are sensible choices; ML-DSA keys are offered too. EdDSA (Ed25519, Ed448) suits only clients that verify it (OpenSSL, Go, Java 15 and later): web browsers, Windows (CryptoAPI/CNG) and SCEP clients reject what such a CA issues. **Import** brings in an existing CA certificate, with or without its private key.
+**Creating a CA.** Click **Create CA**. The dialog chooses what to make: a self-signed root, an intermediate signed by a parent CA, or a CA signed by an external CA (CSR). Set the common name, organization, key type and validity. **Without expiry** makes a root, or an intermediate under a CA without expiry, whose notAfter is 9999-12-31; it is not offered in the CA/Browser Forum mode. RSA 4096 or ECDSA P-384 are sensible choices; ML-DSA keys are offered too. EdDSA (Ed25519, Ed448) suits only clients that verify it (OpenSSL, Go, Java 15 and later): web browsers, Windows (CryptoAPI/CNG) and SCEP clients reject what such a CA issues. **Import** brings in an existing CA certificate, with or without its private key.
 
 **Duplicating a CA.** **Duplicate**, under **Other actions** in the panel of a CA, opens the creation dialog prefilled from it: type, parent CA (only while it can sign), the subject without its common name, key type and size (on the same HSM provider while it is connected), validity, path length, name constraints, the CA name in URLs, digest, RSA scheme, compliance profile, key usage, serverAuth, and the policy constraints, inhibitAnyPolicy and SIA addresses. The common name is left empty on purpose: RFC 5280 allows two CAs with the same name, but many clients then build the wrong chain, so enter a new one. A new key is always generated; the serial number, key identifiers, signature and dates are never copied. The CRL distribution point, OCSP, AIA, the CPS and the other settings of the CA details are not taken at creation: set them again on the new CA. A notice above the form lists what was not carried over. A revoked, expired or keyless CA can be duplicated too. It needs the right to create a CA (write:cas).
 
@@ -185,7 +185,7 @@ Open **Modules** > **PKI** > **User Certificates**. It lists the mutual TLS clie
 
 Open **Modules** > **PKI** > **Certificate Tools**:
 
-- **SSL Checker**: test the certificate of a remote server, list the chain it presents, download the certificate (PEM or DER, the chain in PEM) or import it into UCM. **Protocol** opens STARTTLS first for a mail, directory or file server: Automatic does it on ports 25 and 587 (SMTP), 143 (IMAP), 110 (POP3), 389 (LDAP) and 21 (FTP), or choose the protocol for another port
+- **SSL Checker**: test the certificate of a remote server, list the chain it presents, download the certificate (PEM or DER, the chain in PEM) or import it into UCM. **Protocol** opens STARTTLS first for a mail, directory or file server: Automatic does it on ports 25 and 587 (SMTP), 143 (IMAP), 110 (POP3), 389 (LDAP) and 21 (FTP), or choose the protocol for another port. For a list of hosts, **Save the certificates of the list** downloads them as one ZIP or imports them at once after a confirmation that lists every CA bound for the trust store, and **Keep the current results** adds the next check to the list instead of replacing it
 - **CSR Decoder**: inspect the subject, names, key type and extensions of a CSR
 - **Certificate Decoder**: view all the fields of a PEM certificate
 - **Key Matcher**: verify that a key, a certificate and a CSR match

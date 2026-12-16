@@ -6,7 +6,9 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ### Changed
 
-- ACTIVE24 fork CI: documentation/standard/full-regression profiles, an immutable release candidate with blocking regression, image scan and smoke gates, and shared portable validation/build scripts. Upstream package/RC publication is owner-gated; branch protection and production publication remain pending explicit activation.
+- Integrate upstream UCM 3.9 (`2b613b74c01cacf93d8b944d0e2ae1d0a277d653`) with four separate fork patches and preserved upstream history. No fork-owned dependency updates or schema migrations. Proposed next image version: `active24-v3.9.0`, not published.
+
+- ACTIVE24 fork CI: documentation/standard/full-regression profiles, an immutable release candidate with blocking regression, image scan and smoke gates, and shared portable validation/build scripts. Upstream package/RC publication is owner-gated; branch protection is active; production publication remains disabled pending release acceptance.
 
 ### Fixed
 
@@ -14,7 +16,7 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 - ACTIVE24 fork: DNS validation failures (HTTP 422) now include bounded, redacted API validation messages in renewal errors and logs instead of discarding the reason for refusal.
 - ACTIVE24 fork: Local ACME returns the issuing CA's CA/Browser Forum rejection for short DNS names before applying the private-domain FQDN rule; bare names remain refused outside that mode.
 
-### CI hardening in progress
+### CI/CD operational acceptance
 
 - Separate OCI index, platform manifest and config identities; bind evidence to a complete run and first attempt; reject shared release caches; gate frontend and Python/OS scanner coverage.
-- Publish only the version tag after validation. The former automatic SHA alias is discontinued to avoid a two-tag partial publication. Production publication remains blocked pending policy and registry authorization acceptance.
+- Publish only the version tag after validation. The former automatic SHA alias is discontinued to avoid a two-tag partial publication. SEC-02 owner compensation and SEC-05/06 operational acceptance are recorded in ACTIVE24_CI_ACCEPTANCE.md; production publication remains disabled for release-specific acceptance.

@@ -108,7 +108,7 @@ Flat table with sortable columns, beside the side panel, 25 authorities a page (
 1. Click **Create CA** and choose the root type in the dialog
 2. Fill in the Subject fields (CN, O, OU, C, ST, L)
 3. Select the key algorithm (RSA 2048/3072/4096, ECDSA P-256/P-384/P-521, ML-DSA 44/65/87, EdDSA Ed25519/Ed448): RSA-3072 by default
-4. Set the validity period: 1, 2, 3, 5, 10, 15 or 20 years, or **Custom (days)** up to 50 years (typically 10-20 years for Root CAs)
+4. Set the validity period: 1, 2, 3, 5, 10, 15 or 20 years, **Custom (days)**, or **Without expiry** (notAfter 9999-12-31) for a root, or an intermediate under a CA without expiry (typically 10-20 years for Root CAs)
 5. Click **Create**
 
 ### Create Intermediate CA
@@ -2536,10 +2536,12 @@ With 2FA enabled or enforced, a registered key can also answer the second step o
 Without an authenticator app, turn on **Security key as second factor** in the Two-Factor Authentication section: every password login then asks for one of your keys, and the last key cannot be removed while it is on.
 
 ### mTLS Certificates
-Manage client certificates for mutual TLS authentication:
-- Upload a client certificate
-- Download your registered certificates
-- Delete old certificates
+Manage client certificates for mutual TLS authentication. **Add Certificate** offers three ways:
+- **Generate**: UCM issues a certificate and its key for you (needs the write:user_certificates permission)
+- **Import**: paste a PEM certificate or choose its file
+- **Assign Existing**: pick a client certificate already in UCM and not yet enrolled, made for your account (an administrator sees them all)
+
+Each certificate of the list offers **Export** and **Delete**.
 
 ## API Keys
 
@@ -2675,6 +2677,10 @@ The chain the server presented follows, from its certificate up, each one follow
 - **Import into UCM** (permission **write:certificates**): the server certificate goes to Certificates through the usual import, which never replaces one already stored; with **Include the chain**, the CA certificates of that path, the root included, go to the trust store (permission **write:truststore**). Other certificates the server sent are neither saved nor imported. A refusal (duplicate, permission) shows next to its certificate
 
 With several hosts, they are checked one after the other, each through the same route and the same address checks as a single host; while they run, the progress says the longest time left, and **Stop** lets the check under way finish and leaves the others unchecked. A table sums them up (host, state, expiry, issuer, error) and each checked row opens onto its full result, with its own **Download** and **Import into UCM**. A line that cannot be checked (an http URL, a port outside 1 to 65535) is named before any check; a host given twice is checked once. A single host shows its result as before.
+
+Once the list is through or stopped, **Save the certificates of the list** works on every host that returned a certificate, with its own **Include the chain**. **Download ssl-certificates.zip** builds in the browser a ZIP of one PEM per host (\`host_port.pem\`, or \`host_port-fullchain.pem\` with the chain; a name another file already takes, whatever the case, gets \`-2\`). **Import into UCM** first opens a confirmation: how many certificates will be imported, which go to the Certificate Authorities and which are not sent without **write:cas**, and, with the chain and **write:truststore**, each distinct CA bound for the trust store (name, self-signed root or not, SHA-256 fingerprint, number of hosts that present it). The chain is matched by name, without checking a signature, and a root added to the trust store becomes a trust anchor: compare those fingerprints with a source you trust. Nothing is sent before that confirmation; then each certificate goes once, one after the other, through the routes of a single import (a certificate or a CA two hosts share is sent once, each host keeping its row in the report), a request limit is waited out, and **Stop**, or leaving the page, sends nothing more. The report gives each element its host, destination, outcome and the server's reason; already stored is counted apart and is no failure, so importing a list again ends cleanly. No new check starts during the import.
+
+**Keep the current results**, offered once a list is shown and unchecked by default, adds the next check to that list instead of replacing it: a new host joins the end, a host already listed (the same name whatever its case or a trailing dot, the same port) is checked again in its own row, which gets a fresh save panel. A listed row that **Stop** leaves unchecked keeps its earlier result; the progress counts the hosts of this check, the outcome line the whole list.
 
 ## CSR Decoder
 
@@ -3158,7 +3164,7 @@ Let users log in with a client certificate instead of a password:
 - **Trusted CA**: The CA whose client certificates are accepted at login, and the default issuer when a user generates one. Any CA whose certificate is not revoked can be chosen, keyless or offline included: such a CA issues nothing, so its users upload certificates issued elsewhere (v2.248). It is the only trust anchor of the HTTPS port: a client certificate from its parent or from a sibling CA is refused at the TLS handshake, so trust a root to accept its whole hierarchy (v2.252)
 - **Require client certificate**: The HTTPS port then refuses every connection without a valid client certificate (the web UI, ACME, SCEP and EST clients, the TSA, Windows enrollment CEP/CES with Kerberos or password, the SSH KRL and setup scripts /ssh/krl and /ssh/setup, API keys that present none). The HTTP protocol port (CRL, OCSP, AIA, and SCEP over plain HTTP) stays open. It can be turned on only from an account holding a valid certificate issued by the trusted CA or by a CA under it (the browser must then also send the intermediate certificates)
 - Saved mTLS changes apply without a manual restart: the TLS listener reloads (in a cluster, the nodes restart one after another)
-- **Revoked issuer**: A client certificate issued under a revoked CA, at any level of its chain, opens no session and can be neither enrolled nor imported (v2.252)
+- **Revoked issuer**: A client certificate issued under a revoked CA, at any level of its chain, opens no session and can be neither enrolled nor imported (v2.252). When that CA or a CA above it becomes revoked or on hold (in UCM, by its issuer's uploaded CRL, or by an import or a parent link that places it in such a chain), the sessions its client certificates had already opened are closed
 
 ## Required Permissions
 

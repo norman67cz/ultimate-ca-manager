@@ -234,7 +234,7 @@ mTLS client certificates can be enrolled from **My Account** > **Security** > **
 
 - **User Certificates page** (`/user-certificates`): Dedicated page to list, export, revoke, and delete all mTLS client certificates
 - **Export**: Download as PEM (with key and chain) or PKCS12 (password-protected)
-- **Revoke**: Revoke with reason (key compromise, superseded, etc.). Revoking a client certificate, here, in Account or as a certificate in UCM (a hold included), or removing its enrolment, closes the sessions it opened, on every node in HA, and the audit log records how many (`session_revoke`)
+- **Revoke**: Revoke with reason (key compromise, superseded, etc.). Revoking a client certificate, here, in Account or as a certificate in UCM (a hold included), or removing its enrolment, closes the sessions it opened, on every node in HA, and the audit log records how many (`session_revoke`). They close too when its issuing CA or a CA above it becomes revoked or on hold: revoked in UCM or through an approved request, revoked or put on hold by its issuer's uploaded CRL, or brought into a revoked or held chain by an import, an installed renewal, a parent confirmed by hand or a chain repair.
 - **RBAC**: viewers see only their own certificates; auditors, operators and admins see all of them; only operators and admins can revoke or delete
 
 Saved mTLS settings apply without a manual restart: the TLS listener reloads (in HA, a rolling restart). In **Required** mode the HTTPS port refuses every connection without a valid client certificate: the web interface, and the clients that present none: ACME, SCEP and EST clients, the TSA, Windows enrollment (CEP/CES with Kerberos or a password), the SSH KRL and setup scripts (`/ssh/krl`, `/ssh/setup`) and API keys. The HTTP protocol port (CRL, OCSP, AIA, and SCEP when served over plain HTTP) stays open. Required is accepted only from an account that holds an enrolled, enabled, unrevoked and unexpired certificate issued by the trusted CA or by a CA under it, no CA of that chain revoked or expired; otherwise `400`. The client must then also send the intermediate certificates of a CA under the trusted one. While mTLS is off, no client certificate signs anyone in, the forwarded `X-SSL-Client-*` headers of a trusted proxy included; turning it off signs out every session a certificate opened or unlocked, yours included. A revoked client certificate, or one whose issuer is revoked, presented on the API is logged as a warning at most once per enrolment every 15 minutes, counted per worker and per node (as debug otherwise); it is not written to the audit log.
@@ -851,7 +851,9 @@ seconds, minutes, hours, days or years (365 days), days by default. The field re
 and the end it would have if issued now, to the hour under two days. A duration in days is sent as
 `validity_days`, any other unit as the exact `validity_seconds`; the unit is not stored, a saved
 duration reads back in the largest unit that divides it (two years saved read 730 days). The bounds
-are 60 seconds and ten years. Certificate authorities, cross-certificates, serial reissues and the
+are 60 seconds and an end before 9999-12-31T23:59:59Z: there is no ceiling of ten years. Under a CA
+without expiry (outside the CA/Browser Forum mode), Without expiry issues a certificate whose notAfter
+is 99991231235959Z (RFC 5280); it is refused under a CA that has an end. Certificate authorities, cross-certificates, serial reissues and the
 TSA signer stay in whole days.
 
 UCM backdates notBefore by 15 minutes against clock skew, so a certificate of 60 seconds has a

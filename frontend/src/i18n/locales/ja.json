@@ -365,8 +365,6 @@
     "approvalsShort": "承認",
     "reportsShort": "レポート",
     "auditor": "監査役",
-    "experimental": "実験的",
-    "experimentalTooltip": "この機能は実験的であり、期待どおりに動作しない場合があります",
     "est": "EST",
     "estShort": "EST",
     "new": "新規",
@@ -484,12 +482,17 @@
         "days": "日",
         "years": "年"
       },
-      "wholeDays": "認証局の有効期間は日単位です: 日または年を選択してください"
+      "wholeDays": "認証局の有効期間は日単位です: 日または年を選択してください",
+      "pastEnd": "有効期間は 9999 年 12 月 31 日より前に終了する必要があります"
     },
     "changeDnsProvider": "DNSプロバイダーを変更",
     "protocol": "プロトコル",
     "protocolAuto": "自動（ポートに応じて）",
-    "protocolTls": "直接 TLS"
+    "protocolTls": "直接 TLS",
+    "noExpiry": "有効期限なし",
+    "noExpiryOption": "有効期限なし",
+    "noExpiryHint": "証明書は期限切れになりません (notAfter 9999-12-31)。失効させた場合のみ無効になります。",
+    "noExpiryRenewHint": "期間を入力しない限り、有効期限なしで更新されます。"
   },
   "commandPalette": {
     "searchPlaceholder": "証明書、ページ、操作…",
@@ -1053,6 +1056,7 @@
       "validityFitted": "有効期間を{{days}}日に短縮しました。{{ca}}は{{date}}に期限が切れます。",
       "dateInvalid": "今日より後の終了日を選択してください。",
       "dateInvalidCa": "明日から{{date}}までの終了日を選択してください。",
+      "dateNoExpiry": "9999-12-31 は有効期限なしを意味します。これより前の終了日を選択してください。",
       "sansLegend": "サブジェクト代替名 (SAN)",
       "sansHint": "使用可能なタイプ: {{types}}。",
       "sansHintEnforced": "テンプレートが許可するタイプ: {{types}}。",
@@ -1206,7 +1210,11 @@
       "titleDuplicate": "証明書を複製",
       "subtitleDuplicate": "{{name}} をもとに、異なる部分を変更してからリクエストを確認してください。",
       "validityUntilDuration": "{{duration}}、{{date}}まで",
-      "subtitleFromFile": "{{file}} から: 異なる箇所を変更し、リクエストを確認してください。"
+      "subtitleFromFile": "{{file}} から: 異なる箇所を変更し、リクエストを確認してください。",
+      "validityHintEnd": "60 秒以上、9999 年 12 月 31 日より前に終了する期間。",
+      "validityRenewHintEnd": "60 秒以上、9999 年 12 月 31 日より前に終了する期間。元の期間は {{days}} です。",
+      "hintRenewValidityEnd": "既定は元の期間で、9999 年 12 月 31 日より前に終了する必要があります",
+      "hintValidityValueEnd": "既定は {{days}} 日で、認証局の有効期限を超えることはありません"
     },
     "tableLabel": "証明書の表",
     "caption": "証明書。名前を操作するとインスペクターが開きます。",
@@ -1295,7 +1303,8 @@
       "tooLarge": "このファイルは証明書 1 件としては大きすぎます。",
       "isCa": "これは CA 証明書です。認証局ページの「CA を作成」から入力してください。",
       "notCa": "これは CA 証明書ではありません。証明書ページの「証明書を発行」から入力してください。"
-    }
+    },
+    "renewDaysInvalidEnd": "0 より大きい整数の日数を入力してください。9999 年 12 月 31 日より前に終了する必要があります。"
   },
   "cas": {
     "chainRevoked": "上位で失効",
@@ -1860,7 +1869,10 @@
       "optionUntil": "{{name}} ({{kind}}、有効期限 {{date}})",
       "optionUnderUntil": "{{name}} ({{kind}}、親: {{parent}}、有効期限 {{date}})",
       "withId": "{{label}} #{{id}}"
-    }
+    },
+    "validityDaysHelpEnd": "1 日以上で、9999 年 12 月 31 日より前に終了する必要があります。中間 CA が親 CA より長く有効になることはありません。",
+    "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280)：この CA は期限切れにならず、失効させた場合のみ無効になります。有効期限なしの証明書を発行できます。",
+    "noExpiryRefused": "有効期限なしにするには、ルート CA、または有効期限のない親 CA が必要です (CA/Browser Forum モード以外)。"
   },
   "csrs": {
     "uploadCSR": "CSRをアップロード",
@@ -2206,7 +2218,8 @@
         "qcTypes": "エディターにない QC タイプまたはセマンティクス",
         "qcOther": "テンプレート対象外の qcStatements {{list}}"
       }
-    }
+    },
+    "noExpiryHint": "このテンプレートから発行される証明書は期限切れになりません。有効期限のない CA の下でのみ使用できます。このようなテンプレートは ACME、SCEP、Windows 登録プロファイルでは使用できません。"
   },
   "users": {
     "securityKeys": {
@@ -3818,6 +3831,34 @@
     "batchStopping": "実行中のホストの後に停止します: {{total}} 件中 {{done}} 件完了、残り最大 ~{{left}}",
     "batchStop": "停止",
     "batchOutcome": "{{total}} 件中 {{checked}} 件チェック済み · 失敗 {{failed}} 件 · 問題あり {{issues}} 件",
+    "batchSave": "リストの証明書を保存",
+    "batchSaveHosts_one": "リストの {{count}} 件のホストが証明書を返しました。",
+    "batchSaveHosts_other": "リストの {{count}} 件のホストが証明書を返しました。",
+    "batchIncludeChainHint": "リストのすべてのホストが対象です。ダウンロード: 各ファイルには、サーバー証明書に続けて、自己署名ルートを除く発行パスの CA 証明書が含まれます。インポート: これらのパスの CA 証明書は、ルートも含めて、それぞれ 1 回だけトラストストアにも追加されます。",
+    "batchImporting": "インポート中: {{total}} 件中 {{done}} 件を送信済み",
+    "batchImportSummary": "インポート済み {{imported}} 件 · 保存済み {{already}} 件 · 失敗 {{failed}} 件 · 未送信 {{notSent}} 件",
+    "batchNotSent": "未送信",
+    "batchSameAs": "{{host}} の証明書と同一のため、1 回だけ送信されます",
+    "batchConfirmTitle": "リストの証明書をインポート",
+    "batchConfirmLeaves_one": "{{count}} 件のサーバー証明書がインポートされます。",
+    "batchConfirmLeaves_other": "{{count}} 件のサーバー証明書がインポートされます。",
+    "batchConfirmIdentical_one": "{{count}} 件のホストが、リスト内の別のホストと同じ証明書を提示しています。それぞれ 1 回だけ送信されます。",
+    "batchConfirmIdentical_other": "{{count}} 件のホストが、リスト内の別のホストと同じ証明書を提示しています。それぞれ 1 回だけ送信されます。",
+    "batchConfirmCas_one": "そのうち {{count}} 件は CA 証明書です:",
+    "batchConfirmCas_other": "そのうち {{count}} 件は CA 証明書です:",
+    "batchConfirmBlocked": "未送信: {{hosts}}。",
+    "batchChainNeedsTruststore": "チェーンをトラストストアに追加するには write:truststore 権限が必要です。サーバー証明書のみがインポートされます。",
+    "batchConfirmTrust_one": "{{count}} 件の個別の CA 証明書がトラストストアに追加されます。UCM は署名を確認せず、名前だけでこれらを発行パスに割り当てています。そこに追加されたルートはトラストアンカーになります。インポートする前に、各フィンガープリントを信頼できる情報源と照合してください。",
+    "batchConfirmTrust_other": "{{count}} 件の個別の CA 証明書がトラストストアに追加されます。UCM は署名を確認せず、名前だけでこれらを発行パスに割り当てています。そこに追加されたルートはトラストアンカーになります。インポートする前に、各フィンガープリントを信頼できる情報源と照合してください。",
+    "batchConfirmTrustList": "トラストストアに追加する CA 証明書",
+    "trustSelfSigned": "自己署名ルート",
+    "trustNotSelfSigned": "自己署名ではない",
+    "batchPresentedBy_one": "{{count}} 件のホストが提示",
+    "batchPresentedBy_other": "{{count}} 件のホストが提示",
+    "batchConfirmImport_one": "{{count}} 件の証明書をインポート",
+    "batchConfirmImport_other": "{{count}} 件の証明書をインポート",
+    "keepResults": "現在の結果を保持",
+    "keepResultsHint": "確認したホストは下のリストに追加されます。新しいホストは末尾に追加され、すでにあるホストは再確認されて行が更新されます。",
     "colHost": "ホスト",
     "stateFailed": "失敗",
     "stateChecking": "チェック中",
@@ -8008,7 +8049,8 @@
       "hsmKeyHelper": "HSM上のSSH CAは、他の認証局が使用していないRSAまたはECDSA P-256/P-384/P-521の署名キーを使います。HSM管理でキーを追加または同期してください。",
       "hsmNoUsableKeys": "このプロバイダーには空いているRSAまたはECDSA署名キーがありません。HSMキーは、X.509またはSSHのいずれか1つの認証局にのみ使われます。",
       "hsmDerivedKey": "HSMからのキータイプ: {{keyType}}",
-      "hsmNeedsRead": "HSMキー上にSSH CAを作成するには、read:hsm権限が必要です。"
+      "hsmNeedsRead": "HSMキー上にSSH CAを作成するには、read:hsm権限が必要です。",
+      "maxTtlHint": "0 または空：上限なし。有効期限のない証明書も可能になります。上限を超える要求は拒否されます。"
     },
     "searchPlaceholder": "SSH CAを検索...",
     "downloadSetupScript": "セットアップスクリプトをダウンロード",
@@ -8038,7 +8080,8 @@
     "actionsTitle": "SSH CA の操作",
     "agent": "SSHエージェント",
     "agentUserDescription": "エージェントをインストールします。sshdは15分ごとに取得されるこのCAのKRLを読み込むため、失効した証明書は拒否されます。",
-    "agentHostDescription": "登録トークンでサーバーを登録します。サーバーはこのCAのホスト証明書を取得し、更新します。トークンはSSHホストで作成してください。"
+    "agentHostDescription": "登録トークンでサーバーを登録します。サーバーはこのCAのホスト証明書を取得し、更新します。トークンはSSHホストで作成してください。",
+    "noMaximum": "上限なし"
   },
   "sshCertificates": {
     "title": "SSH証明書",
@@ -8130,7 +8173,9 @@
     "pageRange": "{{count}} 件中 {{start}}〜{{end}} 件目のSSH証明書",
     "grants": "プリンシパルとオプション",
     "moreActions": "{{name}} のその他の操作",
-    "actionsTitle": "SSH 証明書の操作"
+    "actionsTitle": "SSH 証明書の操作",
+    "noExpiryWarning": "この証明書は期限切れになりません。サーバーに配置された KRL によってのみ無効化されます。",
+    "endPastLast": "日付は 9999-12-31T23:59:59Z より前である必要があります。この時刻は有効期限なしのために予約されています。"
   },
   "sshHosts": {
     "title": "SSHホスト",
@@ -9595,6 +9640,7 @@
       "ca_key_rsa_size": "CA の鍵は RSA-{{bits}} です。2048 ビット以上で 8 の倍数が必要です",
       "ca_revocation_reason_missing": "モードが公開する理由なしで失効した CA 証明書: {{cas}}。先にそれぞれを理由付きで再度失効させてください",
       "ca_ski_missing": "CA 証明書に、発行する証明書が参照する subjectKeyIdentifier がありません",
+      "ca_without_expiry": "CA 証明書に有効期限がありません (notAfter 99991231235959Z)",
       "caa": "{{name}}: CAA レコードがこの CA を指定していないか、その検索に失敗しました（{{reason}}）",
       "caa_identity_missing": "CAA の発行者ドメイン名が設定されていません (acme_caa_identifiers または acme_public_vhost)。CA は CAA レコードが自分を指定しているか判断できません",
       "cdp_not_http": "CRL 配布ポイント {{url}} は http ではありません",
