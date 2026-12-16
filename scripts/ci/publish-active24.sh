@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, 'scripts/ci')
 from active24_ci import release_gate, execution_context
 from active24_scan import verify as verify_security
+from active24_python import verify as verify_python
 data=json.loads(Path(sys.argv[1], 'candidate.json').read_text())
 if data['version'] != sys.argv[2] or data['dirty'] is not False:
     raise SystemExit('Only a clean candidate of the approved version can be published')
@@ -29,6 +30,7 @@ jobs=gate['jobs']
 for job in ('regression', 'candidate', 'smoke'):
     if json.loads(jobs.get(job, {}).get('outputs', {}).get('context', 'null')) != context:
         raise SystemExit('Evidence from a different workflow run or attempt')
+verify_python(sys.argv[1], jobs.get('regression', {}).get('outputs', {}).get('validation_sha', ''))
 verify_security(sys.argv[1], data, jobs.get('candidate', {}).get('outputs', {}).get('scan_sha', ''))
 if jobs.get('policy', {}).get('outputs', {}).get('publish') != 'true':
     raise SystemExit('A rehearsal is not publication authorization')
@@ -42,11 +44,7 @@ repo=ghcr.io/norman67cz/ultimate-ca-manager-active24
 staging="ghcr.io/norman67cz/ultimate-ca-manager-active24-candidates:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 target="$repo:$tag"
 absent() {
-  if docker buildx imagetools inspect "$1" > "$out/registry-check.log" 2>&1; then
-    echo "Refusing to overwrite existing image tag: $1" >&2; exit 1
-  fi
-  # Authentication and network errors are not evidence of absence.
-  grep -Ei 'manifest unknown|name unknown' "$out/registry-check.log" >/dev/null || {
+  python3 scripts/ci/active24_registry.py "$1" > "$out/registry-check.log" 2>&1 || {
     cat "$out/registry-check.log" >&2; exit 1;
   }
 }

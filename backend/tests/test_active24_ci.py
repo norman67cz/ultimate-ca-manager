@@ -65,7 +65,7 @@ def test_every_missing_or_unsuccessful_full_requirement_blocks(job, bad):
 
 
 def release_results():
-    return {k: {'result': 'success', 'outputs': {'context': json.dumps(ci.execution_context(SHA)), 'scan_sha': 'd' * 64}}
+    return {k: {'result': 'success', 'outputs': {'context': json.dumps(ci.execution_context(SHA)), 'scan_sha': 'd' * 64, 'validation_sha': 'e' * 64}}
             for k in ['policy', 'regression', 'candidate', 'smoke']}
 
 
@@ -265,7 +265,7 @@ def test_no_validation_write_token_or_unpinned_action():
     ('missing-gate', False), ('wrong-smoke', False), ('wrong-loaded-image', False),
     ('wrong-run', False), ('wrong-attempt', False), ('wrong-policy', False), ('moved-tag', False),
     ('wrong-staging', False), ('staging-failure', False), ('production-failure', False), ('wrong-production', False), ('tampered-scan', False),
-    ('existing-production', False), ('existing-staging', False), ('registry-auth', False), ('registry-network', False)])
+    ('existing-production', False), ('existing-staging', False), ('registry-auth', False), ('registry-network', False), ('missing-python-evidence', False), ('python-version-drift', False)])
 def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, case, allowed):
     """The real publisher with a real OCI tar and inert transport; no registry write."""
     import os
@@ -287,6 +287,17 @@ def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, c
     from active24_scan import seal
     data['inputs'] = {'frontend/package-lock.json': ci.file_hash(ROOT / 'frontend/package-lock.json')}
     (out / 'candidate.json').write_text(json.dumps(data))
+    from tests.test_active24_python import python_fixture
+    python_fixture(out, data)
+    if case == 'python-version-drift':
+        evidence = json.loads((out / 'validation.json').read_text())
+        evidence['python_inventories']['test-optional-backends-0']['packages'][0]['version'] = '99'
+        (out / 'validation.json').write_text(json.dumps(evidence))
+    validation_sha = ci.file_hash(out / 'validation.json')
+    for job in ('candidate', 'regression'):
+        jobs[job]['outputs']['validation_sha'] = validation_sha
+    if case == 'missing-python-evidence':
+        (out / 'validation.json').unlink()
     write_scan_fixture(out, data)
     seal(out, ROOT / 'frontend/package-lock.json')
     jobs['candidate']['outputs']['scan_sha'] = ci.file_hash(out / 'security-evidence.json')
@@ -324,16 +335,32 @@ elif a[:3] == ['buildx','imagetools','inspect']:
     if ({case!r}=='existing-production' and '-active24:' in a[-1]) or ({case!r}=='existing-staging' and '-candidates:' in a[-1]):sys.exit(0)
     if {case!r} in ['registry-auth','registry-network']:
         print('unauthorized' if {case!r}=='registry-auth' else 'connection timeout',file=sys.stderr);sys.exit(1)
-    print('ERROR: manifest unknown',file=sys.stderr);sys.exit(1)
+    print('ERROR: '+a[-1]+': not found',file=sys.stderr);sys.exit(1)
 elif a[0]=='push':
     if ({case!r}=='staging-failure' and '-candidates:' in a[-1]) or ({case!r}=='production-failure' and '-active24:' in a[-1]):sys.exit(2)
 elif a[0] not in ['load','tag']: sys.exit(99)
 '''
     (bindir / 'docker').write_text(docker)
     for path in bindir.iterdir(): path.chmod(0o755)
+    (bindir / 'sitecustomize.py').write_text("""import io,json,urllib.request
+from email.message import Message
+class Response(io.BytesIO):
+    def __init__(self,status,body):
+        super().__init__(json.dumps(body).encode()); self.status=status
+        self.headers=Message(); self.headers['Content-Type']='application/json'
+class Transport:
+    def open(self,request,timeout):
+        if '/token?' in request.full_url:return Response(200,{'token':'fixture'})
+        if '/tags/list?' in request.full_url:
+            repo=request.full_url.split('/v2/')[1].split('/tags/')[0]
+            return Response(200,{'name':repo,'tags':['older-release']})
+        return Response(404,{'errors':[{'code':'MANIFEST_UNKNOWN'}]})
+urllib.request.build_opener=lambda *a:Transport()
+""")
     log = tmp_path / 'docker-calls'
     env = {**os.environ, 'PATH': f'{bindir}:' + os.environ['PATH'], 'DOCKER_CALLS': str(log),
            'UCM_PUBLISH_APPROVED': 'true', 'EXPECTED_IMAGE_ID': image,
+           'PYTHONPATH': str(bindir), 'ACTIVE24_GHCR_USER': 'fixture', 'ACTIVE24_GHCR_TOKEN': 'fixture',
            'EXPECTED_ARCHIVE_SHA': data['archive_sha256'], 'PYTHONOPTIMIZE': '1'}
     proc = subprocess.run(['bash', str(ROOT / 'scripts/ci/publish-active24.sh'), str(out), SHA, data['version']],
                           env=env, capture_output=True, text=True)

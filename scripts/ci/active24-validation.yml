@@ -21,6 +21,8 @@ name: ACTIVE24 validation
         type: boolean
         default: true
     outputs:
+      validation_sha:
+        value: ${{ jobs.required.outputs.validation_sha }}
       validated_sha:
         value: ${{ jobs.required.outputs.sha }}
       level:
@@ -155,6 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      validation_sha: ${{ steps.gate.outputs.validation_sha }}
       sha: ${{ steps.gate.outputs.sha }}
       level: ${{ steps.gate.outputs.level }}
       context: ${{ steps.gate.outputs.context }}
@@ -168,17 +171,29 @@ jobs:
       with:
         name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/plan
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      if: needs.scope.result == 'success' && needs.scope.outputs.level != 'L1'
+      with:
+        pattern: active24-python-${{ github.run_id }}-${{ github.run_attempt }}-*
+        merge-multiple: true
+        path: ${{ runner.temp }}/python-inventories
     - id: gate
       env:
         RESULTS: ${{ toJSON(needs) }}
       run: 'printf ''%s'' "$RESULTS" > "$RUNNER_TEMP/results.json"
 
         python3 scripts/ci/active24_ci.py validation-gate --plan "$RUNNER_TEMP/plan/plan.json" --results "$RUNNER_TEMP/results.json"
-        --output "$RUNNER_TEMP/validation.json"
+        --python-inventories "$RUNNER_TEMP/python-inventories" --output "$RUNNER_TEMP/validation.json"
 
-        jq -r ''"sha=\(.sha)\nlevel=\(.level)"'' "$RUNNER_TEMP/validation.json" >> "$GITHUB_OUTPUT"
+        {
 
-        printf ''context=%s\n'' "$(jq -c .context "$RUNNER_TEMP/validation.json")" >> "$GITHUB_OUTPUT"
+        printf ''validation_sha=%s\n'' "$(sha256sum "$RUNNER_TEMP/validation.json" | cut -d'' '' -f1)"
+
+        jq -r ''"sha=\(.sha)\nlevel=\(.level)"'' "$RUNNER_TEMP/validation.json"
+
+        printf ''context=%s\n'' "$(jq -c .context "$RUNNER_TEMP/validation.json")"
+
+        } >> "$GITHUB_OUTPUT"
 
         '
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

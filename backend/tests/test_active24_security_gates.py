@@ -121,13 +121,18 @@ def test_generated_adapter_is_current_and_preserves_upstream_test_commands():
     for name in ci.STANDARD | ci.REGRESSION - {'build-test'}:
         if name == 'build-test':
             continue  # Deliberate fork-specific candidate build and smoke adapter.
+        from active24_python import ROLES
         before = [s['run'] for s in upstream[name]['steps'] if 'run' in s]
+        if name in ROLES:
+            before = [s.replace('pip install --upgrade pip\n', 'pip install --upgrade pip setuptools wheel\n') for s in before]
         after = [s['run'] for s in generated[name]['steps'] if 'run' in s]
         assert after[:len(before)] == before, name
         assert upstream[name].get('strategy') == generated[name].get('strategy'), name
         if 'timeout-minutes' in upstream[name]:
             assert generated[name]['timeout-minutes'] == upstream[name]['timeout-minutes'], name
-        if name != 'lint':
+        if name in ROLES:
+            assert len(after) == len(before) + 1 and 'active24_python.py capture' in after[-1], name
+        elif name != 'lint':
             assert after == before, name
 
 

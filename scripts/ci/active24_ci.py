@@ -94,6 +94,10 @@ def release_gate(sha, results, regression_sha, regression_level, smoke_sha, smok
             raise ValueError('release prerequisite belongs to a different run, attempt or policy revision')
     if not re.fullmatch(r'[0-9a-f]{64}', results['candidate'].get('outputs', {}).get('scan_sha', '')):
         raise ValueError('missing or invalid security evidence digest')
+    validation_sha = results['regression'].get('outputs', {}).get('validation_sha', '')
+    if (not re.fullmatch(r'[0-9a-f]{64}', validation_sha or '')
+            or results['candidate'].get('outputs', {}).get('validation_sha') != validation_sha):
+        raise ValueError('missing or mismatched Python regression evidence digest')
     if regression_sha != sha or smoke_sha != sha or regression_level != 'L3' or smoke_image != image_id:
         raise ValueError('release evidence belongs to a different source/profile/image')
     return {'schema': 2, 'sha': sha, 'image_id': image_id, 'result': 'success', 'jobs': results,
@@ -288,6 +292,7 @@ def main():
     parser.add_argument('--results', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--directory', type=Path)
+    parser.add_argument('--python-inventories', type=Path)
     parser.add_argument('--image-id', default='')
     parser.add_argument('--archive-sha', default='')
     parser.add_argument('--regression-sha', default='')
@@ -328,6 +333,8 @@ def main():
     elif args.command == 'validation-gate':
         plan = json.loads(args.plan.read_text())
         result = validation_gate(plan['level'], plan['sha'], git('rev-parse', 'HEAD'), json.loads(args.results.read_text()))
+        from active24_python import collect
+        result = collect(args.python_inventories, json.loads(os.environ['PYTHON_PROFILES']), result)
     elif args.command == 'release-gate':
         result = release_gate(args.sha, json.loads(args.results.read_text()), args.regression_sha,
                               args.regression_level, args.smoke_sha, args.smoke_image, args.image_id)

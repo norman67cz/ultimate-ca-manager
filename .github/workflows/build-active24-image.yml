@@ -73,6 +73,7 @@ jobs:
       archive_sha: ${{ steps.identity.outputs.archive_sha }}
       context: ${{ steps.identity.outputs.context }}
       scan_sha: ${{ steps.identity.outputs.scan_sha }}
+      validation_sha: ${{ steps.identity.outputs.validation_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,15 +86,26 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           VERSION: ${{ needs.policy.outputs.version }}
         run: scripts/ci/build-active24.sh build "$RUNNER_TEMP/candidate" "$SOURCE_SHA" "$VERSION"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Require actual Python runtime version parity
+        env:
+          VALIDATION_SHA: ${{ needs.regression.outputs.validation_sha }}
+        run: python3 scripts/ci/active24_python.py verify --directory "$RUNNER_TEMP/candidate" --expected-hash "$VALIDATION_SHA"
       - name: Image security gate and SBOM
         run: |-
           scripts/ci/install-trivy.sh "$RUNNER_TEMP/trivy"
           TRIVY="$RUNNER_TEMP/trivy/trivy" scripts/ci/scan-active24.sh "$RUNNER_TEMP/candidate"
       - id: identity
         run: |
-          jq -r '"image_id=\(.image_id)\narchive_sha=\(.archive_sha256)"' "$RUNNER_TEMP/candidate/candidate.json" >> "$GITHUB_OUTPUT"
-          printf 'scan_sha=%s\n' "$(sha256sum "$RUNNER_TEMP/candidate/security-evidence.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          printf 'context=%s\n' "$(jq -c .context "$RUNNER_TEMP/candidate/candidate.json")" >> "$GITHUB_OUTPUT"
+          {
+          jq -r '"image_id=\(.image_id)\narchive_sha=\(.archive_sha256)"' "$RUNNER_TEMP/candidate/candidate.json"
+          printf 'validation_sha=%s\n' "$(sha256sum "$RUNNER_TEMP/candidate/validation.json" | cut -d' ' -f1)"
+          printf 'scan_sha=%s\n' "$(sha256sum "$RUNNER_TEMP/candidate/security-evidence.json" | cut -d' ' -f1)"
+          printf 'context=%s\n' "$(jq -c .context "$RUNNER_TEMP/candidate/candidate.json")"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: active24-candidate-${{ github.run_id }}-${{ github.run_attempt }}
@@ -214,6 +226,8 @@ jobs:
       - name: Publish the tested artifact without rebuilding
         env:
           UCM_PUBLISH_APPROVED: 'true'
+          ACTIVE24_GHCR_USER: ${{ secrets.ACTIVE24_GHCR_USER }}
+          ACTIVE24_GHCR_TOKEN: ${{ secrets.ACTIVE24_GHCR_TOKEN }}
           SOURCE_SHA: ${{ github.sha }}
           VERSION: ${{ needs.policy.outputs.version }}
           EXPECTED_IMAGE_ID: ${{ needs.candidate.outputs.image_id }}
