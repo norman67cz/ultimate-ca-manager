@@ -12,7 +12,7 @@ const s = vi.hoisted(() => ({
   login: vi.fn(), getSsoProviders: vi.fn(), detectMethods: vi.fn(), isEmailConfigured: vi.fn(),
   verifySession: vi.fn(), whenLocked: vi.fn(), logout: vi.fn(), loginPassword: vi.fn(),
   unlockPassword: vi.fn(), unlock2FA: vi.fn(), unlockCertificate: vi.fn(), unlockPasskey: vi.fn(),
-  checked: true,
+  checked: true, showInfo: vi.fn(),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -21,7 +21,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('../../i18n', () => ({ languages: [{ code: 'en', name: 'English', flag: 'EN' }] }))
 vi.mock('../../contexts', () => ({
   useAuth: () => ({ login: s.login, sessionChecked: s.checked }),
-  useNotification: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showInfo: vi.fn() }),
+  useNotification: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showInfo: s.showInfo }),
 }))
 vi.mock('../../contexts/ThemeContext', () => ({
   useTheme: () => ({ themeFamily: 'atelier', setThemeFamily: vi.fn(), mode: 'dark', setMode: vi.fn(), resolvedMode: 'dark', themes: [] }),
@@ -57,6 +57,7 @@ const session = { user: { username: 'alice', full_name: 'Alice Martin', role: 'o
 describe('LoginPage on a session the server holds locked', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    s.unlockPasskey.mockReset()
     s.checked = true
     localStorage.clear()
     sessionStorage.clear()
@@ -177,4 +178,30 @@ describe('LoginPage on a session the server holds locked', () => {
     expect(await screen.findByText('Alice Martin')).toBeInTheDocument()
     expect(screen.getByText('auth.page.lockedLeadHeld')).toBeInTheDocument()
   })
+
+  it('unlocks with an existing passkey through the unlock route', async () => {
+    held(['passkey'])
+    s.unlockPasskey.mockResolvedValue(session)
+    renderLock()
+    fireEvent.click(await screen.findByRole('button', { name: /auth.page.unlockPasskey/ }))
+    await waitFor(() => expect(s.login).toHaveBeenCalledWith('alice', null, session))
+    expect(await screen.findByText('console')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['TimeoutError', 'auth.securityKeyTimeout'],
+    ['AbortError', 'auth.securityKeyInterrupted'],
+    ['NotAllowedError', 'auth.securityKeyNotCompleted'],
+  ])('reports %s during passkey unlock and leaves the session locked', async (name, message) => {
+    held(['passkey'])
+    s.unlockPasskey.mockRejectedValue(new DOMException('browser message', name))
+    renderLock()
+    const button = await screen.findByRole('button', { name: /auth.page.unlockPasskey/ })
+    fireEvent.click(button)
+    await waitFor(() => expect(s.showInfo).toHaveBeenCalledWith(message))
+    expect(button).toBeEnabled()
+    expect(s.login).not.toHaveBeenCalled()
+    expect(screen.queryByText('console')).toBeNull()
+  })
+
 })

@@ -22,6 +22,7 @@ import { safeNext } from '../navigation/safeNext'
 import { readLock, clearLock, takeJustLocked, takeSignedOut, SESSION_LOCKED_PROBLEM } from '../lib/sessionLock'
 import { roleLabel, roleInSentence } from '../lib/roleLabel'
 import { focusPageTitle } from '../lib/focusPageTitle'
+import { webAuthnErrorKey } from '../lib/webauthnError'
 import {
   NO_ANSWER_RETRY_S, NO_ANSWER_TRIES, isMaintenanceRefusal, isNoAnswer, isRestoreMaintenance, maintenanceRetrySeconds,
 } from './loginMaintenance'
@@ -405,8 +406,9 @@ export default function LoginPage() {
       setLoading(false)
       // A security key is touched again by the user: no attempt is made for them
       if (noteRefusal(error, 'webauthn', false)) return
-      if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
-        showInfo(t('auth.securityKeyCancelled'))
+      const ceremonyError = webAuthnErrorKey(error)
+      if (ceremonyError) {
+        showInfo(t(ceremonyError))
       } else {
         setFormError(error.message || t('auth.invalidCredentials'))
       }
@@ -623,8 +625,9 @@ export default function LoginPage() {
     } catch (error) {
       if (lockLost(error)) return
       if (noteRefusal(error, 'unlockPasskey', false)) return
-      if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
-        showInfo(t('auth.securityKeyCancelled'))
+      const ceremonyError = webAuthnErrorKey(error)
+      if (ceremonyError) {
+        showInfo(t(ceremonyError))
       } else {
         setFormError(t('auth.page.unlockPasskeyRefused'))
       }
@@ -673,10 +676,11 @@ export default function LoginPage() {
       welcome(userData, username)
       finish(username)
     } catch (error) {
+      const ceremonyError = webAuthnErrorKey(error)
       if (noteRefusal(error, 'key2fa', false)) {
         // notice shown
-      } else if (error.message?.includes('cancelled') || error.message?.includes('abort') || error.name === 'NotAllowedError') {
-        showInfo(t('auth.twoFactorKeyCancelled'))
+      } else if (ceremonyError) {
+        showInfo(t(ceremonyError))
       } else {
         setFormError(t('auth.twoFactorKeyFailed'))
       }
