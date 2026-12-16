@@ -1,0 +1,70 @@
+name: ACTIVE24 release candidate smoke
+'on':
+  workflow_call:
+    inputs:
+      version:
+        description: Version to smoke; the tag checked out is v<version>
+        required: true
+        type: string
+      active24:
+        type: boolean
+        default: false
+      candidate-artifact:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
+      candidate-image-id:
+        type: string
+        default: ''
+      candidate-archive-sha:
+        type: string
+        default: ''
+    outputs:
+      validated_sha:
+        value: ${{ jobs.active24.outputs.sha }}
+      image_id:
+        value: ${{ jobs.active24.outputs.image_id }}
+      context:
+        value: ${{ jobs.active24.outputs.context }}
+permissions:
+  contents: read
+jobs:
+  active24:
+    name: ACTIVE24 candidate smoke
+    if: github.repository == 'norman67cz/ultimate-ca-manager' && inputs.active24
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.smoke.outputs.sha }}
+      image_id: ${{ steps.smoke.outputs.image_id }}
+      context: ${{ steps.smoke.outputs.context }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.source-sha }}
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.candidate-artifact }}
+        path: ${{ runner.temp }}/candidate
+    - id: smoke
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        EXPECTED_IMAGE_ID: ${{ inputs.candidate-image-id }}
+        EXPECTED_ARCHIVE_SHA: ${{ inputs.candidate-archive-sha }}
+      run: 'scripts/ci/smoke-active24.sh "$RUNNER_TEMP/candidate" "$SOURCE_SHA"
+
+        jq -r ''"sha=\(.sha)\nimage_id=\(.image_id)"'' "$RUNNER_TEMP/candidate/smoke.json" >> "$GITHUB_OUTPUT"
+
+        printf ''context=%s\n'' "$(jq -c .context "$RUNNER_TEMP/candidate/smoke.json")" >> "$GITHUB_OUTPUT"
+
+        '
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: release-smoke-evidence
+        path: ${{ runner.temp }}/candidate/smoke*
+        if-no-files-found: error
+        retention-days: 14

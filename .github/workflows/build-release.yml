@@ -31,6 +31,7 @@ jobs:
   # ============================================================
   # Runs on every run, so that no later job waits on a skipped one; its tag checks run on a tag
   validate-tag:
+    if: github.repository != 'norman67cz/ultimate-ca-manager'
     name: Validate Release Tag
     runs-on: ubuntu-latest
 

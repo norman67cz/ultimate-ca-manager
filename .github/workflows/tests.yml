@@ -43,7 +43,7 @@ jobs:
   lint:
     name: Code Linting
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     
     steps:
       - name: Checkout code
@@ -66,7 +66,7 @@ jobs:
   security:
     name: Security Scanning
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     
     steps:
       - name: Checkout code
@@ -107,7 +107,7 @@ jobs:
   test-backend:
     name: Backend Tests (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +155,7 @@ jobs:
     runs-on: ubuntu-latest
     # Every event, the nightly run included (once main carries this workflow: GitHub schedules main's);
     # on a push of dev the scope step below may skip them
-    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     strategy:
       fail-fast: false
       matrix:
@@ -233,7 +233,7 @@ jobs:
   test-backend-sequential:
     name: Backend Tests (sequential)
     runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     timeout-minutes: 150
     # On the 3.0 integration branch one run at a time: the running one finishes, the
     # newest manual run waits and replaces any older waiting one; elsewhere one group per commit
@@ -318,7 +318,7 @@ jobs:
   test-backend-postgres:
     name: Backend Tests (PostgreSQL ${{ matrix.part }})
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     strategy:
       fail-fast: false
       matrix:
@@ -419,8 +419,7 @@ jobs:
   test-backend-postgres-app:
     name: Backend Tests (PostgreSQL app ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     strategy:
       fail-fast: false
       matrix:
@@ -487,7 +486,7 @@ jobs:
       # The unprivileged role, as on a managed PostgreSQL; its `public` schema
       # is never touched here.
       - name: Run the application tests on PostgreSQL
-        timeout-minutes: 45
+        timeout-minutes: 30
         env:
           SECRET_KEY: test-secret-key-for-ci
           UCM_ENV: test
@@ -500,14 +499,14 @@ jobs:
           cd backend
           files=$(../scripts/ci/shard-tests.sh ${{ matrix.shard }} 3 ../scripts/ci/pg-app-tests.txt)
           [ -n "$files" ]
-          pytest --tb=short --durations=30 $files
+          pytest --tb=short $files
 
   # The tests of a real SoftHSM token, of the system GSSAPI and of a Redis server, installed here.
   # Selected by marker; a skip of a marked test fails the job (tests/optional_backends.py).
   test-optional-backends:
     name: Backend Tests (SoftHSM, GSSAPI, Redis)
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     timeout-minutes: 20
 
     steps:
@@ -589,7 +588,7 @@ jobs:
   test-ha-bench:
     name: HA bench (three nodes, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.ha)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.ha))
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -664,7 +663,7 @@ jobs:
   test-helm:
     name: Helm chart
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     timeout-minutes: 15
 
     steps:
@@ -703,7 +702,7 @@ jobs:
   test-frontend:
     name: Frontend Tests
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     
     steps:
       - name: Checkout code
@@ -741,7 +740,7 @@ jobs:
   test-e2e:
     name: End-to-end (browser)
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.full) || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.full) || (github.event_name == 'push' && github.ref == 'refs/heads/dev'))
     timeout-minutes: 30
     permissions:
       contents: read
@@ -798,7 +797,7 @@ jobs:
   build-test:
     name: Docker Build Test
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full)
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.full))
     needs: [test-frontend]
     
     steps:
@@ -867,7 +866,7 @@ jobs:
     name: Docker Build Test (FIPS)
     runs-on: ubuntu-24.04
     needs: [test-frontend]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    if: github.repository != 'norman67cz/ultimate-ca-manager' && (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'))
     timeout-minutes: 60
 
     steps:

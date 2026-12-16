@@ -1,69 +1,245 @@
 name: Validate and build ACTIVE24 image
-
-on:
+'on':
+  push:
+    tags:
+      - active24-v*
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish the tested image to GHCR'
+        description: Publish only from an approved ACTIVE24 tag (otherwise rehearsal)
         type: boolean
         default: false
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main, 'upgrade/active24-*', 'release/active24-*']
-    tags:
-      - 'active24-v*'
-
 permissions:
   contents: read
-  packages: write
-
+concurrency:
+  group: active24-release
+  cancel-in-progress: false
 jobs:
-  build:
+  policy:
     if: github.repository == 'norman67cz/ultimate-ca-manager'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.policy.outputs.publish }}
+      version: ${{ steps.policy.outputs.version }}
+      application_version: ${{ steps.policy.outputs.application_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+          fetch-depth: 1
+          persist-credentials: false
+      - id: policy
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          REQUEST_PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          PUBLICATION_ENABLED: ${{ vars.ACTIVE24_PUBLICATION_ENABLED }}
+        run: |
+          [[ "$GITHUB_RUN_ATTEMPT" = 1 ]] || { echo "Start a new complete workflow run; partial reruns are prohibited" >&2; exit 1; }
+          if [ "$REQUEST_PUBLISH" = true ] && [ "$PUBLICATION_ENABLED" != true ]; then
+            echo 'Production publication is disabled until G09 approval.' >&2
+            exit 1
+          fi
+          main_sha=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
+          args=()
+          [[ "$GITHUB_RUN_ATTEMPT" = 1 ]] || { echo "Start a new complete workflow run; partial reruns are prohibited" >&2; exit 1; }
+          if [ "$REQUEST_PUBLISH" = true ]; then args+=(--publish); fi
+          python3 scripts/ci/active24_ci.py policy --repository "$REPOSITORY" --event "$EVENT" --ref "$REF" --sha "$SOURCE_SHA" --main-sha "$main_sha" "${args[@]}" --output "$RUNNER_TEMP/policy.json"
+          jq -r '"publish=\(.publish)"' "$RUNNER_TEMP/policy.json" >> "$GITHUB_OUTPUT"
+          if [[ "$REF" == refs/tags/active24-v* ]]; then version=${REF#refs/tags/}; else version=sha-${SOURCE_SHA:0:12}; fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'application_version=%s\n' "$(cat VERSION)" >> "$GITHUB_OUTPUT"
+  regression:
+    needs:
+      - policy
+    uses: ./.github/workflows/active24-tests.yml
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      source_sha: ${{ github.sha }}
+      full: true
+  candidate:
+    needs:
+      - policy
+      - regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      image_id: ${{ steps.identity.outputs.image_id }}
+      archive_sha: ${{ steps.identity.outputs.archive_sha }}
+      context: ${{ steps.identity.outputs.context }}
+      scan_sha: ${{ steps.identity.outputs.scan_sha }}
+      validation_sha: ${{ steps.identity.outputs.validation_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.13'
-      - name: Install test dependencies
-        run: python -m pip install -r backend/requirements.txt pytest==9.2.0 pytest-xdist==3.8.0
-      - name: Test provider, ACME and upgrade preservation
-        run: scripts/ci/test-active24.sh -n 4 --dist loadfile
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the release candidate once without shared cache
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.policy.outputs.version }}
+        run: scripts/ci/build-active24.sh build "$RUNNER_TEMP/candidate" "$SOURCE_SHA" "$VERSION"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Require actual Python runtime version parity
+        env:
+          VALIDATION_SHA: ${{ needs.regression.outputs.validation_sha }}
+        run: python3 scripts/ci/active24_python.py verify --directory "$RUNNER_TEMP/candidate" --expected-hash "$VALIDATION_SHA"
+      - name: Image security gate and SBOM
+        run: |-
+          scripts/ci/install-trivy.sh "$RUNNER_TEMP/trivy"
+          TRIVY="$RUNNER_TEMP/trivy/trivy" scripts/ci/scan-active24.sh "$RUNNER_TEMP/candidate"
+      - id: identity
+        run: |
+          {
+          jq -r '"image_id=\(.image_id)\narchive_sha=\(.archive_sha256)"' "$RUNNER_TEMP/candidate/candidate.json"
+          printf 'validation_sha=%s\n' "$(sha256sum "$RUNNER_TEMP/candidate/validation.json" | cut -d' ' -f1)"
+          printf 'scan_sha=%s\n' "$(sha256sum "$RUNNER_TEMP/candidate/security-evidence.json" | cut -d' ' -f1)"
+          printf 'context=%s\n' "$(jq -c .context "$RUNNER_TEMP/candidate/candidate.json")"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: active24-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep security and provenance evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |-
+            ${{ runner.temp }}/candidate/*.json
+            ${{ runner.temp }}/candidate/*.txt
+          if-no-files-found: warn
+          retention-days: 90
+  smoke:
+    needs:
+      - policy
+      - candidate
+    uses: ./.github/workflows/active24-smoke.yml
+    with:
+      version: ${{ needs.policy.outputs.application_version }}
+      active24: true
+      candidate-artifact: active24-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+      source-sha: ${{ github.sha }}
+      candidate-image-id: ${{ needs.candidate.outputs.image_id }}
+      candidate-archive-sha: ${{ needs.candidate.outputs.archive_sha }}
+  gate:
+    name: ACTIVE24 / release gate
+    needs:
+      - policy
+      - regression
+      - candidate
+      - smoke
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+          SOURCE_SHA: ${{ github.sha }}
+          REGRESSION_SHA: ${{ needs.regression.outputs.validated_sha }}
+          LEVEL: ${{ needs.regression.outputs.level }}
+          SMOKE_SHA: ${{ needs.smoke.outputs.validated_sha }}
+          SMOKE_IMAGE: ${{ needs.smoke.outputs.image_id }}
+          IMAGE_ID: ${{ needs.candidate.outputs.image_id }}
+        run: |
+          printf '%s' "$RESULTS" > "$RUNNER_TEMP/results.json"
+          python3 scripts/ci/active24_ci.py release-gate --sha "$SOURCE_SHA" --results "$RUNNER_TEMP/results.json" --regression-sha "$REGRESSION_SHA" --regression-level "$LEVEL" --smoke-sha "$SMOKE_SHA" --smoke-image "$SMOKE_IMAGE" --image-id "$IMAGE_ID" --output "$RUNNER_TEMP/release-gate.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-gate.json
+          if-no-files-found: error
+          retention-days: 90
+  publish:
+    needs:
+      - policy
+      - regression
+      - candidate
+      - smoke
+      - gate
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.policy.outputs.publish == 'true' && github.repository == 'norman67cz/ultimate-ca-manager' && startsWith(github.ref,
+      'refs/tags/active24-v') && vars.ACTIVE24_PUBLICATION_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: active24-production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: active24-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Recheck release policy immediately before publication
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          REQUEST_PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          PUBLICATION_ENABLED: ${{ vars.ACTIVE24_PUBLICATION_ENABLED }}
+        run: |
+          [[ "$GITHUB_RUN_ATTEMPT" = 1 ]] || { echo "Start a new complete workflow run; partial reruns are prohibited" >&2; exit 1; }
+          if [ "$REQUEST_PUBLISH" = true ] && [ "$PUBLICATION_ENABLED" != true ]; then
+            echo 'Production publication is disabled until G09 approval.' >&2
+            exit 1
+          fi
+          main_sha=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
+          args=()
+          [[ "$GITHUB_RUN_ATTEMPT" = 1 ]] || { echo "Start a new complete workflow run; partial reruns are prohibited" >&2; exit 1; }
+          if [ "$REQUEST_PUBLISH" = true ]; then args+=(--publish); fi
+          python3 scripts/ci/active24_ci.py policy --repository "$REPOSITORY" --event "$EVENT" --ref "$REF" --sha "$SOURCE_SHA" --main-sha "$main_sha" "${args[@]}" --output "$RUNNER_TEMP/policy.json"
+          jq -r '"publish=\(.publish)"' "$RUNNER_TEMP/policy.json" >> "$GITHUB_OUTPUT"
+          if [[ "$REF" == refs/tags/active24-v* ]]; then version=${REF#refs/tags/}; else version=sha-${SOURCE_SHA:0:12}; fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'application_version=%s\n' "$(cat VERSION)" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: startsWith(github.ref, 'refs/tags/active24-v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Image metadata
-        id: metadata
-        shell: bash
-        run: |
-          echo "short_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF" == refs/tags/active24-v* ]]; then
-            echo "image_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "image_tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+          username: ${{ secrets.ACTIVE24_GHCR_USER }}
+          password: ${{ secrets.ACTIVE24_GHCR_TOKEN }}
+      - name: Publish the tested artifact without rebuilding
+        env:
+          UCM_PUBLISH_APPROVED: 'true'
+          ACTIVE24_GHCR_USER: ${{ secrets.ACTIVE24_GHCR_USER }}
+          ACTIVE24_GHCR_TOKEN: ${{ secrets.ACTIVE24_GHCR_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.policy.outputs.version }}
+          EXPECTED_IMAGE_ID: ${{ needs.candidate.outputs.image_id }}
+          EXPECTED_ARCHIVE_SHA: ${{ needs.candidate.outputs.archive_sha }}
+        run: scripts/ci/publish-active24.sh "$RUNNER_TEMP/candidate" "$SOURCE_SHA" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          context: .
-          push: ${{ startsWith(github.ref, 'refs/tags/active24-v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
-          platforms: linux/amd64
-          tags: |
-            ghcr.io/norman67cz/ultimate-ca-manager-active24:${{ steps.metadata.outputs.image_tag }}
-            ghcr.io/norman67cz/ultimate-ca-manager-active24:sha-${{ steps.metadata.outputs.short_sha }}
-          build-args: |
-            UCM_APT_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
-            VCS_REF=${{ github.sha }}
-            VERSION=${{ steps.metadata.outputs.image_tag }}
-            BUILD_DATE=${{ steps.metadata.outputs.created }}
-            OCI_SOURCE=https://github.com/norman67cz/ultimate-ca-manager
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: publication-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |-
+            ${{ runner.temp }}/candidate/publication*.json
+            ${{ runner.temp }}/candidate/staging-verification.json
+            ${{ runner.temp }}/candidate/registry-check.log
+          if-no-files-found: error
+          retention-days: 90

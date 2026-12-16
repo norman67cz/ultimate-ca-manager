@@ -19,6 +19,8 @@ and [fork upgrade guide](docs/ACTIVE24_UPGRADE_3.8.md).
 
 > See the [latest release notes](https://github.com/NeySlim/ultimate-ca-manager/releases/latest) and the full [CHANGELOG](CHANGELOG.md) for what's new.
 
+> Active24 fork changes: [fork changelog](docs/ACTIVE24_CHANGELOG.md).
+
 ![Dashboard](docs/screenshots/dashboard-dark.png)
 
 ---

@@ -56,7 +56,7 @@ def test_the_build_calls_the_smoke_before_the_release_with_the_built_version():
 def test_the_call_happens_on_a_tag_build_and_in_a_rehearsal():
     """The build runs either way; a rehearsal hands the smoke its commit instead of a tag."""
     _, job = _caller(load('build-release.yml'))
-    assert 'if' not in job
+    assert job.get('if') in (None, "github.repository != 'norman67cz/ultimate-ca-manager'")
     for github, inputs, ref in ((TAG_PUSH, {}, ''),
                                 ({**github_context('workflow_dispatch', 'refs/heads/feature/x'), 'sha': 'c' * 40},
                                  {'version': '3.0', 'dry_run': True}, 'c' * 40)):
@@ -76,7 +76,7 @@ def test_every_checkout_of_the_smoke_takes_the_tag_of_its_version():
 
 def test_no_smoke_job_is_gated_on_a_triggering_run():
     for name, job in load('release-smoke.yml')['jobs'].items():
-        assert 'if' not in job, name
+        assert job.get('if') in (None, "github.repository != 'norman67cz/ultimate-ca-manager'"), name
 
 
 def _resolve_steps():
