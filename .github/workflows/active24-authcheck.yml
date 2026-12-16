@@ -1,0 +1,134 @@
+name: ACTIVE24 one-off publisher authentication
+'on':
+  push:
+    tags:
+      - active24-authcheck-20261216
+permissions: {}
+concurrency:
+  group: active24-authcheck-20261216
+  cancel-in-progress: false
+jobs:
+  publisher-authentication:
+    if: github.repository == 'norman67cz/ultimate-ca-manager' && github.ref == 'refs/tags/active24-authcheck-20261216' && github.actor == 'norman67cz'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: active24-production
+    steps:
+      - name: Verify environment PAT against candidates only
+        shell: bash
+        env:
+          PUBLICATION_ENABLED: ${{ vars.ACTIVE24_PUBLICATION_ENABLED }}
+          PUBLISH_USER: ${{ secrets.ACTIVE24_GHCR_USER }}
+          PUBLISH_PAT: ${{ secrets.ACTIVE24_GHCR_TOKEN }}
+        run: |
+          python3 - <<'PY_AUTH'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          PACKAGE = "norman67cz/ultimate-ca-manager-active24-candidates"
+          BOOTSTRAP = "sha256:773d666f3613ec9857f23592c471b19726a72745ae266f3f74908d22196f670e"
+          OWNER = "norman67cz"
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          
+          opener = urllib.request.build_opener(NoRedirect())
+          
+          def request(url, headers, method="GET", data=None):
+              req = urllib.request.Request(url, headers=headers, method=method, data=data)
+              try:
+                  response = opener.open(req, timeout=60)
+              except urllib.error.HTTPError as error:
+                  response = error
+              with response:
+                  body = response.read(2_000_001)
+                  if len(body) > 2_000_000:
+                      raise ValueError("Response too large")
+                  return response.status, response.headers, body
+          
+          class AcceptanceError(Exception):
+              pass
+
+          def require(condition, message):
+              if not condition:
+                  raise AcceptanceError(message)
+          
+          def main():
+              require(os.environ["PUBLICATION_ENABLED"] == "false", "Production switch must stay false")
+              require(os.environ["GITHUB_REPOSITORY"] == OWNER + "/ultimate-ca-manager", "Wrong repository")
+              require(os.environ["GITHUB_EVENT_NAME"] == "push", "Wrong trigger")
+              require(os.environ["GITHUB_REF"] == "refs/tags/active24-authcheck-20261216", "Wrong Git tag")
+              require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "Partial reruns are prohibited")
+              run = os.environ["GITHUB_RUN_ID"]
+              require(re.fullmatch(r"[0-9]+", run) is not None, "Invalid run ID")
+              target = "authcheck-" + run + "-1"
+              user = os.environ.pop("PUBLISH_USER")
+              pat = os.environ.pop("PUBLISH_PAT")
+              require(user == OWNER, "Unexpected publisher account")
+              require(pat.startswith("ghp_"), "Expected dedicated PAT classic")
+              status, headers, body = request("https://api.github.com/user", {
+                  "Authorization": "Bearer " + pat, "Accept": "application/vnd.github+json"})
+              require(status == 200 and json.loads(body).get("login") == OWNER, "PAT identity check failed")
+              scopes = {s.strip() for s in headers.get("X-OAuth-Scopes", "").split(",") if s.strip()}
+              require("write:packages" in scopes, "Missing package write scope")
+              require(scopes <= {"read:packages", "write:packages"}, "PAT exceeds approved package-only scopes")
+              basic = base64.b64encode((user + ":" + pat).encode()).decode()
+              query = urllib.parse.urlencode({"service": "ghcr.io", "scope": "repository:" + PACKAGE + ":pull,push"})
+              status, _, body = request("https://ghcr.io/token?" + query, {"Authorization": "Basic " + basic})
+              pat = basic = None
+              require(status == 200, "Registry authentication failed")
+              token = json.loads(body).get("token")
+              require(isinstance(token, str) and bool(token), "Missing registry credential")
+              registry_headers = {"Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.oci.image.index.v1+json"}
+              base = "https://ghcr.io/v2/" + PACKAGE
+              status, _, body = request(base + "/tags/list", registry_headers)
+              require(status == 200, "Candidate tag listing failed")
+              listing = json.loads(body)
+              require(listing.get("name") == PACKAGE and isinstance(listing.get("tags"), list), "Invalid candidate inventory")
+              require(target not in listing["tags"], "Target tag already exists")
+              status, _, body = request(base + "/manifests/" + target, registry_headers)
+              require(status == 404, "Target absence not confirmed")
+              errors = json.loads(body).get("errors", [])
+              require(bool(errors) and all(e.get("code") == "MANIFEST_UNKNOWN" for e in errors), "Ambiguous missing manifest")
+              status, headers, manifest = request(base + "/manifests/" + BOOTSTRAP, registry_headers)
+              require(status == 200, "Bootstrap manifest unavailable")
+              require("sha256:" + hashlib.sha256(manifest).hexdigest() == BOOTSTRAP, "Bootstrap digest mismatch")
+              require(headers.get("Docker-Content-Digest") == BOOTSTRAP, "Unexpected bootstrap identity")
+              require(json.loads(manifest).get("mediaType") == "application/vnd.oci.image.index.v1+json", "Unexpected manifest type")
+              put_headers = dict(registry_headers, **{"Content-Type": "application/vnd.oci.image.index.v1+json"})
+              # The only registry mutation: the existing bootstrap index under a unique CANDIDATES tag.
+              status, headers, _ = request(base + "/manifests/" + target, put_headers, "PUT", manifest)
+              require(status == 201 and headers.get("Docker-Content-Digest") == BOOTSTRAP, "Manifest publication not confirmed; inspect without retry")
+              status, headers, body = request(base + "/manifests/" + target, registry_headers)
+              require(status == 200 and "sha256:" + hashlib.sha256(body).hexdigest() == BOOTSTRAP, "Published manifest verification failed")
+              require(headers.get("Docker-Content-Digest") == BOOTSTRAP, "Published digest header mismatch")
+              token = registry_headers = put_headers = None
+              result = {"result": "PASS", "commit": os.environ["GITHUB_SHA"],
+                  "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+                  "run_id": run, "attempt": 1, "publisher": OWNER,
+                  "scopes": sorted(scopes), "target": "ghcr.io/" + PACKAGE + ":" + target,
+                  "digest": BOOTSTRAP, "production_registry_writes": 0,
+                  "production_publication_enabled": False}
+              print(json.dumps(result, indent=2))
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("## Non-production publisher authentication: PASS\n\n```json\n" + json.dumps(result, indent=2) + "\n```\n")
+          
+          try:
+              main()
+          except AcceptanceError as error:
+              print("Non-production authentication acceptance FAILED: " + str(error))
+              sys.exit(1)
+          except Exception:
+              # Never print exception details, HTTP bodies, headers, credentials, or tracebacks.
+              print("Non-production authentication acceptance FAILED. No automatic retry; inspect candidate tag before any follow-up.")
+              sys.exit(1)
+          PY_AUTH
