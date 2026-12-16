@@ -83,11 +83,12 @@ def test_n1_to_n5_a_name_the_mode_refuses_is_refused_at_new_order(app, client, m
         assert AcmeOrder.query.count() == before
 
 
-def test_two_refused_names_are_a_compound_with_one_subproblem_each(app, client, mode_ca, account):
-    r = _new_order(client, account, _dns('www.example.com', 'a.local', 'b.internal'))
+@pytest.mark.parametrize('refused_names', [('a.local', 'b.internal'), ('printer', 'b.internal')])
+def test_two_refused_names_are_a_compound_with_one_subproblem_each(app, client, mode_ca, account, refused_names):
+    r = _new_order(client, account, _dns('www.example.com', *refused_names))
     body = r.get_json()
     assert r.status_code == 400 and body['type'] == PROBLEM + 'compound', body
-    assert [s['identifier']['value'] for s in body['subproblems']] == ['a.local', 'b.internal']
+    assert [s['identifier']['value'] for s in body['subproblems']] == list(refused_names)
     assert all(s['type'] == PROBLEM + 'rejectedIdentifier' for s in body['subproblems'])
 
 
@@ -125,12 +126,31 @@ def test_a_public_name_is_ordered(app, client, mode_ca, account):
     assert _new_order(client, account, _dns('www.example.com')).status_code == 201
 
 
-def test_a_ca_out_of_the_mode_orders_internal_names_as_before(app, client, create_ca, account, monkeypatch):
+@pytest.mark.parametrize('name', ['printer.local', 'pve01.homeland', '*.homeland'])
+def test_a_ca_out_of_the_mode_orders_internal_names_as_before(app, client, create_ca, account, monkeypatch, name):
     ca = create_ca(cn=f'Plain ACME {uuid.uuid4().hex[:6]}')
     with app.app_context():
         refid = db.session.get(CA, ca['id']).refid
     monkeypatch.setattr(AcmeService, '_resolve_ca_for_domains', lambda self, _d: refid)
-    assert _new_order(client, account, _dns('printer.local')).status_code == 201
+    assert _new_order(client, account, _dns(name)).status_code == 201
+
+
+@pytest.mark.parametrize('names', [('printer',), ('homeland.',), ('printer', 'homeland')])
+def test_a_ca_out_of_the_mode_still_refuses_bare_local_names(app, client, create_ca, account, monkeypatch, names):
+    ca = create_ca(cn=f'Plain ACME {uuid.uuid4().hex[:6]}')
+    with app.app_context():
+        refid = db.session.get(CA, ca['id']).refid
+        before = AcmeOrder.query.count()
+    monkeypatch.setattr(AcmeService, '_resolve_ca_for_domains', lambda self, _d: refid)
+    r = _new_order(client, account, _dns(*names))
+    body = r.get_json()
+    assert r.status_code == 400
+    assert body['type'] == PROBLEM + ('compound' if len(names) > 1 else 'malformed')
+    assert [s['identifier'] for s in body['subproblems']] == _dns(*names)
+    assert all(s['type'] == PROBLEM + 'malformed' for s in body['subproblems'])
+    assert all('fully qualified' in s['detail'] for s in body['subproblems'])
+    with app.app_context():
+        assert AcmeOrder.query.count() == before
 
 
 # ---- finalize -----------------------------------------------------------------------------
