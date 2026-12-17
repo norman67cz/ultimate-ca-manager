@@ -140,6 +140,10 @@ LABEL maintainer="NeySlim <https://github.com/NeySlim>" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
+# Reserve the existing volume identity before package scripts allocate system groups.
+RUN groupadd -r -g 998 ucm && \
+    useradd -r -u 1000 -g ucm -s /bin/false -d /opt/ucm ucm
+
 # Apply published Debian updates, then install only runtime dependencies. A release passes its run id
 # so this layer never comes from the build cache with the updates of an older build.
 ARG UCM_APT_REFRESH
@@ -166,9 +170,8 @@ RUN printf '%s\n' 'Types: deb' 'URIs: https://deb.debian.org/debian' \
     $([ "$UCM_FIPS_BUILD" = 1 ] && echo libpq5 libxml2 libxslt1.1 libxmlsec1t64-openssl) \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user for security
-RUN useradd -r -u 1000 -s /bin/false -d /opt/ucm ucm && \
-    usermod -aG softhsm ucm
+# The SoftHSM group is available after its package has been installed.
+RUN usermod -aG softhsm ucm
 
 # FIPS variant: fips.so in the module directory of this platform's libcrypto,
 # and /run/ucm where the entrypoint writes the module configuration at start
