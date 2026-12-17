@@ -140,15 +140,27 @@ LABEL maintainer="NeySlim <https://github.com/NeySlim>" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
+# Reserve the existing volume identity before package scripts allocate system groups.
+RUN groupadd -r -g 998 ucm && \
+    useradd -r -u 1000 -g ucm -s /bin/false -d /opt/ucm ucm
+
 # Apply published Debian updates, then install only runtime dependencies. A release passes its run id
 # so this layer never comes from the build cache with the updates of an older build.
 ARG UCM_APT_REFRESH
-RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get upgrade -y --no-install-recommends \
+# Temporary ACTIVE24 patch: trixie has no fix for CVE-2026-60002. Use only
+# the official OpenSSH backport; the GSSAPI variant preserves the old client's
+# capabilities, and openssh-common supplies ssh-keygen for UCM's KRL service.
+RUN printf '%s\n' 'Types: deb' 'URIs: https://deb.debian.org/debian' \
+    'Suites: trixie-backports' 'Components: main' \
+    'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+    > /etc/apt/sources.list.d/openssh-backports.sources \
+    && export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     openssl \
-    openssh-client \
+    openssh-client-gssapi/trixie-backports \
+    systemd-standalone-sysusers \
     softhsm2 \
     opensc \
     libpcsclite1 \
@@ -158,9 +170,8 @@ RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get upgrade -
     $([ "$UCM_FIPS_BUILD" = 1 ] && echo libpq5 libxml2 libxslt1.1 libxmlsec1t64-openssl) \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user for security
-RUN useradd -r -u 1000 -s /bin/false -d /opt/ucm ucm && \
-    usermod -aG softhsm ucm
+# The SoftHSM group is available after its package has been installed.
+RUN usermod -aG softhsm ucm
 
 # FIPS variant: fips.so in the module directory of this platform's libcrypto,
 # and /run/ucm where the entrypoint writes the module configuration at start
