@@ -37,7 +37,8 @@ console. Do not reveal provider credentials or save changes:
    text matching can miss indirection or match comments. Python `pip` processes
    may appear as `python`; absence of a process name is not proof of non-use.
 4. Check whether runtime package installation was intentionally enabled. The
-   script reports only whether `UCM_ALLOW_RUNTIME_PIP` equals `1`; authorization
+   script reports only whether `UCM_ALLOW_RUNTIME_PIP` matches the application opt-in values
+   (`1`, `true`, `yes`, after trimming whitespace); authorization
    and the application's actual configuration must still be checked by the owner.
 
 ACTIVE24 DNS uses Python requests; Local ACME namespace changes do not introduce

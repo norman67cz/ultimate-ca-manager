@@ -74,7 +74,7 @@ def main():
     print(json.dumps({
         'schema': 1, 'hooks': inspect_hooks(HOOKS), 'tools_present': tools,
         'process_snapshot': {'status': process_status, 'counts': active},
-        'runtime_pip_opt_in_value_is_1': os.environ.get('UCM_ALLOW_RUNTIME_PIP') == '1',
+        'runtime_pip_opt_in': os.environ.get('UCM_ALLOW_RUNTIME_PIP', '').strip() in ('1', 'true', 'yes'),
         'configured_custom_providers': 'NOT_QUERIED',
         'historical_or_indirect_tool_use': 'NOT_DETERMINED',
     }, indent=2))
