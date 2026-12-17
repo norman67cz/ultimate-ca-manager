@@ -6,9 +6,10 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ### Changed
 
-- Follow-up image security patch: select the official curl backport for CVE-2026-12064/CVE-2026-8458 and refresh global pip for its vendored urllib3 fixes CVE-2026-97687/CVE-2026-97689. Application requirements and security policy remain unchanged.
+- Follow-up image security patch: select the official curl backport for CVE-2026-12064/CVE-2026-8458, refresh global pip for its vendored urllib3 fixes CVE-2026-97687/CVE-2026-97689, and remove the runtime's unused ensurepip bootstrap containing an older pip. Application requirements and security policy remain unchanged. The prebuilt UCM venv is preserved; creating a new pip-equipped venv with ensurepip inside the runtime image is no longer supported.
+- The curl backport retains UCM's HTTP(S) health and transfer capabilities, but removes native curl RTMP/SMB/SMBS, NTLM and TLS-SRP support. Review administrator-supplied hooks using these features before upgrading. UCM's Python HTTP/NTLM, LDAP and Paramiko integrations are unchanged.
 
-- Temporary image security patch: select the official Debian trixie-backports OpenSSH GSSAPI client and its shared tools to address CVE-2026-60002. Other runtime packages retain the stable suite; no application requirements or CI security exceptions change. This patch is separate from the completed CI/CD optimization.
+- Temporary image security patch: select the official Debian trixie-backports OpenSSH GSSAPI client and its shared tools to address CVE-2026-60002. Apart from explicitly selected security backports and their dependencies, runtime packages retain the stable suite; no application requirements or CI security exceptions change. This patch is separate from the completed CI/CD optimization.
 
 - Reserve the existing UCM UID 1000 and GID 998 before runtime package installation, preserving access to existing group-owned volumes without changing their ownership.
 

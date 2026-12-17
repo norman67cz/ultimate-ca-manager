@@ -174,7 +174,9 @@ RUN printf '%s\n' 'Types: deb' 'URIs: https://deb.debian.org/debian' \
 RUN usermod -aG softhsm ucm
 
 # Refresh base-image tooling too; the builder only upgrades pip inside the venv.
-RUN /usr/local/bin/python -m pip install --no-cache-dir --upgrade pip
+# The runtime uses the prebuilt venv; remove ensurepip's stale bootstrap wheel.
+RUN /usr/local/bin/python -m pip install --no-cache-dir --upgrade pip && \
+    rm -rf /usr/local/lib/python*/ensurepip
 
 # FIPS variant: fips.so in the module directory of this platform's libcrypto,
 # and /run/ucm where the entrypoint writes the module configuration at start

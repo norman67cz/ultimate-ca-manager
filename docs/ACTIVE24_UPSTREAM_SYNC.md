@@ -13,7 +13,8 @@ an already deployed release. Record both explicitly.
 | Private Local ACME namespaces | Local ACME FQDN policy in `backend/api/acme/acme_api.py`, EAB suffix matching in `backend/models/acme_models.py`, corresponding tests | Upstream supports the same suffix policy without weakening CABF refusals |
 | Temporary WebAuthn fix | Frontend assertion timeout, localized errors, login/lock/2FA tests | Upstream removes both short deadlines and passes the existing regression tests |
 | Temporary OpenSSH image fix | Existing Dockerfile selects `openssh-client-gssapi/trixie-backports` and its shared `ssh-keygen` tools; standalone sysusers avoids a systemd service. Debian archive signatures remain required. | Stable Debian supplies the CVE-2026-60002 fix with equivalent GSSAPI/KRL behavior, or upstream adopts an equivalent tested package selection |
-| Temporary curl/base-tooling fixes | Existing Dockerfile also selects `curl/trixie-backports` and refreshes the global pip copy, whose vendored urllib3 is independent of the application venv. No application requirement changes or local library builds. | Stable curl includes CVE-2026-12064/CVE-2026-8458 fixes and the upstream runtime base or Dockerfile supplies global pip with both urllib3 fixes |
+| Temporary curl fix | Existing Dockerfile selects `curl/trixie-backports`. No application requirement changes or local library builds. | Stable curl includes CVE-2026-12064/CVE-2026-8458 fixes with the required UCM capabilities; remove the backport selection independently of the OpenSSH patch |
+| Temporary pip tooling fix | Refresh global pip, whose vendored urllib3 is independent of the application venv; remove unused runtime ensurepip, which otherwise retains an old pip wheel. The builder still creates the UCM venv normally. | Upstream runtime base or Dockerfile supplies both installed and bootstrap pip copies without CVE-2026-97687/CVE-2026-97689; verify every copy before removing the refresh/removal steps |
 | Distribution adapter | Source-built frontend stage and OCI labels in existing Dockerfile, `.dockerignore`, fork workflow/scripts and documentation | Equivalent upstream mechanism can produce the same tested ACTIVE24 image |
 
 Application dependencies and runtime base images remain upstream-owned. The temporary
@@ -25,6 +26,16 @@ Do not copy
 the Dockerfile or dependency manifests into a parallel distribution. A dependency
 update needs its own security/compatibility assessment; a failing scan remains a
 release blocker while awaiting the upstream fix.
+
+Runtime curl is used for HTTP(S) health checks. UCM HTTP/DNS providers use Python
+clients, SSH deployment uses Paramiko, and generated SSH agents use the target
+host's curl. The backport retains HTTP(S), TLS verification, SFTP and GSSAPI, but
+does not retain native curl RTMP/SMB/SMBS, NTLM or TLS-SRP. Administrator-installed
+hooks using those capabilities need separate compatibility review. Python
+requests-ntlm and LDAP functionality are not replaced by curl. The runtime's
+prebuilt venv remains available; ensurepip bootstrap of additional venvs is not
+part of this image's supported runtime contract. Old bytes in inherited OCI
+layers are not erased; the removed bootstrap is absent from the final filesystem.
 
 Fork release notes live in [ACTIVE24_CHANGELOG](ACTIVE24_CHANGELOG.md); leave the
 upstream `CHANGELOG.md` unchanged to avoid recurring release-header conflicts.
