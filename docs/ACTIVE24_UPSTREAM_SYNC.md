@@ -12,18 +12,28 @@ an already deployed release. Record both explicitly.
 | ACTIVE24 DNS | Independent provider module and tests; two-line registry registration; cleanup failure propagation in ACME client; upgrade test | Upstream ships equivalent provider and exact-value cleanup/error behavior |
 | Private Local ACME namespaces | Local ACME FQDN policy in `backend/api/acme/acme_api.py`, EAB suffix matching in `backend/models/acme_models.py`, corresponding tests | Upstream supports the same suffix policy without weakening CABF refusals |
 | Temporary WebAuthn fix | Frontend assertion timeout, localized errors, login/lock/2FA tests | Upstream removes both short deadlines and passes the existing regression tests |
-| Temporary OpenSSH image fix | Existing Dockerfile selects `openssh-client-gssapi/trixie-backports` and its shared `ssh-keygen` tools; standalone sysusers avoids a systemd service. Only OpenSSH is selected from backports, using Debian archive signatures. | Stable Debian supplies the CVE-2026-60002 fix with equivalent GSSAPI/KRL behavior, or upstream adopts an equivalent tested package selection |
+| Persistent volume identity | Reserve UCM UID 1000/GID 998 before installing runtime packages; add SoftHSM membership after installation | Upstream guarantees the same identity and existing-volume upgrade tests pass |
 | Distribution adapter | Source-built frontend stage and OCI labels in existing Dockerfile, `.dockerignore`, fork workflow/scripts and documentation | Equivalent upstream mechanism can produce the same tested ACTIVE24 image |
 
-Application dependencies and runtime base images remain upstream-owned. The temporary
-OpenSSH package selection is a narrow exception, using distribution-maintained binaries
-instead of a fork-owned OpenSSH build. Backports have best-effort maintenance and must
-be rechecked during upstream synchronization. See the [Debian package](https://packages.debian.org/trixie-backports/openssh-client-gssapi)
-and [advisory](https://security-tracker.debian.org/tracker/CVE-2026-60002).
-Do not copy
-the Dockerfile or dependency manifests into a parallel distribution. A dependency
-update needs its own security/compatibility assessment; a failing scan remains a
-release blocker while awaiting the upstream fix.
+Application dependencies, runtime base images and Debian stable package selection
+remain upstream-owned. The OpenSSH backport from PR #8 is selectively removed;
+the UID/GID guarantee is independent and retained. PR #9's curl/global-pip changes
+are not integrated. See [upstream UCM #505](https://github.com/NeySlim/ultimate-ca-manager/issues/505).
+This maintenance decision does not make vulnerable code safe or waive a failing
+security scan. Production publication remains disabled.
+
+During every synchronization, review each temporary patch independently against
+upstream code, distribution versions and its removal condition. Remove obsolete
+package selections and their now-unused apt sources together; retain unrelated
+identity, data and functional fixes. Never revert a mixed commit wholesale.
+Verify actual installed versions, KRL/HTTP capabilities and existing-volume
+access in the resulting image. Compare scans using the same database, recording
+actual vulnerabilities separately from application exposure and false detections.
+A withdrawn patch need not imply an upstream security fix: record that distinction
+explicitly. Do not copy dependency manifests or maintain parallel Dockerfiles.
+
+Production exposure can be checked with the read-only procedure in
+[ACTIVE24 runtime diagnostics](ACTIVE24_RUNTIME_DIAGNOSTICS.md).
 
 Fork release notes live in [ACTIVE24_CHANGELOG](ACTIVE24_CHANGELOG.md); leave the
 upstream `CHANGELOG.md` unchanged to avoid recurring release-header conflicts.

@@ -6,7 +6,7 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ### Changed
 
-- Temporary image security patch: select the official Debian trixie-backports OpenSSH GSSAPI client and its shared tools to address CVE-2026-60002. Other runtime packages retain the stable suite; no application requirements or CI security exceptions change. This patch is separate from the completed CI/CD optimization.
+- Return OpenSSH to the standard Debian stable package selection following upstream UCM #505. Remove the temporary backports source and explicit sysusers dependency; retain UID 1000/GID 998 reservation before package installation. The unmerged curl/global-pip proposal in PR #9 is retired. This reduces distribution divergence; it does not mark remaining vulnerabilities fixed or bypass the image security gate.
 
 - Reserve the existing UCM UID 1000 and GID 998 before runtime package installation, preserving access to existing group-owned volumes without changing their ownership.
 
