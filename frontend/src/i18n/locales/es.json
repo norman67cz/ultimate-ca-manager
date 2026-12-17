@@ -365,8 +365,6 @@
     "approvalsShort": "Aprobaciones",
     "reportsShort": "Informes",
     "auditor": "Auditor",
-    "experimental": "Experimental",
-    "experimentalTooltip": "Esta función es experimental y puede no funcionar como se espera",
     "est": "EST",
     "estShort": "EST",
     "new": "nuevo",
@@ -484,12 +482,17 @@
         "days": "días",
         "years": "años"
       },
-      "wholeDays": "Una autoridad dura días completos: elija días o años"
+      "wholeDays": "Una autoridad dura días completos: elija días o años",
+      "pastEnd": "La validez debe terminar antes del 31 de diciembre de 9999"
     },
     "changeDnsProvider": "Cambiar el proveedor DNS",
     "protocol": "Protocolo",
     "protocolAuto": "Automático (según el puerto)",
-    "protocolTls": "TLS directo"
+    "protocolTls": "TLS directo",
+    "noExpiry": "Sin caducidad",
+    "noExpiryOption": "Sin caducidad",
+    "noExpiryHint": "El certificado nunca caduca (notAfter 9999-12-31): solo su revocación lo termina.",
+    "noExpiryRenewHint": "Se renueva sin caducidad, salvo que se introduzca una duración."
   },
   "commandPalette": {
     "searchPlaceholder": "Certificado, página o acción…",
@@ -1053,6 +1056,7 @@
       "validityFitted": "Validez reducida a {{days}} días: {{ca}} expira el {{date}}.",
       "dateInvalid": "Elija una fecha de fin posterior a hoy.",
       "dateInvalidCa": "Elija una fecha de fin entre mañana y el {{date}}.",
+      "dateNoExpiry": "9999-12-31 significa sin caducidad: elija una fecha de fin anterior.",
       "sansLegend": "Nombres alternativos (SAN)",
       "sansHint": "Tipos permitidos: {{types}}.",
       "sansHintEnforced": "Tipos que permite la plantilla: {{types}}.",
@@ -1206,7 +1210,11 @@
       "titleDuplicate": "Duplicar un certificado",
       "subtitleDuplicate": "A partir de {{name}}: cambie lo que difiere y luego revise la solicitud.",
       "validityUntilDuration": "{{duration}}, hasta el {{date}}",
-      "subtitleFromFile": "Desde {{file}}: cambie lo que difiera y revise la solicitud."
+      "subtitleFromFile": "Desde {{file}}: cambie lo que difiera y revise la solicitud.",
+      "validityHintEnd": "Desde 60 segundos, terminando antes del 31 de diciembre de 9999.",
+      "validityRenewHintEnd": "Desde 60 segundos, terminando antes del 31 de diciembre de 9999, {{days}} originalmente.",
+      "hintRenewValidityEnd": "Duración original por defecto, terminando antes del 31 de diciembre de 9999",
+      "hintValidityValueEnd": "{{days}} días por defecto, nunca más allá de la caducidad de la autoridad"
     },
     "tableLabel": "Tabla de certificados",
     "caption": "Certificados. Active un nombre para abrir su inspector.",
@@ -1295,7 +1303,8 @@
       "tooLarge": "Este archivo es demasiado grande para un certificado.",
       "isCa": "Es un certificado de CA: rellene Crear una CA con él, en la página Autoridades de certificación.",
       "notCa": "No es un certificado de CA: rellene Emitir un certificado con él, en la página Certificados."
-    }
+    },
+    "renewDaysInvalidEnd": "Introduzca un número entero de días mayor que cero, terminando antes del 31 de diciembre de 9999."
   },
   "cas": {
     "chainRevoked": "Revocada aguas arriba",
@@ -1860,7 +1869,10 @@
       "optionUntil": "{{name}} ({{kind}}, válida hasta {{date}})",
       "optionUnderUntil": "{{name}} ({{kind}}, superior: {{parent}}, válida hasta {{date}})",
       "withId": "{{label}} #{{id}}"
-    }
+    },
+    "validityDaysHelpEnd": "Al menos 1 día, terminando antes del 31 de diciembre de 9999. Una CA intermedia nunca caduca después de su CA principal.",
+    "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280): la CA nunca caduca, solo su revocación la termina. Entonces puede emitir certificados sin caducidad.",
+    "noExpiryRefused": "Sin caducidad requiere una raíz, o una CA principal sin caducidad, fuera del modo CA/Browser Forum."
   },
   "csrs": {
     "uploadCSR": "Subir CSR",
@@ -2206,7 +2218,8 @@
         "qcTypes": "un tipo o una semántica QC que el editor no ofrece",
         "qcOther": "los qcStatements {{list}}, fuera de los de la plantilla"
       }
-    }
+    },
+    "noExpiryHint": "Los certificados emitidos con esta plantilla nunca caducan, solo bajo una CA sin caducidad. Una plantilla así no puede respaldar un perfil de inscripción ACME, SCEP o Windows."
   },
   "users": {
     "securityKeys": {
@@ -3818,6 +3831,34 @@
     "batchStopping": "Deteniendo tras el host en curso: {{done}} de {{total}} hechos, quedan como máximo ~{{left}}",
     "batchStop": "Detener",
     "batchOutcome": "{{checked}} de {{total}} comprobados · {{failed}} fallidos · {{issues}} con incidencias",
+    "batchSave": "Guardar los certificados de la lista",
+    "batchSaveHosts_one": "{{count}} host de la lista devolvió un certificado.",
+    "batchSaveHosts_other": "{{count}} hosts de la lista devolvieron un certificado.",
+    "batchIncludeChainHint": "Para todos los hosts de la lista. Descarga: cada archivo contiene el certificado del servidor y luego los certificados de CA de su ruta de emisión, sin la raíz autofirmada. Importación: los certificados de CA de esas rutas, raíces incluidas, también van al almacén de confianza, cada uno una sola vez.",
+    "batchImporting": "Importando: {{done}} de {{total}} enviados",
+    "batchImportSummary": "{{imported}} importados · {{already}} ya almacenados · {{failed}} con error · {{notSent}} no enviados",
+    "batchNotSent": "No enviado",
+    "batchSameAs": "Idéntico al certificado de {{host}}, enviado una sola vez",
+    "batchConfirmTitle": "Importar los certificados de la lista",
+    "batchConfirmLeaves_one": "Se importará {{count}} certificado de servidor.",
+    "batchConfirmLeaves_other": "Se importarán {{count}} certificados de servidor.",
+    "batchConfirmIdentical_one": "{{count}} host presenta un certificado que otro host de la lista también presenta: se envía una sola vez.",
+    "batchConfirmIdentical_other": "{{count}} hosts presentan un certificado que otro host de la lista también presenta: cada uno se envía una sola vez.",
+    "batchConfirmCas_one": "{{count}} de ellos es un certificado de CA:",
+    "batchConfirmCas_other": "{{count}} de ellos son certificados de CA:",
+    "batchConfirmBlocked": "No enviados: {{hosts}}.",
+    "batchChainNeedsTruststore": "Añadir las cadenas al almacén de confianza requiere el permiso write:truststore: solo se importarán los certificados de servidor.",
+    "batchConfirmTrust_one": "Se agregará {{count}} certificado de CA al almacén de confianza. UCM lo ubicó en una ruta de emisión solo por el nombre, sin comprobar ninguna firma, y una raíz agregada ahí se convierte en ancla de confianza: compare cada huella con una fuente de confianza antes de importar.",
+    "batchConfirmTrust_other": "Se agregarán {{count}} certificados de CA distintos al almacén de confianza. UCM los ubicó en las rutas de emisión solo por el nombre, sin comprobar ninguna firma, y una raíz agregada ahí se convierte en ancla de confianza: compare cada huella con una fuente de confianza antes de importar.",
+    "batchConfirmTrustList": "Certificados de CA para el almacén de confianza",
+    "trustSelfSigned": "Raíz autofirmada",
+    "trustNotSelfSigned": "No autofirmado",
+    "batchPresentedBy_one": "presentado por {{count}} host",
+    "batchPresentedBy_other": "presentado por {{count}} hosts",
+    "batchConfirmImport_one": "Importar {{count}} certificado",
+    "batchConfirmImport_other": "Importar {{count}} certificados",
+    "keepResults": "Conservar los resultados actuales",
+    "keepResultsHint": "Los hosts comprobados se unen a la lista de abajo: un host nuevo se añade al final y uno que ya está en ella se comprueba de nuevo y se actualiza su fila.",
     "colHost": "Host",
     "stateFailed": "Fallido",
     "stateChecking": "Comprobando",
@@ -8009,7 +8050,8 @@
       "hsmKeyHelper": "Una AC SSH en un HSM usa una clave de firma RSA o ECDSA P-256/P-384/P-521 que ninguna otra autoridad posee. Añada o sincronice claves en la gestión HSM.",
       "hsmNoUsableKeys": "Este proveedor no tiene ninguna clave de firma RSA o ECDSA libre. Una clave HSM sirve a una sola autoridad, X.509 o SSH.",
       "hsmDerivedKey": "Tipo de clave del HSM: {{keyType}}",
-      "hsmNeedsRead": "Crear una AC SSH en una clave HSM requiere el permiso read:hsm."
+      "hsmNeedsRead": "Crear una AC SSH en una clave HSM requiere el permiso read:hsm.",
+      "maxTtlHint": "0 o vacío: sin máximo, y los certificados sin caducidad son posibles. Una solicitud que supere el máximo se rechaza."
     },
     "searchPlaceholder": "Buscar CAs SSH...",
     "downloadSetupScript": "Descargar script de configuración",
@@ -8039,7 +8081,8 @@
     "actionsTitle": "Acciones de la CA SSH",
     "agent": "Agente SSH",
     "agentUserDescription": "Instala el agente: sshd lee la KRL de esta CA, descargada cada 15 minutos, de modo que un certificado revocado se rechaza.",
-    "agentHostDescription": "Inscribe el servidor con un token de inscripción: obtiene un certificado de host de esta CA y lo renueva. Cree el token en Hosts SSH."
+    "agentHostDescription": "Inscribe el servidor con un token de inscripción: obtiene un certificado de host de esta CA y lo renueva. Cree el token en Hosts SSH.",
+    "noMaximum": "Sin máximo"
   },
   "sshCertificates": {
     "title": "Certificados SSH",
@@ -8131,7 +8174,9 @@
     "pageRange": "{{start}}–{{end}} de {{count}} certificados SSH",
     "grants": "Principales y opciones",
     "moreActions": "Otras acciones para {{name}}",
-    "actionsTitle": "Acciones del certificado SSH"
+    "actionsTitle": "Acciones del certificado SSH",
+    "noExpiryWarning": "Este certificado nunca caduca: solo la KRL desplegada en los servidores lo retira.",
+    "endPastLast": "Las fechas deben ser anteriores a 9999-12-31T23:59:59Z, el instante reservado para sin caducidad."
   },
   "sshHosts": {
     "title": "Hosts SSH",
@@ -9596,6 +9641,7 @@
       "ca_key_rsa_size": "La clave de la CA es RSA-{{bits}}: al menos 2048 bits, múltiplo de 8",
       "ca_revocation_reason_missing": "Certificados de CA revocados sin un motivo que el modo publique: {{cas}}. Revoque primero cada uno de nuevo con su motivo",
       "ca_ski_missing": "El certificado de la CA no tiene un subjectKeyIdentifier que sus certificados puedan nombrar",
+      "ca_without_expiry": "El certificado de la CA no tiene caducidad (notAfter 99991231235959Z)",
       "caa": "{{name}}: sus registros CAA no nombran a esta CA, o su consulta falló ({{reason}})",
       "caa_identity_missing": "No hay ningún nombre de dominio de emisor CAA configurado (acme_caa_identifiers o acme_public_vhost): la CA no puede saber si los registros CAA la nombran",
       "cdp_not_http": "El punto de distribución de CRL {{url}} no es http",

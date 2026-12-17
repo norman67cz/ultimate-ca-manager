@@ -133,7 +133,7 @@ Souhrnný check vyžaduje přesnou sadu inventářů a sváže je s SHA, workflo
 
 ## Praktická konfigurace GitHubu a GHCR vlastníkem
 
-Jde o postup k samostatně schválenému provedení, nikoli o tvrzení, že je konfigurace aktivní. Do úspěšné vzdálené akceptace ponechat `ACTIVE24_PUBLICATION_ENABLED` vypnuté.
+Provozní konfigurace a cílená akceptace SEC-02/05/06 byly dokončeny 16. 12. 2026; přesný rozsah a důkazy uvádí [akceptační záznam](ACTIVE24_CI_ACCEPTANCE.md#uzavření-provozní-akceptace-cicd--16-12-2026). Následující postup slouží k obnově a pravidelné kontrole. `ACTIVE24_PUBLICATION_ENABLED` zůstává vypnuté do závěrečné akceptace konkrétního release.
 
 1. **Přístupy:** v nastavení repozitáře na GitHubu (Settings) otevřít sekce Collaborators, Deploy keys a Integrations a ověřit, že write/admin má výhradně vlastník; žádný další uživatel, bot, App ani zapisovatelný deploy key. Prověřit existující tokeny. Actions token má výchozí read-only oprávnění. Přístup k release credentialu mají pouze chráněné environment secrets.
 2. **Main:** na GitHubu otevřít nastavení repozitáře (Settings), poté sekci Rules a v ní Rulesets; vyjít z [neaktivního návrhu](testing/active24-main-ruleset.json). Po ověření skutečného názvu checku aktivovat pravidla pro `main`: PR, `ACTIVE24 / required` od GitHub Actions, aktuální základ větve, vyřešené diskuse, zákaz force push a smazání; počet povinných nezávislých PR approvals 0. Bez trvalého administrátorského bypassu. Nouzovou změnu pravidel vlastník předem schválí a zaznamená, poté obnoví ochranu a provede novou validaci.

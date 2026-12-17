@@ -2,14 +2,14 @@
 CA certificate creation mixin for TrustStoreService
 """
 import ipaddress
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Optional, Tuple
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.backends import default_backend
 
-from utils.datetime_utils import utc_now, to_naive_utc, cert_not_before
+from utils.datetime_utils import CERT_NOT_BEFORE_SKEW, utc_now, to_naive_utc
 from utils.x509_aki import authority_key_identifier_from_issuer
 from utils.ca_profile import (
     build_extended_key_usage_extension,
@@ -64,8 +64,11 @@ class CACertificateCreationMixin:
         subject_key_identifier: Optional[x509.SubjectKeyIdentifier] = None,
         copied_extensions: Optional[List[x509.Extension]] = None,
         policy_oids: Optional[List[str]] = None,
+        no_expiry: bool = False,
+        now: Optional[datetime] = None,
     ) -> Tuple[bytes, bytes]:
-        """Create a CA certificate; *subject_public_key* certifies a key this call does not hold."""
+        """Create a CA certificate; *subject_public_key* certifies a key this call does not hold.
+        *now*: the instant of the issuance, for a caller that reports on it after."""
         public_key = subject_public_key or private_key.public_key()
         # Normalize URL params: merge singular into list
         all_cdp_urls = cdp_urls or ([cdp_url] if cdp_url else [])
@@ -87,11 +90,19 @@ class CACertificateCreationMixin:
         builder = builder.serial_number(
             serial if serial else x509.random_serial_number()
         )
-        builder = builder.not_valid_before(cert_not_before())
-        not_after = utc_now() + timedelta(days=validity_days)
+        now = now or utc_now()
+        builder = builder.not_valid_before(now - CERT_NOT_BEFORE_SKEW)
+        # Without expiry: 99991231235959Z (RFC 5280 §4.1.2.5), a parent ending sooner refused upstream
+        from utils.validity import (NO_EXPIRY_NOT_AFTER, NO_EXPIRY_TEXT, SECONDS_PER_DAY, ValidityOutOfRange,
+                                    bounded_end, is_no_expiry)
+        not_after = (NO_EXPIRY_NOT_AFTER if no_expiry
+                     else bounded_end(now, int(validity_days) * SECONDS_PER_DAY))
         max_end = to_naive_utc(not_valid_after_max)
         if max_end is not None and not_after > max_end:
             not_after = max_end
+        # A finite duration ends before the no-expiry instant at the clock of the signature too
+        if not no_expiry and is_no_expiry(not_after):
+            raise ValidityOutOfRange(f'The validity must end before {NO_EXPIRY_TEXT}')
         builder = builder.not_valid_after(not_after)
 
         # CA extensions — BasicConstraints with configurable pathLenConstraint,

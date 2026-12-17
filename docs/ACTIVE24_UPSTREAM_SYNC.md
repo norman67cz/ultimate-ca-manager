@@ -76,3 +76,23 @@ See the [publisher recovery procedure](ACTIVE24_CI.md#provoz-publisheru-a-zotave
 The editable workflow-policy boundary and production GHCR access control require
 separate configuration acceptance. Source assertions cannot replace those controls.
 The publication enable flag must remain disabled until that acceptance completes.
+
+## Integration of upstream 3.9
+
+The stable tag `v3.9` resolves to `2b613b74c01cacf93d8b944d0e2ae1d0a277d653`.
+Four path-scoped logical commits reconstructed the exact pre-sync fork tree
+`d2be940e645fdef9510f3dcdfdc661595c50d826` from upstream 3.8 before rebasing.
+The real rebase onto 3.9 completed without conflicts. ACTIVE24 DNS, private Local
+ACME namespaces, the temporary WebAuthn fix, and the isolated CI/distribution layer
+remain separate commits. Upstream 3.9 still contains the 10/12-second WebAuthn
+limits and neither functional fork feature; none of those patches is obsolete.
+The generated adapter was refreshed for upstream's updated CodeQL action pin.
+The fork's policy-step integration test now derives its release line from VERSION
+and still rejects a mismatched release line; its old fixed 3.8 expectation was stale.
+Upstream requirements, Docker runtime base, migrations and release notes are kept.
+
+The PR integration commit has the existing fork main and the rebased stack as
+parents. Its tree must equal the rebased candidate tree exactly. This retains both
+published fork history and the full upstream history, without force-pushing main
+or squashing upstream commits. Merge this integration with a merge commit; do not
+squash it. See [3.9 upgrade notes](ACTIVE24_UPGRADE_3.9.md).

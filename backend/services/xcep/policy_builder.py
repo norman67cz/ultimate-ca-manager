@@ -306,6 +306,10 @@ def announced_templates(ca, templates, *, log=True):
             logger.log(level, msg, *args)
 
     for template in templates:
+        if getattr(template, 'no_expiry', False):
+            # WSTEP issues for a duration and refuses it (#497)
+            say(logging.INFO, "XCEP: template %r left out, it issues certificates without expiry", template.name)
+            continue
         if issues_only_capped_ekus(template):
             # WSTEP refuses it (OCSP Signing): announcing it would have the client enroll in vain
             say(logging.INFO, "XCEP: template %r left out, its EKUs are never issued to an enrollee",
@@ -347,12 +351,12 @@ def _request_hash(template, key_label=None, ca_id=None):
     the one matching its key (SHA-384 for P-384), SHA-512 for ML-DSA. Never SHA-1."""
     from services.policy_service import POLICY_DIGESTS
     from utils.issuance_defaults import BASELINE_ISSUE_KEY, default_issue_key_type, digest_for_label
-    if key_label in _MLDSA_OIDS:
-        # RFC 9882 §3.3: an ML-DSA CMS signer digests with SHA-512, the one hash it must support
-        return _HASH_ALGORITHM_OIDS['sha512']
     # A template without key issues the default of its CA and template, as WSTEP resolves it;
     # a template without a usable digest takes its key's own
     key_label = key_label or default_issue_key_type(ca_id, template_id=getattr(template, 'id', None))
+    if key_label in _MLDSA_OIDS:
+        # RFC 9882 §3.3: an ML-DSA CMS signer digests with SHA-512, the one hash it must support
+        return _HASH_ALGORITHM_OIDS['sha512']
     fallback = digest_for_label(key_label) or digest_for_label(BASELINE_ISSUE_KEY)
     digest = (getattr(template, 'digest', None) or fallback).strip().lower().replace('-', '')
     if digest not in _HASH_ALGORITHM_OIDS:

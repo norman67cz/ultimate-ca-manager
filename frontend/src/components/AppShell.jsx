@@ -23,6 +23,7 @@ import { guideHref } from '../navigation/guide'
 import { UpdatePopup } from './UpdatePopup'
 import { KofiSupportCard } from './KofiSupportCard'
 import { usePermission } from '../hooks'
+import { useAuth } from '../contexts/AuthContext'
 import { useNotification } from '../contexts/NotificationContext'
 import { useThemeColor } from '../lib/themeColor'
 import { BANNER_SLOT } from '../lib/sessionBannerSlot'
@@ -56,7 +57,12 @@ export function AppShell() {
   const messages = useNotification()
   const notice = (text) => messages?.showInfo?.(text)
   // The palette and the help are panels of the shell: opening one closes the bar's menu or panel open
-  const [commandPaletteOpen, setCommandPaletteOpen] = usePanel('palette')
+  const [paletteAsked, setCommandPaletteOpen] = usePanel('palette')
+  // Before the session check the rights are unknown and a chosen entry would open nothing: the request
+  // waits for the check and the palette shows once it has found a session
+  const { sessionChecked, isAuthenticated } = useAuth()
+  const commandPaletteOpen = paletteAsked && sessionChecked && isAuthenticated
+  const openPalette = () => setCommandPaletteOpen(true)
   // The help asked: { key } requested by the shell itself (navigation help, else the page's), { returnTo } the
   // id that takes the focus back
   const [helpOpen, setHelpOpen] = usePanel('help')
@@ -133,7 +139,7 @@ export function AppShell() {
 
   // Keyboard shortcuts
   useKeyboardShortcuts({
-    onCommandPalette: () => setCommandPaletteOpen(true)
+    onCommandPalette: openPalette
   })
 
   // ? key opens help panel (when not typing in an input)
@@ -166,7 +172,7 @@ export function AppShell() {
           pins={pins}
           onTogglePin={togglePin}
           activeId={activePage}
-          onOpenSearch={() => setCommandPaletteOpen(true)}
+          onOpenSearch={openPalette}
           onOpenHelp={openHelp}
           hasHelp={hasHelp}
           onNotice={notice}

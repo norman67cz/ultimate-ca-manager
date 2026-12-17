@@ -15,6 +15,8 @@ ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
 SHA = 'a' * 40
 IMAGE = 'sha256:' + 'b' * 64
+APPLICATION_VERSION = (ROOT / 'VERSION').read_text().strip()
+CURRENT_RELEASE_REF = 'refs/tags/active24-v' + '.'.join(APPLICATION_VERSION.split('.')[:2]) + '.4'
 
 
 @pytest.mark.parametrize('path,level', [
@@ -146,9 +148,10 @@ def test_publisher_without_explicit_approval_exits_before_docker():
 
 @pytest.mark.parametrize('requested,enabled,ref,expected', [
     ('false', '', 'refs/heads/feature/rehearsal', 0),
-    ('true', '', 'refs/tags/active24-v3.8.4', 1),
+    ('true', '', CURRENT_RELEASE_REF, 1),
     ('true', 'true', 'refs/heads/main', 1),
-    ('true', 'true', 'refs/tags/active24-v3.8.4', 0),
+    ('true', 'true', CURRENT_RELEASE_REF, 0),
+    ('true', 'true', 'refs/tags/active24-v0.0.4', 1),
 ])
 def test_actual_workflow_policy_step_and_output_protocol(tmp_path, requested, enabled, ref, expected):
     import os
@@ -168,7 +171,7 @@ def test_actual_workflow_policy_step_and_output_protocol(tmp_path, requested, en
     assert (proc.returncode == 0) == (expected == 0), proc.stderr
     if expected == 0:
         outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
-        assert outputs == {'publish': requested, 'application_version': '3.8',
+        assert outputs == {'publish': requested, 'application_version': APPLICATION_VERSION,
                            'version': ref.removeprefix('refs/tags/') if requested == 'true' else 'sha-' + SHA[:12]}
 
 

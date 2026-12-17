@@ -365,8 +365,6 @@
     "approvalsShort": "审批",
     "reportsShort": "报告",
     "auditor": "审计员",
-    "experimental": "实验性",
-    "experimentalTooltip": "此功能为实验性，可能无法按预期工作。",
     "est": "EST",
     "estShort": "EST",
     "new": "新",
@@ -484,12 +482,17 @@
         "days": "天",
         "years": "年"
       },
-      "wholeDays": "证书颁发机构的有效期以整天计：请选择天或年"
+      "wholeDays": "证书颁发机构的有效期以整天计：请选择天或年",
+      "pastEnd": "有效期必须在 9999 年 12 月 31 日之前结束"
     },
     "changeDnsProvider": "更改 DNS 提供商",
     "protocol": "协议",
     "protocolAuto": "自动（按端口）",
-    "protocolTls": "直接 TLS"
+    "protocolTls": "直接 TLS",
+    "noExpiry": "无到期时间",
+    "noExpiryOption": "无到期时间",
+    "noExpiryHint": "该证书永不过期（notAfter 9999-12-31），只有吊销才能使其失效。",
+    "noExpiryRenewHint": "续期后同样无到期时间，除非输入了有效期。"
   },
   "commandPalette": {
     "searchPlaceholder": "证书、页面或操作…",
@@ -1053,6 +1056,7 @@
       "validityFitted": "有效期已缩短为 {{days}} 天：{{ca}} 于 {{date}} 到期。",
       "dateInvalid": "请选择今天之后的结束日期。",
       "dateInvalidCa": "请选择明天到 {{date}} 之间的结束日期。",
+      "dateNoExpiry": "9999-12-31 表示无到期时间：请选择更早的结束日期。",
       "sansLegend": "备用名称（SAN）",
       "sansHint": "允许的类型：{{types}}。",
       "sansHintEnforced": "模板允许的类型：{{types}}。",
@@ -1206,7 +1210,11 @@
       "titleDuplicate": "复制证书",
       "subtitleDuplicate": "以 {{name}} 为基础：修改不同之处，然后检查请求。",
       "validityUntilDuration": "{{duration}}，至 {{date}}",
-      "subtitleFromFile": "来自 {{file}}：修改不同之处，然后检查请求。"
+      "subtitleFromFile": "来自 {{file}}：修改不同之处，然后检查请求。",
+      "validityHintEnd": "最短 60 秒，须在 9999 年 12 月 31 日之前结束。",
+      "validityRenewHintEnd": "最短 60 秒，须在 9999 年 12 月 31 日之前结束，原有效期为 {{days}}。",
+      "hintRenewValidityEnd": "默认沿用原有效期，须在 9999 年 12 月 31 日之前结束",
+      "hintValidityValueEnd": "默认 {{days}} 天，且不超过证书颁发机构的到期时间"
     },
     "tableLabel": "证书表格",
     "caption": "证书。选择名称可在检查器中打开。",
@@ -1295,7 +1303,8 @@
       "tooLarge": "该文件对于单张证书而言过大。",
       "isCa": "这是 CA 证书：请在“证书颁发机构”页面用它预填“创建 CA”。",
       "notCa": "这不是 CA 证书：请在“证书”页面用它预填“签发证书”。"
-    }
+    },
+    "renewDaysInvalidEnd": "请输入大于零的整数天数，须在 9999 年 12 月 31 日之前结束。"
   },
   "cas": {
     "chainRevoked": "上游已吊销",
@@ -1860,7 +1869,10 @@
       "optionUntil": "{{name}} ({{kind}}，有效期至 {{date}})",
       "optionUnderUntil": "{{name}} ({{kind}}，上级：{{parent}}，有效期至 {{date}})",
       "withId": "{{label}} #{{id}}"
-    }
+    },
+    "validityDaysHelpEnd": "至少 1 天，须在 9999 年 12 月 31 日之前结束。中间 CA 的有效期不会超过其上级 CA。",
+    "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280)：该 CA 永不过期，只有吊销才能使其失效。此后它可以签发无到期时间的证书。",
+    "noExpiryRefused": "无到期时间需要根 CA，或无到期时间的上级 CA，且不能处于 CA/Browser Forum 模式。"
   },
   "csrs": {
     "uploadCSR": "上传 CSR",
@@ -2206,7 +2218,8 @@
         "qcTypes": "编辑器不提供的 QC 类型或语义",
         "qcOther": "模板范围之外的 qcStatements {{list}}"
       }
-    }
+    },
+    "noExpiryHint": "由此模板签发的证书永不过期，仅限在无到期时间的 CA 下使用。此类模板不能用于 ACME、SCEP 或 Windows 注册配置文件。"
   },
   "users": {
     "securityKeys": {
@@ -3818,6 +3831,34 @@
     "batchStopping": "将在当前主机完成后停止：已完成 {{done}} / {{total}}，最多还需约 {{left}}",
     "batchStop": "停止",
     "batchOutcome": "已检查 {{checked}} / {{total}} · 失败 {{failed}} · 有问题 {{issues}}",
+    "batchSave": "保存列表中的证书",
+    "batchSaveHosts_one": "列表中有 {{count}} 个主机返回了证书。",
+    "batchSaveHosts_other": "列表中有 {{count}} 个主机返回了证书。",
+    "batchIncludeChainHint": "适用于列表中的每个主机。下载：每个文件包含服务器证书，以及其签发路径上的 CA 证书（不含自签名根证书）。导入：这些路径上的 CA 证书（包括根证书）也会各一次加入信任存储。",
+    "batchImporting": "正在导入：已发送 {{done}} / {{total}}",
+    "batchImportSummary": "已导入 {{imported}} · 已存在 {{already}} · 失败 {{failed}} · 未发送 {{notSent}}",
+    "batchNotSent": "未发送",
+    "batchSameAs": "与 {{host}} 的证书相同，仅发送一次",
+    "batchConfirmTitle": "导入列表中的证书",
+    "batchConfirmLeaves_one": "将导入 {{count}} 张服务器证书。",
+    "batchConfirmLeaves_other": "将导入 {{count}} 张服务器证书。",
+    "batchConfirmIdentical_one": "{{count}} 个主机提供的证书与列表中另一主机相同：只发送一次。",
+    "batchConfirmIdentical_other": "{{count}} 个主机提供的证书与列表中另一主机相同：各只发送一次。",
+    "batchConfirmCas_one": "其中 {{count}} 张是 CA 证书：",
+    "batchConfirmCas_other": "其中 {{count}} 张是 CA 证书：",
+    "batchConfirmBlocked": "未发送：{{hosts}}。",
+    "batchChainNeedsTruststore": "将证书链添加到信任存储需要 write:truststore 权限：仅会导入服务器证书。",
+    "batchConfirmTrust_one": "将向信任存储添加 {{count}} 张 CA 证书。UCM 仅按名称将其置于签发路径上，未验证签名，而添加到信任存储的根证书会成为信任锚：导入前请将每个指纹与您信任的来源比对。",
+    "batchConfirmTrust_other": "将向信任存储添加 {{count}} 张不同的 CA 证书。UCM 仅按名称将它们置于签发路径上，未验证签名，而添加到信任存储的根证书会成为信任锚：导入前请将每个指纹与您信任的来源比对。",
+    "batchConfirmTrustList": "将加入信任存储的 CA 证书",
+    "trustSelfSigned": "自签名根证书",
+    "trustNotSelfSigned": "非自签名",
+    "batchPresentedBy_one": "由 {{count}} 个主机提供",
+    "batchPresentedBy_other": "由 {{count}} 个主机提供",
+    "batchConfirmImport_one": "导入 {{count}} 张证书",
+    "batchConfirmImport_other": "导入 {{count}} 张证书",
+    "keepResults": "保留当前结果",
+    "keepResultsHint": "已检查的主机会加入下方列表：新主机添加到末尾，列表中已有的主机会重新检查并更新其行。",
     "colHost": "主机",
     "stateFailed": "失败",
     "stateChecking": "检查中",
@@ -8008,7 +8049,8 @@
       "hsmKeyHelper": "HSM 上的 SSH CA 使用未被其他 CA 占用的 RSA 或 ECDSA P-256/P-384/P-521 签名密钥。请在 HSM 管理中添加或同步密钥。",
       "hsmNoUsableKeys": "此提供商没有空闲的 RSA 或 ECDSA 签名密钥。一个 HSM 密钥只能支撑一个 CA，无论是 X.509 还是 SSH。",
       "hsmDerivedKey": "来自 HSM 的密钥类型：{{keyType}}",
-      "hsmNeedsRead": "在 HSM 密钥上创建 SSH CA 需要 read:hsm 权限。"
+      "hsmNeedsRead": "在 HSM 密钥上创建 SSH CA 需要 read:hsm 权限。",
+      "maxTtlHint": "0 或留空：无上限，并且可以签发无到期时间的证书。超出上限的请求将被拒绝。"
     },
     "searchPlaceholder": "搜索 SSH CA…",
     "downloadSetupScript": "下载配置脚本",
@@ -8038,7 +8080,8 @@
     "actionsTitle": "SSH CA 操作",
     "agent": "SSH 代理",
     "agentUserDescription": "安装代理：sshd 读取此 CA 的 KRL（每 15 分钟拉取一次），因此已吊销的证书会被拒绝。",
-    "agentHostDescription": "使用注册令牌注册服务器：服务器获得此 CA 的主机证书并自动续期。请在 SSH 主机中创建令牌。"
+    "agentHostDescription": "使用注册令牌注册服务器：服务器获得此 CA 的主机证书并自动续期。请在 SSH 主机中创建令牌。",
+    "noMaximum": "无上限"
   },
   "sshCertificates": {
     "title": "SSH 证书",
@@ -8130,7 +8173,9 @@
     "pageRange": "第 {{start}}–{{end}} 个，共 {{count}} 个 SSH 证书",
     "grants": "主体和选项",
     "moreActions": "{{name}} 的其他操作",
-    "actionsTitle": "SSH 证书操作"
+    "actionsTitle": "SSH 证书操作",
+    "noExpiryWarning": "该证书永不过期：只有部署在服务器上的 KRL 才能将其撤销。",
+    "endPastLast": "日期必须早于 9999-12-31T23:59:59Z，该时刻保留给无到期时间。"
   },
   "sshHosts": {
     "title": "SSH 主机",
@@ -9595,6 +9640,7 @@
       "ca_key_rsa_size": "CA 密钥为 RSA-{{bits}}：至少 2048 位，且为 8 的倍数",
       "ca_revocation_reason_missing": "已吊销但没有本模式会发布的原因的 CA 证书：{{cas}}。请先为每个证书附上原因再次吊销",
       "ca_ski_missing": "CA 证书没有供其签发证书引用的 subjectKeyIdentifier",
+      "ca_without_expiry": "CA 证书没有到期时间 (notAfter 99991231235959Z)",
       "caa": "{{name}}：其 CAA 记录未指定此 CA，或查询失败（{{reason}}）",
       "caa_identity_missing": "未配置 CAA 签发者域名 (acme_caa_identifiers 或 acme_public_vhost)：CA 无法判断 CAA 记录是否指定了它",
       "cdp_not_http": "CRL 分发点 {{url}} 不是 http",

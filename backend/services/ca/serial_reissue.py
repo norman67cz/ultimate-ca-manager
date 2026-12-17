@@ -8,7 +8,6 @@ import base64
 import hashlib
 import logging
 import math
-from datetime import timedelta
 from typing import Optional
 
 from cryptography import x509
@@ -21,7 +20,6 @@ from utils.datetime_utils import cert_not_before, to_naive_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
-MAX_VALIDITY_DAYS = 36500
 
 
 class ReissueRefused(Exception):
@@ -180,8 +178,9 @@ def validity_from(value) -> Optional[int]:
     """Days asked for, None for the remaining validity; ValueError for anything else."""
     if value is None or value == '':
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_VALIDITY_DAYS:
-        raise ValueError(f'validity_days must be a whole number of days between 1 and {MAX_VALIDITY_DAYS}')
+    from utils.validity import days_rule, validity_days_in_range
+    if isinstance(value, bool) or not isinstance(value, int) or not validity_days_in_range(value):
+        raise ValueError(f'validity_days must be a whole number of days ({days_rule()})')
     return value
 
 
@@ -208,8 +207,13 @@ def reissue(ca: CA, username: str = 'system', *, validity_days: Optional[int] = 
             'Confirm to reissue anyway.', details={'aki_serial_bound': bound})
 
     now = utc_now()
-    not_after = (now + timedelta(days=validity_days) if validity_days
-                 else to_naive_utc(old.not_valid_after_utc))
+    from utils.validity import SECONDS_PER_DAY, ValidityOutOfRange, end_after
+    try:
+        # Days accepted at the route's clock still end before 9999-12-31T23:59:59Z at this one
+        not_after = (end_after(now, validity_days * SECONDS_PER_DAY) if validity_days
+                     else to_naive_utc(old.not_valid_after_utc))
+    except ValidityOutOfRange as e:
+        raise ReissueRefused(str(e), 400) from e
     if not_after <= now:
         raise ReissueRefused('The CA certificate has expired: choose a validity for the new certificate')
 
