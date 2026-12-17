@@ -6,6 +6,8 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ### Changed
 
+- Follow-up image security patch: select the official curl backport for CVE-2026-12064/CVE-2026-8458 and refresh global pip for its vendored urllib3 fixes CVE-2026-97687/CVE-2026-97689. Application requirements and security policy remain unchanged.
+
 - Temporary image security patch: select the official Debian trixie-backports OpenSSH GSSAPI client and its shared tools to address CVE-2026-60002. Other runtime packages retain the stable suite; no application requirements or CI security exceptions change. This patch is separate from the completed CI/CD optimization.
 
 - Reserve the existing UCM UID 1000 and GID 998 before runtime package installation, preserving access to existing group-owned volumes without changing their ownership.
