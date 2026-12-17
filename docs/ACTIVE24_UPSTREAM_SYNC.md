@@ -12,9 +12,15 @@ an already deployed release. Record both explicitly.
 | ACTIVE24 DNS | Independent provider module and tests; two-line registry registration; cleanup failure propagation in ACME client; upgrade test | Upstream ships equivalent provider and exact-value cleanup/error behavior |
 | Private Local ACME namespaces | Local ACME FQDN policy in `backend/api/acme/acme_api.py`, EAB suffix matching in `backend/models/acme_models.py`, corresponding tests | Upstream supports the same suffix policy without weakening CABF refusals |
 | Temporary WebAuthn fix | Frontend assertion timeout, localized errors, login/lock/2FA tests | Upstream removes both short deadlines and passes the existing regression tests |
+| Temporary OpenSSH image fix | Existing Dockerfile selects `openssh-client-gssapi/trixie-backports` and its shared `ssh-keygen` tools; standalone sysusers avoids a systemd service. Only OpenSSH is selected from backports, using Debian archive signatures. | Stable Debian supplies the CVE-2026-60002 fix with equivalent GSSAPI/KRL behavior, or upstream adopts an equivalent tested package selection |
 | Distribution adapter | Source-built frontend stage and OCI labels in existing Dockerfile, `.dockerignore`, fork workflow/scripts and documentation | Equivalent upstream mechanism can produce the same tested ACTIVE24 image |
 
-Application dependencies and runtime base images remain upstream-owned. Do not copy
+Application dependencies and runtime base images remain upstream-owned. The temporary
+OpenSSH package selection is a narrow exception, using distribution-maintained binaries
+instead of a fork-owned OpenSSH build. Backports have best-effort maintenance and must
+be rechecked during upstream synchronization. See the [Debian package](https://packages.debian.org/trixie-backports/openssh-client-gssapi)
+and [advisory](https://security-tracker.debian.org/tracker/CVE-2026-60002).
+Do not copy
 the Dockerfile or dependency manifests into a parallel distribution. A dependency
 update needs its own security/compatibility assessment; a failing scan remains a
 release blocker while awaiting the upstream fix.
