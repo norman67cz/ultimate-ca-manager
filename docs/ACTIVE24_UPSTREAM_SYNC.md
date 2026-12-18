@@ -31,9 +31,12 @@ and ensurepip; a new tag or a smaller scanner count alone is not proof of a fix.
 Review stable package advisories, the declared Python image and upstream UCM before
 each proposed release. Record immutable revisions/digests, availability of a fix,
 application exposure and compatibility evidence. Keep detailed risk decisions
-private. The proposed risk-acceptance policy is a separate, unapproved design:
-it changes neither the current HIGH/CRITICAL gate nor publication authorization.
-Production publication remains disabled; no individual exception is active.
+private. The owner-approved [release risk policy](ACTIVE24_RELEASE_RISK_POLICY.md) separates
+external dependencies from upstream and fork source findings without changing the
+scanner reports. Ordinary external HIGH findings are recorded; CRITICAL require
+individual assessment. The owner accepted CVE-2026-60002 for the proposed 3.9 release;
+its exact-image record and final publication authorization remain required.
+Production publication remains disabled.
 
 ## Patch ownership
 
