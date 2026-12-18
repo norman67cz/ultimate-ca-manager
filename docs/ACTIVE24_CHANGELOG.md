@@ -6,6 +6,8 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ### Changed
 
+- PR #10 merged on 2026-12-18: standard Debian stable runtime selection is restored, with UID 1000/GID 998 retained. The curl/global-pip proposal remains unmerged. Document the thin-fork maintenance baseline and retain the existing blocking security gate; no production image is published.
+
 - Return OpenSSH to the standard Debian stable package selection following upstream UCM #505. Remove the temporary backports source and explicit sysusers dependency; retain UID 1000/GID 998 reservation before package installation. The unmerged curl/global-pip proposal in PR #9 is retired. This reduces distribution divergence; it does not mark remaining vulnerabilities fixed or bypass the image security gate.
 
 - Reserve the existing UCM UID 1000 and GID 998 before runtime package installation, preserving access to existing group-owned volumes without changing their ownership.
