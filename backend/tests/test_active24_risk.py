@@ -9,9 +9,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts/ci'))
 from active24_ci import file_hash
+import active24_risk as risk
 from active24_risk import check, evaluate, freshness, owner_bundle
 from active24_scan import seal
 from tests.test_active24_scan import candidate_fixture, ROOT
+
+
+@pytest.fixture(autouse=True)
+def synthetic_reviewed_unknown(monkeypatch):
+    key = ('image-scan.json', 'debian', 'fixture', 'CVE-fixture', 'fixture', '1.0')
+    value = {'severity': 'UNKNOWN', 'fixed_version': ''}
+    monkeypatch.setattr(risk, 'REVIEWED_UNKNOWN', frozenset({risk.unknown_fingerprint(key, value)}))
 
 
 def bundle_fixture(candidate, scan_hash):
@@ -230,3 +238,17 @@ def test_known_exploitation_overrides_inherited_unknown(tmp_path):
     record = decision(key, 'UNKNOWN', kind='assessment'); record['exposure'] = 'exploitable'
     bundle['decisions'] = [record]
     with pytest.raises(ValueError, match='R01/R02'): evaluate(tmp_path, candidate, bundle, scan_hash)
+
+
+def test_newly_disclosed_unknown_in_both_images_still_needs_owner_assessment(tmp_path):
+    candidate, key, bundle, scan_hash = setup(tmp_path, 'UNKNOWN')
+    for name in ['image-scan.json', 'production-scan.json']:
+        data = json.loads((tmp_path/name).read_text())
+        data['Results'][0]['Vulnerabilities'] = [{'VulnerabilityID':'CVE-newly-disclosed',
+            'PkgName':'fixture', 'InstalledVersion':'1.0', 'Severity':'UNKNOWN'}]
+        (tmp_path/name).write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='lack individual'):
+        evaluate(tmp_path, candidate, bundle, scan_hash)
+    key[3] = 'CVE-newly-disclosed'
+    bundle['decisions'] = [decision(key, 'UNKNOWN', kind='assessment')]
+    assert evaluate(tmp_path, candidate, bundle, scan_hash)['new_or_uncomparable'] == 1

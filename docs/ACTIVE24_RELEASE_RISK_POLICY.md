@@ -121,8 +121,10 @@ approved non-blocking evidence for the 19 existing occurrences only when their
 identity and fix state match production 3.8.3 and no known circumstances require
 stricter treatment. The comparison checks CVE, component, installed version,
 severity and fix state; library locations must also match (OS target image names
-may differ). New, changed or uncomparable UNKNOWN findings require an individual
-owner assessment. They cannot use an automatic exemption or a HIGH/CRITICAL risk
+may differ). The decision policy also pins fingerprints of exactly those 19 reviewed
+occurrences. A newly disclosed UNKNOWN requires individual assessment even when
+a newer database reports it in both production and the candidate. New, changed
+or uncomparable UNKNOWN findings require an individual owner assessment. They cannot use an automatic exemption or a HIGH/CRITICAL risk
 acceptance. Missing, invalid or incomplete scanner evidence still blocks.
 
 The authenticated review and derived `risk-summary.json` are archived with release
