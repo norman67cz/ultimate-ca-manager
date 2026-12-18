@@ -147,20 +147,12 @@ RUN groupadd -r -g 998 ucm && \
 # Apply published Debian updates, then install only runtime dependencies. A release passes its run id
 # so this layer never comes from the build cache with the updates of an older build.
 ARG UCM_APT_REFRESH
-# Temporary ACTIVE24 patch: trixie has no fix for CVE-2026-60002. Use only
-# the official OpenSSH backport; the GSSAPI variant preserves the old client's
-# capabilities, and openssh-common supplies ssh-keygen for UCM's KRL service.
-RUN printf '%s\n' 'Types: deb' 'URIs: https://deb.debian.org/debian' \
-    'Suites: trixie-backports' 'Components: main' \
-    'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
-    > /etc/apt/sources.list.d/openssh-backports.sources \
-    && export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get upgrade -y --no-install-recommends \
+RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     openssl \
-    openssh-client-gssapi/trixie-backports \
-    systemd-standalone-sysusers \
+    openssh-client \
     softhsm2 \
     opensc \
     libpcsclite1 \
