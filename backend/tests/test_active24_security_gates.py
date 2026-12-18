@@ -38,10 +38,10 @@ def test_reruns_cannot_reuse_first_attempt_evidence(monkeypatch, attempt):
         ci.execution_context(SHA)
 
 
-@pytest.mark.parametrize('case,expected', [('clean', 0), ('frontend-high', 1), ('scanner-failure', 2),
+@pytest.mark.parametrize('case,expected', [('clean', 0), ('frontend-high', 0), ('scanner-failure', 2),
                                         ('scanner-missing', 127), ('empty-output', 1), ('missing-coverage', 1),
                                         ('missing-python', 1)])
-def test_scanner_failures_and_frontend_findings_block(tmp_path, case, expected):
+def test_scanner_errors_block_but_complete_findings_reach_policy(tmp_path, case, expected):
     from tests.test_active24_scan import candidate_fixture
     candidate_fixture(tmp_path)
     source = tmp_path / 'fixtures'
@@ -58,7 +58,9 @@ assert not any(k.startswith('TRIVY_') for k in os.environ)
 assert json.loads(Path(args[args.index('--config')+1]).read_text()) == {}
 if case=='scanner-failure':sys.exit(2)
 if case=='scanner-missing':sys.exit(127)
-if '--download-db-only' in args:sys.exit(0)
+if '--download-db-only' in args:
+    db=Path(args[args.index('--cache-dir')+1])/'db/trivy.db'
+    db.parent.mkdir(parents=True); db.write_bytes(b'fixture database'); sys.exit(0)
 source=Path(SOURCE)
 if 'version' in args:
     print((source/'scanner-version.json').read_text());sys.exit(0)
@@ -70,7 +72,7 @@ if out.name.endswith('-scan.json'):
     if case=='missing-python' and kind=='debian':report['Results']=[{'Type':'debian'}]
     if case=='missing-coverage':report['Results']=[]
     if case=='frontend-high' and 'fs' in args and '--exit-code' in args:
-        report['Results'][0]['Vulnerabilities']=[{'Severity':'HIGH'}]
+        report['Results'][0]['Vulnerabilities']=[{'VulnerabilityID':'CVE-fixture','PkgName':'fixture','InstalledVersion':'1','Severity':'HIGH'}]
 out.write_text(json.dumps(report))
 '''.replace('CASE', repr(case)).replace('SOURCE', repr(str(source))))
     scanner.chmod(0o755)
@@ -79,7 +81,13 @@ out.write_text(json.dumps(report))
                                            'TRIVY_PKG_TYPES': 'os', 'TRIVY_CONFIG': 'untrusted.yaml'},
                             capture_output=True, text=True)
     assert result.returncode == expected, result.stderr
-    assert (tmp_path / 'scan-completed-at.txt').exists() == (case == 'clean')
+    assert (tmp_path / 'scan-completed-at.txt').exists() == (case in {'clean', 'frontend-high'})
+    if case == 'frontend-high':
+        from active24_scan import verify
+        from active24_ci import file_hash
+        candidate = json.loads((tmp_path / 'candidate.json').read_text())
+        assert (tmp_path / 'image-scan.json').is_file() and (tmp_path / 'production-scan.json').is_file()
+        verify(tmp_path, candidate, file_hash(tmp_path / 'security-evidence.json'))
 
 
 def test_release_build_rejects_shared_cache_and_forces_fresh_inputs():
@@ -239,7 +247,7 @@ def test_release_missing_prior_history_does_not_skip_attribution(monkeypatch):
 def test_publisher_requires_environment_credential_without_github_token_fallback():
     job = load('build-active24-image.yml')['jobs']['publish']
     assert job['environment'] == 'active24-production'
-    assert job['permissions'] == {'contents': 'read'}
+    assert job['permissions'] == {'contents': 'read', 'actions': 'read'}
     login = next(s for s in job['steps'] if s.get('uses', '').startswith('docker/login-action@'))
     assert login['with']['password'] == '${{ secrets.ACTIVE24_GHCR_TOKEN }}'
     assert 'GITHUB_TOKEN' not in json.dumps(job)

@@ -5,6 +5,39 @@ The upstream base of deployed ACTIVE24 3.8.3 is UCM 3.8 commit
 `3d2542dd3e2487b967a96d9b8840df33af72743c`. A newer remote main is not the base of
 an already deployed release. Record both explicitly.
 
+## Current thin-fork baseline (2026-12-18)
+
+PR #10 was squash-merged as `9e915cd27d1af9d039af8e4a9dd9ddb229580d9e`.
+Its tree `20fe5c2ba2af5633035f61c939e3c6d154659d07` exactly matches accepted
+PR head `63e71132656ecd43dba84ff77ceb6ac69e7f508f` (31 required CI jobs
+successful). This establishes source-tree equivalence; it does not rebind the
+candidate's provenance or release evidence to the squash commit. A future release
+must satisfy the existing SHA-bound gate for its own approved source commit.
+
+The upstream base remains UCM 3.9, commit
+`2b613b74c01cacf93d8b944d0e2ae1d0a277d653`. The two fork-owned functional
+features are ACTIVE24 DNS-01 and private Local ACME namespaces. Keep the temporary
+WebAuthn compatibility fix, fixed volume identity and isolated Active24 CI/distribution
+integration separately reviewable; they do not justify separate ownership of
+upstream application dependencies.
+
+The runtime now follows Debian stable. The OpenSSH backport is retired; PR #9's
+curl/global-pip changes were closed without merge and its branch/test evidence
+retained. Do not prepare additional distribution security overrides in this phase.
+Prefer ordinary stable/security packages, upstream Python base refreshes and
+upstream UCM releases. Verify actual installed copies, including global/venv pip
+and ensurepip; a new tag or a smaller scanner count alone is not proof of a fix.
+
+Review stable package advisories, the declared Python image and upstream UCM before
+each proposed release. Record immutable revisions/digests, availability of a fix,
+application exposure and compatibility evidence. Keep detailed risk decisions
+private. The owner-approved [release risk policy](ACTIVE24_RELEASE_RISK_POLICY.md) separates
+external dependencies from upstream and fork source findings without changing the
+scanner reports. Ordinary external HIGH findings are recorded; CRITICAL require
+individual assessment. The owner accepted CVE-2026-60002 for the proposed 3.9 release;
+its exact-image record and final publication authorization remain required.
+Production publication remains disabled.
+
 ## Patch ownership
 
 | Patch | Purpose and integration points | Removal condition |

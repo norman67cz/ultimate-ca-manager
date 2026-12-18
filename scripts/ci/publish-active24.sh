@@ -8,14 +8,14 @@ sha=${2:?source SHA required}
 tag=${3:?release tag required}
 [[ "${UCM_PUBLISH_APPROVED:-false}" = true ]] || { echo 'Publication not approved' >&2; exit 2; }
 [[ "$tag" =~ ^active24-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
-: "${EXPECTED_IMAGE_ID:?trusted build output required}" "${EXPECTED_ARCHIVE_SHA:?trusted archive hash required}"
+: "${EXPECTED_IMAGE_ID:?trusted build output required}" "${EXPECTED_ARCHIVE_SHA:?trusted archive hash required}" "${EXPECTED_RISK_SHA:?trusted protected gate review required}"
 scripts/ci/build-active24.sh verify "$out" "$sha"
 python3 - "$out" "$tag" <<'PY'
-import json,sys
+import json,sys,os
 from pathlib import Path
 sys.path.insert(0, 'scripts/ci')
 from active24_ci import release_gate, execution_context
-from active24_scan import verify as verify_security
+from active24_risk import check as verify_risk
 from active24_python import verify as verify_python
 data=json.loads(Path(sys.argv[1], 'candidate.json').read_text())
 if data['version'] != sys.argv[2] or data['dirty'] is not False:
@@ -31,7 +31,8 @@ for job in ('regression', 'candidate', 'smoke'):
     if json.loads(jobs.get(job, {}).get('outputs', {}).get('context', 'null')) != context:
         raise SystemExit('Evidence from a different workflow run or attempt')
 verify_python(sys.argv[1], jobs.get('regression', {}).get('outputs', {}).get('validation_sha', ''))
-verify_security(sys.argv[1], data, jobs.get('candidate', {}).get('outputs', {}).get('scan_sha', ''))
+verify_risk(sys.argv[1], jobs.get('candidate', {}).get('outputs', {}).get('scan_sha', ''),
+            receipt_hash=os.environ['EXPECTED_RISK_SHA'])
 if jobs.get('policy', {}).get('outputs', {}).get('publish') != 'true':
     raise SystemExit('A rehearsal is not publication authorization')
 release_gate(data['sha'], jobs, jobs['regression']['outputs']['validated_sha'],
@@ -85,6 +86,9 @@ tag = 'refs/tags/' + sys.argv[3]
 if rows.get('refs/heads/main') != sys.argv[2] or rows.get(tag + '^{}', rows.get(tag)) != sys.argv[2]:
     raise SystemExit('Release tag/main changed before publication')
 PYREF
+# Re-evaluate freshness/expiry after staging as well; waiting never extends approval.
+scan_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["jobs"]["candidate"]["outputs"]["scan_sha"])' "$out/release-gate.json")
+python3 scripts/ci/active24_risk.py "$out" --scan-hash "$scan_sha" --receipt-hash "$EXPECTED_RISK_SHA"
 record production_started
 # Same local verified OCI graph, never a new build or a pull of a mutable tag.
 docker tag "$image" "$target"

@@ -44,9 +44,24 @@ console. Do not reveal provider credentials or save changes:
 ACTIVE24 DNS uses Python requests; Local ACME namespace changes do not introduce
 native SSH/curl execution. Built-in SSH deployment uses Paramiko, and KRL creation
 uses local ssh-keygen. Custom hooks are a separate upstream facility: installed
-root-owned executable hooks may be invoked by configured ACME orders. Their actual
-production use remains UNKNOWN until the owner completes the checks above.
+root-owned executable hooks may be invoked by configured ACME orders. Record actual use separately for each installation after the owner completes
+the checks above; the diagnostic alone cannot establish that a path is unreachable.
 
 Record the image revision, date, aggregate results and remaining unknowns internally.
 Do not treat low exposure as a repaired vulnerability or a passing security gate.
 Production publication remains disabled; no exception is introduced by this procedure.
+
+## Scope of owner confirmation
+
+Keep dated owner statements and diagnostic observations in the private risk
+register, together with the installation identity and observed image identity.
+Distinguish a reported result from an independently executed diagnostic. Do not
+infer unrelated tool usage from a statement about SSH scripts or Python package
+installation. Reconfirm after changes to the image, provider, hooks, tools, runtime
+permissions or network exposure.
+
+Installation-specific non-use can support that installation's exposure assessment.
+It does not describe recipients of a publicly distributed image and must not be
+used as a global scanner correction or release exception. The original vulnerable
+component and raw scanner finding remain recorded. Owner confirmation of an
+operational fact is not approval of a vulnerability exception or publication.

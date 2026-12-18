@@ -304,6 +304,11 @@ def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, c
     write_scan_fixture(out, data)
     seal(out, ROOT / 'frontend/package-lock.json')
     jobs['candidate']['outputs']['scan_sha'] = ci.file_hash(out / 'security-evidence.json')
+    from tests.test_active24_risk import review_fixture
+    receipt = {'schema': 1, 'context': data['context'],
+               'reviews': review_fixture(data, jobs['candidate']['outputs']['scan_sha'])}
+    (out / 'risk-review.json').write_text(json.dumps(receipt))
+    risk_sha = ci.file_hash(out / 'risk-review.json')
     if case == 'tampered-scan':
         (out / 'image-scan.json').write_text('{}')
     jobs['policy']['outputs']['publish'] = 'false' if case == 'rehearsal' else 'true'
@@ -362,7 +367,7 @@ urllib.request.build_opener=lambda *a:Transport()
 """)
     log = tmp_path / 'docker-calls'
     env = {**os.environ, 'PATH': f'{bindir}:' + os.environ['PATH'], 'DOCKER_CALLS': str(log),
-           'UCM_PUBLISH_APPROVED': 'true', 'EXPECTED_IMAGE_ID': image,
+           'UCM_PUBLISH_APPROVED': 'true', 'EXPECTED_IMAGE_ID': image, 'EXPECTED_RISK_SHA': risk_sha,
            'PYTHONPATH': str(bindir), 'ACTIVE24_GHCR_USER': 'fixture', 'ACTIVE24_GHCR_TOKEN': 'fixture',
            'EXPECTED_ARCHIVE_SHA': data['archive_sha256'], 'PYTHONOPTIMIZE': '1'}
     proc = subprocess.run(['bash', str(ROOT / 'scripts/ci/publish-active24.sh'), str(out), SHA, data['version']],

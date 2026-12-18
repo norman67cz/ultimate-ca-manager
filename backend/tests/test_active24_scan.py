@@ -1,4 +1,5 @@
 """Scanner evidence is not trusted merely because the scanner exited zero."""
+from datetime import datetime, timedelta, timezone
 import copy
 import json
 from pathlib import Path
@@ -14,9 +15,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def write_scan_fixture(out, candidate):
+    now = datetime.now(timezone.utc)
     version = {'Version': '0.70.0', 'VulnerabilityDB': {'Version': 2,
-        'UpdatedAt': '2026-12-14T07:10:00Z', 'NextUpdate': '2026-12-15T07:10:00Z',
-        'DownloadedAt': '2026-12-14T08:00:00Z'}}
+        'UpdatedAt': (now - timedelta(hours=2)).isoformat(), 'NextUpdate': (now + timedelta(hours=10)).isoformat(),
+        'DownloadedAt': (now - timedelta(hours=1)).isoformat()}}
     (out / 'scanner-version.json').write_text(json.dumps(version))
     for name in ['image', 'frontend']:
         report = {'SchemaVersion': 2, 'Trivy': {'Version': '0.70.0'},
@@ -30,10 +32,19 @@ def write_scan_fixture(out, candidate):
         (out / (name + '-sbom.cdx.json')).write_text(json.dumps({'bomFormat': 'CycloneDX', 'components': [{'name': 'fixture'}],
             'metadata': {'component': {'name': report['ArtifactName']}}}))
 
+    from active24_risk import BASELINE
+    production = json.loads((out / 'image-scan.json').read_text())
+    production.update(ArtifactName=BASELINE, Metadata={'RepoDigests': [BASELINE],
+                      'ImageConfig': {'architecture': 'amd64', 'os': 'linux'}})
+    (out / 'production-scan.json').write_text(json.dumps(production))
+    (out / 'scan-execution.json').write_text(json.dumps(dict(baseline=BASELINE, platform='linux/amd64',
+        db_before='d'*64, db_after='d'*64, started_at=(now-timedelta(minutes=2)).isoformat(),
+        completed_at=(now-timedelta(minutes=1)).isoformat())))
+
 
 def candidate_fixture(out):
     candidate = {'sha': 'a' * 40, 'image_id': 'sha256:' + 'b' * 64, 'archive_sha256': 'c' * 64,
-                 'context': execution_context('a' * 40),
+                 'context': execution_context('a' * 40), 'oci': {'root_digest': 'sha256:' + 'b'*64},
                  'inputs': {'frontend/package-lock.json': file_hash(ROOT / 'frontend/package-lock.json')}}
     (out / 'candidate.json').write_text(json.dumps(candidate))
     write_scan_fixture(out, candidate)

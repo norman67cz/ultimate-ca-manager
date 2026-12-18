@@ -12,7 +12,7 @@ import sys
 from active24_ci import execution_context, file_hash
 
 FILES = ('image-scan.json', 'frontend-scan.json', 'scanner-version.json',
-         'image-sbom.cdx.json', 'frontend-sbom.cdx.json')
+         'image-sbom.cdx.json', 'frontend-sbom.cdx.json', 'production-scan.json', 'scan-execution.json')
 
 
 def validate_reports(out, candidate):
@@ -25,14 +25,20 @@ def validate_reports(out, candidate):
         timestamp = datetime.fromisoformat(db.get(key, '').replace('Z', '+00:00'))
         if timestamp.tzinfo is None or timestamp.year < 2020:
             raise ValueError('Missing/invalid vulnerability database timestamp')
+    from active24_risk import freshness
+    from datetime import timezone
+    freshness(version, json.loads((out / 'scan-execution.json').read_text()), datetime.now(timezone.utc))
     reports = {}
-    for name, kinds in [('frontend-scan.json', {'npm'}), ('image-scan.json', {'debian', 'python-pkg'})]:
+    for name, kinds in [('frontend-scan.json', {'npm'}), ('image-scan.json', {'debian', 'python-pkg'}),
+                        ('production-scan.json', {'debian', 'python-pkg'})]:
         report = json.loads((out / name).read_text())
         results = report.get('Results')
         if (report.get('SchemaVersion') != 2 or report.get('Trivy', {}).get('Version') != version['Version']
                 or not isinstance(results, list) or not kinds.issubset({r.get('Type') for r in results})):
             raise ValueError('Missing/inconsistent scanner coverage: ' + name)
         for result in results:
+            if result.get('Type') not in kinds:
+                raise ValueError('Unclassified scanner result; assess origin before release')
             if result.get('Type') in kinds:
                 packages = result.get('Packages')
                 expected_class = 'os-pkgs' if result['Type'] == 'debian' else 'lang-pkgs'
@@ -41,15 +47,21 @@ def validate_reports(out, candidate):
                         or any(not p.get('Name') or not p.get('Version') for p in packages)):
                     raise ValueError('Empty/incomplete package coverage: ' + name)
             for vulnerability in result.get('Vulnerabilities') or []:
-                if (not vulnerability.get('VulnerabilityID')
+                if (not vulnerability.get('VulnerabilityID') or not vulnerability.get('PkgName')
+                        or not vulnerability.get('InstalledVersion')
                         or vulnerability.get('Severity') not in {'UNKNOWN', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'}):
                     raise ValueError('Malformed vulnerability record: ' + name)
-        if any(v.get('Severity') in {'HIGH', 'CRITICAL'} for r in results for v in (r.get('Vulnerabilities') or [])):
-            raise ValueError('Blocking vulnerability in scanner output: ' + name)
         if name == 'image-scan.json':
             if (report.get('ArtifactType') != 'container_image' or report.get('ArtifactName') != candidate['image_id']
                     or report.get('Metadata', {}).get('ImageID') != candidate['image_id']):
                 raise ValueError('Scanner inspected another image')
+        elif name == 'production-scan.json':
+            from active24_risk import BASELINE
+            if (report.get('ArtifactType') != 'container_image' or report.get('ArtifactName') != BASELINE
+                    or BASELINE not in report.get('Metadata', {}).get('RepoDigests', [])
+                    or report['Metadata'].get('ImageConfig', {}).get('architecture') != 'amd64'
+                    or report['Metadata'].get('ImageConfig', {}).get('os') != 'linux'):
+                raise ValueError('Scanner inspected another production baseline/platform')
         elif report.get('ArtifactType') != 'filesystem' or report.get('ArtifactName') != 'frontend/package-lock.json':
             raise ValueError('Scanner inspected another frontend lockfile')
         reports[name] = report
@@ -70,7 +82,7 @@ def seal(out, lockfile=Path('frontend/package-lock.json')):
     if file_hash(lockfile) != candidate['inputs']['frontend/package-lock.json']:
         raise ValueError('Frontend lockfile differs from candidate source')
     version = validate_reports(out, candidate)
-    evidence = {'schema': 1, 'context': candidate['context'], 'image_id': candidate['image_id'],
+    evidence = {'schema': 2, 'context': candidate['context'], 'image_id': candidate['image_id'],
                 'candidate_sha256': file_hash(out / 'candidate.json'),
                 'archive_sha256': candidate['archive_sha256'], 'scanner': version,
                 'frontend_sha256': file_hash(lockfile), 'files': {p: file_hash(out / p) for p in FILES}}
@@ -82,7 +94,7 @@ def verify(out, candidate, expected_hash):
     if not expected_hash or file_hash(out / 'security-evidence.json') != expected_hash:
         raise ValueError('Security evidence differs from successful candidate job')
     evidence = json.loads((out / 'security-evidence.json').read_text())
-    if (evidence.get('schema') != 1 or evidence.get('context') != execution_context(candidate['sha'])
+    if (evidence.get('schema') != 2 or evidence.get('context') != execution_context(candidate['sha'])
             or evidence.get('candidate_sha256') != file_hash(out / 'candidate.json')
             or evidence.get('image_id') != candidate['image_id']
             or evidence.get('archive_sha256') != candidate['archive_sha256']
