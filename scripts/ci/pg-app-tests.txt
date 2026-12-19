@@ -79,6 +79,9 @@ tests/test_migration_168*.py
 tests/test_migration_173*.py
 tests/test_migration_183*.py
 tests/test_migration_185*.py
+tests/test_ca_hsm_key_attach_concurrency.py
+tests/test_acme_proxy_order_environment.py
+tests/test_backup_acme_proxy_order_environment.py
 tests/test_ca_scope_*.py
 tests/test_builtin_role_none.py
 tests/test_ssh_serial_counter_matrix.py
