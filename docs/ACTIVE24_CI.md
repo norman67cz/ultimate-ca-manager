@@ -108,7 +108,7 @@ PR kontroluje celý `base..head`; tag release včetně ručního spuštění na 
 
 Release concurrency `active24-release` má `cancel-in-progress: false`: chrání běžící run, ale není FIFO fronta. GitHub udržuje nejvýše jeden čekající run a další požadavek jej může nahradit. Zrušený run není zdroj použitelných release důkazů; neprovádět částečný rerun. [GitHub concurrency](https://docs.github.com/en/actions/using-jobs/using-concurrency).
 
-Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Před vypršením uchovat schválenou release evidenci mimo dočasné Actions artefakty. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek. Povinná kontrola níže navíc porovnává skutečně instalované Python verze; shoda verzí neprokazuje bitovou reprodukovatelnost, shodu wheelů, nativního ABI, OS knihoven ani základního image. Tyto rozdíly nadále pokrývají samostatné build, scan a smoke kontroly; deterministické zamčení upstream závislostí nepřebíráme. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
+Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Publikační artefakt `publication-evidence-<run>-<attempt>` obsahuje ověřený `release-decisions.json` v původních bajtech, autentizovaný schvalovací odkaz v `risk-review.json`, výsledek risk policy a dostupné doklady zápisu do registry. Příjmový artefakt rozhodnutí má retenci 30 dní. Před vypršením 90denní retence stáhnout publikační, scan a gate artefakty téhož běhu do auditního archivu vlastníka a porovnat SHA-256 dokumentu se schvalovacím komentářem. Podrobné interní analýzy a provozní informace patří do samostatné soukromé evidence. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek. Povinná kontrola níže navíc porovnává skutečně instalované Python verze; shoda verzí neprokazuje bitovou reprodukovatelnost, shodu wheelů, nativního ABI, OS knihoven ani základního image. Tyto rozdíly nadále pokrývají samostatné build, scan a smoke kontroly; deterministické zamčení upstream závislostí nepřebíráme. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
 
 
 ## Shoda regresních a runtime Python závislostí
@@ -167,7 +167,7 @@ Akceptace CVE-2026-60002 pro zamýšlené vydání 3.9 byla schválena vlastník
 Existující `active24-v3.9.0` ukazuje na commit s původním přenosem plného
 komentáře. Zůstává jako historický tag neúspěšného pokusu. Nový pokus se stejným
 tagem by používal staré workflow a po změně main by neprošel ani kontrolou SHA.
-Po nezávislé revizi, integraci a samostatném souhlasu použít nový volný tag ze
-stejné řady, například `active24-v3.9.1`, nad aktuálním schváleným main. Nový úplný
+Po integraci a samostatném souhlasu s vydáním použít schválený tag
+`active24-v3.9.1` nad aktuálním schváleným main. Nový úplný
 běh potřebuje nový scan, vlastní rozhodovací artefakt a nové schválení vlastníkem.
 Dřívější akceptace a její expirace se automaticky nepřenášejí ani neprodlužují.

@@ -13,6 +13,7 @@ from active24_ci import file_hash
 import active24_risk as risk
 from active24_risk import check, evaluate, freshness
 from active24_approval import DOCUMENT, owner_pointer
+from tests.workflow_support import load
 from active24_scan import seal
 from tests.test_active24_scan import candidate_fixture, ROOT
 
@@ -182,12 +183,34 @@ def test_gate_and_publisher_receipt_integrity(tmp_path, monkeypatch):
     seal(tmp_path, ROOT/'frontend/package-lock.json')
     scan_hash = file_hash(tmp_path/'security-evidence.json')
     reviews, raw = review_fixture(candidate, scan_hash)
+    # A semantically identical reserialization would still change these bytes.
+    raw = json.dumps(json.loads(raw), indent=2).encode() + b'\r\n'
+    pointer = owner_pointer(reviews)
+    pointer['sha256'] = hashlib.sha256(raw).hexdigest()
+    reviews[0]['comment'] = json.dumps(pointer)
     monkeypatch.setattr(risk, 'github_api', lambda path: json.dumps(reviews).encode())
     monkeypatch.setattr(risk, 'fetch_document', lambda pointer, sha: raw)
     assert check(tmp_path, scan_hash, resolve=True)['result'] == 'success'
     receipt_hash = file_hash(tmp_path/'risk-review.json')
     assert check(tmp_path, scan_hash, receipt_hash=receipt_hash)['result'] == 'success'
+
+    publisher = load('build-active24-image.yml')['jobs']['publish']
+    upload = next(step['with'] for step in publisher['steps']
+                  if step.get('with', {}).get('name', '').startswith('publication-evidence-'))
+    prefix = '${{ runner.temp }}/candidate/'
+    archive_inputs = {path.removeprefix(prefix) for path in upload['path'].splitlines()}
+    assert archive_inputs == {'publication*.json', 'staging-verification.json', 'registry-check.log',
+                              'risk-review.json', 'risk-summary.json', DOCUMENT}
+    assert int(upload['retention-days']) == 90
+    archived_document = tmp_path / next(name for name in archive_inputs if name == DOCUMENT)
     review = json.loads((tmp_path/'risk-review.json').read_text())
+    assert archived_document.read_bytes() == raw
+    assert file_hash(archived_document) == owner_pointer(review['reviews'])['sha256']
+
+    archived_document.write_bytes(raw + b' ')
+    with pytest.raises(ValueError, match='Decision document SHA-256 mismatch'):
+        check(tmp_path, scan_hash, receipt_hash=receipt_hash)
+    archived_document.write_bytes(raw)
     review['reviews'][0]['user']['login'] = 'forged'
     (tmp_path/'risk-review.json').write_text(json.dumps(review))
     with pytest.raises(ValueError, match='differs'): check(tmp_path, scan_hash, receipt_hash=receipt_hash)

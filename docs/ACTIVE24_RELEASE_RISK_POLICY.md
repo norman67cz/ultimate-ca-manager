@@ -168,11 +168,23 @@ a newer database reports it in both production and the candidate. New, changed
 or uncomparable UNKNOWN findings require an individual owner assessment. They cannot use an automatic exemption or a HIGH/CRITICAL risk
 acceptance. Missing, invalid or incomplete scanner evidence still blocks.
 
-The authenticated review pointer and derived `risk-summary.json` are archived with release
-evidence. The summary records every external finding, original severity, component,
-version, available fix and new/baseline status; corrections and acceptances are
-counted separately. Include it with release notes. The original reports remain
-available unchanged. Do not publish private analysis or operational details.
+After the protected gate succeeds, `publication-evidence-<run>-<attempt>`
+includes `release-decisions.json`, `risk-review.json` and `risk-summary.json`, as
+well as the available publication and registry verification records. The
+publisher writes the original decision bytes after verification and uploads that
+file directly. The document hash must agree with the authenticated approval
+comment's `sha256`. Publication evidence is retained for 90 days. The separate
+decision intake artifact is retained for 30 days.
+
+Before retention expires, download the publication evidence and the candidate
+scan and gate artifacts for the same run and attempt into the owner's audit
+archive. Verify `sha256sum release-decisions.json` against the comment in the
+authenticated release review and record the run, source SHA, image digest and
+scan checksum with the archive. Keep the original ZIPs and JSON bytes. The
+summary records each external finding, severity, version, available fix and
+baseline comparison. Keep underlying analysis, operational details and secrets
+in separate private records. The public decision document contains only
+structured decisions and opaque evidence references with checksums.
 
 ## Expiry, monitoring and scope
 

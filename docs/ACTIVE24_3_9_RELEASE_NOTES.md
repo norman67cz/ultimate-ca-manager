@@ -1,6 +1,6 @@
 # Active24 3.9 — release preparation
 
-Proposed image version: `active24-v3.9.0`. **Not published.** Production publication
+Approved release tag: `active24-v3.9.1`. **Not published.** Production publication
 remains disabled pending final approval of the tested candidate's exact digest.
 
 Based on upstream UCM 3.9 (`2b613b74c01cacf93d8b944d0e2ae1d0a277d653`), retaining
@@ -20,7 +20,8 @@ The final approval must bind the acceptance to the actual image digest and insta
 OpenSSH version, with a maximum validity of 14 days. The previously assessed stable
 package was `1:10.0p1-7+deb13u4`; a fresh candidate inventory remains authoritative.
 
-Before publication, attach the complete unchanged scanner reports and the generated
+Retain the complete unchanged scanner reports for this release. After the owner's final
+review, archive the verified decision document and the generated
 `risk-summary.json`, including all external HIGH findings, available fixes and
 comparison with production using the same database. The previous frozen-database
 comparison counted 27 candidate identifiers (1 CRITICAL and 70 HIGH occurrences)
@@ -28,7 +29,8 @@ versus 28 in 3.8.3 (1 CRITICAL and 72 HIGH occurrences), with no new identifiers
 These are historical comparison results, not a fresh release scan or an approval
 of future images. Individual component/applicability analyses remain separate from
 risk acceptances. Ordinary external HIGH findings remain visible under the approved
-[origin-based policy](ACTIVE24_RELEASE_RISK_POLICY.md).
+[origin-based policy](ACTIVE24_RELEASE_RISK_POLICY.md). The previous Git tag
+`active24-v3.9.0` records the failed publication attempt and is kept as historical evidence.
 
 Use the existing [upgrade and rollback instructions](ACTIVE24_UPGRADE_3.9.md), preserve
 persistent volumes and their ownership, and take a verified backup before upgrade.
