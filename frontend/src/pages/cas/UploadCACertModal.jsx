@@ -10,6 +10,7 @@ import { casService } from '../../services'
 import { useNotification } from '../../contexts'
 import { extractData, formatDate } from '../../lib/utils'
 import { crossAttachOffered, crossReplaceOffered } from '../../lib/crossCertificates'
+import { translatedWarnings } from '../../lib/importResult'
 
 const MAX_FILE_SIZE = 256 * 1024
 
@@ -64,7 +65,7 @@ function UploadBody({ onClose, ca, onSuccess }) {
         })
         showWarning ? showWarning(notice) : showError(notice)
       }
-      for (const w of data.warnings || []) {
+      for (const w of translatedWarnings(data, t)) {
         showWarning ? showWarning(w) : showError(w)
       }
       window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'ca' } }))
@@ -78,6 +79,9 @@ function UploadBody({ onClose, ca, onSuccess }) {
           attach: crossAttachOffered(err),
           replace: crossReplaceOffered(err),
         })
+      } else if (err?.status === 409 && err?.data?.details?.code === 'later_certificate_held') {
+        // An earlier certificate of the key the CA holds: refused, nothing changed (#504)
+        showError(t('cas.laterCertificateHeld'))
       } else showError(err?.message || t('cas.certInstallFailed'))
       setSubmitting(false)
     }

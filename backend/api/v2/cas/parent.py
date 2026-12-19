@@ -79,6 +79,7 @@ def withdraw_ca_parent(ca_id):
         return error_response(e.message, e.status)
     parent = CA.query.filter_by(refid=former).first()
     parent_name = parent.descr if parent else former
+    shown = parent_confirmation.named(parent, 'its former parent') if parent else 'its former parent'
     ca_name = ca.descr
     ok, err = safe_commit(logger, "Failed to withdraw the CA parent")
     if not ok:
@@ -88,4 +89,4 @@ def withdraw_ca_parent(ca_id):
         details=f'Parent "{parent_name}" confirmed by hand withdrawn', success=True)
     clear_request_caches()  # the chain walks cached before the change are stale
     return success_response(data=db.session.get(CA, ca_id).to_dict(),
-                            message=f'CA "{ca_name}" no longer linked under "{parent_name}"')
+                            message=f'CA "{ca_name}" no longer linked under {shown}')

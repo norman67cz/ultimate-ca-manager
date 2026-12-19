@@ -31,6 +31,46 @@ class Proposal:
                 'reason': self.reason}
 
 
+PARENT_NOT_FOUND = ('Issuing CA not found in UCM: import the external root (certificate only) '
+                    'to complete the chain')
+SIGNATURE_FAILED = 'A CA matching the issuer was found but signature verification failed'
+# Every completion warning about the parent starts with one of these, named or not
+PARENT_WARNINGS = ('Issuing CA ', SIGNATURE_FAILED)
+
+
+def readable(parent):
+    """Whether *parent* may be named to the caller: within its read:cas scope during a request, always outside one."""
+    from flask import has_request_context
+    from auth.ca_scope import covers, read_scope_of
+    return not has_request_context() or covers(read_scope_of('read:cas'), parent.id)
+
+
+def named(parent, unnamed):
+    """*parent* quoted by name when the caller may read it, else *unnamed*."""
+    return f'"{parent.descr}"' if readable(parent) else unnamed
+
+
+def proposal_warning(found):
+    """The completion warning of a proposal, naming the parent only to a caller who may read it."""
+    if readable(found.parent):
+        return (f'Issuing CA "{found.parent.descr}" is not linked, {found.reason}: '
+                'confirm it as the parent to complete the chain')
+    return f'Issuing CA is not linked, {found.reason}: the proposed parent is outside your read:cas scope'
+
+
+def for_reader(data):
+    """A CA dict as answered to the caller: ``parent_candidate`` None when it names a CA outside its
+    read:cas scope. A copy, so the dict given to a webhook keeps it."""
+    candidate = (data or {}).get('parent_candidate')
+    if not candidate:
+        return data
+    from flask import has_request_context
+    from auth.ca_scope import covers, read_scope_of
+    if not has_request_context() or covers(read_scope_of('read:cas'), candidate.get('id')):
+        return data
+    return {**data, 'parent_candidate': None}
+
+
 class ConfirmationRefused(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
@@ -89,10 +129,26 @@ def notices(cas):
     for ca in cas:
         found = proposal(ca)
         if found is not None:
-            out.append({'ca_id': ca.id, 'ca_name': ca.descr,
-                        'candidate': {'id': found.parent.id, 'name': found.parent.descr},
+            # Outside the caller's read:cas scope the proposed parent is not named (candidate None)
+            named = {'id': found.parent.id, 'name': found.parent.descr} if readable(found.parent) else None
+            out.append({'ca_id': ca.id, 'ca_name': ca.descr, 'candidate': named,
                         'algorithm': found.algorithm, 'reason': found.reason})
     return out
+
+
+def notes_voided_by_batch(ca, notes, deferred, proposed):
+    """The positions in *notes*, the parent warnings of *ca* completed before its parent of the same
+    import existed, of those the import made false: all once it is chained (its audit then says so,
+    through *deferred*); the "not found" ones once the import brought a proposal, *ca* then joining
+    *proposed* for the one notice; none otherwise. Each import removes those very entries, not their text."""
+    if ca.caref:
+        deferred.mark_chained(ca.id)
+        return list(range(len(notes)))
+    not_found = [i for i, note in enumerate(notes) if note.endswith(PARENT_NOT_FOUND)]
+    if not_found and proposal(ca) is not None:
+        proposed.append(ca)
+        return not_found
+    return []
 
 
 def confirm(ca, parent, username):
@@ -103,20 +159,28 @@ def confirm(ca, parent, username):
     cert = _certificate(ca)
     if cert is None:
         raise ConfirmationRefused('This CA holds no readable certificate', 400)
-    if parent is None or parent.id == ca.id:
+    # A parent outside the caller's read:cas scope is answered as absent, before any check
+    # that would tell how it relates to this CA
+    if parent is None or parent.id == ca.id or not readable(parent):
         raise ConfirmationRefused('Parent CA not found', 404)
     parent_cert = _certificate(parent)
     verdict = signature_verdict(cert, parent_cert)[0] if parent_cert is not None else None
+    given = f'"{parent.descr}"'
     if verdict == INVALID:
-        raise ConfirmationRefused(f'The key of "{parent.descr}" does not verify the signature of this CA: '
+        raise ConfirmationRefused(f'The key of {given} does not verify the signature of this CA: '
                                   'it is not its parent')
     if verdict == VERIFIED:
-        raise ConfirmationRefused(f'The key of "{parent.descr}" verifies the signature of this CA: '
+        raise ConfirmationRefused(f'The key of {given} verifies the signature of this CA: '
                                   'chain repair links it without a confirmation')
     found = proposal_for(cert, ca.id)
     if found is None or found.parent.id != parent.id:
-        proposed = f'the proposed parent is "{found.parent.descr}"' if found else 'no parent is proposed'
-        raise ConfirmationRefused(f'"{parent.descr}" is not the proposed parent of this CA: {proposed}')
+        if found is None:
+            proposed = 'no parent is proposed'
+        elif readable(found.parent):
+            proposed = f'the proposed parent is "{found.parent.descr}"'
+        else:
+            proposed = 'the proposed parent is outside your read:cas scope'
+        raise ConfirmationRefused(f'{given} is not the proposed parent of this CA: {proposed}')
     ca.caref = parent.refid
     ca.parent_confirmed_by = username
     ca.parent_confirmed_at = utc_now()

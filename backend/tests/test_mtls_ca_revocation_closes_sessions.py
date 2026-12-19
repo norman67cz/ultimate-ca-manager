@@ -203,7 +203,7 @@ def _renewal_revoked_by_the_served_crl(auth_client, o, reason='superseded'):
     """A renewal of the active child (same key, same issuer) whose serial the root's uploaded CRL lists."""
     from tests.test_revocation_external_crl_ca import _ca_cert, _crl, _seconds_ago, _upload
     renewal = _ca_cert(o['child_cert'].subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value,
-                       o['child_key'], o['root_cert'], o['root_key'])
+                       o['child_key'], o['root_cert'], o['root_key'], days_ago=0)
     r = _upload(auth_client, o['root']['id'], _crl(o['root_key'], o['root_cert'], entries=[
         (renewal.serial_number, _seconds_ago(1), getattr(x509.ReasonFlags, reason), None)]))
     assert r.status_code == 200, r.data[:300]
@@ -277,17 +277,10 @@ def _import_new_ca(app, auth_client, monkeypatch, route, cert):
             'host': '192.0.2.10', 'port': 443, 'api_key': 'k', 'api_secret': 's', 'verify_ssl': False, 'items': []})
         assert r.status_code == 200, r.data[:400]
         assert r.get_json()['data']['imported']['cas'] == 1, r.data[:400]
-    else:
-        from services.opnsense.importer import ImportMixin
-        with app.app_context():
-            assert ImportMixin().import_cas([{
-                'refid': uuid.uuid4().hex[:13], 'descr': f'opn {uuid.uuid4().hex[:6]}', 'crt': b64,
-                'subject': cert.subject.rfc4514_string(), 'issuer': cert.issuer.rfc4514_string()}])['imported'] == 1
 
 
 @pytest.mark.parametrize('reason', ['key_compromise', 'certificate_hold'])
-@pytest.mark.parametrize('route', ['/api/v2/cas/import', '/api/v2/certificates/import', 'smart',
-                                   'opnsense', 'opnsense-service'])
+@pytest.mark.parametrize('route', ['/api/v2/cas/import', '/api/v2/certificates/import', 'smart', 'opnsense'])
 def test_a_new_ca_imported_blocked_closes_the_sessions_below_it(app, auth_client, orphan, monkeypatch,
                                                               route, reason):
     from tests.test_revocation_external_crl_ca import _crl, _seconds_ago, _upload

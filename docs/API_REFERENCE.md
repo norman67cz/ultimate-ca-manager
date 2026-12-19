@@ -616,7 +616,7 @@ GET /api/v2/cas?page=1&per_page=20
 GET /api/v2/cas?for=write:certificates
 ```
 
-Permission `read:cas`, held on every CA or on some (see [CA scope](#what-a-limited-account-gets)): the list holds the CAs the caller reads. With `for=<permission>` no permission is required: the list holds the CAs on which the caller holds that permission and only them (the CAs it may issue from with `for=write:certificates`, none when it holds it nowhere), and the caller acts on each with that permission even without `read:cas`; a CA it does not read through `read:cas` carries only `id`, `refid`, `descr`, `name`, `common_name`, `caref`, `parent_id`, `is_root`, `type`, `status`, `revoked`, `revoked_in_chain`, `on_hold`, `on_hold_in_chain`, `pending`, `offline`, `has_private_key`, `uses_hsm`, `issuance_hidden`, `valid_from`, `valid_to`, `issued`, `expires` and `expiry`. A `for` value that is not a permission a role may limit to CAs (`meta.scopable` of `GET /api/v2/rbac/permissions`) answers `400`: `read:audit`, `write:cas` and a wildcard (`read:*`) included. Each CA's certificate count is that of the certificates the caller reads: 0 for a CA outside its `read:certificates` scope.
+Permission `read:cas`, held on every CA or on some (see [CA scope](#what-a-limited-account-gets)), and included on every CA in `write:cas`: the list holds the CAs the caller reads. With `for=<permission>` no permission is required: the list holds the CAs on which the caller holds that permission and only them (the CAs it may issue from with `for=write:certificates`, none when it holds it nowhere), and the caller acts on each with that permission even without `read:cas`; a CA it does not read through `read:cas` carries only `id`, `refid`, `descr`, `name`, `common_name`, `caref`, `parent_id`, `is_root`, `type`, `status`, `revoked`, `revoked_in_chain`, `on_hold`, `on_hold_in_chain`, `pending`, `offline`, `has_private_key`, `uses_hsm`, `issuance_hidden`, `valid_from`, `valid_to`, `issued`, `expires` and `expiry`. A `for` value that is not a permission a role may limit to CAs (`meta.scopable` of `GET /api/v2/rbac/permissions`) answers `400`: `read:audit`, `write:cas` and a wildcard (`read:*`) included. Each CA's certificate count is that of the certificates the caller reads: 0 for a CA outside its `read:certificates` scope.
 
 **Response:**
 ```json
@@ -740,7 +740,7 @@ GET /api/v2/cas/{ca_id}
 POST /api/v2/cas/prefill
 ```
 
-Body `{"pem": "-----BEGIN CERTIFICATE-----..."}`: one PEM certificate block and nothing else (a private key, a second certificate or text around the block is refused with `400`; at most 256 KB, else `413`). It answers what `GET /api/v2/cas/{ca_id}` answers for that certificate once imported, so the Create CA form prefills from a file as it does from a stored CA (#474). Nothing is stored. `id` and `refid` are null; `parent_id` and `caref` name the managed CA whose SKI is the file's AKI, and only when the caller's `read:cas` covers it, else null; what describes a stored row (revocation, certificate counts, cross-certificates, previous certificates, the parent to confirm) is empty. Same right as `POST /api/v2/cas`: `write:cas` (an API key needs that scope).
+Body `{"pem": "-----BEGIN CERTIFICATE-----..."}`: one PEM certificate block and nothing else (a private key, a second certificate or text around the block is refused with `400`; at most 256 KB, else `413`). It answers what `GET /api/v2/cas/{ca_id}` answers for that certificate once imported, so the Create CA form prefills from a file as it does from a stored CA (#474). Nothing is stored. `id` and `refid` are null; `parent_id` and `caref` name the managed CA whose SKI is the file's AKI, else null; what describes a stored row (revocation, certificate counts, cross-certificates, previous certificates, the parent to confirm) is empty. Same right as `POST /api/v2/cas`: `write:cas` (an API key needs that scope).
 
 ### Update CA
 ```http
@@ -949,7 +949,8 @@ fill it, the list returns `null`. The candidate is a stored CA whose subject is 
 (RFC 5280 name comparison) and whose SKI is the CA's AKI when both are present, the self-signed
 record first.
 
-The route needs `write:cas` and `"confirm": true` (the boolean, 400 otherwise). It checks again
+The route needs `write:cas`, which includes `read:cas` on every CA, and `"confirm": true` (the
+boolean, 400 otherwise); a parent id that does not exist answers `404` `Parent CA not found`. It checks again
 that the CA has no parent, that `parent_id` is the candidate and that the signature still cannot
 be checked, and answers 409 with the reason otherwise: a parent whose key does not verify the
 signature is refused even confirmed, and one whose key verifies needs no confirmation. On success
@@ -974,10 +975,15 @@ When none does, a parent linked without a confirmation stays unless the chain re
 signature), audited as `ca_parent_unlinked` when dropped; a revoked CA keeps its parent while the
 certificate keeps its serial number.
 
-`POST /api/v2/import/execute` (smart import), `POST /api/v2/import/opnsense/import` and the
-result of the OPNsense file importer list such CAs in `unverifiable_parents`: `ca_id`, `ca_name`, `candidate`
+`POST /api/v2/import/execute` (smart import) and `POST /api/v2/import/opnsense/import`
+list such CAs in `unverifiable_parents`: `ca_id`, `ca_name`, `candidate`
 (`id`, `name`), `algorithm` and `reason`. `POST /api/v2/cas/import` and
 `POST /api/v2/certificates/import` return the CA object with its `parent_candidate`.
+
+The proposed parent is named only within the caller's `read:cas` scope: for a parent outside it,
+`GET /api/v2/cas/{ca_id}` gives `parent_candidate: null`. The routes that install a certificate on
+a CA, import CAs or confirm a parent need `write:cas`, which includes `read:cas` on every CA: their
+answers always name it. The `ca.created` and `ca.updated` webhooks and the audit entries always name it.
 
 ### Delete CA
 ```http
@@ -1132,7 +1138,9 @@ CA held in UCM with this one and stores the result on the subject CA.
 ```json
 {"subject_ca_id": 5, "validity_days": 1825, "path_length": 0}
 ```
-`validity_days` (default 1825, ending before 9999-12-31T23:59:59Z) and `path_length` are optional.
+`validity_days` (default 1825, ending before 9999-12-31T23:59:59Z) and `path_length` are optional. An issuer in CA/Browser Forum mode
+refuses a subject outside it (`400`, `cabf.cross_subject_not_in_mode`); the refusal names the subject in
+`params.ca`.
 
 **Findings and repairs** for records damaged before cross-certificates were modelled. Nothing runs by itself:
 ```http
@@ -1144,7 +1152,11 @@ POST /api/v2/cas/{ca_id}/restore-primary       # {"certificate": "<self-signed P
 subject and key match a held self-signed root; action `convert_to_cross`) or `same_key_distinct_certs`
 (action `restore_primary` when no self-signed record exists). `convert-to-cross` moves the record's child CAs,
 issued certificates and settings to the root and deletes the duplicate; `restore-primary` puts a
-self-signed certificate back and keeps the replaced one as a cross-certificate. A self-signed root that was
+self-signed certificate back and keeps the replaced one as a cross-certificate. `restore-primary` answers
+`409` with `details.code` `not_restorable` (the record holds no certificate to replace, or a self-signed one), `root_held`
+(another record holds that self-signed root), `key_unverifiable` (the stored or HSM key cannot be checked
+against the certificate), `later_certificate_held` or `ca_deleted` (the CA was deleted during the operation). `convert-to-cross` reads the record and its root under their row locks and answers `409` with `details.code` `ca_deleted` or `changed` when one was deleted or another root took its place meanwhile: nothing is changed and the request may be sent again.
+A self-signed root that was
 overwritten or deleted only comes back from a backup or through `restore-primary`.
 
 ### Serial numbers that are not positive
@@ -1190,19 +1202,19 @@ POST /api/v2/cas/{ca_id}/crl
 POST /api/v2/cas/{ca_id}/renew-csr
 ```
 - `csr` (`read:cas`) downloads the outstanding CSR as PEM; `404` when there is none.
-- `certificate` (`write:cas`) installs the signed certificate: a multipart `file`, or `pem_content` in a form field or a JSON body, and optionally `cross_mode` (`auto` or `replace`, else `400`). `409` when the CA is offline, when its parent CA was deleted meanwhile, or when the certificate conflicts with the CA's current one (the response details say how).
+- `certificate` (`write:cas`) installs the signed certificate: a multipart `file`, or `pem_content` in a form field or a JSON body, and optionally `cross_mode` (`auto` or `replace`, else `400`). `409` when the CA is offline (`details.code` `ca_offline` when it went offline during the request), when its key changed during the request (`ca_key_changed`), when its parent CA was deleted meanwhile, or when the certificate conflicts with the CA's current one (the response details say how: `cross_certificate_detected`, or `later_certificate_held` for a certificate of its key issued no later than the one it holds, except one of another issuer with `cross_mode` `replace`). The certificate the CA holds, installed by another request meanwhile or on an offline CA included, answers `200` `CA certificate already installed` and changes nothing. On an offline CA the checks run in this order: a malformed request (no file or PEM content, a file that is not a readable certificate, an invalid `cross_mode`) answers `400`, then the certificate the CA holds answers `200`, then any other readable certificate answers `409`, whatever else would refuse it.
 - `key` (`write:cas`) attaches the private key to a CA that holds only its certificate: JSON `key` (PEM or base64 PEM, required) and optional `passphrase`. `409` for a pending CA, `400` when the CA already has a key, lives in an HSM, is offline, or the key does not match the certificate or is refused as weak.
 - `hsm-keys` (`write:cas` and `read:hsm`) reads the keys of HSM provider `provider_id` on the token and lists, in `data.keys`, those whose public key (SubjectPublicKeyInfo) is the certificate's: `key_identifier`, `label`, `algorithm`, `hsm_key_id` (the key's record, or null), `held_by` (the authority already on it, or null) and `refusal` (why the provider cannot sign with it, or null). Same refusals as below, `400` when `provider_id` is absent or not an integer, `404` for an unknown provider.
 - `hsm-key` (`write:cas` and `read:hsm`) attaches one of those keys to a CA that holds only its certificate: JSON `provider_id` (integer) and `key_identifier`. The key must sign a test CRL that the certificate's public key verifies before the CA takes it; audited as `ca_hsm_key_attached`. `400` when the CA already has a key or the key does not match the certificate or does not sign for it, `404` for an unknown provider or a key absent from the token, `409` for a pending or offline CA or a key another authority holds, `502` when the provider cannot be reached, `403` without `read:hsm`.
 - `crl` (`write:crl`) installs a CRL generated elsewhere on a key-less or offline CA: a multipart `file` or `pem_content`. Returns the installed CRL's `next_update` and `revoked_count`, with `revoked_cas`, the number of CAs managed in UCM this CRL revoked for good, and `held_cas`, the number it lists on hold (`certificateHold`); `409` or `400` when it is refused. For a CA in the CA/Browser Forum mode the CRL is checked and linted as one UCM signs, `400` with `urn:ucm:problem:cabf-refused` and its violations otherwise.
-- `renew-csr` (`write:cas`) issues a new CSR from the CA's existing key. Optional `digest` (`sha256`, `sha384` or `sha512`). `409` when the CA is offline or revoked, `400` when it has no key.
+- `renew-csr` (`write:cas`) issues a new CSR from the CA's existing key. Optional `digest` (`sha256`, `sha384` or `sha512`). `409` when the CA is offline or revoked, or with `details.code` `ca_changed` when its key or certificate changed while the CSR was signed (nothing stored); `400` when it has no key.
 
 ### Offline CAs
 ```http
 POST /api/v2/cas/{ca_id}/offline
 POST /api/v2/cas/{ca_id}/restore
 ```
-Both need `write:cas`. `offline` takes `{"password": "...", "mode": "password_protected"}`: the key is re-encrypted under the password and kept (`password_protected`, the default), or returned as a `.key` download and removed from UCM (`file_exported`, which also needs `read:private_keys`). The password must meet the password policy (`400`). `409` when the CA is already offline, revoked or pending; `400` when it has no key in UCM (HSM-backed, for instance). `restore` takes the `password` (JSON or form) and, for a `file_exported` CA, the uploaded `key_file`; `401` for a wrong password, `400` when the file is not this CA's key, `409` when the CA is not offline.
+Both need `write:cas`. `offline` takes `{"password": "...", "mode": "password_protected"}`: the key is re-encrypted under the password and kept (`password_protected`, the default), or returned as a `.key` download and removed from UCM (`file_exported`, which also needs `read:private_keys`). The password must meet the password policy (`400`). `409` when the CA is already offline, revoked or pending, or with `details.code` `ca_key_changed` when its key changed during the request; `400` when it has no key in UCM (HSM-backed, for instance). `restore` takes the `password` (JSON or form) and, for a `file_exported` CA, the uploaded `key_file`; `401` for a wrong password, `400` when the file is not this CA's key, `409` when the CA is not offline, or with `details.code` `ca_changed` when it changed during the request.
 
 ### Revoke a CA
 ```http
@@ -3181,12 +3193,12 @@ The built-in roles are `admin`, `operator`, `auditor`, `viewer` and `none`. `non
 
 **Limiting permissions to some CAs.** A custom role (`POST`, `PUT /api/v2/rbac/roles/...`) and a group (`POST`, `PUT /api/v2/groups/...`) take two more fields, returned by their `GET`:
 
-- `scoped_permissions`: permissions granted on the CAs of `ca_ids` only. Allowed: `meta.scopable` of `GET /api/v2/rbac/permissions` for a role (`read:certificates`, `write:certificates`, `delete:certificates`, `read:private_keys`, `read:csrs`, `write:csrs`, `delete:csrs`, `read:cas`, `read:approvals`, `write:approvals`, `read:key_recovery`, `write:key_recovery`), `meta.scopable` of `GET /api/v2/groups/available-permissions` for a group (the same, less `delete:certificates` and `read:private_keys`). Another permission answers `400` `Permission cannot be limited to CAs: <name>`; one also in `permissions` answers `400` `Permission both global and limited to CAs: <name>`.
+- `scoped_permissions`: permissions granted on the CAs of `ca_ids` only. Allowed: `meta.scopable` of `GET /api/v2/rbac/permissions` for a role (`read:certificates`, `write:certificates`, `delete:certificates`, `read:private_keys`, `read:csrs`, `write:csrs`, `delete:csrs`, `read:cas`, `read:approvals`, `write:approvals`, `read:key_recovery`, `write:key_recovery`), `meta.scopable` of `GET /api/v2/groups/available-permissions` for a group (the same, less `delete:certificates` and `read:private_keys`). Another permission answers `400` `Permission cannot be limited to CAs: <name>`; one also in `permissions`, sent in the same request or already stored, answers `400` `Permission both global and limited to CAs: <name>`, except a stored `read:cas` beside `write:cas` (below). `write:cas` includes `read:cas` on every CA, so a `read:cas` limited beside a `write:cas` of the role or group is stored in `permissions` instead, `ca_ids` unchanged: on creation and on every update, a partial one included (sending only `permissions` with `write:cas`, or only `scoped_permissions` with `read:cas` to one already holding `write:cas`); the answer and the `GET` show the stored lists.
 - `ca_ids`: the ids of the CAs, a flat list (a CA does not cover its sub-CAs). An unknown id answers `400` `CA not found: <id>`. A deleted CA leaves every list, with an audit entry on each role and group concerned; a list left empty grants nothing.
 
-A custom role also returns, read only, what its parent chain grants (the stored row of a built-in parent, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. Both are empty without a parent and for a built-in role.
+A custom role also returns, read only, what its parent chain grants (the stored row of a built-in parent, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. With `write:cas` up the chain, `read:cas` is in `inherited_permissions` and never in `inherited_scopes`; `all_permissions` also lists `read:cas` beside `write:cas`. Both are empty without a parent and for a built-in role.
 
-The permissions of every source are united: a permission granted on every CA by the built-in role, a link of the custom role or a group is global; otherwise it covers the union of the CAs of the sources that limit it. `GET /api/v2/rbac/effective-permissions/{user_id}` lists the global ones in `data` and the limited ones in `meta.ca_scopes`, `{"read:certificates": [3, 5]}` (empty for an administrator). A route that does not apply the CA scope refuses a permission held on some CAs only with `403`: certificate discovery, the Microsoft CA connections, the OPNsense import, the smart import (`/api/v2/import/analyze`, `/execute`) and the TSA signer certificate, whose certificates have no CA of UCM or span every CA. The guide is [Access Control](RBAC.md).
+The permissions of every source are united: a permission granted on every CA by the built-in role, a link of the custom role or a group is global; otherwise it covers the union of the CAs of the sources that limit it. `GET /api/v2/rbac/effective-permissions/{user_id}` lists the global ones in `data` and the limited ones in `meta.ca_scopes`, `{"read:certificates": [3, 5]}` (empty for an administrator); `write:cas` adds `read:cas` to `data`, and the session and `/auth/verify` list it the same way. A route that does not apply the CA scope refuses a permission held on some CAs only with `403`: certificate discovery, the Microsoft CA connections, the OPNsense import, the smart import (`/api/v2/import/analyze`, `/execute`) and the TSA signer certificate, whose certificates have no CA of UCM or span every CA. The guide is [Access Control](RBAC.md).
 
 #### What a limited account gets
 
@@ -3427,6 +3439,7 @@ GET /api/v2/audit/logs
 GET /api/v2/audit/logs?page=1&per_page=50
 GET /api/v2/audit/logs?username=admin&action=login_success
 GET /api/v2/audit/logs?success=false&date_from=2026-01-01
+GET /api/v2/audit/logs?resource_type=certificate&resource_id=42&date_from=2026-03-01T09:15:00.123456Z
 ```
 
 **Query Parameters:**
@@ -3436,6 +3449,9 @@ GET /api/v2/audit/logs?success=false&date_from=2026-01-01
 | `per_page` | integer | Items per page (max: 100) |
 | `username` | string | Filter by username |
 | `action` | string | Filter by action type |
+| `resource_type` | string | Filter by resource type (`certificate`, `ca`, `user`...); repeatable |
+| `resource_id` | string | Entries of one resource: exact match on its id, with `resource_type` to name its kind (a bulk entry listing several ids is not matched) |
+| `include_foreign` | boolean | With `resource_id`: also the entries a restore marked `foreign_resource` (their id names another object here, or none), left out by default |
 | `success` | boolean | Filter by success/failure |
 | `date_from` | string | Start date (ISO format) |
 | `date_to` | string | End date (ISO format) |
@@ -3457,12 +3473,15 @@ GET /api/v2/audit/logs?success=false&date_from=2026-01-01
       "details": "Password login successful",
       "ip_address": "192.168.1.100",
       "user_agent": "Mozilla/5.0...",
-      "success": true
+      "success": true,
+      "foreign_resource": false
     }
   ],
   "meta": { "page": 1, "per_page": 50, "total": 100 }
 }
 ```
+
+`foreign_resource` is true on an entry a restore marked: its `resource_id` is an id of another installation (or of an object restored under a new id), and it does not name its subject by that subject's id here (the id names another object, or none). It is outside the entry's seal.
 
 ### Get Audit Log by ID
 ```http
@@ -3505,7 +3524,7 @@ GET /api/v2/audit/export?format=json&limit=10000
 GET /api/v2/audit/export?format=csv&date_from=2026-01-01
 ```
 
-The export takes the filters of the list (`username`, `action` and `resource_type`, repeatable, `category`, `success`, `search`, `date_from`, `date_to`) and holds only the rows they select. A CSV text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is written with a leading `'`, so a spreadsheet does not run it as a formula.
+The export takes the filters of the list (`username`, `action` and `resource_type`, repeatable, `resource_id`, `include_foreign`, `category`, `success`, `search`, `date_from`, `date_to`) and holds only the rows they select. The CSV columns are `id`, `timestamp`, `username`, `action`, `resource_type`, `resource_id`, `details`, `ip_address`, `success` and, last, `foreign_resource`. A CSV text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is written with a leading `'`, so a spreadsheet does not run it as a formula.
 
 ### Cleanup Old Logs
 ```http
@@ -3569,7 +3588,9 @@ a longer one answers `202 Accepted` with a `Location` to follow, its result then
   `tampered`, `link` (does not follow the entry before it), `not_sealed_by_key` (written
   without the key after it took over), `unattested_key` (claims a key no rotation of the
   current one recorded), `truncated` (entries removed from the start outside a purge),
-  `before_start` (an entry added before where the log started) or `unknown_version`. `errors` lists up to 1000 of the `error_count` violations.
+  `before_start` (an entry added before where the log started), `marked_here` (an entry sealed
+  under this server's key that is marked `foreign_resource`, unless an `audit_marks_attested`
+  entry a restore sealed under that key lists it) or `unknown_version`. `errors` lists up to 1000 of the `error_count` violations.
 - `unprotected`: no master key, or no entry sealed under it yet (entries are sealed with
   SHA-256 then, which anyone able to write the database can recompute), or entries under
   another key that this server has no record of rotating from (`rotation_attested: false`,
@@ -4711,6 +4732,27 @@ Smart Import (`POST /api/v2/import/execute`) attaches a cross-certificate found 
 reports it in `warning_details` with `code` `cross_certificate_attached` or `cross_certificate_skipped`
 (the self-signed CA is kept in both cases); its `cas_imported` does not count it.
 
+A CA certificate whose key is the one a CA waits for (a pending CA, or one holding a renewal request,
+its key stored or in an HSM) is installed on that CA, found by the key whatever the subject (#504);
+a CA that already holds a certificate waits only for one whose notBefore is later than its own:
+Smart Import counts it in `cas_completed` and lists its id in `imported_ids.completed_cas`, not in
+`cas_imported`. With `update_existing` true, `POST /api/v2/cas/import` and `POST /api/v2/certificates/import`
+and `POST /api/v2/cas/{ca_id}/certificate` refuse a certificate of the key a CA holds whose notBefore is
+earlier than that CA's certificate, or the same under another serial number (the rule Smart Import
+follows, which skips it): `409` with `details.code` `later_certificate_held`, the CA, its request and its revocation
+unchanged. With `cross_mode` `replace`, a certificate of another issuer is installed whatever its date.
+The very certificate the CA holds, sent again, answers `200` `CA certificate already installed` and
+changes nothing: the CA keeps its key (software or HSM, even when the file carries one), its request
+and its parent; on the two import routes only a `name` or `description` given is applied (none on an offline CA), audited as
+`ca_updated` and announced by a `ca.updated` webhook when it changes. With that same certificate, a key in the file is stored only on a CA that holds none.
+Every decision is made again under the CA row lock: the certificate installed meanwhile by another request answers as above, without its own audit entry or webhook (Smart Import skips it as a duplicate and the OPNsense import skips its row, neither counted in `cas_completed`); a CA whose key changed during the request answers `409` `ca_key_changed`, one that took a renewal request meanwhile `409` `ca_changed` (`/cas/import` and `/certificates/import`, whose update path decides on the request), an offline CA `409` `ca_offline` (Smart Import fails the import with the same message, the OPNsense import refuses the row in `errors`), a deadlock with another writer `409` (`Another operation locked the same records at the same time: nothing was changed. Try again.`).
+Several CAs waiting for the same key, or a certificate the CA refuses (its HSM out of
+reach included), fail the whole import with an error naming the certificate. Installing a certificate
+on a CA (this import, `POST /api/v2/cas/import`, `POST /api/v2/certificates/import` or
+`POST /api/v2/cas/{ca_id}/certificate`) adds to `warning_details` an entry with `code`
+`keyless_duplicate_ca`, `duplicate_id`, `duplicate_name` and `message` for each other CA holding the
+same certificate without a key, readable by the caller; nothing is deleted.
+
 ### OPNsense Import
 ```http
 # Test connection
@@ -4736,6 +4778,39 @@ Content-Type: application/json
 ```
 
 `items` lists the ids of the CAs and certificates to import; an empty list imports every CA and certificate. Optional `port` (default 443) and `verify_ssl` (default `true`). Both routes need `write:certificates`, and importing a CA needs `write:cas` too.
+
+The import lands on what UCM already holds. A CA waiting here for its certificate (pending, or holding a renewal request) is completed by the row whose certificate has its key, counted in `cas_completed`; the key the row carries is stored on it when it has none. The row is refused in `errors`, without creating anything, when the key it carries does not match its certificate or is too weak, when the waiting CA holds no key and the row carries none, when the waiting CA is offline, when its key changed during the import, when it already holds a certificate of this key issued no earlier, or when several waiting CAs hold its certificate's key. A waiting CA that took this very certificate during the import is skipped, as a CA already held. A CA already held is skipped: a self-signed row matches a self-signed CA of the same subject key identifier, another row any CA of that identifier, and either one the same serial number, issuer and fingerprint. A certificate already held is skipped too, and the certificates the appliance files under a CA held are linked to it. A certificate issued for a request pending here completes that request, which keeps its private key.
+
+`errors` lists the import's messages as English lines. `messages` lists the same messages in the same order, one entry each: `{"kind", "type", "name", "code", "params", "text", "held"}`. `kind` is `refused` (the row was not imported), `held` (the CA or certificate is already in UCM, the row is skipped) or `note` (a notice on a row imported or a CA completed); `type` is `ca` or `certificate`; `name` is the row's name on the appliance; `text` is the line of `errors`; `held` is `{"id", "name"}` of the record already holding the row, `null` when there is none or, for a certificate, when the caller's `read:certificates` scope does not cover it (importing CA rows needs `write:cas`, which includes `read:cas` on every CA). `params.reason` is an English text taken from the check that refused the row, `params.target` the name of the CA concerned. The codes:
+
+| `code` | `kind` | `params` |
+|---|---|---|
+| `missing_data` | `refused` | none: the row has no refid or certificate |
+| `unreadable_certificate` | `refused` | `reason` |
+| `ambiguous_target` | `refused` | `reason`: several waiting CAs hold the key |
+| `pending_weak_key` | `refused` | `target`, `reason` |
+| `pending_key_mismatch` | `refused` | `target`: the key carried does not match the certificate |
+| `pending_offline` | `refused` | `target`, `reason` |
+| `pending_key_changed` | `refused` | `target`, `reason` |
+| `pending_changed` | `refused` | `target`, `reason` |
+| `pending_deleted` | `refused` | `target`, `reason` |
+| `pending_later_held` | `refused` | `target`, `reason`: the CA holds a certificate of this key issued no earlier |
+| `pending_refused` | `refused` | `target`, `reason`: any other refusal of the waiting CA |
+| `cross_certificate_refused` | `refused` | `reason` |
+| `weak_key` | `refused` | `reason` |
+| `duplicate_serial` | `refused` | `serial`: another certificate of this serial number under the CA |
+| `held_meanwhile` | `held` | `target`: the waiting CA took this certificate during the import |
+| `ca_held` | `held` | none |
+| `ca_held_key_skipped` | `held` | none: the key the row carries is left to the CA's key import |
+| `same_name` | `held` | `refid` of the record imported before from OPNsense under this name |
+| `completion_warning` | `note` | `target`, `reason`: a warning on the completed CA |
+| `cross_key_unavailable` | `note` | `target`: the counterpart CA is offline, HSM-bound or awaiting its certificate |
+| `cross_key_unreadable` | `note` | `target` |
+| `cross_key_weak` | `note` | `target`, `reason` |
+| `cross_key_conflict` | `note` | `target`: the CA already has another key |
+| `cross_key_mismatch` | `note` | `target`: the key does not match the certificate |
+
+For a caller holding `write:cas`, the connection test marks each CA row the import would not create: `status` `completes`, with `target` the name of the CA waiting for it, or `held`, with `target` the name of the CA held. A row without `status` is in neither case: the import may create it, attach it as a cross-certificate, or refuse it (same name as a CA imported before from OPNsense, weak key, unreadable certificate). `completes` is a forecast: the import still refuses the row when its key does not match its certificate or is too weak, when the waiting CA holds no key and the row carries none, or when it is offline.
 
 The OPNsense test follows the [connection test](#connection-tests) contract: a timeout, a TLS failure, an unreachable host and refused API credentials have `details.reason` `timeout`, `tls`, `unreachable` and `auth` (it answered `408` or `503` before).
 
@@ -4765,7 +4840,7 @@ The answer describes the server certificate (subject, issuer, validity, key, SAN
 - `pem`: the server certificate in PEM.
 - `chain`: every certificate the server presented, read on the same connection, the server certificate first, then each one whose subject is the previous one's issuer, then any other presented in the order sent. The server's order is not trusted and the chain is not verified. Each entry has `pem`, `subject`, `issuer`, `serial_number`, `not_valid_before`, `not_valid_after`, `status`, `days_until_expiry`, `is_ca`, `self_signed`, `fingerprints` `presented_index`, its position in what the server sent (0 for the server certificate), and `on_path`, true for the server certificate and the certificates of its issuance path (whole names compared), false for the others. The server certificate's entry also has `completes_pending_request`, as the [decoder](#decode-certificate) says it.
 
-The interface saves this answer without a new connection: the download is built in the browser, and the import goes through `POST /api/v2/certificates/import` (`import_key=false`, `update_existing=false`) and `POST /api/v2/truststore` for the CA certificates of the chain, with their permissions. A `409` that means the certificate is already stored (on `/api/v2/certificates/import`, `/api/v2/cas/import` and the trust store routes) carries `details.code` `already_stored`; the other conflicts of an import (several stored records match, a CA changed during the import) carry none or another code.
+The interface saves this answer without a new connection: the download is built in the browser, and the import goes through `POST /api/v2/certificates/import` (`import_key=false`, `update_existing=false`) and `POST /api/v2/truststore` for the CA certificates of the chain, with their permissions. A `409` that means the certificate is already stored (on `/api/v2/certificates/import`, `/api/v2/cas/import` and the trust store routes) carries `details.code` `already_stored`; the other conflicts of an import (several stored records match, a CA changed during the import) carry none or another code, `later_certificate_held` when the CA already holds another certificate of the same key whose notBefore is later or the same (#504).
 
 ### Decode CSR
 ```http
@@ -5114,6 +5189,10 @@ GET /api/v2/acme/client/orders?page=2&per_page=100
 Newest first, 100 per page at most (`per_page`, default 100); `meta` gives `total`, `page`
 and `total_pages`. Orders left `pending` for more than 7 days, whose order at the CA has expired
 or whose expiry is unknown, are removed by the renewal task.
+
+An order's `environment` is `staging` or `production` when its CA account uses the Let's
+Encrypt staging or production directory URL exactly, and `custom` for any other CA; orders of
+the ACME proxy follow the same rule. The `environment` filter takes these three values.
 
 Each order carries `renewal_failures`, `renewal_retry_daily`, `last_error_at` and
 `error_message`, and `upstream_revocations_owed`: the replaced certificates whose revocation the

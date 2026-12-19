@@ -7,6 +7,38 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 
 ---
 
+## [3.10] - 2026-12-18
+
+### Added
+
+- API: `GET /api/v2/audit/logs` and the audit export take a `resource_id` filter, served by a new index (#503).
+- API: audit entries carry `foreign_resource`, and `include_foreign=true` keeps the marked entries under a `resource_id` filter; the CSV export ends with a `foreign_resource` column (#503).
+
+### Changed
+
+- RBAC: `write:cas`, which is always held on every CA, now includes `read:cas` on every CA, for roles, groups and API keys; a `read:cas` limited to some CAs beside it is stored as held on every CA (migration 201, saves and restores), and the role and group editors show it included in `write:cas` (#504).
+
+### Fixed
+
+- ACME: orders of the ACME client and of the ACME proxy on a CA other than Let's Encrypt showed their environment as Staging or Production; they now read Custom CA everywhere, existing proxy orders and restored archives included (#507, reported by @gjarassier, thanks @Hemsby).
+- Certificates: the History tab lost a certificate's audit entries once 100 operations on other certificates had followed them, and under SQLite a new certificate could show the history of a deleted one that had the same id; the tab now reads this certificate's own entries from its creation on, and certificate ids are never reused (#503).
+- Activity: **Inspect the certificate** on an entry older than the certificate now holding its id warns that the certificate it names was deleted instead of opening the later one (#503).
+- Database: a switch between SQLite and PostgreSQL no longer hands out again the id of a deleted certificate, CA or template (#503).
+- SSH: under SQLite a new SSH CA, SSH certificate or enrolled SSH host could take the id of a deleted one and show its audit history; these ids are never reused, on upgrade and across a switch between SQLite and PostgreSQL (#503).
+- Backup: a replacement whose audit log comes from the archive, or that restores the same database, gives certificates and CAs back their archived ids, so their history stays theirs; restored audit entries naming an id that is not their object's here are marked, left out of that object's history and no longer inspectable (#503).
+- Backup: after a restore, a new user, certificate, CA, template, SSH CA, SSH certificate or SSH host no longer takes an id the restored audit entries name (#503).
+- Interface: a user whose read rights hold on some CAs only can open, from the lists, palette and approvals, the certificates and CAs of those CAs in the inspector (#504).
+- API reference: `POST /api/v2/cas/{ca_id}/certificate` on an offline CA answers `400` only for a malformed request, `200` for the certificate it holds and `409` for any other certificate; the order is now documented and tested (#504).
+- Smart Import: a CA waiting here completed before its parent listed in the same bundle is now linked under that parent, without the stale "Issuing CA not found" warning, and its audit entry says it is chained; in both the Smart Import and the OPNsense import, a parent proposed by the batch replaces that warning with one notice (#504).
+- CAs: the details of a CA whose signature cannot be checked here no longer name, in `parent_candidate`, the parent proposed for it to a reader whose `read:cas` scope leaves that parent out; imports need `write:cas`, which reads every CA, so their warnings still name it (#504).
+- Smart Import: the certificate signed elsewhere for a CA waiting here (key stored or in an HSM) completes that CA, found by its key, instead of creating a keyless copy beside it; CA import and certificate import also find the CA in waiting by its key when the signer changed the subject, instead of re-keying an active CA of that name; completing a CA now warns about such a copy left by an earlier import (#504).
+- CAs: importing or uploading a certificate of a CA's key older than the one it holds, or of the same date under another serial number, rolled the CA back and consumed its renewal request; it is now refused with `409` `later_certificate_held`, and the same certificate sent again keeps the request and no longer replaces the CA's key, software or HSM, with a key carried in the file; `/cas/import` now announces `ca.updated` when it replaces a CA's certificate, as `/certificates/import` does (#504).
+- CAs: two requests installing a certificate on one CA at once could leave it with one's certificate and the other's key, install the same certificate twice (a second audit entry and `ca.updated`), or answer `200` on a CA taken offline meanwhile; each decision is now made under the CA row lock: `409` `ca_key_changed`, `409` `ca_offline`, or `200` `CA certificate already installed` with nothing written, and the imports and Smart Import no longer install a certificate or a key on an offline CA (#504).
+- CAs: taking a CA offline, restoring it, renewing its CSR and `convert-to-cross` decide on the locked CA rows and answer `409` when the CA changed meanwhile, so a certificate installed during a conversion is no longer lost; a database deadlock answers `409` to try again instead of `500` (#504).
+- OPNsense import: a CA UCM already held, or one waiting here for its certificate, was stored again as a keyless copy, with the certificates under it; the CA in waiting is now completed (counted in `cas_completed`), a CA or certificate already held is skipped, and a certificate issued for a request pending here completes it (#504, #341). The connection test marks the CAs the import would complete or skip, and the closing message, or the report dialog when the import returns messages, counts the CAs completed and lists every message; the response lists each message typed in `messages`.
+- OPNsense import: an intermediate CA whose key UCM cannot load (GOST, for instance) was refused with "The key algorithm is not supported" even when it cross-certified no CA held here; it is now imported like any CA, and only a cross-certificate of a held CA is refused for its key (#504).
+- Smart Import and OPNsense import: a cross-certificate carrying a held root's key in another encoding (compressed EC point, RSA parameters left out) is attached to that root instead of being refused or stored as a second CA (#504).
+
 ## [3.9] - 2026-12-13
 
 ### Added
@@ -34,7 +66,7 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 
 ### Added
 
-- Discovery and SSL Checker: certificates behind STARTTLS (SMTP, IMAP, POP3, LDAP, FTP) are read, chosen by port (25, 587, 143, 110, 389, 21) or per analysis and check; a found certificate shows its protocol (#496).
+- Discovery and SSL Checker: certificates behind STARTTLS (SMTP, IMAP, POP3, LDAP, FTP) are read, chosen by port (25, 587, 143, 110, 389, 21) or per analysis and check; a found certificate shows its protocol, and the CSV export of discovered certificates ends with a `protocol` column (#496).
 - ACME: the DNS provider of an existing client order can be changed, from its detail or on several ticked orders at once (Change DNS provider), so a manual DNS-01 order can move to an automatic provider; the next renewal uses it (#495).
 - CAs: the deletion of a CA that issued sub-CAs or certificates offers to delete them with it, once its name is typed: the whole tree goes in one transaction or nothing does, a binding on any CA of the tree still refuses it, and each deletion is audited (#490).
 - CAs: deleting a tree that holds a CA in CA/Browser Forum mode first revokes the certificates of that CA still valid, for the reason chosen in the dialog (Cessation of operation by default); those revocations stay if the deletion then fails (#490).
@@ -42,6 +74,7 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 - CAs: deleting a CA, alone or with its tree, is refused while another record of the same subject and key publishes its revocations, and the refusal names the way out (#490).
 - CAs: one deletion of a CA with what it issued takes at most 2,000 certificates; a larger tree is deleted sub-CA by sub-CA (#490).
 - ACME: an EAB credential can restrict its accounts to validation types (DV, OV, IV, EV or none) and ACME profiles, and limit the certificates issued over sliding windows from 1 second to 10 years; newOrder answers `unauthorized`, or `rateLimited` with Retry-After, and the EAB list shows each limit with its use (#491) (#477).
+- ACME: those EAB limits are checked again at finalize and at approval, and an order without a profile is refused once the credential lists profiles; the ACME proxy applies only the domain restrictions (#491).
 
 ### Changed
 
@@ -60,7 +93,7 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 - CAs: a sub-CA created, imported, signed from a request or completed under a parent CA deleted at the same moment is refused with 409 instead of an error or an orphan CA (#490).
 - mTLS: signing in with a client certificate is refused while mTLS is turned off.
 - mTLS: turning mTLS off now signs out every session a client certificate opened or unlocked, and such a session is refused while mTLS stays off.
-- mTLS: deleting a CA now withdraws the mTLS enrolments of the certificates it issued and closes their sessions; the deletion dialog says how many (#490).
+- mTLS: deleting a CA now withdraws the mTLS enrolments of the certificates it issued and closes their sessions; the dialog that deletes a CA with what it issued says how many (#490).
 - mTLS: an enrolled certificate whose issuer is no longer in UCM no longer signs anyone in, its revocation status being unknown.
 - mTLS: a request authenticated by an API key that also presented a client certificate opened a session for the certificate's holder and wrote a `login_success` each time; the key alone now authenticates it.
 - mTLS: `auth_method` read `certificate` after the automatic sign-in by certificate but `mtls` after `/auth/login/mtls` or an unlock; every session a client certificate opens now reads `mtls`.

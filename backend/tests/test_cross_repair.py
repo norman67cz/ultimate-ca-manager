@@ -647,3 +647,56 @@ def test_restoring_a_self_signed_certificate_with_a_foreign_key_is_refused_not_a
     foreign = foreign_pem(build_cert('gost', cn, is_ca=True))
     r = auth_client.post(f"/api/v2/cas/{ids['x']}/restore-primary", json={'certificate': foreign})
     assert r.status_code in (400, 409), r.data
+
+
+def test_restore_primary_installs_a_root_older_than_the_cross_certificate(app, auth_client):
+    """The self-signed issued before the cross it replaces is the normal case: restored, not refused by date."""
+    from datetime import datetime, timedelta, timezone
+    from tests.fixtures.cross_pki import make_cert
+    pki, ids = _world(app, with_root_b=False)
+    older = make_cert(pki.name_b, pki.key_b, not_before=datetime.now(timezone.utc) - timedelta(days=30))
+    assert older.not_valid_before_utc < pki.cross_b.not_valid_before_utc
+    r = auth_client.post(f"/api/v2/cas/{ids['x']}/restore-primary", json={'certificate': pem(older)})
+    assert r.status_code == 200, r.data
+    with app.app_context():
+        assert x509.load_pem_x509_certificate(base64.b64decode(db.session.get(CA, ids['x']).crt)) == older
+
+
+def test_restore_primary_answers_a_date_refusal_with_a_409(app, auth_client, monkeypatch):
+    from services import import_service
+    pki, ids = _world(app, with_root_b=False)
+
+    def refuse(*args, **kwargs):
+        raise import_service.LaterCertificateHeld('already holds a later certificate')
+    monkeypatch.setattr(import_service, 'update_ca_from_import', refuse)
+    r = auth_client.post(f"/api/v2/cas/{ids['x']}/restore-primary", json={'certificate': pem(pki.root_b)})
+    assert r.status_code == 409, r.data
+    assert r.get_json()['details']['code'] == 'later_certificate_held'
+    with app.app_context():
+        assert db.session.get(CA, ids['x']).caref
+
+
+def test_restore_primary_on_an_offline_ca_whose_key_went_to_a_file_puts_the_root_back(app, auth_client):
+    pki, ids = _world(app, with_root_b=False)
+    with app.app_context():
+        record = db.session.get(CA, ids['x'])
+        record.prv, record.offline, record.offline_mode = None, True, 'file_exported'
+        db.session.commit()
+    r = auth_client.post(f"/api/v2/cas/{ids['x']}/restore-primary", json={'certificate': pem(pki.root_b)})
+    assert r.status_code == 200, r.data
+    with app.app_context():
+        record = db.session.get(CA, ids['x'])
+        assert x509.load_pem_x509_certificate(base64.b64decode(record.crt)) == pki.root_b
+        assert record.offline and record.prv is None and record.hsm_key_id is None
+
+
+def test_restore_primary_on_a_deleted_ca_names_the_deletion(app, auth_client, monkeypatch):
+    from services import import_service
+    pki, ids = _world(app, with_root_b=False)
+
+    def deleted(*args, **kwargs):
+        raise import_service.CADeletedDuringImport('CA was deleted during the operation')
+    monkeypatch.setattr(import_service, 'update_ca_from_import', deleted)
+    r = auth_client.post(f"/api/v2/cas/{ids['x']}/restore-primary", json={'certificate': pem(pki.root_b)})
+    assert r.status_code == 409, r.data
+    assert r.get_json()['details']['code'] == 'ca_deleted'

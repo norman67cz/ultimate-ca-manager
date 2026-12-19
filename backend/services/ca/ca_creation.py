@@ -21,7 +21,6 @@ from utils.ca_serial_counter import next_ca_serial
 from models.hsm import HsmKey, HsmProvider
 from services.audit_service import AuditService
 from services.trust_store import TrustStoreService
-from services.import_service import CrossCertificateImport, refused_as_cross_certificate
 from utils.cert_issuer import authority_key_identifier_hex, cas_by_ski, is_self_signed, self_signed_first
 from utils.key_type import weak_ca_key_refusal
 from utils.datetime_utils import to_naive_utc, utc_isoformat, utc_now
@@ -29,6 +28,17 @@ from utils.serial_format import serial_to_int
 from .helpers import save_ca_files, save_ca_key_file
 
 logger = logging.getLogger(__name__)
+
+
+def _enable_cdp(ca) -> bool:
+    """First activation: the CDP enabled as create_internal_ca enables it; whether it was set."""
+    from utils.protocol_url import get_protocol_base_url
+    base_url = get_protocol_base_url()
+    if not base_url:
+        return False
+    ca.cdp_enabled = True
+    ca.set_cdp_urls([f"{base_url}/cdp/{ca.url_ref}.crl"])
+    return True
 
 
 def _key_default_digest(private_key) -> Optional[str]:
@@ -817,6 +827,10 @@ class CACreationMixin:
         username: str = 'system',
         replace_cross: bool = False,
         had_key: bool = True,
+        deferred=None,
+        refuse_earlier: bool = False,
+        arriving_prv: Optional[str] = None,
+        before_install=None,
     ) -> Tuple[CA, List[str]]:
         """Install the externally signed certificate on an external-CSR CA.
 
@@ -832,13 +846,29 @@ class CACreationMixin:
         which stays valid until its notAfter unless revoked at the external
         root (UCM cannot publish that revocation: the issuer's key is not
         held here, see #298).
+
+        With *deferred* (a services.ca.deferred.Deferred) nothing is committed:
+        the audit entry and the work after the commit are left to the caller.
+        With *refuse_earlier*, LaterCertificateHeld when the CA holds another certificate of
+        this key issued no earlier (holds_later_certificate, #504).
+
+        Every decision is read again under the CA row lock (#504): CAKeyChanged when its key
+        changed since the key check, CAOffline when it is offline, CertificateAlreadyHeld when it
+        holds this very certificate. *arriving_prv*, the key that came with the certificate for a
+        keyless CA, is checked here and written only under the lock, as is *before_install(ca)*.
         """
         from services.hsm.ca_key_loader import get_ca_signing_key
+        # Imported here: import_service imports smart_import, which imports this module
+        from services.import_service import (
+            CADeletedDuringImport, CAKeyChanged, CAOffline, CertificateAlreadyHeld, CrossCertificateImport,
+            LaterCertificateHeld, holds_certificate, holds_later_certificate, later_certificate_held_message,
+            lock_ca_row, refused_as_cross_certificate)
         from utils.ca_profile import validate_ca_certificate
         from utils.key_match import certificate_matches_private_key
 
         warnings: List[str] = []
-        was_pending = ca.is_pending
+        # The key state the key check is made on, compared again under the CA row lock
+        decided_on = (ca.prv, ca.hsm_key_id)
 
         cert = x509.load_pem_x509_certificate(cert_pem, default_backend())
 
@@ -849,7 +879,7 @@ class CACreationMixin:
             # The key proves possession, it issues nothing: a CA under a revoked
             # ancestor must still be able to install a certificate from a healthy
             # issuer, the one way out of a revoked chain (review of #343)
-            private_key = get_ca_signing_key(ca, allow_revoked=True)
+            private_key = get_ca_signing_key(ca, allow_revoked=True, prv=arriving_prv)
         except FipsRestricted:
             raise
         except Exception as e:
@@ -857,6 +887,20 @@ class CACreationMixin:
             raise ValueError("CA private key is not available")
         if not certificate_matches_private_key(cert, private_key):
             raise ValueError("Certificate public key does not match this CA's private key")
+        # Every decision below is made on the row locked until the caller's commit (#504)
+        if lock_ca_row(ca.id) is None:
+            raise CADeletedDuringImport('CA was deleted during the operation')
+        # Installed meanwhile by another request: answered as the sequential case, nothing written;
+        # held before offline, the order of the routes
+        if holds_certificate(ca, cert) and (ca.has_private_key or not arriving_prv):
+            raise CertificateAlreadyHeld()
+        if ca.offline:
+            raise CAOffline()
+        if (ca.prv, ca.hsm_key_id) != decided_on:
+            raise CAKeyChanged()
+        was_pending = ca.is_pending
+        if deferred is not None:
+            deferred.was_pending = was_pending
         # A certificate from another issuer than the stored one, while that one is
         # still valid, is a cross-certificate (#400); replace_cross lets an intermediate
         # be overwritten, never a self-signed root. Under a revoked ancestor the stored one is
@@ -867,6 +911,9 @@ class CACreationMixin:
                 raise CrossCertificateImport(
                     "This certificate is a cross-certificate of this CA; installing it "
                     "would replace the CA's own certificate, so it is refused", record=ca)
+        # Never rolled back to an earlier certificate of its key, as the smart import never awaits one
+        if refuse_earlier and holds_later_certificate(ca, cert, replace_cross=replace_cross):
+            raise LaterCertificateHeld(later_certificate_held_message(ca))
 
         # 2. CA constraints (same rules as CA import)
         ca_warning = validate_ca_certificate(cert)
@@ -921,19 +968,11 @@ class CACreationMixin:
         proposed = None if caref or kept_confirmed else parent_confirmation.proposal_for(cert, ca.id)
         if proposed is not None:
             # Unverifiable is not invalid: the operator may confirm this parent by hand
-            warnings.append(
-                f'Issuing CA "{proposed.parent.descr}" is not linked, {proposed.reason}: '
-                'confirm it as the parent to complete the chain'
-            )
+            warnings.append(parent_confirmation.proposal_warning(proposed))
         elif caref is None and not kept_confirmed and any(parent.crt for parent in candidates):
-            warnings.append(
-                "A CA matching the issuer was found but signature verification failed"
-            )
+            warnings.append(parent_confirmation.SIGNATURE_FAILED)
         elif not candidates and not kept_confirmed:
-            warnings.append(
-                "Issuing CA not found in UCM: import the external root "
-                "(certificate only) to complete the chain"
-            )
+            warnings.append(parent_confirmation.PARENT_NOT_FOUND)
 
         # 7. Install — on renewal, remember the certificate being replaced so
         #    the operator can revoke it at the external root
@@ -948,13 +987,19 @@ class CACreationMixin:
             }
         from auth.certificate_sessions import blocked_before, close_if_now_blocked
         was_blocked = blocked_before(ca)
+        # Past every refusal: the arriving key and the caller's writes join the certificate
+        if arriving_prv:
+            ca.prv = arriving_prv
+        if before_install is not None:
+            before_install(ca)
         ca.crt = base64.b64encode(cert_pem).decode('utf-8')
         ca.subject = cert_subject
         ca.issuer = cert.issuer.rfc4514_string()
         ca.serial_number = str(cert.serial_number)
         ca.ski = new_ski
-        ca.valid_from = cert.not_valid_before_utc
-        ca.valid_to = cert.not_valid_after_utc
+        # Naive UTC as the column holds it: a deferred caller reads the row before any reload
+        ca.valid_from = to_naive_utc(cert.not_valid_before_utc)
+        ca.valid_to = to_naive_utc(cert.not_valid_after_utc)
         ca.path_length = new_path_length
         ca.csr = None  # the outstanding CSR is fulfilled
         from services.cabf import activation as cabf_activation
@@ -969,6 +1014,34 @@ class CACreationMixin:
             from services.crl.external import revoke_from_served_crl
             revoked_by_crl = revoke_from_served_crl(ca)
 
+        chained_here, issuer_name, crl_reason = bool(ca.caref), cert.issuer.rfc4514_string(), ca.revoke_reason
+
+        def installed_text(chained_later=False):
+            return (
+                f'External certificate installed (issuer: {issuer_name}, '
+                f'chained: {chained_here or chained_later}, renewal: {not was_pending}'
+                + (f", superseded serial: {superseded['serial']}" if superseded else '')
+                + (f", revoked by the issuer's external CRL: {crl_reason}" if revoked_by_crl else '')
+                + ')'
+            )
+        installed = installed_text()
+        blocked_why = (f"their CA {ca.descr} was revoked or put on hold by its "
+                       "issuer when its certificate was installed")
+        if deferred is not None:
+            # The caller's transaction: its commit carries the certificate and the audit entry
+            db.session.flush()
+            if was_pending:
+                try:
+                    _enable_cdp(ca)
+                except Exception as e:  # noqa: BLE001 - the certificate stands without its CDP, as below
+                    logger.warning(f"CDP not enabled on CA {ca.id}: {e}")
+            # Chained by the caller after the install (a parent later in its batch): the entry says so
+            deferred.note_audit('ca_certificate_installed', 'ca', ca.id, ca.descr, installed_text)
+            deferred.after_commit(parent_confirmation.audit_dropped, ca)
+            deferred.after_commit(close_if_now_blocked, ca, was_blocked, blocked_why, username=username)
+            deferred.after_commit(save_ca_files, ca, cert_pem, None)
+            return ca, warnings, superseded
+
         try:
             db.session.commit()
         except ParentGone:
@@ -976,34 +1049,25 @@ class CACreationMixin:
             raise  # the parent was deleted meanwhile: the route answers 409
         except Exception as e:
             db.session.rollback()
+            from utils.db_transaction import is_deadlock
+            if is_deadlock(e):
+                raise  # the route answers 409, try again
             logger.error(f"Failed to install certificate on CA {ca.id}: {e}", exc_info=True)
             raise ValueError("Failed to install CA certificate")
 
         # First activation: auto-enable CDP like create_internal_ca does
         if was_pending:
             try:
-                from utils.protocol_url import get_protocol_base_url
-                base_url = get_protocol_base_url()
-                if base_url:
-                    ca.cdp_enabled = True
-                    ca.set_cdp_urls([f"{base_url}/cdp/{ca.url_ref}.crl"])
+                if _enable_cdp(ca):
                     db.session.commit()
             except Exception:
                 # The certificate is installed: a CDP that could not be set is not left for the audit to commit
                 db.session.rollback()
 
-        AuditService.log_ca(
-            'ca_certificate_installed', ca,
-            f'External certificate installed (issuer: {cert.issuer.rfc4514_string()}, '
-            f'chained: {bool(ca.caref)}, renewal: {not was_pending}'
-            + (f", superseded serial: {superseded['serial']}" if superseded else '')
-            + (f", revoked by the issuer's external CRL: {ca.revoke_reason}" if revoked_by_crl else '')
-            + ')'
-        )
+        AuditService.log_ca('ca_certificate_installed', ca, installed)
         parent_confirmation.audit_dropped(ca)
         # An active CA renewed into a serial its issuer revoked or holds: the sessions under it end
-        close_if_now_blocked(ca, was_blocked, f"their CA {ca.descr} was revoked or put on hold by its "
-                             "issuer when its certificate was installed", username=username)
+        close_if_now_blocked(ca, was_blocked, blocked_why, username=username)
 
         save_ca_files(ca, cert_pem, None)
 
@@ -1014,6 +1078,7 @@ class CACreationMixin:
         ca: CA,
         digest: Optional[str] = None,
         username: str = 'system',
+        refuse_revoked: bool = False,
     ) -> bytes:
         """Re-issue a CA CSR from the CA's existing key (renewal, #298).
 
@@ -1021,10 +1086,17 @@ class CACreationMixin:
         HSM-backed) private key, so the SKI stays stable across renewals.
         Subject/KeyUsage/pathLen mirror the current certificate when one is
         installed, else the outstanding CSR.
+
+        Signed without the CA row lock (an HSM would sign under SQLite's write lock), then stored
+        under it: CAChangedMeanwhile when the key or certificate it was signed from changed, CAOffline
+        when the CA went offline, CADeletedDuringImport when it is gone (#504).
         """
         from services.hsm.ca_key_loader import get_ca_signing_key
+        from services.import_service import (
+            CADeletedDuringImport, CAChangedMeanwhile, CAOffline, ImportConflict, lock_ca_row)
         from utils.ca_profile import KU_NAME_TO_ATTR
 
+        decided_on = (ca.prv, ca.hsm_key_id, ca.crt)
         private_key = get_ca_signing_key(ca, allow_revoked=True)  # a CSR issues nothing
 
         subject = None
@@ -1066,12 +1138,24 @@ class CACreationMixin:
             subject, private_key, digest=digest or _key_default_digest(private_key),
             path_length=path_length, key_usage=key_usage,
         )
+        if lock_ca_row(ca.id) is None:
+            raise CADeletedDuringImport('CA was deleted during the operation')
+        if ca.offline:
+            raise CAOffline('CA is offline; restore it before renewing')
+        if refuse_revoked and ca.revoked:
+            raise ImportConflict('CA is revoked; a revoked CA is not renewed')
+        if (ca.prv, ca.hsm_key_id, ca.crt) != decided_on:
+            raise CAChangedMeanwhile('The key or certificate of this CA changed while its request was '
+                                     'being signed; try again')
         ca.csr = base64.b64encode(csr_pem).decode('utf-8')
 
         try:
             db.session.commit()
         except Exception as e:
             db.session.rollback()
+            from utils.db_transaction import is_deadlock
+            if is_deadlock(e):
+                raise
             logger.error(f"Failed to store renewed CSR for CA {ca.id}: {e}", exc_info=True)
             raise ValueError("Failed to store renewed CSR")
 

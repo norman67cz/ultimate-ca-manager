@@ -63,13 +63,13 @@ def _make_external_root(cn='Offline Test Root'):
 
 def _sign_csr_as_external_root(csr_pem, root_key, root_cert, days=365,
                                pathlen=0, ca_true=True, ku_certsign=True,
-                               with_ku=True, expired=False):
+                               with_ku=True, expired=False, backdate=1):
     """Reproduce what an offline root does with the CSR."""
     csr = x509.load_pem_x509_csr(
         csr_pem.encode() if isinstance(csr_pem, str) else csr_pem, default_backend()
     )
     now = datetime.now(timezone.utc)
-    not_before = now - timedelta(days=730 if expired else 1)
+    not_before = now - timedelta(days=730 if expired else backdate)
     not_after = (now - timedelta(days=365)) if expired else (now + timedelta(days=days))
     builder = (
         x509.CertificateBuilder()
@@ -280,7 +280,7 @@ class TestRenewExternalCA:
         root_key, root_cert = _make_external_root(cn=_next_cn('RenewRoot'))
         data = _create_external(auth_client)
         signed = _sign_csr_as_external_root(data['csr_pem'], root_key, root_cert,
-                                            days=90)
+                                            days=90, backdate=2)
         out = assert_success(post_json(
             auth_client, f"{BASE}/{data['id']}/certificate", {'pem_content': signed}))
         old_valid_to = out['valid_to']
@@ -324,6 +324,48 @@ class TestRenewExternalCA:
         r2 = post_json(auth_client, f"{BASE}/{data['id']}/renew-csr", {})
         assert_error(r2, 409)
 
+
+
+class TestOfflineInstall:
+    """On an offline CA only a malformed request answers 400 before the 409; the certificate it
+    holds answers 200, any other readable certificate 409."""
+
+    @pytest.fixture
+    def offline(self, auth_client):
+        root_key, root_cert = _make_external_root(cn=_next_cn('OffInstallRoot'))
+        data = _create_external(auth_client)
+        held = _sign_csr_as_external_root(data['csr_pem'], root_key, root_cert, backdate=2)
+        other = _sign_csr_as_external_root(data['csr_pem'], root_key, root_cert, days=730)
+        assert_success(post_json(auth_client, f"{BASE}/{data['id']}/certificate", {'pem_content': held}))
+        r = post_json(auth_client, f"{BASE}/{data['id']}/offline",
+                      {'mode': 'password_protected', 'password': 'Str0ngPass!x'})
+        assert r.status_code in (200, 201), r.data[:400]
+        return data['id'], held, other
+
+    def test_an_invalid_cross_mode_is_400(self, auth_client, offline):
+        ca_id, held, _ = offline
+        r = post_json(auth_client, f'{BASE}/{ca_id}/certificate', {'pem_content': held, 'cross_mode': 'bogus'})
+        assert_error(r, 400)
+
+    def test_an_unreadable_certificate_is_400(self, auth_client, offline):
+        ca_id, _, _ = offline
+        r = post_json(auth_client, f'{BASE}/{ca_id}/certificate', {'pem_content': 'not a certificate'})
+        assert_error(r, 400)
+
+    def test_the_certificate_held_is_200_and_changes_nothing(self, auth_client, offline):
+        ca_id, held, _ = offline
+        r = post_json(auth_client, f'{BASE}/{ca_id}/certificate', {'pem_content': held})
+        assert r.status_code == 200, r.data[:400]
+        assert get_json(r)['message'] == 'CA certificate already installed'
+
+    def test_another_valid_certificate_is_409(self, auth_client, offline):
+        ca_id, held, other = offline
+        r = post_json(auth_client, f'{BASE}/{ca_id}/certificate', {'pem_content': other})
+        assert_error(r, 409)
+        r = auth_client.get(f'{BASE}/{ca_id}')
+        cert = x509.load_pem_x509_certificate(held.encode(), default_backend())
+        assert get_json(r)['data']['serial_number'].replace(':', '').lower().lstrip('0') == \
+            format(cert.serial_number, 'x').lstrip('0')
 
 class TestPendingGuards:
     def test_pending_cannot_be_parent(self, auth_client):

@@ -7,6 +7,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { SmartImportModal } from '../components/SmartImport'
+import { OpnsenseReportDialog } from './operations/OpnsenseReportDialog'
 import {
   opnsenseService, casService, certificatesService,
   csrsService, templatesService, usersService
@@ -14,7 +15,7 @@ import {
 import { useNotification } from '../contexts'
 import { usePermission } from '../hooks'
 import { formatDate, extractCN, downloadBlob, warnSkippedExport } from '../lib/utils'
-import { soleImported } from '../lib/importResult'
+import { soleImported, unverifiableParentText } from '../lib/importResult'
 import { hiddenFromIssuance, listedForIssuance, signingCas, unlistedSigningCas, withLevels } from '../lib/caSelection'
 import { HiddenCasToggle } from '../components/cas/HiddenCasToggle'
 import { useOpenEntity } from '../hooks/useOpenEntity'
@@ -150,6 +151,7 @@ export default function OperationsPage() {
   const [opnsenseVerifySsl, setOpnsenseVerifySsl] = useState(true)
   const [testResult, setTestResult] = useState(null)
   const [testItems, setTestItems] = useState([])
+  const [opnsenseReport, setOpnsenseReport] = useState(null)
 
   const [bulkResourceType, setBulkResourceType] = useState(() => {
     try { const kept = localStorage.getItem(TYPE_KEY); return TYPES.includes(kept) ? kept : 'certificates' } catch { return 'certificates' }
@@ -361,9 +363,19 @@ export default function OperationsPage() {
         items: selectedItems
       })
       const imported = (result.imported?.cas || 0) + (result.imported?.certificates || 0)
-      showSuccess(t('importExport.opnsense.importSuccess', { count: imported, skipped: result.skipped || 0 }))
+      const completed = result.cas_completed || 0
+      // Refusals, rows already held and notes on completed CAs: a report lists them all with the counts;
+      // a server without typed messages leaves its lines of errors
+      const lines = result.errors || []
+      const messages = Array.isArray(result.messages) ? result.messages : null
+      if ((messages || lines).length) {
+        setOpnsenseReport({ imported, completed, skipped: result.skipped || 0, messages, lines })
+      } else {
+        // A pending CA completed by the appliance is an import too (#504), as in the Smart Import
+        showSuccess(t('importExport.opnsense.importSuccess', { count: imported + completed, skipped: result.skipped || 0 }))
+      }
       for (const p of result.unverifiable_parents || []) {
-        showWarning(t('import.unverifiableParent', { ca: p.ca_name, parent: p.candidate?.name, algorithm: p.algorithm }))
+        showWarning(unverifiableParentText(p, t))
       }
       setTestResult(null)
       setTestItems([])
@@ -485,6 +497,10 @@ export default function OperationsPage() {
                     <input type="checkbox" checked={item.selected} onChange={() => toggleItemSelection(item.id)} />
                     {item.name || t('common.unnamed')}{' '}
                     <Pill tone="muted" icon={item.type === 'CA' ? 'shield' : 'cert'} label={item.type === 'CA' ? t('common.ca') : t('common.certificate')} />
+                    {item.status === 'completes' && <> <Pill tone="good" icon="link" label={t('importExport.opnsense.completesPending', { name: item.target })} /></>}
+                    {item.status === 'held' && <> <Pill tone="muted" label={item.target
+                      ? t('importExport.opnsense.alreadyHeldAs', { name: item.target })
+                      : t('importExport.opnsense.alreadyHeld')} /></>}
                   </label>
                 ))}
               </div>
@@ -641,6 +657,7 @@ export default function OperationsPage() {
           <SettingsFrame id={active.id} label={active.label} desc={active.description}>{content[activeTab]()}</SettingsFrame>
         </SettingsLayout>
       </Zone>
+      {opnsenseReport && <OpnsenseReportDialog report={opnsenseReport} onClose={() => setOpnsenseReport(null)} onOpen={openEntity} />}
       <SmartImportModal isOpen={smartImport} onClose={() => setSmartImport(false)}
         onImportComplete={(result) => { setSmartImport(false); handleImportComplete(result) }} />
     </>

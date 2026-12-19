@@ -26,7 +26,7 @@ def _key():
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
-def _ca_cert(subject_cn, key, issuer_cert=None, issuer_key=None, serial=None):
+def _ca_cert(subject_cn, key, issuer_cert=None, issuer_key=None, serial=None, days_ago=1):
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject_cn),
                       x509.NameAttribute(NameOID.ORGANIZATION_NAME, 'Offline Org')])
     now = datetime.now(timezone.utc)
@@ -35,7 +35,7 @@ def _ca_cert(subject_cn, key, issuer_cert=None, issuer_key=None, serial=None):
                .issuer_name(issuer_cert.subject if issuer_cert else name)
                .public_key(key.public_key())
                .serial_number(serial or x509.random_serial_number())
-               .not_valid_before(now - timedelta(days=1))
+               .not_valid_before(now - timedelta(days=days_ago))
                .not_valid_after(now + timedelta(days=1000 if issuer_cert else 3650))
                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
                .add_extension(x509.KeyUsage(
@@ -555,7 +555,7 @@ class TestCertificateInstall:
         already revoked for good by the root's served CRL, so the CA comes out revoked."""
         h = hierarchy
         renewed = _ca_cert(h['child_cert'].subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value,
-                           h['child_key'], h['root_cert'], h['root_key'])
+                           h['child_key'], h['root_cert'], h['root_key'], days_ago=0)
         revoked_at = _seconds_ago(4)
         r = _upload(auth_client, h['root']['id'], _crl(h['root_key'], h['root_cert'], entries=[
             (renewed.serial_number, revoked_at, x509.ReasonFlags.key_compromise, None)]))
@@ -672,27 +672,6 @@ class TestOtherImporters:
         assert (revoked, reason) == (True, 'keyCompromise')
         assert len(_records(app, root['refid'], child_cert.serial_number)) == 1
         assert _parse(_get(auth_client, ca_id)['revoked_at']) == revoked_at
-
-    def test_the_opnsense_service_imports_the_child_revoked(self, app, auth_client):
-        import base64
-        from models import CA, db
-        from services.opnsense import importer
-        root, child_cert, child_key, _ = _revoked_root_and_child(auth_client, x509.ReasonFlags.ca_compromise)
-        refid = uuid.uuid4().hex[:13]
-        with app.app_context():
-            stats = importer.ImportMixin().import_cas([{
-                'refid': refid, 'descr': f'494 opn svc {refid}', 'is_root': False,
-                'crt': base64.b64encode(_pem(child_cert).encode()).decode(),
-                'subject': child_cert.subject.rfc4514_string(), 'issuer': child_cert.issuer.rfc4514_string()}])
-            assert stats['imported'] == 1, stats
-        try:
-            revoked, reason, _ = _stored_revoked(app, refid)
-            assert (revoked, reason) == (True, 'cACompromise')
-            assert len(_records(app, root['refid'], child_cert.serial_number)) == 1
-        finally:
-            with app.app_context():
-                CA.query.filter_by(refid=refid).delete()
-                db.session.commit()
 
     def test_a_ca_stored_by_a_path_that_applies_nothing_cannot_sign(self, app, auth_client):
         """The issuance guard reads the issuer's served CRL itself: a CA row written without the
