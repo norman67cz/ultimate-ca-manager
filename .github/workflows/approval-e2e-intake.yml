@@ -1,0 +1,30 @@
+name: ACTIVE24 synthetic decision intake
+on:
+  push:
+    branches: [test/active24-artifact-intake]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api 'repos/norman67cz/ultimate-ca-manager/actions/runs?branch=test%2Factive24-artifact-review&status=waiting' --jq '.workflow_runs | if length==1 then .[0] else error("Expected one waiting probe") end' > "$RUNNER_TEMP/consumer.json"
+          test "$(jq -r .head_sha "$RUNNER_TEMP/consumer.json")" = "$GITHUB_SHA"
+          PYTHONPATH=scripts/ci python3 probe.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/consumer.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: active24-release-decisions
+          path: ${{ runner.temp }}/release-decisions.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: synthetic-release-evidence
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error

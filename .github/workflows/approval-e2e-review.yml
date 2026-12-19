@@ -1,0 +1,40 @@
+name: ACTIVE24 synthetic protected review
+on:
+  push:
+    branches: [test/active24-artifact-review]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    environment: active24-artifact-e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PYTHONPATH=scripts/ci python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          import active24_approval as a
+          from active24_ci import file_hash
+          from active24_risk import check
+
+          a.INTAKE_PATH = '.github/workflows/approval-e2e-intake.yml'
+          a.INTAKE_REF = 'test/active24-artifact-intake'
+          a.INTAKE_EVENT = 'push'
+          a.ENVIRONMENT = 'active24-artifact-e2e'
+          a.ENVIRONMENT_ID = int(json.loads(a.github_api('environments/active24-artifact-e2e'))['id'])
+          reviews = json.loads(a.github_api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals"))
+          ref = a.owner_pointer(reviews)
+          out = Path(os.environ['RUNNER_TEMP']) / 'candidate'
+          subprocess.run(['gh','run','download',str(ref['artifact_run_id']),'--name','synthetic-release-evidence',
+              '--repo',a.REPOSITORY,'--dir',str(out)], check=True)
+          scan = file_hash(out/'security-evidence.json')
+          assert check(out, scan, resolve=True)['acceptances'] == 50
+          assert check(out, scan, receipt_hash=file_hash(out/'risk-review.json'))['acceptances'] == 50
+          print('50 synthetic decisions passed protected approval and publisher receipt verification')
+          PY
