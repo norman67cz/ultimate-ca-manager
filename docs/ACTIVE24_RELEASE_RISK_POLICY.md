@@ -77,13 +77,54 @@ The publisher reads [GitHub's authenticated deployment review history](https://d
 using a read-only Actions token. GHCR still uses only the existing environment PAT.
 An `approved_by` string in an artifact is not accepted as authentication.
 
-Before approving, the owner downloads the candidate evidence and reviews the
-exact source SHA, run/attempt, OCI root digest and `security-evidence.json` hash.
-Provide the decision bundle below as the **JSON comment of the existing environment
-approval**. The API supports a review comment; it can also be supplied through the
-normal deployment review API when a multiline comment is inconvenient. Do not put
-credentials or private report contents in that comment. Use a private evidence
-reference and SHA-256 only. A plain “approved” comment is insufficient.
+After the scan and technical gate succeed, the owner reviews candidate evidence,
+the source SHA, run/attempt, OCI root digest and security evidence hash. Prepare
+the complete decision document below as compact UTF-8 JSON, at most 65,000 bytes.
+Include only public scanner identifiers, structured decisions, opaque evidence
+identifiers and their checksums. Treat Actions artifacts and workflow inputs as
+public. Keep private assessments, operational notes and credentials outside GitHub.
+
+From the authenticated owner account, dispatch the decision intake workflow on
+the same approved main revision as the release. Preserve the exact bytes that
+are hashed, including any final newline:
+
+```bash
+repo=norman67cz/ultimate-ca-manager
+doc=release-decisions.json
+test "$(gh api user --jq .login)" = norman67cz
+doc_sha=$(sha256sum "$doc" | cut -d' ' -f1)
+jq -n --rawfile decisions "$doc" --arg sha256 "$doc_sha" \
+  '{decisions:$decisions,sha256:$sha256}' |
+  gh workflow run active24-decision.yml --repo "$repo" --ref main --json
+```
+
+Open the completed, successful intake run. Verify its source SHA against the
+candidate and select its sole `active24-release-decisions` artifact. Obtain the
+numeric intake run ID and artifact ID from that run:
+
+```bash
+gh api "repos/$repo/actions/runs/$intake_run_id/artifacts?name=active24-release-decisions" \
+  --jq '.artifacts[] | select(.expired == false) | {id,digest}'
+jq -nc --argjson artifact_id "$artifact_id" --argjson artifact_run_id "$intake_run_id" \
+  --arg sha256 "$doc_sha" '{schema:1,artifact_id:$artifact_id,artifact_run_id:$artifact_run_id,sha256:$sha256}'
+```
+
+Paste the resulting **short JSON** into the release run's existing Review
+deployments dialog for `active24-production`. Use the **document** SHA-256 from
+`sha256sum`, not the artifact API's ZIP digest. The owner must validate the
+same document before approving. The reference stays below 200 ASCII characters
+even with maximum-length IDs. Workflows cannot nominate another source URL.
+
+The publisher verifies the authenticated owner and exact environment, then
+resolves the artifact by numeric ID through the fixed GitHub repository. It
+requires the approved intake workflow path, first successful dispatch on main by
+the owner, exact source SHA and matching artifact/run/repository metadata. It
+verifies the GitHub ZIP digest and the single archived document against the
+owner-approved document hash before evaluating the document. The document still
+binds to the release run and attempt, source, image, scan, and baseline. The
+publisher checks the verified local receipt and document again before staging
+and before the production write. Missing, deleted, expired, malformed or
+mismatched evidence blocks publication. No new secret is needed.
 
 The bundle fields are:
 
@@ -127,7 +168,7 @@ a newer database reports it in both production and the candidate. New, changed
 or uncomparable UNKNOWN findings require an individual owner assessment. They cannot use an automatic exemption or a HIGH/CRITICAL risk
 acceptance. Missing, invalid or incomplete scanner evidence still blocks.
 
-The authenticated review and derived `risk-summary.json` are archived with release
+The authenticated review pointer and derived `risk-summary.json` are archived with release
 evidence. The summary records every external finding, original severity, component,
 version, available fix and new/baseline status; corrections and acceptances are
 counted separately. Include it with release notes. The original reports remain

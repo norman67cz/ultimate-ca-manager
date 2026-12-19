@@ -1,0 +1,46 @@
+name: ACTIVE24 decision intake
+on:
+  workflow_dispatch:
+    inputs:
+      decisions:
+        description: Complete public decision JSON (opaque evidence references only)
+        type: string
+        required: true
+      sha256:
+        description: SHA-256 of exact decision JSON bytes
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  store:
+    if: github.repository == 'norman67cz/ultimate-ca-manager' && github.ref == 'refs/heads/main' && github.actor_id == '76921035' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate and store public decision JSON
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts/ci')
+          from active24_approval import DOCUMENT, read_document
+          try:
+              inputs = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['inputs']
+              raw = inputs['decisions'].encode('utf-8')
+              doc = read_document(raw, inputs['sha256'])
+              if doc['context']['sha'] != os.environ['GITHUB_SHA']:
+                  raise ValueError('Wrong source revision')
+              (Path(os.environ['RUNNER_TEMP']) / DOCUMENT).write_bytes(raw)
+          except (ValueError, TypeError, KeyError, OSError):
+              raise SystemExit('Invalid public decision JSON or source SHA') from None
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: active24-release-decisions
+          path: ${{ runner.temp }}/release-decisions.json
+          if-no-files-found: error
+          retention-days: 30
