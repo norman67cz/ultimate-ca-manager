@@ -1,7 +1,7 @@
 # ACTIVE24 upgrade from 3.8.3 to upstream 3.9
 
 Candidate base: upstream `v3.9`, `2b613b74c01cacf93d8b944d0e2ae1d0a277d653`.
-Proposed fork image tag: `active24-v3.9.0`. This document does not authorize or
+Approved fork image tag: `active24-v3.9.1`. This document does not authorize or
 claim publication. Production publication remains disabled until acceptance.
 
 ## Compatibility

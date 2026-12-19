@@ -305,8 +305,10 @@ def test_publisher_executes_only_with_matching_evidence(tmp_path, monkeypatch, c
     seal(out, ROOT / 'frontend/package-lock.json')
     jobs['candidate']['outputs']['scan_sha'] = ci.file_hash(out / 'security-evidence.json')
     from tests.test_active24_risk import review_fixture
-    receipt = {'schema': 1, 'context': data['context'],
-               'reviews': review_fixture(data, jobs['candidate']['outputs']['scan_sha'])}
+    from active24_approval import DOCUMENT
+    reviews, raw = review_fixture(data, jobs['candidate']['outputs']['scan_sha'])
+    (out / DOCUMENT).write_bytes(raw)
+    receipt = {'schema': 2, 'context': data['context'], 'reviews': reviews}
     (out / 'risk-review.json').write_text(json.dumps(receipt))
     risk_sha = ci.file_hash(out / 'risk-review.json')
     if case == 'tampered-scan':

@@ -15,7 +15,7 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 - Reserve the existing UCM UID 1000 and GID 998 before runtime package installation, preserving access to existing group-owned volumes without changing their ownership.
 
-- Integrate upstream UCM 3.9 (`2b613b74c01cacf93d8b944d0e2ae1d0a277d653`) with four separate fork patches and preserved upstream history. No fork-owned dependency updates or schema migrations. Proposed next image version: `active24-v3.9.0`, not published.
+- Integrate upstream UCM 3.9 (`2b613b74c01cacf93d8b944d0e2ae1d0a277d653`) with four separate fork patches and preserved upstream history. No fork-owned dependency updates or schema migrations. Approved next image tag: `active24-v3.9.1`. Publication is pending.
 
 - ACTIVE24 fork CI: documentation/standard/full-regression profiles, an immutable release candidate with blocking regression, image scan and smoke gates, and shared portable validation/build scripts. Upstream package/RC publication is owner-gated; branch protection is active; production publication remains disabled pending release acceptance.
 

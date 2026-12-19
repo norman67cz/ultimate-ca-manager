@@ -1,5 +1,6 @@
 """Owner policy decisions are separate from scanner findings and never rewrite them."""
 import copy
+import hashlib
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -10,7 +11,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts/ci'))
 from active24_ci import file_hash
 import active24_risk as risk
-from active24_risk import check, evaluate, freshness, owner_bundle
+from active24_risk import check, evaluate, freshness
+from active24_approval import DOCUMENT, owner_pointer
+from tests.workflow_support import load
 from active24_scan import seal
 from tests.test_active24_scan import candidate_fixture, ROOT
 
@@ -27,13 +30,16 @@ def bundle_fixture(candidate, scan_hash):
             'scan_sha256': scan_hash, 'decisions': [], 'source_review': {
                 'sha': candidate['sha'], 'upstream_high_critical_analyzed': True,
                 'active24_proven_high_critical_fixed': True, 'no_unresolved_exploitable_findings': True,
-                'evidence_reference': 'synthetic test source review', 'evidence_sha256': 'e'*64}}
+                'evidence_reference': 'synthetic-source-review', 'evidence_sha256': 'e'*64}}
 
 
 def review_fixture(candidate, scan_hash):
-    return [{'state': 'approved', 'user': {'login': 'norman67cz', 'type': 'User'},
-             'environments': [{'name': 'active24-production'}],
-             'comment': json.dumps(bundle_fixture(candidate, scan_hash))}]
+    raw = json.dumps(bundle_fixture(candidate, scan_hash)).encode()
+    review = [{'state': 'approved', 'user': {'login': 'norman67cz', 'type': 'User', 'id': 76921035},
+               'environments': [{'name': 'active24-production', 'id': 31022146118}],
+               'comment': json.dumps({'schema': 1, 'artifact_id': 123, 'artifact_run_id': 456,
+                                      'sha256': hashlib.sha256(raw).hexdigest()})}]
+    return review, raw
 
 
 def add_finding(out, severity='CRITICAL', frontend=False):
@@ -50,7 +56,7 @@ def decision(key, severity='CRITICAL', kind='acceptance'):
     now = datetime.now(timezone.utc)
     return dict(finding=key, severity=severity, fixed_version='', scope='public-image', kind=kind,
                 exposure='low', supported_fix='none', new_finding_reviewed=True,
-                evidence={'reference': 'synthetic assessment, not an actual exception', 'sha256': 'e'*64},
+                evidence={'reference': 'synthetic-assessment', 'sha256': 'e'*64},
                 assessed_at=now.isoformat(), expires_at=(now+timedelta(days=14 if severity == 'CRITICAL' else 30)).isoformat())
 
 
@@ -142,7 +148,7 @@ def test_duplicate_decision_fails(tmp_path):
 
 @pytest.mark.parametrize('damage', ['user', 'bot', 'rejected', 'environment', 'missing', 'duplicate', 'comment'])
 def test_authentication_requires_actual_owner_environment_review(damage):
-    review = review_fixture({'context': {}, 'sha': 'a'*40, 'oci': {'root_digest':'sha256:'+'b'*64}}, 'c'*64)
+    review, _ = review_fixture({'context': {}, 'sha': 'a'*40, 'oci': {'root_digest':'sha256:'+'b'*64}}, 'c'*64)
     if damage == 'user': review[0]['user']['login'] = 'someone-else'
     if damage == 'bot': review[0]['user']['type'] = 'Bot'
     if damage == 'rejected': review[0]['state'] = 'rejected'
@@ -150,7 +156,7 @@ def test_authentication_requires_actual_owner_environment_review(damage):
     if damage == 'missing': review = []
     if damage == 'duplicate': review *= 2
     if damage == 'comment': review[0]['comment'] = 'approved_by: norman67cz'
-    with pytest.raises(ValueError): owner_bundle(review)
+    with pytest.raises(ValueError): owner_pointer(review)
 
 
 @pytest.mark.parametrize('damage', ['expired-db', 'due-db', 'future-db', 'different-db', 'baseline', 'platform', 'expired-scan'])
@@ -169,16 +175,42 @@ def test_freshness_and_same_database_are_required(tmp_path, damage):
     with pytest.raises(ValueError): freshness(version, execution, now)
 
 
-def test_gate_and_publisher_receipt_integrity(tmp_path):
+def test_gate_and_publisher_receipt_integrity(tmp_path, monkeypatch):
+    for k, v in {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'norman67cz/ultimate-ca-manager',
+                 'GITHUB_RUN_ID': '111', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_WORKFLOW_SHA': 'a'*40}.items():
+        monkeypatch.setenv(k, v)
     candidate = candidate_fixture(tmp_path)
     seal(tmp_path, ROOT/'frontend/package-lock.json')
     scan_hash = file_hash(tmp_path/'security-evidence.json')
-    reviews = tmp_path/'reviews.json'
-    reviews.write_text(json.dumps(review_fixture(candidate, scan_hash)))
-    assert check(tmp_path, scan_hash, reviews=reviews)['result'] == 'success'
+    reviews, raw = review_fixture(candidate, scan_hash)
+    # A semantically identical reserialization would still change these bytes.
+    raw = json.dumps(json.loads(raw), indent=2).encode() + b'\r\n'
+    pointer = owner_pointer(reviews)
+    pointer['sha256'] = hashlib.sha256(raw).hexdigest()
+    reviews[0]['comment'] = json.dumps(pointer)
+    monkeypatch.setattr(risk, 'github_api', lambda path: json.dumps(reviews).encode())
+    monkeypatch.setattr(risk, 'fetch_document', lambda pointer, sha: raw)
+    assert check(tmp_path, scan_hash, resolve=True)['result'] == 'success'
     receipt_hash = file_hash(tmp_path/'risk-review.json')
     assert check(tmp_path, scan_hash, receipt_hash=receipt_hash)['result'] == 'success'
+
+    publisher = load('build-active24-image.yml')['jobs']['publish']
+    upload = next(step['with'] for step in publisher['steps']
+                  if step.get('with', {}).get('name', '').startswith('publication-evidence-'))
+    prefix = '${{ runner.temp }}/candidate/'
+    archive_inputs = {path.removeprefix(prefix) for path in upload['path'].splitlines()}
+    assert archive_inputs == {'publication*.json', 'staging-verification.json', 'registry-check.log',
+                              'risk-review.json', 'risk-summary.json', DOCUMENT}
+    assert int(upload['retention-days']) == 90
+    archived_document = tmp_path / next(name for name in archive_inputs if name == DOCUMENT)
     review = json.loads((tmp_path/'risk-review.json').read_text())
+    assert archived_document.read_bytes() == raw
+    assert file_hash(archived_document) == owner_pointer(review['reviews'])['sha256']
+
+    archived_document.write_bytes(raw + b' ')
+    with pytest.raises(ValueError, match='Decision document SHA-256 mismatch'):
+        check(tmp_path, scan_hash, receipt_hash=receipt_hash)
+    archived_document.write_bytes(raw)
     review['reviews'][0]['user']['login'] = 'forged'
     (tmp_path/'risk-review.json').write_text(json.dumps(review))
     with pytest.raises(ValueError, match='differs'): check(tmp_path, scan_hash, receipt_hash=receipt_hash)

@@ -53,6 +53,7 @@ Rozpočty nejsou důvodem k vynechání nezbytných testů. Workflow, Dockerfile
 | `.github/workflows/active24-tests.yml` | Generovaný adaptér L1–L3 a souhrnný `ACTIVE24 / required`; aplikační příkazy a matice přebírá z upstream jobů. |
 | `scripts/ci/generate-active24-workflow.py`, `scripts/ci/active24-validation.yml` | Generátor a pouze vlastní řídicí joby. Po upstream synchronizaci regenerovat a zkontrolovat diff. `--check` odmítá zastaralý výstup i neznámou inventuru upstream jobů. |
 | `.github/workflows/build-active24-image.yml` | Release policy, kompletní regrese, build, scan, smoke, gate, publisher. |
+| `.github/workflows/active24-decision.yml`, `scripts/ci/active24_approval.py` | Příjem veřejného rozhodovacího JSON po skenu a ověření neměnného artefaktu podle autentizovaného krátkého komentáře. |
 | `.github/workflows/active24-smoke.yml` | Samostatné reusable smoke kandidáta. Původní `release-smoke.yml` zůstává upstream souborem s fork podmínkou. |
 | `scripts/ci/active24_ci.py`, `scripts/ci/active24_oci.py` | Klasifikace, dokumentace, atribuce, gate, run kontext a kontrola OCI grafu bez extrakce taru. |
 | `scripts/ci/validate-active24.sh` | Sdílené testovací profily a jednotlivé části. |
@@ -87,7 +88,7 @@ Skripty nesmějí vyžadovat konkrétní hostname, host cestu nebo trvalé služ
 
 ## Provoz publisheru a zotavení
 
-Publisher má pouze `contents: read` pro GitHub token. Login používá výhradně environment secrets `ACTIVE24_GHCR_USER` a `ACTIVE24_GHCR_TOKEN`; nemá fallback na `GITHUB_TOKEN`. Před prvním použitím musí vlastník samostatně schválit a založit chráněný environment `active24-production`, oba registry balíčky a odpovídající minimální ACL. Běžným repository Actions odebrat write přístup k produkčnímu i staging balíčku a zkontrolovat dědění oprávnění. Přístup do stagingu nesmí sám opravňovat k produkčnímu release.
+Publisher má pro GitHub token pouze `contents: read` a `actions: read`. Login používá výhradně environment secrets `ACTIVE24_GHCR_USER` a `ACTIVE24_GHCR_TOKEN`; nemá fallback na `GITHUB_TOKEN`. Před prvním použitím musí vlastník samostatně schválit a založit chráněný environment `active24-production`, oba registry balíčky a odpovídající minimální ACL. Běžným repository Actions odebrat write přístup k produkčnímu i staging balíčku a zkontrolovat dědění oprávnění. Přístup do stagingu nesmí sám opravňovat k produkčnímu release.
 
 GitHub dokumentuje pro samostatnou GHCR autentizaci PAT classic s `write:packages`; fine-grained PAT ani GitHub App token zde nepovažovat za ověřenou náhradu. Credential nesmí být repository secret dostupný jiným jobům. Žádný credential tato implementace nevytváří. [GHCR autentizace](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry).
 
@@ -107,7 +108,7 @@ PR kontroluje celý `base..head`; tag release včetně ručního spuštění na 
 
 Release concurrency `active24-release` má `cancel-in-progress: false`: chrání běžící run, ale není FIFO fronta. GitHub udržuje nejvýše jeden čekající run a další požadavek jej může nahradit. Zrušený run není zdroj použitelných release důkazů; neprovádět částečný rerun. [GitHub concurrency](https://docs.github.com/en/actions/using-jobs/using-concurrency).
 
-Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Před vypršením uchovat schválenou release evidenci mimo dočasné Actions artefakty. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek. Povinná kontrola níže navíc porovnává skutečně instalované Python verze; shoda verzí neprokazuje bitovou reprodukovatelnost, shodu wheelů, nativního ABI, OS knihoven ani základního image. Tyto rozdíly nadále pokrývají samostatné build, scan a smoke kontroly; deterministické zamčení upstream závislostí nepřebíráme. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
+Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační evidence a atribuce 90 dní, s omezeními platformy. Publikační artefakt `publication-evidence-<run>-<attempt>` obsahuje ověřený `release-decisions.json` v původních bajtech, autentizovaný schvalovací odkaz v `risk-review.json`, výsledek risk policy a dostupné doklady zápisu do registry. Příjmový artefakt rozhodnutí má retenci 30 dní. Před vypršením 90denní retence stáhnout publikační, scan a gate artefakty téhož běhu do auditního archivu vlastníka a porovnat SHA-256 dokumentu se schvalovacím komentářem. Podrobné interní analýzy a provozní informace patří do samostatné soukromé evidence. BuildKit provenance, runtime Python inventory a SBOM evidují skutečné vstupy/výsledek. Povinná kontrola níže navíc porovnává skutečně instalované Python verze; shoda verzí neprokazuje bitovou reprodukovatelnost, shodu wheelů, nativního ABI, OS knihoven ani základního image. Tyto rozdíly nadále pokrývají samostatné build, scan a smoke kontroly; deterministické zamčení upstream závislostí nepřebíráme. K podpisu digestu a trvalému připojení provenance/SBOM k image je připravena samostatná distribuční etapa; bez schválení nezavádět další signing oprávnění ani služby.
 
 
 ## Shoda regresních a runtime Python závislostí
@@ -157,6 +158,16 @@ Dočasná kompenzační kontrola je přijatelná pouze při výhradním write/ad
 
 Platí [politika schválená vlastníkem 18. 12. 2026](ACTIVE24_RELEASE_RISK_POLICY.md): rozlišuje externí komponenty, upstream UCM a vlastní změny Active24. Běžné externí HIGH se evidují včetně dostupnosti opravy a nevyžadují jednotlivé výjimky. CRITICAL vyžadují individuální posouzení; prokazatelná exploatovatelnost nebo nedostatečné důkazy blokují. Korekce chybné detekce není akceptace skutečného rizika. Neopravitelnost sama není false positive.
 
-Collector zachová všechny severity a nezměněné reporty. Technický gate ověří úplnost, čerstvost a integritu; závěrečná bezpečnostní kontrola běží v existujícím chráněném publisheru před loginem a zápisem, s autentizovanou individuální akceptací z komentáře vlastníka u environment approval. Před produkčním zápisem znovu ověří expiraci. Čtení historie schválení vyžaduje jen `actions: read`; publikační PAT zůstává pouze v existujícím environmentu. Rehearsal bez publikace nepředstavuje schválení rizika.
+Collector zachová všechny severity a nezměněné reporty. Technický gate ověří úplnost, čerstvost a integritu; závěrečná bezpečnostní kontrola běží v existujícím chráněném publisheru před loginem a zápisem, s autentizovaným krátkým odkazem a kontrolním součtem rozhodovacího artefaktu v komentáři vlastníka u environment approval. Před produkčním zápisem znovu ověří expiraci. Čtení historie schválení vyžaduje jen `actions: read`; publikační PAT zůstává pouze v existujícím environmentu. Rehearsal bez publikace nepředstavuje schválení rizika.
 
 Akceptace CVE-2026-60002 pro zamýšlené vydání 3.9 byla schválena vlastníkem; [release notes](ACTIVE24_3_9_RELEASE_NOTES.md) obsahují schválenou výstrahu. Před publikací musí být evidována pro přesný digest, komponentu/verzi a aktuální scan, nejvýše na 14 dní. Produkční publikace zůstává deaktivována. Podrobná interní hodnocení ani provozní předpoklady konkrétní instalace se nezveřejňují.
+
+### Dopad na tag Active24 3.9.0
+
+Existující `active24-v3.9.0` ukazuje na commit s původním přenosem plného
+komentáře. Zůstává jako historický tag neúspěšného pokusu. Nový pokus se stejným
+tagem by používal staré workflow a po změně main by neprošel ani kontrolou SHA.
+Po integraci a samostatném souhlasu s vydáním použít schválený tag
+`active24-v3.9.1` nad aktuálním schváleným main. Nový úplný
+běh potřebuje nový scan, vlastní rozhodovací artefakt a nové schválení vlastníkem.
+Dřívější akceptace a její expirace se automaticky nepřenášejí ani neprodlužují.

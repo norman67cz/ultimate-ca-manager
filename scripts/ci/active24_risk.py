@@ -2,7 +2,7 @@
 """R01–R10 evaluation of unchanged Trivy evidence; no automatic risk approvals.
 
 GitHub authenticates the owner through the existing protected environment review.
-The owner supplies a JSON decision bundle as that review's comment, after scanning.
+The owner supplies a short authenticated pointer to an immutable decision artifact.
 The accepted SEC-02 owner-only policy review remains the trust boundary.
 """
 import argparse
@@ -16,8 +16,7 @@ import sys
 
 from active24_ci import execution_context, file_hash
 
-OWNER = 'norman67cz'
-ENVIRONMENT = 'active24-production'
+from active24_approval import DOCUMENT, OWNER, fetch_document, github_api, owner_pointer, read_document
 # Immutable linux/amd64 production 3.8.3 manifest, not a mutable release tag.
 BASELINE = ('ghcr.io/norman67cz/ultimate-ca-manager-active24@sha256:'
             '3cb285eecbff7df98ec2e796b551c6bbc755f5dc2b2e5a9de7dde22dc2dc1fed')
@@ -186,34 +185,33 @@ def evaluate(out, candidate, bundle, scan_hash, now=None):
                 for key, v in sorted(current.items())]}
 
 
-def owner_bundle(reviews):
-    relevant = [r for r in reviews if any(e.get('name') == ENVIRONMENT for e in r.get('environments', []))]
-    # Final protected publisher: exactly one owner approval is required in this new run.
-    if (len(relevant) != 1 or relevant[0].get('state') != 'approved'
-            or relevant[0].get('user', {}).get('login') != OWNER
-            or relevant[0].get('user', {}).get('type') != 'User'):
-        raise ValueError('R10: one authenticated owner environment approval is required')
-    return json.loads(relevant[0]['comment'])
-
-
-def check(out, scan_hash, *, reviews=None, receipt_hash=None):
+def check(out, scan_hash, *, resolve=False, receipt_hash=None):
     from active24_scan import verify
     out = Path(out)
     candidate = json.loads((out / 'candidate.json').read_text())
     verify(out, candidate, scan_hash)
+    context = execution_context(candidate['sha'])
     receipt = out / 'risk-review.json'
-    if reviews is not None:
-        review = {'schema': 1, 'context': execution_context(candidate['sha']),
-                  'reviews': json.loads(Path(reviews).read_text())}
+    document = out / DOCUMENT
+    if resolve:
+        if context['run_id'] == 'local':
+            raise ValueError('Approval requires a GitHub release execution')
+        reviews = json.loads(github_api(f"actions/runs/{context['run_id']}/approvals"))
+        pointer = owner_pointer(reviews)
+        raw = fetch_document(pointer, candidate['sha'])
+        review = {'schema': 2, 'context': context, 'reviews': reviews}
     else:
         if not receipt_hash or file_hash(receipt) != receipt_hash:
             raise ValueError('Risk review differs from the successful protected gate')
         review = json.loads(receipt.read_text())
-    if review.get('schema') != 1 or review.get('context') != execution_context(candidate['sha']):
-        raise ValueError('Risk approval belongs to another execution')
-    result = evaluate(out, candidate, owner_bundle(review['reviews']), scan_hash)
+        if review.get('schema') != 2 or review.get('context') != context:
+            raise ValueError('Risk approval belongs to another execution')
+        pointer = owner_pointer(review['reviews'])
+        raw = document.read_bytes()
+    result = evaluate(out, candidate, read_document(raw, pointer['sha256']), scan_hash)
     (out / 'risk-summary.json').write_text(json.dumps(result, indent=2) + '\n')
-    if reviews is not None:
+    if resolve:
+        document.write_bytes(raw)
         receipt.write_text(json.dumps(review, indent=2) + '\n')
     return result
 
@@ -223,11 +221,12 @@ def main():
     parser.add_argument('directory')
     parser.add_argument('--scan-hash', required=True)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--reviews')
+    group.add_argument('--resolve-approval', action='store_true')
     group.add_argument('--receipt-hash')
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.directory, args.scan_hash, reviews=args.reviews, receipt_hash=args.receipt_hash)))
+        check(args.directory, args.scan_hash, resolve=args.resolve_approval, receipt_hash=args.receipt_hash)
+        print('ACTIVE24 security decisions verified')
     except (ValueError, KeyError, TypeError, OSError) as exc:
         # Never emit the review JSON or private assessment details.
         message = f'@{OWNER}: security decision invalid/expired or missing; release blocked: {exc}'
