@@ -117,6 +117,49 @@ def test_same_certificate_again_keeps_the_request(app, auth_client, path):
     assert _state(app, ca_id) == before and before['csr']
 
 
+@pytest.mark.parametrize('becomes_offline', [False, True])
+def test_same_certificate_relabel_checks_current_offline_state(app, monkeypatch, becomes_offline):
+    from sqlalchemy import select, update
+
+    from models import CA, db
+    from services.audit_service import AuditService
+    from services.import_service import keep_held_certificate
+    from services import webhook_service
+
+    label = f'Held offline check {becomes_offline}'
+    ca_id, *_ = _ca(app, label)
+    observed = []
+
+    def record(event):
+        with db.engine.connect() as observer:
+            desc = observer.scalar(select(CA.__table__.c.descr).where(CA.__table__.c.id == ca_id))
+        observed.append((event, desc))
+
+    monkeypatch.setattr(AuditService, 'log_action', lambda **event: record(event['action']))
+    monkeypatch.setattr(webhook_service, 'emit_ca_updated', lambda *args, **kwargs: record('webhook'))
+    with app.app_context():
+        stale = db.session.get(CA, ca_id)
+        assert not stale.offline
+        if becomes_offline:
+            # Commit the competing operation while the import still holds its earlier read.
+            with db.engine.begin() as writer:
+                writer.execute(update(CA.__table__).where(CA.__table__.c.id == ca_id).values(offline=True))
+            assert not stale.offline
+
+        data, error = keep_held_certificate(stale, name='Changed after initial read')
+        assert error is None
+        db.session.rollback()
+        refreshed = db.session.get(CA, ca_id)
+        assert refreshed.offline == becomes_offline
+        assert data['descr'] == refreshed.descr
+        if becomes_offline:
+            assert refreshed.descr == label
+            assert observed == []
+        else:
+            assert refreshed.descr == 'Changed after initial read'
+            assert observed == [('ca_updated', refreshed.descr), ('webhook', refreshed.descr)]
+
+
 @pytest.mark.parametrize('path', IMPORTS)
 def test_certificate_of_another_key_keeps_its_refusal(app, auth_client, path):
     """Same subject, another key, on a CA holding a request: refused by the key check, never re-keyed."""

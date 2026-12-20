@@ -6,6 +6,10 @@ digest before maintenance. [Upstream 3.10 upgrade notes](../UPGRADE.md#upgrading
 
 ## Before the maintenance window
 
+Before starting the production upgrade, verify that an alternative administrator
+sign-in method works and has the necessary privileges. Test it independently
+of the YubiKey you normally use.
+
 1. Record the database type and version, data and configuration mounts, current
    image digest, and a pre-upgrade inventory. Include CA and certificate IDs and
    fingerprints, revocations, pending and offline CAs, HSM key references,
@@ -75,13 +79,16 @@ must have no `write:cas` grant through any of those paths.
   bindings or restrictions. Verify representative renewal and proxy behavior.
   Check the environment of old proxy orders using a custom CA directory.
 - Check scoped access with test users and API keys and compare effective grants.
-  Verify login, unlock and WebAuthn second factor on the isolated acceptance
-  instance before relying on them in production.
+  During operational acceptance after deployment, verify login, unlock and
+  WebAuthn second factor with the [physical YubiKey procedure](ACTIVE24_YUBIKEY_3.10.md)
+  in Safari and Firefox. Automated WebAuthn regression tests are required before
+  release. The physical test is part of operational acceptance.
 - Verify global audit history, object histories and the audit seal. Check all
   six migrations in the journal and confirm they run only once across a restart.
 
 ## Application archive compatibility
 
+The migration was accepted with the following archive limitation (D06.03).
 A 3.9.1 application archive imports into 3.10. The older archive omits original
 numeric CA and certificate IDs, so the restore can allocate new ones. Audit
 entries whose historical references cannot identify the original object remain
@@ -89,6 +96,9 @@ in global audit and are marked `foreign_resource`. The filtered history of a
 particular local object excludes them by default. The audit API can include them
 for investigation using `include_foreign=true`. Inspect restore warnings and
 verify the chain with the original audit key when continuity is required.
+The verification report counts entries whose foreign-resource flag was checked
+under the active key. An intact chain does not by itself establish the flag
+for rows sealed under a retired key or on a different installation.
 
 Audit history is an optional application-export section. Enable it when taking
 an archive for that purpose. A 3.10 archive supports live CA and certificate ID

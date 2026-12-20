@@ -6,6 +6,7 @@ master key they are sealed with SHA-256, which anyone can recompute, and the
 verification says so.
 """
 import bisect
+from array import array
 import hmac as _hmac
 import json
 import logging
@@ -268,7 +269,8 @@ class _Walk:
         self.keyed_start = None     # chain_start of entries verified under the key
         self.keyed_min_start = None
         self.any_start = None
-        self.marked_here = []       # sealed under the key here, yet marked foreign_resource
+        self.marked_here = []       # sealed under the key here, marked foreign_resource
+        self.unmarked_here = array('q')  # sorted IDs; avoid retaining rows from the audit stream
 
     def error(self, entry_id, code, message, **extra):
         self.error_count += 1
@@ -325,8 +327,11 @@ class _Walk:
             self.error(log.id, 'unknown_version', f'unknown hash version {version}')
         self.prev_hash = log.entry_hash
         # Its own key sealed it here, so its resource_id is an id here: the mark would hide it
-        if keyed_ok and getattr(log, 'foreign_resource', False):
-            self.marked_here.append(log.id)
+        if keyed_ok:
+            if getattr(log, 'foreign_resource', False):
+                self.marked_here.append(log.id)
+            else:
+                self.unmarked_here.append(log.id)
 
         if log.chain_start is not None and self.error_count == errors_before:
             self.any_start = max(self.any_start or log.chain_start, log.chain_start)
@@ -362,14 +367,7 @@ class _Walk:
             self._check_retired(upper_id)
         if whole_table and self.first is not None:
             self._check_chain_start()
-        starts, ends = _merged(_attested_marks((self.key_bytes, self.key_id))
-                               if self.marked_here else ())
-        for entry_id in self.marked_here:
-            at = bisect.bisect_right(starts, entry_id) - 1
-            if at >= 0 and entry_id <= ends[at]:
-                continue
-            self.error(entry_id, 'marked_here',
-                       'entry sealed on this installation is marked as naming no object here')
+        self._check_marks()
 
         if self.error_count:
             status = 'broken'
@@ -400,8 +398,30 @@ class _Walk:
                 'retired_key': self.retired_count,
                 'key_rotation_id': self.first_keyed if self.rotation else None,
                 'rotation_attested': self.rotation_attested if self.rotation else None,
+                # The chain may attest retired entries, but their mark is outside their seal.
+                'foreign_resource_checked': len(self.marked_here) + len(self.unmarked_here),
             },
         }
+
+    def _check_marks(self):
+        if not (self.marked_here or self.unmarked_here):
+            return
+        starts, ends = _merged(_attested_marks((self.key_bytes, self.key_id)))
+        for entry_id in self.marked_here:
+            at = bisect.bisect_right(starts, entry_id) - 1
+            if at >= 0 and entry_id <= ends[at]:
+                continue
+            self.error(entry_id, 'marked_here',
+                       'entry sealed on this installation is marked as naming no object here')
+
+        # Look only at existing, verified rows in the selected range. A retained
+        # attestation can also name rows already removed by a legitimate purge.
+        for first, last in zip(starts, ends):
+            start = bisect.bisect_left(self.unmarked_here, first)
+            stop = bisect.bisect_right(self.unmarked_here, last, lo=start)
+            for index in range(start, stop):
+                self.error(self.unmarked_here[index], 'mark_missing',
+                           'entry is missing its authenticated foreign resource mark')
 
     def _check_retired(self, upper_id):
         """Entries under another key pass only up to the last id the rotation attested."""

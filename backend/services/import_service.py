@@ -897,11 +897,25 @@ def holds_certificate(ca, cert):
 def keep_held_certificate(ca, *, name=None, description=None, scope=None, username='system'):
     """The very certificate *ca* holds, imported again: key, request and chain stay as they are, only
     the labels given apply (audited and announced as ca.updated when they change), none on an offline
-    CA, which an import does not change. Returns (data, error response or None)."""
+    CA, which an import does not change. When labels are supplied, re-read the CA under the
+    write lock before deciding whether to update it. Returns (data, error response or None)."""
     from services.audit_service import AuditService
     from services.ca import labels as ca_labels
     import logging
     from utils.db_transaction import safe_commit
+    if name or description:
+        from models import db
+        from utils.response import error_response
+        expected_certificate = ca.crt
+        ca = lock_ca_row(ca.id)
+        conflict = None
+        if ca is None:
+            conflict = CADeletedDuringImport('The CA was deleted during the import')
+        elif ca.crt != expected_certificate:
+            conflict = CAChangedMeanwhile('The certificate held by this CA changed during the import')
+        if conflict is not None:
+            db.session.rollback()
+            return None, error_response(str(conflict), 409, conflict.details)
     old_name, old_description = ca.descr, ca.description
     if not ca.offline:
         ca.descr = name or ca.descr

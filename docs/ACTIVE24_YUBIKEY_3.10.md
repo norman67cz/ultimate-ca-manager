@@ -1,5 +1,10 @@
 # Manual YubiKey acceptance for ACTIVE24 3.10
 
+Run the physical checks in Safari and Firefox during operational acceptance
+after deployment. Automated WebAuthn regression tests remain a release
+requirement. Before the production upgrade, verify an alternative
+administrator sign-in method that works independently of the YubiKey.
+
 Use the approved local 3.10 candidate on an isolated test instance with fresh
 volumes and synthetic users. Use a test hostname you control and HTTPS trusted
 by both browsers. Set the WebAuthn RP ID to that test hostname and open the same

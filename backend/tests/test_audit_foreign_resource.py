@@ -115,6 +115,51 @@ def test_only_marks_outside_every_record_are_anomalies(app, monkeypatch):
     assert [e['id'] for e in report['errors']] == [9, 21, 39, 51, 61]
 
 
+def test_verified_marks_match_in_both_directions(monkeypatch):
+    from services.audit import chain
+
+    # Synthetic verifier state, with a range spanning a legitimately absent row.
+    monkeypatch.setattr(chain, '_attested_marks', lambda key: [(10, 12)])
+    walk = chain._Walk((b'k' * 32, 'key-id'))
+    walk.marked_here.extend([10, 13])
+    walk.unmarked_here.extend([9, 12, 14])
+
+    report = walk.finish(False, 14)
+    assert {(e['id'], e['code']) for e in report['errors']} == {
+        (12, 'mark_missing'), (13, 'marked_here'),
+    }
+    assert report['protection']['foreign_resource_checked'] == 5
+
+
+def test_authenticated_foreign_entry_keeps_local_history_separate(world):
+    from services.audit.chain import append_entry, attest_marks
+    from services.audit_service import AuditService
+    from utils.datetime_utils import utc_now
+
+    here = world('mixed', Fernet.generate_key().decode('ascii'))
+    with here.on():
+        local, foreign = (
+            append_entry(AuditLog(timestamp=utc_now(), username='audit-test',
+                                  action='cert_import', resource_type='certificate',
+                                  resource_id='123', success=True, foreign_resource=marked)).id
+            for marked in (False, True)
+        )
+        attest_marks([foreign])
+        db.session.commit()
+
+        whole = AuditService.verify_integrity()
+        assert whole['status'] == 'intact', whole
+        for entry_id in (local, foreign):
+            report = AuditService.verify_integrity(start_id=entry_id, end_id=entry_id)
+            assert report['status'] == 'intact', report
+            assert report['protection']['foreign_resource_checked'] == 1
+
+        filters = {'resource_type': 'certificate', 'resource_id': '123'}
+        assert [row.id for row in AuditService.get_logs(**filters)[0]] == [local]
+        inclusive = AuditService.get_logs(include_foreign=True, **filters)[0]
+        assert {row.id for row in inclusive} == {local, foreign}
+
+
 class _Counted(int):
     """An id that counts the comparisons made on it, and stops the test past its budget."""
     calls, budget = 0, None
