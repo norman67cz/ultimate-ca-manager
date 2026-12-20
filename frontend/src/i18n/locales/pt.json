@@ -3964,6 +3964,8 @@
     "verifyCancelled": "A verificação da cadeia de auditoria foi cancelada",
     "verifyLost": "A verificação da cadeia de auditoria parou antes do fim: execute-a novamente",
     "verifyCancelFailed": "Não foi possível cancelar a verificação",
+    "integrityObjectLinksBroken": "A verificação de integridade dos vínculos entre as entradas de auditoria e os objetos falhou.",
+    "integrityObjectLinksUnverifiable": "Não foi possível verificar alguns vínculos entre as entradas de auditoria e os objetos.",
     "integrityVerified": "Integridade do registro de auditoria verificada ({{count}} entradas verificadas)",
     "integrityFailed": "A verificação de integridade do registro de auditoria falhou ({{errors}} erros encontrados)",
     "integrityError": "Falha ao verificar a integridade do registro de auditoria",
@@ -6341,6 +6343,7 @@
       "failed": "falhou",
       "noAudit": "Sua função não pode ler o registro de auditoria: apenas são exibidas as datas do registro do certificado.",
       "auditFailed": "Não foi possível ler o registro de auditoria: apenas são exibidas as datas do registro do certificado.",
+      "integrityNotice": "Esta visualização usa entradas de auditoria filtradas. A lista por si só não comprova sua integridade criptográfica.",
       "scope": "As últimas {{count}} entradas do registro de auditoria deste certificado e as datas do registro do certificado."
     },
     "detach": "Destacar em uma janela"

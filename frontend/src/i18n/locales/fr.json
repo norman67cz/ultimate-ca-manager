@@ -869,6 +869,8 @@
     "verifyCancelled": "La vérification de la chaîne d’audit a été annulée",
     "verifyLost": "La vérification de la chaîne d’audit s’est arrêtée avant la fin : relancez-la",
     "verifyCancelFailed": "Impossible d’annuler la vérification",
+    "integrityObjectLinksBroken": "La vérification de l’intégrité des liens entre les entrées d’audit et les objets a échoué.",
+    "integrityObjectLinksUnverifiable": "Certains liens entre les entrées d’audit et les objets n’ont pas pu être vérifiés.",
     "integrityVerified": "Intégrité des journaux vérifiée ({{count}} entrées vérifiées)",
     "integrityFailed": "Échec de la vérification d’intégrité ({{errors}} erreurs trouvées)",
     "integrityError": "Erreur lors de la vérification d’intégrité",
@@ -6341,6 +6343,7 @@
       "failed": "échec",
       "noAudit": "Votre rôle ne peut pas lire le journal d’audit : seules les dates de la fiche du certificat sont affichées.",
       "auditFailed": "Le journal d’audit n’a pas pu être lu : seules les dates de la fiche du certificat sont affichées.",
+      "integrityNotice": "Cette vue utilise des entrées d’audit filtrées. La liste seule ne prouve pas leur intégrité cryptographique.",
       "scope": "Les {{count}} dernières entrées du journal d’audit pour ce certificat, et les dates de la fiche du certificat."
     },
     "detach": "Détacher dans une fenêtre"

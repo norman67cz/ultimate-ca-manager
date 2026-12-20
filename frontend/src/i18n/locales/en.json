@@ -3964,6 +3964,8 @@
     "verifyCancelled": "The audit chain verification was cancelled",
     "verifyLost": "The audit chain verification stopped before the end: run it again",
     "verifyCancelFailed": "The verification could not be cancelled",
+    "integrityObjectLinksBroken": "The integrity check for audit links to objects failed.",
+    "integrityObjectLinksUnverifiable": "Some audit links to objects could not be verified.",
     "integrityVerified": "Audit log integrity verified ({{count}} entries checked)",
     "integrityFailed": "Audit log integrity check failed ({{errors}} errors found)",
     "integrityError": "Failed to verify audit log integrity",
@@ -6341,6 +6343,7 @@
       "failed": "failed",
       "noAudit": "Your role cannot read the audit log: only the dates of the certificate's record are shown.",
       "auditFailed": "The audit log could not be read: only the dates of the certificate's record are shown.",
+      "integrityNotice": "This view uses filtered audit entries. The list alone does not establish their cryptographic integrity.",
       "scope": "The latest {{count}} audit log entries for this certificate, and the dates of the certificate's record."
     },
     "detach": "Detach into a window"

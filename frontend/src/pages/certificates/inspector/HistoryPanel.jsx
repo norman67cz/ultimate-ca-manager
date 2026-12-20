@@ -63,7 +63,8 @@ export function HistoryPanel({ cert }) {
         {state === 'loading' ? t('common.loading')
           : state === 'denied' ? t('inspector.history.noAudit')
             : state === 'failed' ? t('inspector.history.auditFailed')
-              : t('inspector.history.scope', { count: AUDIT_WINDOW })}
+              : <>{t('inspector.history.scope', { count: AUDIT_WINDOW })}{' '}
+                {t('inspector.history.integrityNotice')}</>}
       </p>
     </>
   )

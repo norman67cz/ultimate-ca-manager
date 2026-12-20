@@ -3964,6 +3964,8 @@
     "verifyCancelled": "Die Prüfung der Audit-Kette wurde abgebrochen",
     "verifyLost": "Die Prüfung der Audit-Kette wurde vorzeitig beendet: Starten Sie sie erneut",
     "verifyCancelFailed": "Die Prüfung konnte nicht abgebrochen werden",
+    "integrityObjectLinksBroken": "Die Integritätsprüfung der Verknüpfungen zwischen Auditeinträgen und Objekten ist fehlgeschlagen.",
+    "integrityObjectLinksUnverifiable": "Einige Verknüpfungen zwischen Auditeinträgen und Objekten konnten nicht verifiziert werden.",
     "integrityVerified": "Integrität des Audit-Protokolls bestätigt ({{count}} Einträge geprüft)",
     "integrityFailed": "Integritätsprüfung des Audit-Protokolls fehlgeschlagen ({{errors}} Fehler gefunden)",
     "integrityError": "Integrität des Audit-Protokolls konnte nicht überprüft werden",
@@ -6341,6 +6343,7 @@
       "failed": "fehlgeschlagen",
       "noAudit": "Ihre Rolle darf das Audit-Protokoll nicht lesen: Es werden nur die Daten des Zertifikatseintrags angezeigt.",
       "auditFailed": "Das Audit-Protokoll konnte nicht gelesen werden: Es werden nur die Daten des Zertifikatseintrags angezeigt.",
+      "integrityNotice": "Diese Ansicht verwendet gefilterte Auditeinträge. Die Liste allein weist ihre kryptografische Integrität nicht nach.",
       "scope": "Die letzten {{count}} Einträge des Audit-Protokolls zu diesem Zertifikat sowie die Daten des Zertifikatseintrags."
     },
     "detach": "In ein Fenster lösen"

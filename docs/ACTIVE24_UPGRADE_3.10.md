@@ -96,6 +96,22 @@ in global audit and are marked `foreign_resource`. The filtered history of a
 particular local object excludes them by default. The audit API can include them
 for investigation using `include_foreign=true`. Inspect restore warnings and
 verify the chain with the original audit key when continuity is required.
+Audit history is an optional application-export section. Enable it when taking
+an archive for that purpose. A 3.10 archive supports live CA and certificate ID
+continuity on replacement restore. Published CRL/KRL and cached OCSP responses
+can be regenerated from persisted state. Preserve any separate HSM token and
+configuration storage. For exact pre-upgrade object and audit linkage, restore
+the complete pre-upgrade recovery set and perform a direct upgrade.
+
+## Audit evidence after restore and key rotation (D06.04)
+
+The owner accepted the audit coverage limitation for 3.10. A successful
+chain verification can coexist with unverifiable historical object links.
+Coverage depends on the active audit key and the evidence available for
+each row. Rows under a retired key or from an archive without sufficient
+proof can remain unverifiable. Repeated restores preserve evidence that can
+already be authenticated for the same record under the active key.
+
 The audit verification response reports `protection.foreign_resource_status`
 for the selected range. `verified` means every row in that range was checked
 with the active audit key and matched its authenticated marking record.
@@ -106,12 +122,18 @@ while older flags are unverifiable. A resource-specific history is a database
 filter. For evidence of an object association, use the verification result for
 the relevant range and review the global audit when coverage is incomplete.
 
-Audit history is an optional application-export section. Enable it when taking
-an archive for that purpose. A 3.10 archive supports live CA and certificate ID
-continuity on replacement restore. Published CRL/KRL and cached OCSP responses
-can be regenerated from persisted state. Preserve any separate HSM token and
-configuration storage. For exact pre-upgrade object and audit linkage, restore
-the complete pre-upgrade recovery set and perform a direct upgrade.
+The audit screen reports incomplete object-link verification separately
+from chain integrity. The ordinary object history shows filtered entries.
+That list alone does not establish their cryptographic integrity.
+
+### Future proposal for audit key rotation
+
+A future rotation procedure could verify existing evidence with the outgoing
+key before retirement. The incoming key would confirm only the verified
+records and their object-link states. Existing seals would stay intact,
+and ranges without proof would remain unverifiable. The proposal requires
+a separate review of the evidence format, concurrency, interrupted rotations,
+retention and restore. Implementation is outside G06.
 
 ## Rollback
 

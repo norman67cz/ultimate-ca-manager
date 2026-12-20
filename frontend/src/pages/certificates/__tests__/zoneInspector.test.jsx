@@ -246,7 +246,7 @@ describe('a certificate in the inspector (inspector, certMenu)', () => {
     mount()
     await open('open-7', 'web.example.com')
     fireEvent.click(within(dock().querySelector('.detail-tabs')).getByRole('tab', { name: 'inspector.sections.history' }))
-    expect(await within(dock()).findByText('inspector.history.scope:100')).toBeInTheDocument()
+    expect(await within(dock()).findByText('inspector.history.scope:100 inspector.history.integrityNotice')).toBeInTheDocument()
     expect(mocks.getLogs).toHaveBeenCalledWith({ resource_type: 'certificate', resource_id: 7, date_from: CERT.created_at, per_page: 100 })
   })
 
@@ -265,6 +265,7 @@ describe('a certificate in the inspector (inspector, certMenu)', () => {
     await open('open-7', 'web.example.com')
     fireEvent.click(within(dock().querySelector('.detail-tabs')).getByRole('tab', { name: 'inspector.sections.history' }))
     expect(await within(dock()).findByText('inspector.history.noAudit')).toBeInTheDocument()
+    expect(within(dock()).queryByText(/inspector\.history\.integrityNotice/)).not.toBeInTheDocument()
     expect(mocks.getLogs).not.toHaveBeenCalled()
   })
 

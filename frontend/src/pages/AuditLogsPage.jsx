@@ -204,9 +204,10 @@ export default function AuditLogsPage() {
   }
 
   const showIntegrity = useCallback((data) => {
-    const { level, key, params } = integrityMessage(data)
+    const { level, key, params, chain } = integrityMessage(data)
     const show = { error: showError, warning: showWarning, success: showSuccess }[level]
-    show(t(key, params))
+    const message = t(key, params)
+    show(chain ? `${message} ${t(chain.key, chain.params)}` : message)
   }, [showError, showWarning, showSuccess, t])
 
   // A verification that outlasts the request runs as a job: its end is shown once it comes

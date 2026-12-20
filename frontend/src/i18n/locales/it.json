@@ -3964,6 +3964,8 @@
     "verifyCancelled": "La verifica della catena di audit è stata annullata",
     "verifyLost": "La verifica della catena di audit si è interrotta prima della fine: eseguila di nuovo",
     "verifyCancelFailed": "Non è stato possibile annullare la verifica",
+    "integrityObjectLinksBroken": "La verifica di integrità dei collegamenti tra le voci di audit e gli oggetti non è riuscita.",
+    "integrityObjectLinksUnverifiable": "Non è stato possibile verificare alcuni collegamenti tra le voci di audit e gli oggetti.",
     "integrityVerified": "Integrità del log di audit verificata ({{count}} voci controllate)",
     "integrityFailed": "Verifica dell'integrità del log di audit fallita ({{errors}} errori trovati)",
     "integrityError": "Impossibile verificare l'integrità del log di audit",
@@ -6341,6 +6343,7 @@
       "failed": "non riuscito",
       "noAudit": "Il tuo ruolo non può leggere il log di audit: vengono mostrate solo le date del record del certificato.",
       "auditFailed": "Impossibile leggere il log di audit: vengono mostrate solo le date del record del certificato.",
+      "integrityNotice": "Questa vista usa voci di audit filtrate. Il solo elenco non ne dimostra l’integrità crittografica.",
       "scope": "Le ultime {{count}} voci del log di audit per questo certificato, e le date del record del certificato."
     },
     "detach": "Stacca in una finestra"

@@ -3964,6 +3964,8 @@
     "verifyCancelled": "审计链校验已取消",
     "verifyLost": "审计链校验在完成前中止：请重新运行",
     "verifyCancelFailed": "无法取消校验",
+    "integrityObjectLinksBroken": "审计条目与对象之间的关联未通过完整性检查。",
+    "integrityObjectLinksUnverifiable": "部分审计条目与对象之间的关联无法验证。",
     "integrityVerified": "审计日志完整性校验通过（已检查 {{count}} 条记录）",
     "integrityFailed": "审计日志完整性校验失败（发现 {{errors}} 处错误）",
     "integrityError": "审计日志完整性校验失败",
@@ -6341,6 +6343,7 @@
       "failed": "失败",
       "noAudit": "您的角色无法读取审计日志：仅显示证书记录中的日期。",
       "auditFailed": "无法读取审计日志：仅显示证书记录中的日期。",
+      "integrityNotice": "此视图使用筛选后的审计条目。仅凭此列表无法证明这些条目的密码学完整性。",
       "scope": "此证书最近 {{count}} 条审计日志条目，以及证书记录中的日期。"
     },
     "detach": "分离为窗口"
