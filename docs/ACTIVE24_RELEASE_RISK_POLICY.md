@@ -47,8 +47,8 @@ Operational scanner errors, incomplete coverage and mismatched identities block.
 The collector downloads one database, records its SHA-256 before/after scanning,
 and scans both the candidate and the immutable linux/amd64 production baseline
 with that same database and scanner. The baseline is the platform manifest of
-`active24-v3.8.3`:
-`sha256:3cb285eecbff7df98ec2e796b551c6bbc755f5dc2b2e5a9de7dde22dc2dc1fed`.
+`active24-v3.9.1`:
+`sha256:691e5b8333ada48ea9ba6cc5704883bfb37e6c649cd8ba1a5ec0dac4743375e3`.
 A baseline update is an explicit reviewed policy change after a new production
 release. Runtime comparison is by CVE, component, installed version and severity;
 changed paths alone do not imply a new CVE. The production image does not expose
@@ -159,7 +159,7 @@ fix that would require leaving that distribution profile. Even if Trivy lists no
 fix, check the vendor/distribution advisory before approval. Changed fixed versions
 or another scan invalidate the old bundle. UNKNOWN records remain unchanged in the complete report. The owner explicitly
 approved non-blocking evidence for the 19 existing occurrences only when their
-identity and fix state match production 3.8.3 and no known circumstances require
+identity and fix state match the production baseline and no known circumstances require
 stricter treatment. The comparison checks CVE, component, installed version,
 severity and fix state; library locations must also match (OS target image names
 may differ). The decision policy also pins fingerprints of exactly those 19 reviewed
