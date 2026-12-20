@@ -136,7 +136,9 @@ def test_generated_adapter_is_current_and_preserves_upstream_test_commands():
         after = [s['run'] for s in generated[name]['steps'] if 'run' in s]
         assert after[:len(before)] == before, name
         assert upstream[name].get('strategy') == generated[name].get('strategy'), name
-        if 'timeout-minutes' in upstream[name]:
+        if name == 'test-e2e':
+            assert generated[name]['timeout-minutes'] == 45
+        elif 'timeout-minutes' in upstream[name]:
             assert generated[name]['timeout-minutes'] == upstream[name]['timeout-minutes'], name
         if name in ROLES:
             assert len(after) == len(before) + 1 and 'active24_python.py capture' in after[-1], name

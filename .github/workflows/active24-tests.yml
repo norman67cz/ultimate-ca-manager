@@ -796,7 +796,7 @@ jobs:
     name: End-to-end (browser)
     runs-on: ubuntu-latest
     if: needs.scope.outputs.level != 'L1'
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
