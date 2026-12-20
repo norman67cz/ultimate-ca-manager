@@ -380,6 +380,15 @@ class _Walk:
         self.errors.sort(key=lambda e: e['id'])
         intact_from = self.protected_from if self.first_keyed is not None else None
         not_attested = self.not_attested if intact_from is not None else self.checked
+        marks_checked = len(self.marked_here) + len(self.unmarked_here)
+        marks_unverifiable = self.checked - marks_checked
+        # A rotation can establish chain continuity without establishing these flags.
+        if self.error_count:
+            marks_status = 'broken'
+        elif marks_unverifiable or self.key_id is None:
+            marks_status = 'unverifiable'
+        else:
+            marks_status = 'verified'
         return {
             'valid': not self.error_count,
             'status': status,
@@ -398,8 +407,9 @@ class _Walk:
                 'retired_key': self.retired_count,
                 'key_rotation_id': self.first_keyed if self.rotation else None,
                 'rotation_attested': self.rotation_attested if self.rotation else None,
-                # The chain may attest retired entries, but their mark is outside their seal.
-                'foreign_resource_checked': len(self.marked_here) + len(self.unmarked_here),
+                'foreign_resource_status': marks_status,
+                'foreign_resource_checked': marks_checked,
+                'foreign_resource_unverifiable': marks_unverifiable,
             },
         }
 

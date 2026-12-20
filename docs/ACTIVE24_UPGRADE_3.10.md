@@ -96,9 +96,15 @@ in global audit and are marked `foreign_resource`. The filtered history of a
 particular local object excludes them by default. The audit API can include them
 for investigation using `include_foreign=true`. Inspect restore warnings and
 verify the chain with the original audit key when continuity is required.
-The verification report counts entries whose foreign-resource flag was checked
-under the active key. An intact chain does not by itself establish the flag
-for rows sealed under a retired key or on a different installation.
+The audit verification response reports `protection.foreign_resource_status`
+for the selected range. `verified` means every row in that range was checked
+with the active audit key and matched its authenticated marking record.
+`unverifiable` means coverage is incomplete or the key is unavailable.
+`broken` means the verifier reported an integrity error. The response includes
+checked and unverifiable counts. A chain can remain intact after key rotation
+while older flags are unverifiable. A resource-specific history is a database
+filter. For evidence of an object association, use the verification result for
+the relevant range and review the global audit when coverage is incomplete.
 
 Audit history is an optional application-export section. Enable it when taking
 an archive for that purpose. A 3.10 archive supports live CA and certificate ID

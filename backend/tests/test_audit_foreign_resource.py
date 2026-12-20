@@ -105,6 +105,7 @@ def _finish_with(monkeypatch, marked, spans):
     monkeypatch.setattr(chain, '_attested_marks', lambda key: list(spans))
     walk = chain._Walk((b'k' * 32, 'key-id'))
     walk.marked_here = list(marked)
+    walk.checked = len(walk.marked_here)
     return walk.finish(False, None)
 
 
@@ -123,15 +124,17 @@ def test_verified_marks_match_in_both_directions(monkeypatch):
     walk = chain._Walk((b'k' * 32, 'key-id'))
     walk.marked_here.extend([10, 13])
     walk.unmarked_here.extend([9, 12, 14])
+    walk.checked = 5
 
     report = walk.finish(False, 14)
     assert {(e['id'], e['code']) for e in report['errors']} == {
         (12, 'mark_missing'), (13, 'marked_here'),
     }
     assert report['protection']['foreign_resource_checked'] == 5
+    assert report['protection']['foreign_resource_status'] == 'broken'
 
 
-def test_authenticated_foreign_entry_keeps_local_history_separate(world):
+def test_authenticated_foreign_entry_keeps_local_history_separate(world, monkeypatch):
     from services.audit.chain import append_entry, attest_marks
     from services.audit_service import AuditService
     from utils.datetime_utils import utc_now
@@ -149,15 +152,39 @@ def test_authenticated_foreign_entry_keeps_local_history_separate(world):
 
         whole = AuditService.verify_integrity()
         assert whole['status'] == 'intact', whole
+        assert whole['protection']['foreign_resource_status'] == 'verified'
         for entry_id in (local, foreign):
             report = AuditService.verify_integrity(start_id=entry_id, end_id=entry_id)
             assert report['status'] == 'intact', report
             assert report['protection']['foreign_resource_checked'] == 1
+            assert report['protection']['foreign_resource_status'] == 'verified'
 
         filters = {'resource_type': 'certificate', 'resource_id': '123'}
         assert [row.id for row in AuditService.get_logs(**filters)[0]] == [local]
         inclusive = AuditService.get_logs(include_foreign=True, **filters)[0]
         assert {row.id for row in inclusive} == {local, foreign}
+
+        from security.encryption import key_encryption
+        from tests.test_restore_audit_ids import _log
+
+        try:
+            with monkeypatch.context() as rotated:
+                rotated.setenv('KEY_ENCRYPTION_KEY', Fernet.generate_key().decode('ascii'))
+                key_encryption.reload()
+                new_entry = _log('rotation-control')
+
+                whole = AuditService.verify_integrity()
+                assert whole['status'] == 'intact', whole
+                assert whole['protection']['foreign_resource_status'] == 'unverifiable'
+                assert whole['protection']['foreign_resource_unverifiable'] == 3
+
+                historical = AuditService.verify_integrity(start_id=foreign, end_id=foreign)
+                assert historical['protection']['foreign_resource_status'] == 'unverifiable'
+                assert historical['protection']['foreign_resource_checked'] == 0
+                current = AuditService.verify_integrity(start_id=new_entry, end_id=new_entry)
+                assert current['protection']['foreign_resource_status'] == 'verified'
+        finally:
+            key_encryption.reload()
 
 
 class _Counted(int):
