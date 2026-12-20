@@ -223,7 +223,8 @@ def _attested_marks(key):
     spans = []
     query = (db.session.query(AuditLog).filter(AuditLog.action == MARKS_ACTION,
                                                AuditLog.hash_version == KEYED_CHAIN,
-                                               AuditLog.hash_key_id == key[1]))
+                                               AuditLog.hash_key_id == key[1])
+             .populate_existing())
     for record in query.yield_per(100):
         if not record.entry_hash or not _hmac.compare_digest(
                 record.compute_hash(record.prev_hash, key[0]), record.entry_hash):
@@ -247,6 +248,17 @@ def _merged(spans):
             starts.append(first)
             ends.append(last)
     return starts, ends
+
+
+def attested_mark_ids(key, ids):
+    """Return the requested ids covered by authenticated marking records."""
+    starts, ends = _merged(_attested_marks(key))
+    covered = set()
+    for entry_id in ids:
+        at = bisect.bisect_right(starts, entry_id) - 1
+        if at >= 0 and entry_id <= ends[at]:
+            covered.add(entry_id)
+    return covered
 
 
 class _Walk:

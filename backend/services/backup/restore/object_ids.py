@@ -17,7 +17,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from models import db
 
 from ..manifest import SECTIONS as MANIFEST
-from .plan import row_label
+from .plan import RestoreValidationError, row_label
 
 # Section -> the audit resource_type of its rows (its table has the same name)
 SECTIONS = {'certificate_authorities': ('ca',), 'certificates': ('certificate', 'csr')}
@@ -129,6 +129,76 @@ def _moved(plan) -> Dict[str, set]:
             ids.update((here, archived))
         moved[section] = ids
     return moved
+
+
+def _matching_seals(key, seals, *, require_mark):
+    """Check that rows are the exact archived or captured entries."""
+    from models import AuditLog
+    from .audit_ids import KEYED_CHAIN
+
+    ids = sorted(seals)
+    matches = {}
+    for start in range(0, len(ids), _BATCH):
+        query = AuditLog.query.filter(
+            AuditLog.id.in_(ids[start:start + _BATCH]),
+            AuditLog.hash_version == KEYED_CHAIN, AuditLog.hash_key_id == key[1],
+        ).populate_existing()
+        for row in query:
+            if row.entry_hash != seals[row.id]:
+                continue
+            if (require_mark and not row.foreign_resource) or not hmac.compare_digest(
+                    row.compute_hash(row.prev_hash, key[0]), row.entry_hash):
+                raise RestoreValidationError('An audit entry does not match its authenticated foreign resource mark')
+            matches[row.id] = row.entry_hash
+    return matches
+
+
+def capture_mark_proofs(plan):
+    """Collect authenticated evidence for exact audit entries retained by replacement."""
+    if not plan.keep_audit_ids:
+        return None
+    from services.audit.chain import attested_mark_ids, chain_key
+    from services.audit_service import AuditService
+    from .audit_ids import hold_appends
+
+    key = chain_key()
+    if key is None:
+        return None
+    hold_appends()
+    archived = {row['id']: row['entry_hash'] for row in plan.rows['audit_logs']
+                if row.get('entry_hash') and row.get('hash_key_id') == key[1]}
+    if not archived:
+        return None
+    covered = attested_mark_ids(key, archived)
+    seals = _matching_seals(key, {entry_id: archived[entry_id] for entry_id in covered}, require_mark=True)
+    if not seals:
+        return None
+    # The current row and its witness must belong to a coherent ledger.
+    if AuditService.verify_integrity()['status'] != 'intact':
+        raise RestoreValidationError('Cannot preserve foreign resource marks from a broken or unprotected audit chain')
+    return key[1], seals
+
+
+def restore_mark_proofs(proof):
+    """Restore the local marks from their prior proof after the archived rows are applied."""
+    if proof is None:
+        return
+    from models import AuditLog
+    from services.audit.chain import attest_marks, attested_mark_ids, chain_key
+    from .transaction import acting_user
+
+    key_id, seals = proof
+    key = chain_key()
+    if key is None or key[1] != key_id or _matching_seals(key, seals, require_mark=False) != seals:
+        raise RestoreValidationError('Audit entries changed while preserving their foreign resource marks')
+    # The archive's flag describes its installation. Reapply the authenticated local decision.
+    ids = sorted(seals)
+    for start in range(0, len(ids), _BATCH):
+        db.session.execute(update(AuditLog).where(
+            AuditLog.id.in_(ids[start:start + _BATCH]), AuditLog.foreign_resource.is_(False),
+        ).values(foreign_resource=True))
+    still_covered = attested_mark_ids(key, seals)
+    attest_marks(seals.keys() - still_covered, username=acting_user())
 
 
 def mark_foreign(plan) -> None:

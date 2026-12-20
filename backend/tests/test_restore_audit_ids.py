@@ -233,6 +233,31 @@ class TestAReplacementGivesTheIdsBack:
             assert _verify()['error_count'] == 0
 
 
+    def test_repeated_replacement_preserves_authenticated_foreign_marks(self, world):
+        from services.audit.chain import MARKS_ACTION
+        from services.audit_service import AuditService
+
+        master = Fernet.generate_key().decode('ascii')
+        source, target = world('marks_source', master), world('marks_target', master)
+        with source.on():
+            entry = AuditService.log_action(action='cert_import', username='archive-source',
+                                            resource_type='certificate', resource_id='123')
+            identity = (entry.id, entry.entry_hash)
+            archive = _backup()
+
+        with target.on():
+            for _ in range(3):
+                _restore(archive)
+                stored = db.session.get(AuditLog, identity[0])
+                assert (stored.id, stored.entry_hash) == identity
+                assert stored.foreign_resource
+                assert AuditLog.query.filter_by(action=MARKS_ACTION).count() == 1
+                assert _verify()['protection']['foreign_resource_status'] == 'verified'
+                partial = AuditService.verify_integrity(start_id=stored.id, end_id=stored.id)
+                assert partial['protection']['foreign_resource_status'] == 'verified'
+                db.session.remove()
+
+
 class TestUnderAnotherMasterKey:
     def test_no_entry_reads_as_tampered_and_the_report_says_why_once(self, world):
         source = world('source', Fernet.generate_key().decode('ascii'))

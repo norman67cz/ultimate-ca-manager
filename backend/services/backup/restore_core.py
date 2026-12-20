@@ -610,6 +610,7 @@ class RestoreCoreMixin:
                 token_shared_before = set(key_binding.shared_token_keys())
                 # Before a replacement removes certificates issued here: their serials stay given out
                 SSHSerials.raise_counters(SSHSerials.session_run)
+                audit_mark_proof = object_ids.capture_mark_proofs(plan)
                 replacement = None
                 if mode == 'replace':
                     # Removed before the writes, so what they free is free
@@ -644,6 +645,7 @@ class RestoreCoreMixin:
 
                 if replacement is not None:
                     results.update(remove_after_writes(replacement).report())
+                object_ids.restore_mark_proofs(audit_mark_proof)
                 # On the final rows: an authority a replacement removes after the writes holds nothing
                 db.session.flush()
                 self._ssh_aligned.update(SSHSerials.settle_marks(SSHSerials.session_run))
