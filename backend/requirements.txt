@@ -81,6 +81,8 @@ redis>=8.2.0
 # WebSocket Support
 flask-socketio==5.7.2
 python-socketio==5.18.1
+# Keep Engine.IO WebSocket transport identical in CI and container builds.
+simple-websocket==1.1.0
 gevent==26.9.0
 gevent-websocket==0.10.1
 fpdf2>=2.9
