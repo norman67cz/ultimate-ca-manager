@@ -182,8 +182,15 @@ test.describe('sign-in and session', () => {
     await page.goto('/certificates')
     await checked
     await page.getByRole('button', { name: /^Account: / }).click()
-    await page.getByRole('button', { name: 'Lock', exact: true }).click()
+    const menu = page.locator('#user-menu')
+    // Loading the session facts can move the Lock button while it is being clicked.
+    await expect(menu.getByText('Two-factor', { exact: true })).toBeVisible()
+    const lockResponse = page.waitForResponse(r => r.url().endsWith('/api/v2/auth/lock') && r.request().method() === 'POST')
+    await menu.getByRole('button', { name: 'Lock', exact: true }).click()
+    expect((await lockResponse).ok()).toBe(true)
     await expect(page.getByRole('heading', { name: 'Session locked' })).toBeVisible()
+    const verify = (await (await page.request.get('/api/v2/auth/verify')).json()).data
+    expect(verify).toMatchObject({ authenticated: false, locked: { username: user.username } })
     await expect(page.getByText('no password, certificate or passkey', { exact: false })).toBeVisible()
     await expect(page.getByLabel('Password', { exact: true })).toHaveCount(0)
     // Signing out is the way left: the server ends the locked session
