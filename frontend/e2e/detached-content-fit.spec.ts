@@ -149,6 +149,7 @@ test.describe('an authority window in a browser of 1000 px', () => {
     const win = await openWindow(page, '/cas', 'ca', [ca.id], { x: 40, y: 40, w: 520, h: 600 })
     const side = win.getByTestId('ca-side')
     await expect(side.getByRole('heading', { name: 'Revocation' })).toBeVisible()
+    await expect(win.locator('.float-body')).toHaveCSS('container-type', 'size')
     expect(await side.evaluate((el) => getComputedStyle(el).display)).toBe('block')
   })
 })
