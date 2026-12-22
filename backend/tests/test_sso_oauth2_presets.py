@@ -2,6 +2,7 @@
 ``{tenant}`` still in an URL is refused, and a GitHub account (UserInfo ``id``, no ``sub``,
 no ID token) is recognised by its numeric id, never by its login."""
 from tests.sso_identity_support import step_aside, users_of
+import socket
 import uuid
 
 import pytest
@@ -76,6 +77,7 @@ class _Resp:
 def github(app, monkeypatch):
     """A provider as the GitHub preset saves it: no ID token, verification off."""
     from api.v2.sso import login_routes
+    from utils import ssrf_protection
 
     with app.app_context():
         others = step_aside('oauth2')
@@ -93,13 +95,24 @@ def github(app, monkeypatch):
         pid = row.id
 
     state = {}
+    original_resolve = ssrf_protection.socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host in {'github.com', 'api.github.com'}:
+            address = state['userinfo_address'] if host == 'api.github.com' else '203.0.113.10'
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (address, port or 0))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(ssrf_protection.socket, 'getaddrinfo', resolve)
     monkeypatch.setattr(login_routes, 'safe_request_post',
                         lambda *_a, **_k: _Resp({'access_token': 'gho_example', 'scope': 'read:user'}))
     monkeypatch.setattr(login_routes, 'safe_request_get', lambda *_a, **_k: _Resp(state['userinfo']))
 
-    def login(userinfo):
+    def login(userinfo, *, userinfo_address='203.0.113.10', client=None):
         state['userinfo'] = dict(userinfo)
-        client = app.test_client()
+        state['userinfo_address'] = userinfo_address
+        if client is None:
+            client = app.test_client()
         with client.session_transaction() as s:
             s['sso_state'] = 'st'
             s['sso_provider_id'] = pid
@@ -154,6 +167,25 @@ def test_sub_wins_over_id_when_both_are_sent(app, github):
     assert github({'sub': 'stable-sub', 'id': 7, 'login': 'both-example'}) == '/login/sso-complete'
     with app.app_context():
         assert [r.external_id for u in users_of(github.pid) for r in u.sso_identities] == ['stable-sub']
+
+
+def test_github_rejects_loopback_userinfo_without_creating_a_session(app, github, monkeypatch, caplog):
+    from api.v2.sso import login_routes
+
+    def unexpected_userinfo_request(*args, **kwargs):
+        pytest.fail('The address guard must reject loopback before the UserInfo HTTP request')
+
+    monkeypatch.setattr(login_routes, 'safe_request_get', unexpected_userinfo_request)
+    client = app.test_client()
+    location = github({'id': 583231, 'login': 'octo-example'}, userinfo_address='127.0.0.2', client=client)
+    assert location == '/login?error=invalid_credentials'
+    assert 'loopback/unspecified address' in caplog.text
+    with client.session_transaction() as session:
+        assert 'user_id' not in session
+        assert session.get('auth_method') != 'sso'
+    with app.app_context():
+        assert users_of(github.pid).count() == 0
+        assert SSOSession.query.filter_by(provider_id=github.pid).count() == 0
 
 
 def _github_token_endpoint(sent):

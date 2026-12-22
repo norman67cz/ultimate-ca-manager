@@ -24,6 +24,11 @@ STANDARD = {'lint', 'security', 'test-backend', 'test-backend-postgres',
 REGRESSION = {'test-backend-faults', 'test-backend-sequential',
               'test-backend-postgres-app', 'test-ha-bench', 'build-test-fips'}
 COMMON = {'scope', 'documentation', 'metadata'}
+# G06.07d: exact upstream commit -> immutable upstream release commit.
+# Each entry needs owner review before integration.
+UPSTREAM_ATTRIBUTION_EXCEPTIONS = {
+    'f8015e7f54d6954a2829341632ecac0ae680d7a0': '0f65a102ed5497fa3274155953c129bb1b76411e',
+}
 # These documents are executable specifications consumed by upstream tests.
 # Route them through that existing suite, rather than duplicating its assertions.
 TESTED_DOCS = {'CHANGELOG.md', 'docs/LOG_ROTATION.md', 'docs/HSM_DOCKER.md',
@@ -256,15 +261,26 @@ def check_attribution(base, head):
                  'noreply@anthropic.com', '50341347+claude@users.noreply.github.com',
                  '198982749+github-actions[bot]@users.noreply.github.com']
     pattern = re.compile(r'^Co-authored-by:.*(?:' + '|'.join(map(re.escape, forbidden)) + ')', re.I | re.M)
+    exceptions = []
     for commit in git('rev-list', f'{base}..{head}').splitlines():
-        if pattern.search(git('log', '-1', '--format=%B', commit)):
+        if not pattern.search(git('log', '-1', '--format=%B', commit)):
+            continue
+        upstream = UPSTREAM_ATTRIBUTION_EXCEPTIONS.get(commit)
+        if upstream is None:
             raise ValueError(f'bot attribution in commit {commit}')
+        try:
+            if (not SHA.fullmatch(upstream)
+                    or git('--no-replace-objects', 'cat-file', '-t', upstream) != 'commit'):
+                raise ValueError(f'invalid upstream attribution exception for commit {commit}')
+            git('--no-replace-objects', 'merge-base', '--is-ancestor', commit, upstream)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f'unproven upstream attribution exception for commit {commit}') from error
+        exceptions.append({'commit': commit, 'upstream_commit': upstream})
+    return exceptions
 
 
 def attribution_evidence(event, sha, base='', head='', ref=''):
-    if event == 'pull_request':
-        check_attribution(base, head)
-    elif event == 'push' or (event == 'workflow_dispatch' and ref.startswith('refs/tags/active24-v')):
+    if event == 'push' or (event == 'workflow_dispatch' and ref.startswith('refs/tags/active24-v')):
         if not SHA.fullmatch(sha):
             raise ValueError('release attribution requires a full SHA')
         # Exclude the current tag by starting at its first parent. Missing previous
@@ -273,10 +289,10 @@ def attribution_evidence(event, sha, base='', head='', ref=''):
         if not TAG.fullmatch(tag):
             raise ValueError('invalid previous ACTIVE24 release tag')
         base, head = git('rev-parse', tag + '^{commit}'), sha
-        check_attribution(base, head)
-    else:
+    elif event != 'pull_request':
         return {'result': 'not_applicable', 'reason': 'No PR or release commit range', 'event': event}
-    return {'result': 'success', 'base': base, 'head': head, 'event': event}
+    return {'result': 'success', 'base': base, 'head': head, 'event': event,
+            'upstream_exceptions': check_attribution(base, head)}
 
 
 def main():

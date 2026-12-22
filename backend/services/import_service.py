@@ -253,6 +253,44 @@ class CrossCertificateImport(AmbiguousImportTarget):
 
 class ImportConflict(ValueError):
     """The record cannot be updated from the imported certificate; nothing was changed."""
+    code = None
+
+    @property
+    def details(self):
+        return {'code': self.code} if self.code else None
+
+
+class CADeletedDuringImport(ImportConflict):
+    """The CA row vanished before its lock was taken: a 409 that names no key problem."""
+
+
+class CAKeyChanged(ImportConflict):
+    """The key the decision was made on is no longer the CA's under its lock (#504)."""
+    code = 'ca_key_changed'
+
+    def __init__(self, message='The key of this CA changed during the import; import the certificate again'):
+        super().__init__(message)
+
+
+class CAOffline(ImportConflict):
+    """The CA is offline under its lock: no certificate or key is installed on it (#504)."""
+    code = 'ca_offline'
+
+    def __init__(self, message='CA is offline; restore it before installing a certificate'):
+        super().__init__(message)
+
+
+class CAChangedMeanwhile(ImportConflict):
+    """The CA's key, certificate, pending state or renewal request changed between a decision and its lock (#504)."""
+    code = 'ca_changed'
+
+
+class CertificateAlreadyHeld(Exception):
+    """Under its lock, the CA already holds this very certificate: nothing was written (#504)."""
+
+
+class LaterCertificateHeld(ValueError):
+    """The CA holds a certificate of this key issued after the uploaded one (#504)."""
 
 
 def _spki(public_key):
@@ -400,17 +438,24 @@ def lock_ca_row(ca_id):
     return CA.query.filter_by(id=ca_id).with_for_update().populate_existing().one_or_none()
 
 
-def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=None, encrypted_prv=None, name=None):
+def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=None, encrypted_prv=None, name=None,
+                          replace_cross=False, refuse_offline=True):
     """Apply an imported CA certificate to its existing record; returns whether the stored key was unbound.
 
     The stored key is checked before anything is changed, then the CA row is locked until the
     caller's commit. Raises ImportConflict when the key cannot be checked (HSM unreachable, key
-    unreadable), when it changed meanwhile, or when the CA was deleted. The caller commits.
+    unreadable), when it changed meanwhile, or when the CA was deleted; CAOffline when the locked row
+    is offline and refuse_offline is true; CAChangedMeanwhile when its pending state or renewal request
+    changed since the call; LaterCertificateHeld when the locked row holds a
+    certificate of the key issued no earlier; CertificateAlreadyHeld when it holds this very one.
+    The caller commits.
     """
     from services.ca_service import CAService
     from utils.cert_issuer import stored_private_key_matches, hsm_key_binding_matches
     # The key state the decision below is made on, compared again under the CA row lock
     decided_on = (existing_ca.prv, existing_ca.hsm_key_id)
+    # What chose this update over install_on_pending_ca: a request stored since must not be left outstanding
+    chosen_path = (existing_ca.is_pending, existing_ca.csr)
     # An HSM lookup flushes its public key cache, so the key is decided before the record is touched
     key_dropped = False
     if key_pem:
@@ -433,9 +478,22 @@ def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=Non
 
     # The key state is read again under the CA row lock: an HSM key attached since the decision is seen
     if lock_ca_row(existing_ca.id) is None:
-        raise ImportConflict('CA was deleted during the import')
+        raise CADeletedDuringImport('CA was deleted during the operation')
+    # Installed meanwhile by another request: the sequential "already installed" answer, nothing written;
+    # held before offline, the order of the routes
+    if holds_certificate(existing_ca, cert) and (existing_ca.has_private_key or not key_pem):
+        raise CertificateAlreadyHeld()
+    # An offline CA takes neither a certificate nor a key through an import; restore-primary's
+    # same-key swap passes refuse_offline=False and leaves the key state as it is
+    if existing_ca.offline and refuse_offline:
+        raise CAOffline()
+    if (existing_ca.is_pending, existing_ca.csr) != chosen_path:
+        raise CAChangedMeanwhile('This CA changed meanwhile; import the certificate again')
     if not key_pem and (existing_ca.prv, existing_ca.hsm_key_id) != decided_on:
-        raise ImportConflict('The key of this CA changed during the import; import the certificate again')
+        raise CAKeyChanged()
+    # A later certificate installed since the caller's check wins: the date rule is decided on the locked row
+    if holds_later_certificate(existing_ca, cert, replace_cross=replace_cross):
+        raise LaterCertificateHeld(later_certificate_held_message(existing_ca))
 
     old_serial = stored_certificate_serial(existing_ca)
     # A name given since the first import is the operator's: only one given now replaces it
@@ -603,6 +661,11 @@ def _select_existing(candidates, cert, kind, replace_cross=False, any_validity=F
         if stored_cert.serial_number == cert.serial_number:
             exact.append(record)
     if exact:
+        # A CA waiting for this certificate wins over a keyless copy of it (#504)
+        if kind == 'CA' and not any(r.has_private_key for r in exact):
+            waiting = [r for r in same_key if r not in exact and r.has_private_key and ca_awaits_certificate(r, cert)]
+            if len(waiting) == 1:
+                return waiting[0]
         return exact[0]
     if len(same_issuer) == 1:
         return same_issuer[0]
@@ -639,7 +702,7 @@ def _select_existing(candidates, cert, kind, replace_cross=False, any_validity=F
 
 
 def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=None, description=None,
-                          replace_cross=False):
+                          replace_cross=False, deferred=None, refuse_earlier=False):
     """Install *cert_pem* on a CA waiting for its certificate, or holding an
     outstanding renewal request, through the same path as the dedicated
     upload (key match, validity, chain to the issuer, activation, the
@@ -649,21 +712,34 @@ def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=No
     becomes the record's when it holds none, as after a restore without
     keys. Returns (ca_dict, warnings, superseded); raises ValueError with a
     user-safe message when the certificate is refused (#347 review).
+    With *deferred* the caller owns the transaction, as complete_external_ca has it.
+    The key and the labels are written under the CA row lock only; CertificateAlreadyHeld when the
+    locked row already holds this certificate, nothing written.
     """
     from services.ca_service import CAService
     from services.webhook_service import emit_ca_updated
     from services.audit_service import AuditService
     from services.ca import labels as ca_labels
     had_key = ca.has_private_key
-    if encrypted_prv and not ca.prv and not ca.hsm_key_id:
-        ca.prv = encrypted_prv
-    # The labels go in the certificate's own commit: a refused certificate rolls them back with it
-    old_name, old_description = ca.descr, ca.description
-    ca.descr = name or ca.descr
-    ca.description = description or ca.description
-    changed = ca_labels.changes(old_name, old_description, ca)
+    arriving = encrypted_prv if encrypted_prv and not ca.prv and not ca.hsm_key_id else None
+    changed = []
+
+    def apply_labels(locked):
+        # Written under the lock, after every refusal: nothing to undo in a caller's shared transaction
+        old_name, old_description = locked.descr, locked.description
+        locked.descr = name or locked.descr
+        locked.description = description or locked.description
+        changed.extend(ca_labels.changes(old_name, old_description, locked))
     ca, warnings, superseded = CAService.complete_external_ca(
-        ca, cert_pem, username=username, replace_cross=replace_cross, had_key=had_key)
+        ca, cert_pem, username=username, replace_cross=replace_cross, had_key=had_key, deferred=deferred,
+        refuse_earlier=refuse_earlier, arriving_prv=arriving, before_install=apply_labels)
+    if deferred is not None:
+        if changed:
+            deferred.note_audit('ca_updated', 'ca', ca.id, ca.descr,
+                           ca_labels.audit_details(f'CA {ca.descr} labelled at import', changed))
+        deferred.after_commit(lambda: emit_ca_updated(ca.to_dict(), actor=username,
+                                                      changes={'certificate': 'installed'}))
+        return ca.to_dict(), warnings, superseded
     if changed:
         AuditService.log_action(action='ca_updated', resource_type='ca', resource_id=ca.id,
                                 resource_name=ca.descr, success=True,
@@ -672,6 +748,86 @@ def install_on_pending_ca(ca, cert_pem, username, *, encrypted_prv=None, name=No
     ca_dict = ca.to_dict()
     emit_ca_updated(ca_dict, actor=username, changes={'certificate': 'installed'})
     return ca_dict, warnings, superseded
+
+
+def _awaited_spki(record):
+    """The public key a CA waits for a certificate of: its outstanding request's, else its
+    stored key's, else the cached public key of its HSM key. Never asks the HSM."""
+    stored = record.csr
+    if stored:
+        try:
+            pem = stored.encode('utf-8') if stored.startswith('-----BEGIN') else base64.b64decode(stored)
+            return _spki_of(x509.load_pem_x509_csr(pem, default_backend()))
+        except Exception:
+            pass
+    if record.prv:
+        try:
+            from utils.key_codec import load_pem_bytes
+            key = serialization.load_pem_private_key(
+                load_pem_bytes(record.prv, context=f"CA {record.id}"), password=None)
+            return _spki(key.public_key())
+        except Exception:
+            pass
+    cached = getattr(getattr(record, 'hsm_key', None), 'public_key_pem', None)
+    if cached:
+        try:
+            return _spki(serialization.load_pem_public_key(cached.encode() if isinstance(cached, str) else cached))
+        except Exception:
+            pass
+    return None
+
+
+def find_pending_ca_for_certificate(cert, scope=None):
+    """The CA waiting for *cert* (ca_awaits_certificate: pending, or holding a renewal request and
+    a certificate whose notBefore is earlier than *cert*'s) whose request key is the
+    certificate's, or None (#504).
+
+    Found by the key alone, as find_pending_csr_for_certificate: the signer
+    may change the subject. A CA outside *scope* (a scope_of answer, every CA
+    when None) is neither returned nor counted. AmbiguousImportTarget when
+    several CAs wait for this key.
+    """
+    from sqlalchemy import and_, or_
+    from models import CA
+    from auth.ca_scope import ALL, covers
+    scope = ALL if scope is None else scope
+    waiting = CA.query.filter(or_(CA.crt.is_(None), CA.crt == '',
+                                  and_(CA.csr.isnot(None), CA.csr != ''))).order_by(CA.id).all()
+    found = [record for record in waiting if covers(scope, record.id) and ca_awaits_certificate(record, cert)]
+    if len(found) > 1:
+        raise AmbiguousImportTarget(
+            f"{len(found)} CAs waiting for a certificate hold this certificate's key; "
+            f"the one to complete cannot be determined")
+    return found[0] if found else None
+
+
+KEYLESS_DUPLICATE = 'keyless_duplicate_ca'
+
+
+def keyless_duplicate_warnings(ca, scope=None):
+    """``(texts, details)`` naming each other CA that holds *ca*'s certificate without a
+    key: a copy an earlier import made beside the CA waiting for it (#504), left for the
+    operator to delete. Only CAs of *scope* (read:cas, every CA when None) are named."""
+    from models import CA
+    from auth.ca_scope import ALL, covers
+    scope = ALL if scope is None else scope
+    stored = _record_identity(ca)[0] if ca.crt else None
+    if stored is None:
+        return [], []
+    der = stored.public_bytes(serialization.Encoding.DER)
+    texts, details = [], []
+    for row in CA.query.filter(CA.id != ca.id, CA.serial_number == str(stored.serial_number)).order_by(CA.id):
+        if row.has_private_key or not covers(scope, row.id):
+            continue
+        held = _record_identity(row)[0] if row.crt else None
+        if held is None or held.public_bytes(serialization.Encoding.DER) != der:
+            continue
+        text = (f'CA "{row.descr}" (ID {row.id}) holds the same certificate without its key: '
+                f'it is a duplicate left by an earlier import and can be deleted')
+        texts.append(text)
+        details.append({'code': KEYLESS_DUPLICATE, 'ca_id': ca.id, 'duplicate_id': row.id,
+                        'duplicate_name': row.descr, 'message': text})
+    return texts, details
 
 
 def find_existing_ca(cert_info, cert, replace_cross=False, any_validity=False):
@@ -718,6 +874,103 @@ def find_existing_ca_for_import(cert_info, cert, cross_mode='auto', username='sy
             return record, cross_certs.attach_certificate(record, cert, username, commit=False)
         except cross_certs.CrossCertError as err:
             raise ImportConflict(err.message) from err
+
+
+def ca_awaits_certificate(ca, cert):
+    """The one rule for "this CA waits for *cert*" (#504): pending, or holding a certificate and a
+    request; the awaited key is *cert*'s; a held certificate is older (notBefore strictly earlier)."""
+    if ca.crt and not ca.csr:
+        return False
+    if _awaited_spki(ca) != _spki_of(cert):
+        return False
+    stored = _record_identity(ca)[0] if ca.crt else None
+    return stored is None or cert.not_valid_before_utc > stored.not_valid_before_utc
+
+
+def holds_certificate(ca, cert):
+    """Whether *ca* holds this very certificate (same DER)."""
+    stored = _record_identity(ca)[0] if ca.crt else None
+    return stored is not None and stored.public_bytes(serialization.Encoding.DER) == \
+        cert.public_bytes(serialization.Encoding.DER)
+
+
+def keep_held_certificate(ca, *, name=None, description=None, scope=None, username='system'):
+    """The very certificate *ca* holds, imported again: key, request and chain stay as they are, only
+    the labels given apply (audited and announced as ca.updated when they change), none on an offline
+    CA, which an import does not change. When labels are supplied, re-read the CA under the
+    write lock before deciding whether to update it. Returns (data, error response or None)."""
+    from services.audit_service import AuditService
+    from services.ca import labels as ca_labels
+    import logging
+    from utils.db_transaction import safe_commit
+    if name or description:
+        from models import db
+        from utils.response import error_response
+        expected_certificate = ca.crt
+        ca = lock_ca_row(ca.id)
+        conflict = None
+        if ca is None:
+            conflict = CADeletedDuringImport('The CA was deleted during the import')
+        elif ca.crt != expected_certificate:
+            conflict = CAChangedMeanwhile('The certificate held by this CA changed during the import')
+        if conflict is not None:
+            db.session.rollback()
+            return None, error_response(str(conflict), 409, conflict.details)
+    old_name, old_description = ca.descr, ca.description
+    if not ca.offline:
+        ca.descr = name or ca.descr
+        ca.description = description or ca.description
+    changed = ca_labels.changes(old_name, old_description, ca)
+    if changed:
+        ok, err = safe_commit(logging.getLogger(__name__), "Failed to update CA")
+        if not ok:
+            return None, err
+        AuditService.log_action(action='ca_updated', resource_type='ca', resource_id=ca.id,
+                                resource_name=ca.descr, success=True,
+                                details=ca_labels.audit_details(f'CA {ca.descr} labelled at import', changed))
+        # Subscribers learn of a relabelling as they learn of a PATCH; an unchanged CA announces nothing
+        from services.webhook_service import emit_ca_updated
+        labels = {'name': (old_name, ca.descr), 'description': (old_description, ca.description)}
+        emit_ca_updated(ca.to_dict(), actor=username,
+                        changes={k: new for k, (old, new) in labels.items() if (old or '') != (new or '')})
+    duplicates, duplicate_details = keyless_duplicate_warnings(ca, scope)
+    return {**ca.to_dict(), 'warnings': duplicates, 'warning_details': duplicate_details}, None
+
+
+def holds_later_certificate(ca, cert, *, replace_cross=False):
+    """Whether *ca* holds another certificate of *cert*'s key issued no earlier (#504): the one
+    rule of ca_awaits_certificate, a held certificate is replaced only by a strictly later notBefore.
+    *replace_cross* (an explicit cross_mode=replace) lets a certificate of another issuer through."""
+    stored = _record_identity(ca)[0] if ca.crt else None
+    if stored is None or _spki_of(stored) != _spki_of(cert):
+        return False
+    if replace_cross and not _same_issuer(stored, cert, {}):
+        return False
+    if stored.not_valid_before_utc != cert.not_valid_before_utc:
+        return stored.not_valid_before_utc > cert.not_valid_before_utc
+    return stored.serial_number != cert.serial_number
+
+
+def later_certificate_held_message(ca):
+    return (f'CA "{ca.descr}" (ID {ca.id}) already holds a certificate of this key '
+            'issued no earlier than this one')
+
+
+def resolve_ca_import_target(cert_info, cert, cross_mode='auto', username='system'):
+    """find_existing_ca_for_import, where the CA waiting for this certificate's key wins over a
+    subject match: the signer may move the subject onto a keyless copy or a homonym (#504)."""
+    try:
+        existing, attached = find_existing_ca_for_import(cert_info, cert, cross_mode, username)
+    except AmbiguousImportTarget:
+        waiting = find_pending_ca_for_certificate(cert)
+        if waiting is None:
+            raise
+        return waiting, None
+    if attached:
+        return existing, attached
+    if existing is not None and ca_awaits_certificate(existing, cert):
+        return existing, None
+    return find_pending_ca_for_certificate(cert) or existing, None
 
 
 def find_existing_certificate(cert_info, cert):

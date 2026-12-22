@@ -92,14 +92,30 @@ describe('AuditLogsPage verification job', () => {
     expect(jobsService.get).not.toHaveBeenCalled()
   })
 
-  it('follows a 202 job, shows its progress and its result', async () => {
+  it('shows an integrity error for broken object links', async () => {
+    auditService.verifyIntegrity.mockResolvedValueOnce({ data: {
+      ...intact, protection: { ...intact.protection, foreign_resource_status: 'broken' },
+    } })
+    renderPage()
+    await startVerification()
+    await waitFor(() => expect(notify.showError).toHaveBeenCalledWith(
+      expect.stringMatching(/^audit\.integrityObjectLinksBroken audit\.integrityVerified/),
+    ))
+    expect(notify.showSuccess).not.toHaveBeenCalled()
+  })
+
+  it('follows a 202 job and warns about unverifiable object links', async () => {
     auditService.verifyIntegrity.mockResolvedValueOnce({ data: { job: running } })
-    jobsService.get.mockResolvedValueOnce({ data: { ...running, state: 'succeeded', result: { code: 200, data: intact } } })
+    const data = { ...intact, protection: { ...intact.protection, foreign_resource_status: 'unverifiable' } }
+    jobsService.get.mockResolvedValueOnce({ data: { ...running, state: 'succeeded', result: { code: 200, data } } })
     renderPage()
     await startVerification()
     expect(await screen.findByText(/audit\.verifyProgress.*"done":2000.*"total":9000/)).toBeInTheDocument()
     expect(screen.getByTestId('audit-verify-cancel')).toBeInTheDocument()
-    await waitFor(() => expect(notify.showSuccess).toHaveBeenCalled(), { timeout: 3000 })
+    await waitFor(() => expect(notify.showWarning).toHaveBeenCalledWith(
+      expect.stringMatching(/^audit\.integrityObjectLinksUnverifiable audit\.integrityVerified/),
+    ), { timeout: 3000 })
+    expect(notify.showSuccess).not.toHaveBeenCalled()
     expect(screen.queryByTestId('audit-verify-cancel')).not.toBeInTheDocument()
   })
 

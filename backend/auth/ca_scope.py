@@ -7,11 +7,16 @@ Contract for the routes (lots B1, B2) and the interface (lot C)
 * ``g.permissions`` holds the permissions held on EVERY CA, never a limited one.
   ``g.ca_scope`` is ``{permission: frozenset(CA ids)}`` for the limited ones, empty on a route
   not declared ``ca_scoped`` and for an administrator.
+* ``write:cas`` (never limited) holds ``read:cas`` on every CA: a limited ``read:cas`` beside it has
+  no effect (``auth.unified.has_permission``, #504).
 * ``scope_of(perm)`` -> ``ALL`` (held on every CA) or a ``frozenset`` of CA ids (empty: not held).
 * ``certificate_filter(perm)`` -> SQL condition on ``Certificate``: its ``caref`` names a CA of
   the scope. A NULL or orphan ``caref`` passes only for ``ALL`` (certificates without a CA of UCM
   are for global holders only).
 * ``ca_filter(perm)`` -> SQL condition on ``CA``.
+* ``read_scope_of(perm)`` -> ``scope_of`` that also counts a limited permission on a route not
+  declared ``ca_scoped``, to narrow what an answer names, or to refuse an action on a CA outside it
+  (the parent of ``/parent-confirmation``); never to let an action pass.
 * ``covers(scope, ca_id)`` -> whether a ``scope_of`` answer covers that CA (None: no CA of UCM).
 * ``readable_certificate(cert_id, perm='read:certificates')`` -> the ``Certificate``; raises
   ``OutOfScope`` 404 ``Certificate not found`` when absent or outside the ``read:certificates``
@@ -81,6 +86,15 @@ def scope_of(perm):
         return ALL
     scoped = (getattr(g, 'ca_scope', None) or {}) if has_request_context() else {}
     return frozenset(scoped.get(perm) or ())
+
+
+def read_scope_of(perm):
+    """``scope_of``, with a permission held on some CAs counted on a route not declared
+    ``ca_scoped`` too: to narrow what an answer names or refuse an action, never to let one pass."""
+    scope = scope_of(perm)
+    if scope is ALL or scope or not has_request_context():
+        return scope
+    return frozenset((getattr(g, 'ca_scope_held', None) or {}).get(perm) or ())
 
 
 def _covers(scope, ca_id) -> bool:

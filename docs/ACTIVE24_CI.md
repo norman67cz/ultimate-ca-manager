@@ -22,6 +22,8 @@ Repozitář: `norman67cz/ultimate-ca-manager`. Hlavní větev `main`, produktov�
 | D12 | Společné přenosné testovací/build skripty pro Actions a budoucí infrastrukturu; nevytvářet druhou implementaci procesu. |
 | D13 | Trvalá projektová dokumentace rozhodnutí, implementace a provozu. Interní posudky se předávají odděleně podle schválení vlastníka. |
 
+D06.07 umožňuje výjimku jen pro SHA individuálně schválené vlastníkem. Git musí potvrdit, že daný commit je dosažitelný z přesně určeného upstream release commitu. Použité výjimky zaznamenávají kontroly PR i release do `attribution.json`.
+
 ## Zamýšlené úrovně L1–L4
 
 | Úroveň | Rozsah | Spouštění / rozpočet |

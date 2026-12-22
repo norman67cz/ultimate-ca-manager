@@ -3,6 +3,7 @@ confirmation: proposed at import, confirmed or withdrawn through one audited rou
 Runs on PostgreSQL too through UCM_TEST_APP_PG_URL."""
 import base64
 import datetime as dt
+import itertools
 import json
 import uuid
 
@@ -26,18 +27,31 @@ REASON = f'signature not verifiable here: {GOST}'
 
 # ---------------------------------------------------------------- builders
 
-def _gost_pem(cn, issuer_cn=None, serial=1, ski=None, aki=None, key=None):
+_SECONDS = itertools.count()
+
+
+def _later():
+    """2026-01-01 moved on one second per call: each certificate built is later than the one before,
+    as a renewal is (only a strictly later notBefore replaces the certificate a CA holds, #504)."""
+    return dt.datetime(2026, 1, 1) + dt.timedelta(seconds=next(_SECONDS))
+
+
+def _gost_pem(cn, issuer_cn=None, serial=1, ski=None, aki=None, key=None, gost_key=False, spki_from=None):
     """A CA certificate signed by a GOST key; a root holds one, which pyca cannot load, so no
-    signature by it can be checked here."""
+    signature by it can be checked here. *gost_key* gives a subordinate a GOST key too;
+    *spki_from*, a PEM whose key it then carries (a cross-certificate of that CA)."""
     key_alg, _, sig_alg = KEYS['gost']
-    if issuer_cn:
+    if spki_from is not None:
+        der = x509.load_pem_x509_certificate(spki_from.encode()).public_bytes(serialization.Encoding.DER)
+        spki = ax.Certificate.load(der)['tbs_certificate']['subject_public_key_info']
+    elif issuer_cn and not gost_key:
         # A subordinate holds a key of its own pyca reads; only its issuer's GOST key is unreadable
         spki = core.Sequence.load((key or rsa.generate_private_key(65537, 2048)).public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
     else:
         spki = _spki(key_alg, uuid.uuid4().bytes * 4)  # a key of its own: two sharing one are cross-certificates
     utc = dt.timezone.utc
-    validity = _seq(core.UTCTime(dt.datetime(2026, 1, 1, tzinfo=utc)),
+    validity = _seq(core.UTCTime(_later().replace(tzinfo=utc)),
                     core.UTCTime(dt.datetime(2046, 1, 1, tzinfo=utc)))
     exts = [{'extn_id': 'basic_constraints', 'critical': True, 'extn_value': {'ca': True}}]
     if ski:
@@ -54,11 +68,11 @@ def _gost_pem(cn, issuer_cn=None, serial=1, ski=None, aki=None, key=None):
     return x509.load_der_x509_certificate(der).public_bytes(serialization.Encoding.PEM).decode()
 
 
-def _rsa_pem(cn, key, issuer_cn=None, signer=None, serial=1):
+def _rsa_pem(cn, key, issuer_cn=None, signer=None, serial=1, not_before=None):
     name = lambda v: x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, v)])  # noqa: E731
     cert = (x509.CertificateBuilder().subject_name(name(cn)).issuer_name(name(issuer_cn or cn))
             .public_key(key.public_key()).serial_number(serial)
-            .not_valid_before(dt.datetime(2026, 1, 1)).not_valid_after(dt.datetime(2036, 1, 1))
+            .not_valid_before(not_before or _later()).not_valid_after(dt.datetime(2036, 1, 1))
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
             .sign(signer or key, hashes.SHA256()))
     return cert.public_bytes(serialization.Encoding.PEM).decode()
@@ -187,27 +201,6 @@ def test_opnsense_api_import_names_the_candidate(app, auth_client, monkeypatch, 
         expected = {'ca_id': child.id, 'ca_name': child.descr, 'candidate': {'id': root.id, 'name': root.descr},
                     'algorithm': GOST, 'reason': REASON}
     assert json.loads(r.data)['data']['unverifiable_parents'] == [expected]
-
-
-def test_opnsense_file_importer_names_the_candidate(app, monkeypatch, tmp_path, made):
-    from services.opnsense import importer
-    tag, ski = _tag(), uuid.uuid4().bytes
-    rows = [{'refid': uuid.uuid4().hex[:13], 'descr': f'Gost FC {tag}', 'is_root': False,
-             'crt': base64.b64encode(_gost_pem(f'Gost FC {tag}', f'Gost FR {tag}', serial=_serial(),
-                                               aki=ski).encode()).decode(),
-             'subject': f'CN=Gost FC {tag}', 'issuer': f'CN=Gost FR {tag}'},
-            {'refid': uuid.uuid4().hex[:13], 'descr': f'Gost FR {tag}', 'is_root': True,
-             'crt': base64.b64encode(_gost_pem(f'Gost FR {tag}', serial=_serial(), ski=ski).encode()).decode(),
-             'subject': f'CN=Gost FR {tag}', 'issuer': f'CN=Gost FR {tag}'}]
-    with app.app_context():
-        stats = importer.ImportMixin().import_cas(rows)
-        root = CA.query.filter_by(refid=rows[1]['refid']).one()
-        child = CA.query.filter_by(refid=rows[0]['refid']).one()
-        made.extend([root.id, child.id])
-        assert child.caref is None
-        assert stats['unverifiable_parents'] == [{
-            'ca_id': child.id, 'ca_name': child.descr, 'candidate': {'id': root.id, 'name': root.descr},
-            'algorithm': GOST, 'reason': REASON}]
 
 
 # ------------------------------------------------- the candidate

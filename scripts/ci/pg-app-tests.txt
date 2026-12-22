@@ -79,6 +79,9 @@ tests/test_migration_168*.py
 tests/test_migration_173*.py
 tests/test_migration_183*.py
 tests/test_migration_185*.py
+tests/test_ca_hsm_key_attach_concurrency.py
+tests/test_acme_proxy_order_environment.py
+tests/test_backup_acme_proxy_order_environment.py
 tests/test_ca_scope_*.py
 tests/test_builtin_role_none.py
 tests/test_ssh_serial_counter_matrix.py
@@ -96,7 +99,9 @@ tests/test_user_id_never_reused.py
 tests/test_ws_relay*.py
 tests/test_postgres_schema_of_its_own.py
 tests/test_db_error_parameters_hidden.py
+tests/test_audit_foreign_resource.py
 tests/test_audit_oversized_fields.py
+tests/test_audit_resource_filter.py
 tests/test_audit_stats_scale.py
 tests/test_audit_verify_rows.py
 tests/test_sso_login_identity.py
@@ -123,6 +128,8 @@ tests/test_import_weak_ca_key.py
 tests/test_import_parent_link.py
 tests/test_relink_parent_self_signed_first.py
 tests/test_ca_parent_confirmation.py
+tests/test_parent_candidate_scope.py
+tests/test_read_scope_unnamed_branches.py
 tests/test_ca_parent_on_replacement.py
 tests/test_import_triggers_deploy.py
 tests/test_unique_subject*.py
@@ -158,6 +165,11 @@ tests/test_guide_prerender_route.py
 tests/test_instance_theme.py
 tests/test_list_sort*.py
 tests/test_smart_import_trust_store.py
+tests/test_pending_ca_keyless_duplicate.py
+tests/test_ca_import_later_certificate.py
+tests/test_ca_completion_lock.py
+tests/test_smart_import_pending_ca.py
+tests/test_opnsense_import_pending.py
 tests/test_websocket_origin.py
 tests/test_cors_dynamic_origins.py
 tests/test_csv_formula_cells.py
@@ -198,6 +210,12 @@ tests/test_migration_193*.py
 tests/test_migration_194*.py
 tests/test_migration_195*.py
 tests/test_migration_196*.py
+tests/test_migration_197*.py
+tests/test_migration_198*.py
+tests/test_migration_199*.py
+tests/test_migration_200*.py
+tests/test_migration_201*.py
+tests/test_migration_202*.py
 tests/test_discovery_protocol.py
 tests/test_cabf_generated_keys.py
 tests/test_cabf_generated_key_paths.py

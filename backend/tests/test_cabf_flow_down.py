@@ -176,13 +176,13 @@ def _root_material(app, root_id):
                 serialization.load_pem_private_key(base64.b64decode(decrypt_private_key(row.prv)), None))
 
 
-def _sub_under(issuer_cert, issuer_key, key, path_length=None, subject=None, public_key=None):
+def _sub_under(issuer_cert, issuer_key, key, path_length=None, subject=None, public_key=None, minutes_ago=5):
     now = datetime.datetime.now(datetime.timezone.utc)
     public_key = public_key or key.public_key()
     return (x509.CertificateBuilder().subject_name(subject or _name(f'CABF chain sub {uuid.uuid4().hex[:6]}'))
             .issuer_name(issuer_cert.subject).public_key(public_key)
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1500))
+            .not_valid_before(now - datetime.timedelta(minutes=minutes_ago)).not_valid_after(now + datetime.timedelta(days=1500))
             .add_extension(x509.BasicConstraints(ca=True, path_length=path_length), critical=True)
             .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
                                          data_encipherment=False, key_agreement=False, key_cert_sign=True,
@@ -286,18 +286,6 @@ def test_an_opnsense_import_the_mode_refuses_stores_nothing(app, auth_client, cr
     r = _opnsense(auth_client, monkeypatch, _opnsense_rows(pairs))
     assert 'cabf.cdp_not_http' in _problem(r)
     assert _cas(app) == before
-
-
-def test_a_chain_the_opnsense_service_imports_under_a_ca_in_the_mode_is_in_it(app, create_ca):
-    from services.opnsense import importer
-    _root_id, pairs = _chain(app, create_ca)
-    with app.app_context():
-        rows = [dict(row, is_root=False, subject=c.subject.rfc4514_string(), issuer=c.issuer.rfc4514_string())
-                for row, (c, _k) in zip(_opnsense_rows(pairs), pairs)]  # as parse_trust_data reads them
-        stats = importer.ImportMixin().import_cas(rows)
-    assert stats['imported'] == 2, stats
-    for ca_id in _ids_of(app, pairs):
-        _assert_in_mode(app, ca_id)
 
 
 def _install_on_pending(app, auth_client, create_ca, before_install=lambda: None, route=None):
@@ -422,7 +410,7 @@ def test_a_renewal_installed_with_its_key_publishes_the_crl(app, auth_client, cr
         row.csr = base64.b64encode(csr.public_bytes(serialization.Encoding.PEM)).decode()
         db.session.commit()
     root_cert, root_key = _root_material(app, root_id)
-    renewed = _sub_under(root_cert, root_key, key, path_length=0, subject=cert.subject)
+    renewed = _sub_under(root_cert, root_key, key, path_length=0, subject=cert.subject, minutes_ago=0)
     r = _import(auth_client, renewed, key)
     assert r.status_code in (200, 201), r.get_json()
     _assert_in_mode(app, ca_id)

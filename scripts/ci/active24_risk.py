@@ -17,9 +17,9 @@ import sys
 from active24_ci import execution_context, file_hash
 
 from active24_approval import DOCUMENT, OWNER, fetch_document, github_api, owner_pointer, read_document
-# Immutable linux/amd64 production 3.8.3 manifest, not a mutable release tag.
+# Immutable linux/amd64 production 3.9.1 manifest, not a mutable release tag.
 BASELINE = ('ghcr.io/norman67cz/ultimate-ca-manager-active24@sha256:'
-            '3cb285eecbff7df98ec2e796b551c6bbc755f5dc2b2e5a9de7dde22dc2dc1fed')
+            '691e5b8333ada48ea9ba6cc5704883bfb37e6c649cd8ba1a5ec0dac4743375e3')
 REPORTS = ('image-scan.json', 'frontend-scan.json')
 
 # Owner-reviewed 2026-12-18: exactly the 19 UNKNOWN occurrences shared with 3.8.3.

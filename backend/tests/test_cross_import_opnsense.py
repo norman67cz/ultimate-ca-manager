@@ -6,7 +6,7 @@ import uuid
 import pytest
 
 from models import CA
-from tests.fixtures.cross_pki import build_cross_pki, make_cert, new_key, pem
+from tests.fixtures.cross_pki import build_cross_pki, make_cert, new_key, pem, reencoded_spki
 from tests.test_opnsense_import import _Session
 
 pytestmark = pytest.mark.usefixtures('drop_new_cas_and_certificates')
@@ -38,6 +38,19 @@ def test_cross_certificate_listed_before_its_root_is_attached(app, auth_client, 
         root = CA.query.filter_by(descr=pki.name_b).one()
         assert root.subject == root.issuer
         assert [x.serial_number for x in root.cross_certificates] == [str(pki.cross_b.serial_number)]
+
+
+@pytest.mark.parametrize('kind', ['rsa', 'ec'])
+def test_a_cross_certificate_encoding_the_root_key_otherwise_is_attached(app, auth_client, monkeypatch, kind):
+    pki = build_cross_pki(kind)
+    cross = reencoded_spki(pki.cross_b, pki.key_a)
+    body = _run(auth_client, monkeypatch, [_row(pki.root_a, pki.name_a), _row(pki.root_b, pki.name_b),
+                                           _row(cross, 'B cross')])
+    assert body['imported']['cas'] == 2 and body['cross_certificates_attached'] == 1, body
+    with app.app_context():
+        assert CA.query.filter(CA.subject.contains(pki.tag)).count() == 2
+        root = CA.query.filter_by(descr=pki.name_b).one()
+        assert [x.serial_number for x in root.cross_certificates] == [str(cross.serial_number)]
 
 
 def test_importing_the_same_cross_certificate_again_adds_nothing(app, auth_client, monkeypatch):
@@ -74,3 +87,33 @@ def test_certificates_naming_an_attached_entry_link_to_its_counterpart_and_its_k
         root = CA.query.filter_by(descr=pki.name_b).one()
         assert Certificate.query.filter_by(descr=f'leaf {pki.tag}').one().caref == root.refid
         assert root.prv and load_pem_bytes(root.prv)
+
+
+def test_a_cross_certificate_the_attachment_refuses_is_a_typed_refusal(auth_client, monkeypatch):
+    from services.ca import cross_certs
+
+    def refuse(crt, source):
+        raise cross_certs.CrossCertError('refused for the test')
+    monkeypatch.setattr(cross_certs, 'attach_to_counterpart', refuse)
+    pki = build_cross_pki()
+    body = _run(auth_client, monkeypatch, [_row(pki.cross_b, 'B cross')])
+    [entry] = body['messages']
+    assert (entry['kind'], entry['type'], entry['code'], entry['held']) == (
+        'refused', 'ca', 'cross_certificate_refused', None), entry
+    assert entry['name'] == 'B cross' and entry['params'] == {'reason': 'refused for the test'}, entry
+    assert body['errors'] == [entry['text']]
+
+
+def test_a_refused_cross_certificate_without_descr_is_named_by_its_label(auth_client, monkeypatch):
+    from services.ca import cross_certs
+
+    def refuse(crt, source):
+        raise cross_certs.CrossCertError('refused for the test')
+    monkeypatch.setattr(cross_certs, 'attach_to_counterpart', refuse)
+    pki = build_cross_pki()
+    row = _row(pki.cross_b, 'B cross')
+    del row['descr']
+    body = _run(auth_client, monkeypatch, [row])
+    [entry] = body['messages']
+    assert entry['name'] and 'None' not in entry['text'], entry
+    assert entry['text'].startswith(f"CA '{entry['name']}':"), entry

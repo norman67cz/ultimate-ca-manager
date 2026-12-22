@@ -9,17 +9,20 @@ import logging
 import traceback
 import uuid
 
+from auth.ca_scope import read_scope_of
 from auth.unified import require_auth
 from fips_mode import FipsRestricted
-from utils.db_transaction import safe_commit
+from utils.db_transaction import DEADLOCK_RETRY, is_deadlock, safe_commit
 from utils.key_codec import MalformedKey
-from utils.response import success_response, error_response, created_response, ALREADY_STORED
+from utils.response import success_response, error_response, created_response, ALREADY_STORED, LATER_CERTIFICATE_HELD
 from utils.file_validation import validate_upload, CERT_EXTENSIONS
 from utils.cert_issuer import private_key_matches
 from utils.key_type import weak_ca_key_refusal
 from services.import_service import (
-    KeyPasswordError, UnreadableCertificate, parse_certificate_file, extract_cert_info, find_existing_ca_for_import, cross_mode_from, finish_cross_attach, AmbiguousImportTarget, CrossCertificateImport, ImportConflict, update_ca_from_import,
+    KeyPasswordError, UnreadableCertificate, parse_certificate_file, extract_cert_info, resolve_ca_import_target, cross_mode_from, finish_cross_attach, AmbiguousImportTarget, CrossCertificateImport, ImportConflict, CertificateAlreadyHeld, update_ca_from_import,
     install_on_pending_ca, find_pending_csr_for_certificate,
+    keyless_duplicate_warnings, ca_awaits_certificate, holds_certificate, holds_later_certificate,
+    later_certificate_held_message, keep_held_certificate, LaterCertificateHeld, CAOffline,
     relink_parent_caref,
     serialize_cert_to_pem, serialize_key_to_pem
 )
@@ -32,6 +35,13 @@ from models import CA, db
 from models.ca_parent_lock import PARENT_GONE, ParentGone
 
 logger = logging.getLogger(__name__)
+
+
+def _keep_held(ca, name, description, username):
+    """The very certificate *ca* holds: only the labels given apply, as keep_held_certificate does."""
+    data, err = keep_held_certificate(ca, name=name or None, description=description,
+                                      scope=read_scope_of('read:cas'), username=username)
+    return err or success_response(data=data, message='CA certificate already installed')
 
 
 @bp.route('/api/v2/cas/import', methods=['POST'])
@@ -114,12 +124,12 @@ def import_ca():
         # Check for existing CA with same subject
         username = getattr(getattr(g, 'current_user', None), 'username', None) or 'system'
         try:
-            existing_ca, attached = find_existing_ca_for_import(cert_info, cert, cross_mode, username)
+            existing_ca, attached = resolve_ca_import_target(cert_info, cert, cross_mode, username)
         except AmbiguousImportTarget as e:
             return error_response(str(e), 409, e.details)
         except ImportConflict as e:
             db.session.rollback()
-            return error_response(str(e), 409)
+            return error_response(str(e), 409, e.details)
         if attached:
             data = finish_cross_attach(existing_ca, attached, username)
             return created_response(data=data, message=f'Cross-certificate attached to CA "{existing_ca.descr}"')
@@ -127,11 +137,29 @@ def import_ca():
         if existing_ca:
             if not update_existing:
                 return error_response(
-                    f'CA with subject "{cert_info["cn"]}" already exists (ID: {existing_ca.id})',
+                    (f'CA "{existing_ca.descr}" (ID: {existing_ca.id}) is waiting for this certificate'
+                    if ca_awaits_certificate(existing_ca, cert) else
+                    f'CA with subject "{cert_info["cn"]}" already exists (ID: {existing_ca.id})'),
                     409, ALREADY_STORED
                 )
 
-            if existing_ca.is_pending or existing_ca.csr:
+            # The very certificate again changes nothing but the labels given; a key only joins a keyless CA
+            if holds_certificate(existing_ca, cert) and (existing_ca.has_private_key or not key_pem):
+                data, err = keep_held_certificate(existing_ca, name=name or None, description=description,
+                                                  scope=read_scope_of('read:cas'), username=username)
+                return err or success_response(data=data, message='CA certificate already installed')
+
+            # Held, then offline, then the date rule: the order decided again under the lock
+            if existing_ca.offline:
+                refused = CAOffline()
+                return error_response(str(refused), 409, refused.details)
+
+            # Only a strictly later certificate of the key the CA holds replaces it, request or not
+            if holds_later_certificate(existing_ca, cert, replace_cross=cross_mode == 'replace'):
+                return error_response(later_certificate_held_message(existing_ca), 409, LATER_CERTIFICATE_HELD)
+
+            # The held certificate with the key of a keyless CA updates it below, its request kept
+            if (existing_ca.is_pending or existing_ca.csr) and not holds_certificate(existing_ca, cert):
                 # A CA still waiting for its certificate, or holding a renewal
                 # request, is completed the way the dedicated upload completes
                 # it (key match, chain, request fulfilled), not patched in place
@@ -139,7 +167,17 @@ def import_ca():
                 try:
                     ca_dict, warnings, superseded = install_on_pending_ca(
                         existing_ca, cert_pem, username, encrypted_prv=encrypted_prv, name=name or None,
-                        description=description, replace_cross=cross_mode == 'replace')
+                        description=description, replace_cross=cross_mode == 'replace', refuse_earlier=True)
+                except CertificateAlreadyHeld:
+                    # Installed meanwhile by another request: the sequential answer, labels only
+                    db.session.rollback()
+                    return _keep_held(existing_ca, name, description, username)
+                except LaterCertificateHeld as e:
+                    db.session.rollback()
+                    return error_response(str(e), 409, LATER_CERTIFICATE_HELD)
+                except ImportConflict as e:
+                    db.session.rollback()
+                    return error_response(str(e), 409, e.details)
                 except CrossCertificateImport as e:
                     db.session.rollback()
                     return error_response(str(e), 409, e.details)
@@ -148,10 +186,12 @@ def import_ca():
                 except ValueError as e:
                     db.session.rollback()
                     return error_response(str(e), 400)
+                duplicates, duplicate_details = keyless_duplicate_warnings(existing_ca, read_scope_of('read:cas'))
+                warnings = warnings + duplicates
                 message = f'CA "{ca_dict["descr"]}" certificate installed'
                 if warnings:
                     message += '; ' + '; '.join(warnings)
-                data = {**ca_dict, 'warnings': warnings}
+                data = {**ca_dict, 'warnings': warnings, 'warning_details': duplicate_details}
                 if superseded:
                     data['superseded_serial'] = superseded['serial']
                     data['superseded_valid_to'] = superseded['valid_to']
@@ -163,14 +203,20 @@ def import_ca():
             try:
                 key_dropped = update_ca_from_import(
                     existing_ca, cert, cert_pem, cert_info,
-                    key_pem=key_pem, encrypted_prv=encrypted_prv, name=name)
+                    key_pem=key_pem, encrypted_prv=encrypted_prv, name=name, replace_cross=cross_mode == 'replace')
                 if description:
                     existing_ca.description = description
+            except CertificateAlreadyHeld:
+                db.session.rollback()
+                return _keep_held(existing_ca, name, description, username)
+            except LaterCertificateHeld as e:
+                db.session.rollback()
+                return error_response(str(e), 409, LATER_CERTIFICATE_HELD)
             except ImportConflict as e:
                 db.session.rollback()
-                return error_response(str(e), 409)
+                return error_response(str(e), 409, e.details)
 
-            ok, err = safe_commit(logger, "Failed to update CA")
+            ok, err = safe_commit(logger, "Failed to update CA", deadlock_retry=True)
             if not ok:
                 return err
             AuditService.log_action(
@@ -188,6 +234,8 @@ def import_ca():
             from auth.certificate_sessions import close_if_now_blocked
             close_if_now_blocked(existing_ca, was_blocked, f'their CA {existing_ca.descr} was revoked or put on hold '
                                  'by its issuer when its certificate was imported', username=username)
+            from services.webhook_service import emit_ca_updated
+            emit_ca_updated(existing_ca.to_dict(), actor=username, changes={'certificate': 'imported'})
 
             message = f'CA "{existing_ca.descr}" updated (already existed)'
             if key_dropped:
@@ -233,7 +281,7 @@ def import_ca():
             fulfilled = pending_request.descr or f'request {pending_request.id}'
             db.session.delete(pending_request)
         db.session.add(ca)
-        ok, err = safe_commit(logger, "Failed to import CA")
+        ok, err = safe_commit(logger, "Failed to import CA", deadlock_retry=True)
         if not ok:
             return err
         AuditService.log_action(
@@ -275,6 +323,8 @@ def import_ca():
         return error_response('Invalid CA data', 400)
     except Exception as e:
         db.session.rollback()
+        if is_deadlock(e):
+            return error_response(DEADLOCK_RETRY, 409)
         logger.error(f"CA Import Error: {e}")
         logger.error(traceback.format_exc())
         return error_response('Import failed', 500)

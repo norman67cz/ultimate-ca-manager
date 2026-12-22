@@ -136,7 +136,9 @@ def test_generated_adapter_is_current_and_preserves_upstream_test_commands():
         after = [s['run'] for s in generated[name]['steps'] if 'run' in s]
         assert after[:len(before)] == before, name
         assert upstream[name].get('strategy') == generated[name].get('strategy'), name
-        if 'timeout-minutes' in upstream[name]:
+        if name == 'test-e2e':
+            assert generated[name]['timeout-minutes'] == 45
+        elif 'timeout-minutes' in upstream[name]:
             assert generated[name]['timeout-minutes'] == upstream[name]['timeout-minutes'], name
         if name in ROLES:
             assert len(after) == len(before) + 1 and 'active24_python.py capture' in after[-1], name
@@ -231,6 +233,74 @@ def test_release_attribution_checks_previous_release_range(monkeypatch, event, r
     assert result['base'] == base and result['head'] == SHA
     assert ('rev-list', f'{base}..{SHA}') in calls
     assert next(c for c in calls if c[0] == 'describe')[-1] == SHA + '^'
+
+
+
+@pytest.mark.parametrize('event', ['pull_request', 'push', 'workflow_dispatch'])
+@pytest.mark.parametrize('case,error', [
+    ('approved', None),
+    ('unapproved_upstream', 'bot attribution'),
+    ('unapproved_fork', 'bot attribution'),
+    ('same_message_new_sha', 'bot attribution'),
+    ('fork_exception', 'unproven upstream attribution exception'),
+    ('missing_anchor', 'unproven upstream attribution exception'),
+    ('invalid_anchor', 'invalid upstream attribution exception'),
+    ('clean', None),
+])
+def test_upstream_attribution_exception_requires_exact_sha_and_real_ancestry(tmp_path, monkeypatch, event, case, error):
+    monkeypatch.setattr(ci, 'ROOT', tmp_path)
+    ci.git('init', '-q')
+    ci.git('config', 'user.name', 'Attribution Test')
+    ci.git('config', 'user.email', 'attribution-test@example.invalid')
+    ci.git('config', 'commit.gpgsign', 'false')
+
+    def commit(message):
+        ci.git('commit', '-q', '--allow-empty', '-m', message)
+        return ci.git('rev-parse', 'HEAD')
+
+    base = commit('synthetic prior release')
+    ci.git('tag', 'active24-v0.0.1')
+    blocked = 'Co-authored-by: Synthetic <noreply@anthropic.com>'
+    approved_message = 'upstream change\n\n' + blocked
+    approved = commit(approved_message)
+    upstream = commit('synthetic upstream release')
+    unapproved_upstream = commit('unapproved upstream change\n\n' + blocked)
+    ci.git('checkout', '-q', '--detach', base)
+    fork = commit('fork change\n\n' + blocked)
+    ci.git('checkout', '-q', '--detach', upstream)
+    same_message = commit(approved_message)
+    ci.git('checkout', '-q', '--detach', base)
+    clean = commit('ordinary fork change')
+    head = {
+        'approved': upstream,
+        'unapproved_upstream': unapproved_upstream,
+        'unapproved_fork': fork,
+        'same_message_new_sha': same_message,
+        'fork_exception': fork,
+        'missing_anchor': upstream,
+        'invalid_anchor': upstream,
+        'clean': clean,
+    }[case]
+    exceptions = {approved: unapproved_upstream if case == 'unapproved_upstream' else upstream}
+    if case == 'fork_exception':
+        exceptions[fork] = upstream
+    elif case == 'missing_anchor':
+        exceptions[approved] = 'e' * 40
+    elif case == 'invalid_anchor':
+        exceptions[approved] = 'refs/heads/upstream'
+    elif case == 'clean':
+        exceptions[clean] = 'refs/heads/upstream'
+    monkeypatch.setattr(ci, 'UPSTREAM_ATTRIBUTION_EXCEPTIONS', exceptions)
+    arguments = dict(base=base, head=head) if event == 'pull_request' else dict(ref='refs/tags/active24-v0.0.2')
+    if error:
+        with pytest.raises(ValueError, match=error):
+            ci.attribution_evidence(event, head, **arguments)
+    else:
+        evidence = ci.attribution_evidence(event, head, **arguments)
+        assert evidence['result'] == 'success'
+        assert (evidence['base'], evidence['head']) == (base, head)
+        expected = [{'commit': approved, 'upstream_commit': upstream}] if case == 'approved' else []
+        assert evidence['upstream_exceptions'] == expected
 
 
 def test_manual_nonrelease_attribution_is_not_reported_as_checked(monkeypatch):

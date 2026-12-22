@@ -29,6 +29,8 @@ def generate():
         job['if'] = "needs.scope.outputs.level == 'L3'" if name in REGRESSION else "needs.scope.outputs.level != 'L1'"
         job['needs'] = ['scope', *job.get('needs', [])]
         job.setdefault('timeout-minutes', 60)
+        if name == 'test-e2e':
+            job['timeout-minutes'] = 45
         for step in job.get('steps', []):
             if 'uses' in step and not re.fullmatch(r'[^@]+@[0-9a-f]{40}', step['uses']):
                 raise ValueError('unpinned upstream action: ' + step['uses'])

@@ -228,6 +228,7 @@ class AuthManager:
                         if p not in rebound:
                             rebound.append(p)
                 permissions = rebound
+        permissions = with_implied(permissions)
 
         return {
             'user_id': api_key.user_id,
@@ -540,6 +541,8 @@ def require_auth(permissions=None, session_only=False, any_of=False, ca_scoped=F
             g.auth_method = auth_result['auth_method']
             g.permissions = auth_result['permissions']
             g.ca_scope = ca_scope
+            # Every limited permission, read only to narrow what an answer names (ca_scope.read_scope_of)
+            g.ca_scope_held = dict(auth_result.get('ca_scope') or {})
             g.user_id = auth_result['user_id']
             g.api_key_id = auth_result.get('api_key_id')
             # Checked against the database during a restore's gate: kept for its held window
@@ -584,8 +587,23 @@ def has_permission(required, user_permissions):
         category = required.split(':')[0]
         if f"{category}:*" in user_permissions:
             return True
-    
-    return False
+
+    # write:cas is held on every CA, so it reads every CA too (#504)
+    implied_by = IMPLIED_BY.get(required)
+    return implied_by is not None and has_permission(implied_by, user_permissions)
+
+
+# A permission held whenever the other one is: only write:cas -> read:cas (#504)
+IMPLIED_BY = {'read:cas': 'write:cas'}
+
+
+def with_implied(permissions) -> list:
+    """``permissions`` with every permission they imply added, so lists announce what is held."""
+    held = list(permissions)
+    for implied in IMPLIED_BY:
+        if implied not in held and '*' not in held and has_permission(implied, held):
+            held.append(implied)
+    return held
 
 
 def hsm_binding_refusal(authority):

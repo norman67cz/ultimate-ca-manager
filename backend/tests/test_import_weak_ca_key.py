@@ -144,6 +144,12 @@ def _opnsense(auth_client, monkeypatch, ca_rows, items=()):
     return json.loads(r.data)['data']
 
 
+def _typed(body, needle):
+    """The one typed entry whose text holds *needle*, as (kind, type, code, held)."""
+    [entry] = [m for m in body['messages'] if needle in m['text']]
+    return entry['kind'], entry['type'], entry['code'], entry['held']
+
+
 def test_opnsense_route_refuses_weak_ca_with_key_only(app, auth_client, monkeypatch):
     tag = uuid.uuid4().hex[:8]
     weak_key, readonly_key, good_key = _weak_key(), _weak_key(), new_key()
@@ -153,6 +159,7 @@ def test_opnsense_route_refuses_weak_ca_with_key_only(app, auth_client, monkeypa
     assert body['imported']['cas'] == 2
     assert body['skipped'] == 1
     assert any(f'weak {tag}' in e and '1024' in e and '2048' in e for e in body['errors'])
+    assert _typed(body, f'weak {tag}') == ('refused', 'ca', 'weak_key', None), body
     assert _stored(app, weak) == []
     assert _stored(app, readonly)[0].prv is None
     assert _stored(app, good)[0].prv
@@ -180,26 +187,8 @@ def test_opnsense_route_refuses_a_key_field_that_is_not_base64(app, auth_client,
     body = _opnsense(auth_client, monkeypatch, [row])
     assert body['imported']['cas'] == 0 and body['skipped'] == 1
     assert any(f'bad {tag}' in e and 'could not be read' in e for e in body['errors'])
+    assert _typed(body, f'bad {tag}') == ('refused', 'ca', 'weak_key', None), body
     assert _stored(app, cert) == []
-
-
-def test_opnsense_config_importer_refuses_weak_ca_with_key_only(app):
-    from services.opnsense.importer import ImportMixin
-    tag = uuid.uuid4().hex[:8]
-    weak_key, good_key = _weak_key(), new_key()
-    weak, good = _ca(f'w{tag}', weak_key), _ca(f'g{tag}', good_key)
-
-    def data(cert, key, descr):
-        return {'refid': uuid.uuid4().hex[:13], 'descr': descr, 'is_root': True,
-                'crt': base64.b64encode(pem(cert).encode()).decode(),
-                'prv': base64.b64encode(key_pem(key).encode()).decode(),
-                'subject': cert.subject.rfc4514_string(), 'issuer': cert.issuer.rfc4514_string()}
-
-    with app.app_context():
-        stats = ImportMixin().import_cas([data(weak, weak_key, f'weak {tag}'), data(good, good_key, f'good {tag}')])
-        assert stats['imported'] == 1 and stats['failed'] == 1
-        assert any(f'weak {tag}' in e and '2048' in e for e in stats['errors'])
-        assert CA.query.filter_by(subject=weak.subject.rfc4514_string()).count() == 0
 
 
 def test_ca_service_import_refuses_weak_key(app):
@@ -245,6 +234,7 @@ def test_opnsense_cross_entry_cannot_carry_a_weak_key_to_its_counterpart(app, au
         _row(root_a, f'A {tag}', a_key), _row(root_b, f'B {tag}'), _row(cross_b, f'B cross {tag}', b_key)])
     assert body['cross_certificates_attached'] == 1
     assert any('2048' in e for e in body['errors'])
+    assert _typed(body, '2048') == ('note', 'ca', 'cross_key_weak', None), body
     with app.app_context():
         assert CA.query.filter_by(descr=f'B {tag}').one().prv is None
 

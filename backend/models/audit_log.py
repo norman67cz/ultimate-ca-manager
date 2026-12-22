@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 
+from sqlalchemy import text
+
 from models import db
 from utils.datetime_utils import utc_now, utc_isoformat, to_naive_utc
 
@@ -12,6 +14,15 @@ from utils.datetime_utils import utc_now, utc_isoformat, to_naive_utc
 class AuditLog(db.Model):
     """Audit log for all operations"""
     __tablename__ = "audit_logs"
+    # The entries of one resource (upgrade step 198), bounded in bytes so an index row fits
+    # PostgreSQL's limit; a longer resource_id is a bulk list, never one id
+    RESOURCE_ID_INDEXED = 1024
+    RESOURCE_ID_BYTES = {'sqlite': 'length(CAST(resource_id AS BLOB))', 'postgresql': 'octet_length(resource_id)'}
+    __table_args__ = (
+        db.Index('ix_audit_logs_resource', 'resource_type', 'resource_id',
+                 sqlite_where=text(f"{RESOURCE_ID_BYTES['sqlite']} <= {RESOURCE_ID_INDEXED}"),
+                 postgresql_where=text(f"{RESOURCE_ID_BYTES['postgresql']} <= {RESOURCE_ID_INDEXED}")),
+    )
     
     id = db.Column(db.Integer, primary_key=True)
     timestamp = db.Column(db.DateTime, default=utc_now, index=True)
@@ -37,6 +48,9 @@ class AuditLog(db.Model):
     # On the first entry under a key: JSON {key id: last entry id} of the
     # other keys in the ledger, the only entries left unattested after a rotation.
     retired_keys = db.Column(db.Text)
+    # Outside the seal: set by a restore on an entry whose resource_id names another object
+    # here, or none; the history of the object holding that id here leaves it out
+    foreign_resource = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     def compute_hash(self, prev_hash: str = None, key: bytes = None) -> str:
         """Seal of this entry: SHA-256 without a key, HMAC-SHA256 with one."""
@@ -72,4 +86,5 @@ class AuditLog(db.Model):
             "success": self.success,
             "entry_hash": self.entry_hash,
             "prev_hash": self.prev_hash,
+            "foreign_resource": bool(self.foreign_resource),
         }

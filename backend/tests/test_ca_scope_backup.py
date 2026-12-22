@@ -57,7 +57,13 @@ def test_the_ca_number_follows_its_refid(target):
     ca2, _k, _c = _authority_row('scope-backup-ca2')
     _holders([ca1.id, ca2.id], [ca2.id])
     archived_ca2 = ca2.id
-    blob = _snapshot()
+
+    def numbered_elsewhere(data):
+        # Without the CA's id in the archive (before 3.10), it is numbered here anew (#503)
+        for row in data['certificate_authorities']:
+            if row['refid'] == 'scope-backup-ca2':
+                row.pop('id', None)
+    blob = _edited(_snapshot(), numbered_elsewhere)
     _forget('scope-backup-ca2')
     # Another installation's numbering: a CA of its own takes the next number first
     _authority_row('scope-backup-other')
@@ -168,3 +174,25 @@ def test_a_merge_puts_back_the_archived_scope_never_a_union(target):
 
     assert _scope() == (['read:certificates', 'delete:certificates'], {'scope-backup-ca2'},
                         ['read:cas', 'write:approvals'], {'scope-backup-ca2'})
+
+
+def test_a_read_limited_beside_write_cas_comes_back_on_every_ca(target):
+    """An archive of 3.9 (#504): the restored role and group hold read:cas on every CA, CA rows kept."""
+    _user('scope-backup-admin')
+    ca1, _k, _c = _authority_row('scope-backup-ca1')
+    _holders([ca1.id], [ca1.id])
+    blob = _snapshot()
+
+    def as_3_9(data):
+        for name in ('custom_roles', 'groups'):
+            for row in data[name]:
+                if row['name'] in ('scope-backup-role', 'scope-backup-group'):
+                    row['permissions'], row['scoped_permissions'] = ['write:cas'], ['read:cas']
+    blob = _edited(blob, as_3_9)
+    _restore(blob, mode='merge')
+
+    role = CustomRole.query.filter_by(name='scope-backup-role').one()
+    group = Group.query.filter_by(name='scope-backup-group').one()
+    assert (role.permissions, role.scoped_permissions or []) == (['write:cas', 'read:cas'], [])
+    assert (group.permissions, group.scoped_permissions or []) == (['write:cas', 'read:cas'], [])
+    assert _scope()[1] == {'scope-backup-ca1'} and _scope()[3] == {'scope-backup-ca1'}

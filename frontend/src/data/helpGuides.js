@@ -483,7 +483,7 @@ A confirmation names the selected certificates. When the server refuses some of 
 - **Sorting**: By name, expiry date, creation date, status
 - **Columns**: Common name, description, state, issuer, source, expiry and key algorithm by default; the **Columns** button adds the compliance grade, the hybrid link, the creation date and the comment
 - **Row actions**: Export on the row; the other actions in the inspector a click on the row opens: Export and Renew in its heading, Rename, Revoke, Delete and the rest in its ⋯ menu
-- **Inspector**: opens under the list, inside the page margins, or on its right from 1200 px wide; its place and size follow your account on every page. A certificate opened from another page (the search, an approval, an authority) comes here, in this inspector. Drag its edge or use the arrow keys on it to resize it, fold it to its tab strip, enlarge it. Open certificates stay as tabs; those that do not fit go into a +N menu. Its tabs are Overview, Chain, Extensions, History and PEM; History lists the dates of the record and, with read:audit, the audit entries of this certificate among the latest 100 on certificates
+- **Inspector**: opens under the list, inside the page margins, or on its right from 1200 px wide; its place and size follow your account on every page. A certificate opened from another page (the search, an approval, an authority) comes here, in this inspector. Drag its edge or use the arrow keys on it to resize it, fold it to its tab strip, enlarge it. Open certificates stay as tabs; those that do not fit go into a +N menu. Its tabs are Overview, Chain, Extensions, History and PEM; History lists the dates of the record and, with read:audit, the latest 100 audit entries of this certificate
 
 ## Conformance linting
 
@@ -1967,7 +1967,7 @@ A role inherited from keeps its own CAs: inheriting a role limited to some CAs g
 A CA does not cover its child CAs, and a CA created later enters no scope until it is added. **Add its child CAs** ticks every CA that exists under one when it is pressed.
 
 ### An Account Limited to Some CAs
-Give it the built-in role **No access** and the custom role (or groups): every other built-in role reads the certificates and CAs of every CA. Grant \`read:cas\` on the same CAs as the certificate permissions, since the CA choosers of the console list only the CAs the account reads.
+Give it the built-in role **No access** and the custom role (or groups): every other built-in role reads the certificates and CAs of every CA. Grant \`read:cas\` on the same CAs as the certificate permissions, since the CA choosers of the console list only the CAs the account reads. An account holding \`write:cas\` reads every CA, whatever the CAs of its \`read:cas\`. In the role and group editors, \`read:cas\` is then checked and disabled, included in \`write:cas\`, and a \`read:cas\` limit saved beside it is stored on every CA.
 
 The account then sees only its CAs: lists, searches, counts, the overview, reports and exports hold only them, and a certificate, CSR, CA, approval or key recovery request of another CA answers as one that does not exist. An action its permissions do not give on a certificate's CA is refused with *Insufficient permissions for this CA*. Its pending CSRs, which have no CA yet, are those it created. Its API keys hold its scope, read again at each request.
 

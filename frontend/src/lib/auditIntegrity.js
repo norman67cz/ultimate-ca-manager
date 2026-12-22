@@ -1,5 +1,4 @@
-// The message for an audit chain verification result: { level, key, params }.
-export function integrityMessage(data) {
+function chainIntegrityMessage(data) {
   const protection = data.protection || {};
   if (!data.valid) {
     const errors = data.error_count ?? data.errors?.length ?? 0;
@@ -36,4 +35,19 @@ export function integrityMessage(data) {
     };
   }
   return { level: 'success', key: 'audit.integrityVerified', params: { count: data.checked } };
+}
+
+// The verification notice may also carry a separate description of the chain.
+export function integrityMessage(data) {
+  const chain = chainIntegrityMessage(data);
+  if (chain.level === 'error') return chain;
+
+  switch (data.protection?.foreign_resource_status) {
+    case 'broken':
+      return { level: 'error', key: 'audit.integrityObjectLinksBroken', chain };
+    case 'unverifiable':
+      return { level: 'warning', key: 'audit.integrityObjectLinksUnverifiable', chain };
+    default:
+      return chain;
+  }
 }

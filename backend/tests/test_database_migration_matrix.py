@@ -25,6 +25,7 @@ from services.database_admin.lock import (
 )
 from services.database_admin.verify import VerificationError
 from tests.leak_marks import with_fixtures
+from tests.ssh_cleanup import ssh_rows_stay_in_their_module  # noqa: F401
 
 pytestmark = pytest.mark.sqlite_only(
     reason='the session database is the migration source, SQLite by design; a PostgreSQL source has its own engine (UCM_TEST_PG_URL)')
@@ -291,6 +292,186 @@ class TestAUserIdCrossesTheSwitchUnused:
             ok, message, _ = migration.bootstrap_auth_to_target(pg_target)
         assert ok is True, message
         assert _next_user_id(pg_target) > gone
+
+
+_FIRST_ROW_AFTER_THE_SWITCH = {
+    'certificates': "INSERT INTO certificates (refid, descr) "
+                    "VALUES ('after-switch', 'after switch') RETURNING id",
+    'certificate_authorities': "INSERT INTO certificate_authorities (refid, descr, crt) "
+                               "VALUES ('after-switch', 'after switch', 'x') RETURNING id",
+    'certificate_templates': "INSERT INTO certificate_templates (name, template_type, extensions_template) "
+                             "VALUES ('after switch', 'custom', '{}') RETURNING id",
+}
+
+
+def _next_id(url, table):
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            return conn.execute(text(_FIRST_ROW_AFTER_THE_SWITCH[table])).scalar()
+    finally:
+        engine.dispose()
+
+
+def _deleted_last_certificate(auth_client, create_cert):
+    """The id of a certificate issued, revoked and deleted: the highest ever handed out."""
+    made = create_cert(cn='switch-high-water.example.com')
+    r = auth_client.post(f"/api/v2/certificates/{made['id']}/revoke",
+                         data=json.dumps({'reason': 'unspecified'}), content_type='application/json')
+    assert r.status_code == 200, r.data
+    assert auth_client.delete(f"/api/v2/certificates/{made['id']}").status_code in (200, 204)
+    return made['id']
+
+
+class TestACertificateIdCrossesTheSwitchUnused:
+    """A deleted certificate's id stays retired on the target: its audit entries name it."""
+
+    def test_migration_to_sqlite(self, app, auth_client, create_cert, sqlite_target):
+        gone = _deleted_last_certificate(auth_client, create_cert)
+        with app.app_context():
+            ok, message, _ = migration.migrate_data(sqlite_target)
+        assert ok is True, message
+        assert _next_id(sqlite_target, 'certificates') > gone
+
+    def test_bootstrap_to_sqlite(self, app, auth_client, create_cert, sqlite_target):
+        gone = _deleted_last_certificate(auth_client, create_cert)
+        with app.app_context():
+            ok, message, _ = migration.bootstrap_auth_to_target(sqlite_target)
+        assert ok is True, message
+        assert _next_id(sqlite_target, 'certificates') > gone
+
+    @_needs_pg
+    def test_migration_to_postgresql(self, app, auth_client, create_cert, pg_target):
+        gone = _deleted_last_certificate(auth_client, create_cert)
+        with app.app_context():
+            ok, message, _ = migration.migrate_data(pg_target)
+        assert ok is True, message
+        assert _next_id(pg_target, 'certificates') > gone
+
+    @_needs_pg
+    def test_bootstrap_to_postgresql(self, app, auth_client, create_cert, pg_target):
+        gone = _deleted_last_certificate(auth_client, create_cert)
+        with app.app_context():
+            ok, message, _ = migration.bootstrap_auth_to_target(pg_target)
+        assert ok is True, message
+        assert _next_id(pg_target, 'certificates') > gone
+
+
+def _deleted_last_ca(auth_client, create_ca):
+    made = create_ca(cn='Switch High Water CA')
+    assert auth_client.delete(f"/api/v2/cas/{made['id']}").status_code in (200, 204)
+    return made['id']
+
+
+def _deleted_last_template(app):
+    from models.certificate_template import CertificateTemplate
+    with app.app_context():
+        made = CertificateTemplate(name='switch high water', template_type='custom',
+                                   extensions_template='{}')
+        db.session.add(made)
+        db.session.commit()
+        gone = made.id
+        db.session.delete(made)
+        db.session.commit()
+    return gone
+
+
+class TestACaOrTemplateIdCrossesTheSwitchUnused:
+    """Same rule for the AC and template ids that 183 retired on upgrade."""
+
+    @pytest.mark.parametrize('target', ['sqlite', pytest.param('pg', marks=_needs_pg)])
+    def test_a_deleted_ca(self, app, auth_client, create_ca, target, request):
+        url = request.getfixturevalue('sqlite_target' if target == 'sqlite' else 'pg_target')
+        gone = _deleted_last_ca(auth_client, create_ca)
+        with app.app_context():
+            ok, message, _ = migration.migrate_data(url)
+        assert ok is True, message
+        assert _next_id(url, 'certificate_authorities') > gone
+
+    @pytest.mark.parametrize('target', ['sqlite', pytest.param('pg', marks=_needs_pg)])
+    def test_a_deleted_template(self, app, target, request):
+        url = request.getfixturevalue('sqlite_target' if target == 'sqlite' else 'pg_target')
+        gone = _deleted_last_template(app)
+        with app.app_context():
+            ok, message, _ = migration.migrate_data(url)
+        assert ok is True, message
+        assert _next_id(url, 'certificate_templates') > gone
+
+
+def _ssh_ca(auth_client, name):
+    from tests.test_ssh import post_json
+    r = post_json(auth_client, '/api/v2/ssh/cas', {'descr': name, 'ca_type': 'host', 'key_type': 'ed25519',
+                                                   'allow_any_principal': True})
+    assert r.status_code == 201, r.data
+    return r.get_json()['data']['id']
+
+
+def _ssh_certificate(auth_client, ca_id):
+    from tests.test_ssh import _generate_test_ssh_key, post_json
+    r = post_json(auth_client, '/api/v2/ssh/certificates', {
+        'ca_id': ca_id, 'public_key': _generate_test_ssh_key(), 'cert_type': 'host',
+        'principals': ['switch.example.test']})
+    assert r.status_code == 201, r.data
+    return r.get_json()['data']['id']
+
+
+def _deleted_last_ssh_row(app, auth_client, table):
+    """Two rows of *table*, the later one deleted as the product deletes it; (kept, gone)."""
+    from datetime import timedelta
+    from models.ssh import SSHCertificate, SSHHost
+    from utils.datetime_utils import utc_now
+    if table == 'ssh_cas':
+        kept, gone = _ssh_ca(auth_client, 'switch kept'), _ssh_ca(auth_client, 'switch gone')
+        assert auth_client.delete(f'/api/v2/ssh/cas/{gone}').status_code in (200, 204)
+        return kept, gone
+    ca = _ssh_ca(auth_client, f'switch {table}')
+    kept, gone = _ssh_certificate(auth_client, ca), _ssh_certificate(auth_client, ca)
+    if table == 'ssh_certificates':
+        with app.app_context():
+            # An expired certificate may be deleted
+            db.session.get(SSHCertificate, gone).valid_to = utc_now() - timedelta(days=1)
+            db.session.commit()
+        assert auth_client.delete(f'/api/v2/ssh/certificates/{gone}').status_code in (200, 204)
+        return kept, gone
+    with app.app_context():
+        hosts = [SSHHost(ssh_ca_id=ca, name=f'switch host {i}', principals='["h"]', public_key='k',
+                         key_type='ed25519', fingerprint=f'SHA256:switch{i}', certificate_id=kept)
+                 for i in range(2)]
+        db.session.add_all(hosts)
+        db.session.commit()
+        kept, gone = hosts[0].id, hosts[1].id
+        db.session.delete(hosts[1])
+        db.session.commit()
+    return kept, gone
+
+
+def _next_ssh_id(url, table, kept):
+    """The id the target gives a copy of row *kept*, its unique columns changed."""
+    engine = create_engine(url)
+    try:
+        columns = [c['name'] for c in inspect(engine).get_columns(table) if c['name'] != 'id']
+        changed = {'refid': ':refid', 'serial': '0'}
+        picked = ', '.join(changed.get(c, c) for c in columns)
+        with engine.begin() as conn:
+            return conn.execute(text(f"INSERT INTO {table} ({', '.join(columns)}) SELECT {picked} "
+                                     f"FROM {table} WHERE id = :kept RETURNING id"),
+                                {'kept': kept, 'refid': 'after-switch'}).scalar()
+    finally:
+        engine.dispose()
+
+
+class TestAnSshIdCrossesTheSwitchUnused:
+    """Same rule for the SSH CA, certificate and host ids that 199 retired on upgrade."""
+
+    @pytest.mark.parametrize('table', ['ssh_certificates', 'ssh_cas', 'ssh_hosts'])
+    @pytest.mark.parametrize('target', ['sqlite', pytest.param('pg', marks=_needs_pg)])
+    def test_a_deleted_row(self, app, auth_client, target, table, request):
+        url = request.getfixturevalue('sqlite_target' if target == 'sqlite' else 'pg_target')
+        kept, gone = _deleted_last_ssh_row(app, auth_client, table)
+        with app.app_context():
+            ok, message, _ = migration.migrate_data(url)
+        assert ok is True, message
+        assert _next_ssh_id(url, table, kept) > gone
 
 
 class TestTheDataKeysCrossTheSwitch:

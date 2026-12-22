@@ -155,6 +155,24 @@ def test_revoke_needs_the_issuer(app, auth_client, pki):
     assert auth_client.post(_url(b, xid, '/revoke'), json={}).status_code == 400
 
 
+def test_the_revocation_warnings_name_the_issuer_to_a_writer(app, auth_client, pki, cas):
+    """write:cas holds read:cas on every CA: a read:cas limited to the certified CA has no effect (#504)."""
+    from tests.ca_scope_support import World
+    a, b = cas
+    xid = _attach(auth_client, b, pki.cross_b).get_json()['data']['id']
+    world = World(app)
+    try:
+        role = world.role(permissions=['write:cas'], scoped=['read:cas'], ca_ids=[b])
+        client, _ = world.login(world.user(custom_role=role))
+        r = client.post(_url(b, xid, '/revoke'), json={'reason': 'superseded'})
+        assert r.status_code == 200, r.data
+        warnings = r.get_json()['data']['warnings']
+        # The row carries the issuer's DN, the certificate's own content; the warnings its record's name
+        assert warnings and all(f"the issuing CA '{pki.name_a}'" in w for w in warnings), warnings
+    finally:
+        world.clean()
+
+
 def test_detach_then_reattach_keeps_the_issuers_revocation(app, auth_client, pki, cas):
     _, b = cas
     xid = _attach(auth_client, b, pki.cross_b).get_json()['data']['id']

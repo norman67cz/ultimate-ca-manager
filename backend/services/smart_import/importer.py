@@ -38,7 +38,7 @@ def _encrypt_prv(raw_pem: str) -> str:
     like every other import path."""
     return encrypt_private_key(base64.b64encode(raw_pem.encode()).decode())
 from .matcher import KeyMatcher
-from utils.foreign_algorithms import spki_der
+from utils.foreign_algorithms import comparable_spki
 from utils.cert_issuer import signing_ca_for
 from .validator import ImportValidator, ValidationResult
 from utils import key_algorithms
@@ -56,8 +56,8 @@ def _stored_cert(ca):
 
 
 def _spki_der(cert):
-    """DER SubjectPublicKeyInfo, read from the certificate itself so any key type fits."""
-    return spki_der(cert)
+    """SubjectPublicKeyInfo compared as cross_certs.self_signed_counterpart compares it."""
+    return comparable_spki(cert)
 
 
 def _selected(objects: List[ParsedObject], options: Dict) -> Optional[List[ParsedObject]]:
@@ -99,6 +99,10 @@ def _ca_labels(objects: List[ParsedObject], options: Dict):
     return labels, None
 
 
+class _ItemRefused(Exception):
+    """An object of the bundle that refuses the whole import, with the message naming it."""
+
+
 def _is_ca_import_target(obj: ParsedObject) -> bool:
     """True when a certificate belongs in the CA import path (permission-sensitive).
 
@@ -115,6 +119,8 @@ class ImportResult:
     success: bool = True
     certificates_imported: int = 0
     cas_imported: int = 0
+    # CAs waiting here (pending, or holding a renewal request) that received their certificate
+    cas_completed: int = 0
     keys_matched: int = 0
     csrs_imported: int = 0
     errors: List[str] = field(default_factory=list)
@@ -123,6 +129,7 @@ class ImportResult:
     imported_ids: Dict[str, List[int]] = field(default_factory=lambda: {
         "certificates": [],
         "cas": [],
+        "completed_cas": [],
         "csrs": []
     })
     # CAs left without a parent whose signature cannot be checked here, with the one proposed
@@ -133,6 +140,7 @@ class ImportResult:
             "success": self.success,
             "certificates_imported": self.certificates_imported,
             "cas_imported": self.cas_imported,
+            "cas_completed": self.cas_completed,
             "keys_matched": self.keys_matched,
             "csrs_imported": self.csrs_imported,
             "errors": self.errors,
@@ -141,6 +149,11 @@ class ImportResult:
             "imported_ids": self.imported_ids,
             "unverifiable_parents": self.unverifiable_parents,
         }
+
+    def cancel(self, error: str):
+        """The import rolled back: nothing it counted, stored or warned about is reported."""
+        fresh = ImportResult(success=False, errors=[*self.errors, error])
+        self.__dict__.update(fresh.__dict__)
 
 
 @dataclass
@@ -183,6 +196,9 @@ class SmartImporter:
         self.validator = ImportValidator()
         self._pending_audit = []
         self._attached_cross = []
+        self._deferred = []
+        # CAs completed here: (CA, its parent warnings as (position in result.warnings, text), its Deferred)
+        self._completed = []
         self._parsed = None
 
     def _parse(self, content, password) -> List[ParsedObject]:
@@ -316,6 +332,10 @@ class SmartImporter:
         result = ImportResult()
         self._pending_audit = []
         self._attached_cross = []
+        self._deferred = []
+        # CAs completed here: (CA, its parent warnings as (position in result.warnings, text), its Deferred)
+        self._completed = []
+        committed, submitted = False, []
 
         try:
             # Parse; a block or a file that gave no object is reported, never skipped in silence
@@ -366,48 +386,68 @@ class SmartImporter:
             if import_csrs:
                 self._import_csrs(objects, matching, result, desc_prefix, username)
 
+            for deferred in self._deferred:
+                self._pending_audit.extend(dict(entry, username=username, success=True)
+                                           for entry in deferred.audits)
             self._stage_audit()
             # Snapshotted before the commit expires the rows, announced once it holds
             submitted = [db.session.get(Certificate, cid).to_dict()
                          for cid in result.imported_ids.get('csrs', [])]
             db.session.commit()
-            from auth.certificate_sessions import close_under_new_cas
-            close_under_new_cas(result.imported_ids.get('cas', []), username=username)
-            from services.ca import cross_certs
-            for target, row in self._attached_cross:
-                cross_certs.announce(target, 'attached', row, username)
-
-            # ca.created for each imported CA, certificate.imported for each certificate
-            try:
-                from services.webhook_service import emit_ca_created, emit_cert_imported, emit_csr_submitted
-                for ca_id in result.imported_ids.get('cas', []):
-                    ca_obj = db.session.get(CA, ca_id)
-                    if ca_obj:
-                        emit_ca_created(ca_obj.to_dict(), actor=username)
-                for cid in result.imported_ids.get('certificates', []):
-                    obj = db.session.get(Certificate, cid)
-                    if obj:
-                        emit_cert_imported(obj.to_dict(), ca_refid=obj.caref)
-                for csr in submitted:
-                    emit_csr_submitted(csr, actor=username)
-            except Exception as e:
-                logger.error(f"Webhook emit (import) failed: {e}")
-
+            committed = True
         except (FipsRestricted, UnreadableCertificate, ParentGone):
             db.session.rollback()
             raise
+        except _ItemRefused as e:
+            # Nothing of the bundle is kept: the CA waiting for the certificate stays as it was
+            db.session.rollback()
+            result.cancel(str(e))
         except IntegrityError:
             # A row stored concurrently under the same (CA, serial): no SQL reaches the user
             db.session.rollback()
             logger.warning("Smart import refused by a unique constraint", exc_info=True)
-            result.success = False
-            result.errors.append(f"Import failed: a certificate is {Certificate.DUPLICATE_SERIAL}")
+            result.cancel(f"Import failed: a certificate is {Certificate.DUPLICATE_SERIAL}")
         except Exception as e:
             db.session.rollback()
-            result.success = False
-            result.errors.append(f"Import failed: {str(e)}")
+            from utils.db_transaction import DEADLOCK_RETRY, is_deadlock
+            result.cancel(DEADLOCK_RETRY if is_deadlock(e) else f"Import failed: {str(e)}")
 
+        if committed:
+            self._after_commit(result, submitted, username)
         return result
+
+    def _after_commit(self, result: ImportResult, submitted, username):
+        """Sessions, announcements and webhooks once the import holds: each step, one per object
+        for the webhooks, is best effort, a failure is logged and never cancels what was committed."""
+        from auth.certificate_sessions import close_under_new_cas
+        from services.ca import cross_certs
+        from services.webhook_service import emit_ca_created, emit_cert_imported, emit_csr_submitted
+
+        def ca_created(ca_id):
+            ca_obj = db.session.get(CA, ca_id)
+            if ca_obj:
+                emit_ca_created(ca_obj.to_dict(), actor=username)
+
+        def cert_imported(cid):
+            obj = db.session.get(Certificate, cid)
+            if obj:
+                emit_cert_imported(obj.to_dict(), ca_refid=obj.caref)
+
+        steps = [deferred.run_after_commit for deferred in self._deferred]
+        steps.append(lambda: close_under_new_cas(result.imported_ids.get('cas', []), username=username))
+        steps.extend((lambda t=target, r=row: cross_certs.announce(t, 'attached', r, username))
+                     for target, row in self._attached_cross)
+        steps.extend((lambda i=ca_id: ca_created(i)) for ca_id in result.imported_ids.get('cas', []))
+        steps.extend((lambda i=cid: cert_imported(i))
+                     for cid in result.imported_ids.get('certificates', []))
+        steps.extend((lambda c=csr: emit_csr_submitted(c, actor=username)) for csr in submitted)
+        for step in steps:
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001 - the import is committed, the rest is best effort
+                logger.error(f"Work after the import commit failed: {e}", exc_info=True)
+                # A database error leaves the transaction aborted (PostgreSQL): the next step starts clean
+                db.session.rollback()
     
     def _import_cas(
         self,
@@ -454,6 +494,14 @@ class SmartImporter:
                         'code': 'cross_certificate_skipped', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
                 if counterpart:
                     subject_to_refid.setdefault(ca_obj.subject, counterpart)
+                continue
+
+            # Before the duplicate check: a CA holding a renewal request has this SKI already
+            completed = self._complete_pending_ca(ca_obj, objects, matching, result, username, labels)
+            if completed is not None:
+                subject_to_refid[ca_obj.subject] = completed.refid
+                if completed.ski:
+                    ski_to_refid[completed.ski] = completed.refid
                 continue
 
             # Check duplicate by SKI first, then (serial_number, issuer) + fingerprint (#85)
@@ -534,18 +582,87 @@ class SmartImporter:
             # Audit log
             self._log_audit("import_ca", ca.id, ca.descr, username)
 
-        # A child listed before its parent found no parent at creation: relink once the whole batch is stored
-        unlinked = [ca for ca in CA.query.filter(CA.id.in_(result.imported_ids["cas"])).all() if not ca.caref]
-        for ca in unlinked:
+        # A child listed before its parent found no parent at creation: relink once the whole batch is stored;
+        # a CA completed before its parent of the batch existed as well
+        from services.ca import parent_confirmation
+        created = CA.query.filter(CA.id.in_(result.imported_ids["cas"])).all()
+        unlinked = [ca for ca in created if not ca.caref]
+        completed = [(ca, notes, deferred) for ca, notes, deferred in self._completed if not ca.caref]
+        for ca in unlinked + [ca for ca, _, _ in completed]:
             ca.caref = relink_parent_caref(x509.load_pem_x509_certificate(base64.b64decode(ca.crt)), None,
                                            exclude_ca_id=ca.id)
-        # BR 1.1: once every parent is known; a refusal (CabfRefused) refuses the whole import
+        proposed = []
+        void = set()
+        for ca, notes, deferred in completed:
+            texts = [text for _, text in notes]
+            void.update(notes[i][0] for i in parent_confirmation.notes_voided_by_batch(ca, texts, deferred, proposed))
+        result.warnings[:] = [w for i, w in enumerate(result.warnings) if i not in void]
+        # BR 1.1: once every parent is known, in one pass; only a CA that was pending inherits the mode,
+        # as complete_external_ca has it. A refusal (CabfRefused) refuses the whole import
         from services.cabf import activation as cabf_activation
-        cabf_activation.flow_down_linked(CA.query.filter(CA.id.in_(result.imported_ids["cas"])).all())
+        cabf_activation.flow_down_linked(created + [ca for ca, _, deferred in completed if deferred.was_pending])
         db.session.flush()
-        from services.ca import parent_confirmation
-        result.unverifiable_parents = parent_confirmation.notices([ca for ca in unlinked if not ca.caref])
+        result.unverifiable_parents = parent_confirmation.notices([ca for ca in unlinked if not ca.caref] + proposed)
     
+    def _complete_pending_ca(self, ca_obj, objects, matching, result, username, labels):
+        """The CA waiting here for this certificate, once installed on it (#504); None when no
+        CA of the caller's write:cas scope waits for its key, or when the certificate is a
+        cross-certificate of a CA already holding one. A refusal refuses the import."""
+        from auth.ca_scope import ALL, read_scope_of, scope_of
+        from services.ca.deferred import Deferred
+        from services.import_service import (
+            AmbiguousImportTarget, CertificateAlreadyHeld, _record_identity, find_pending_ca_for_certificate,
+            install_on_pending_ca, keyless_duplicate_warnings, refused_as_cross_certificate)
+        cn = self._get_cn(ca_obj)
+        cert = x509.load_pem_x509_certificate(ca_obj.raw_pem.encode(), default_backend())
+        try:
+            pending = find_pending_ca_for_certificate(
+                cert, scope_of('write:cas') if has_request_context() else ALL)
+        except AmbiguousImportTarget as e:
+            raise _ItemRefused(f"CA '{cn}' not imported: {e}") from e
+        if pending is None:
+            return None
+        # A cross-certificate of a CA holding one is not its renewal: left to the duplicate check
+        stored = _record_identity(pending)[0] if pending.crt else None
+        if stored is not None and refused_as_cross_certificate(pending, stored, cert):
+            return None
+        key_obj = next((objects[k] for k, c in matching.get("matched_pairs", []) if objects[c] == ca_obj), None)
+        refused = key_obj is not None and weak_ca_key_refusal(key_obj.raw_pem)
+        if refused:
+            raise _ItemRefused(f"CA '{cn}' not installed on '{pending.descr}': {refused}")
+        had_key, waiting_name = pending.has_private_key, pending.descr
+        name, description = (labels or {}).get(id(ca_obj), (None, None))
+        deferred = Deferred()
+        try:
+            _, warnings, _ = install_on_pending_ca(
+                pending, ca_obj.raw_pem.encode(), username,
+                encrypted_prv=_encrypt_prv(key_obj.raw_pem) if key_obj is not None else None,
+                name=name, description=description, deferred=deferred, refuse_earlier=True)
+        except CertificateAlreadyHeld:
+            # Installed meanwhile by another request: a duplicate, nothing written, nothing completed
+            result.warnings.append(f"Skipped duplicate CA: {cn}")
+            return pending
+        except FipsRestricted:
+            raise
+        except ValueError as e:  # the key unreachable, the certificate refused: never a keyless copy instead
+            raise _ItemRefused(f"CA '{cn}' not installed on '{waiting_name}': {e}") from e
+        self._deferred.append(deferred)
+        if key_obj is not None and not had_key:
+            result.keys_matched += 1
+        result.cas_completed += 1
+        result.imported_ids["completed_cas"].append(pending.id)
+        result.warnings.append(f"Certificate of CA {cn} installed on '{waiting_name}', which was waiting for it")
+        from services.ca.parent_confirmation import PARENT_WARNINGS
+        # Each parent warning kept with its position: a homonym's warning of the same text is another entry
+        start = len(result.warnings)
+        result.warnings.extend(f"CA '{pending.descr}': {w}" for w in warnings)
+        self._completed.append((pending, [(start + i, result.warnings[start + i]) for i, w in enumerate(warnings)
+                                          if w.startswith(PARENT_WARNINGS)], deferred))
+        texts, details = keyless_duplicate_warnings(pending, read_scope_of('read:cas') if has_request_context() else ALL)
+        result.warnings.extend(texts)
+        result.warning_details.extend(details)
+        return pending
+
     @staticmethod
     def _is_self_signed_record(ca) -> bool:
         cert = _stored_cert(ca)

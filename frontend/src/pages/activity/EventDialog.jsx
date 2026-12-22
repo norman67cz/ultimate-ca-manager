@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { AtelierDialog } from '../../components/atelier/AtelierDialog'
 import { CodeValue, Facts } from '../../components/atelier/Detail'
 import { Breakable } from '../../components/atelier/Breakable'
+import { Icon } from '../../components/atelier/Icon'
 import { actionLabel } from './activityTypes'
 import { actionDetail } from './actionDetails'
 import { fullTime } from './activityDates'
@@ -32,11 +33,14 @@ export function EventDialog({ log, locale, resource, onClose, onInspect, canInsp
           log.ip_address && [t('audit.ipAddress'), <CodeValue value={log.ip_address} label={t('audit.ipAddress')} />],
           log.user_agent && { label: t('audit.client'), value: log.user_agent, long: true },
         ]} />
+        {/* Any marked entry says why its id leads nowhere, button or not: text, not a tooltip */}
+        {log.foreign_resource && <p className="notice" role="note"><Icon name="help" /><span>{t('audit.foreignResource')}</span></p>}
       </div>
       <div className="modal-actions">
         <button type="button" className="btn" data-action="close-modal" onClick={onClose}>{t('common.close')}</button>
         {inspect && (
-          <button type="button" className="btn primary" onClick={() => onInspect(target, id)}>
+          // An entry a restore marked: its id names another object here, or none
+          <button type="button" className="btn primary" disabled={!!log.foreign_resource} onClick={() => onInspect(target, id)}>
             {t(target === 'ca' ? 'audit.viewAuthority' : 'audit.inspectCertificate')}
           </button>
         )}
