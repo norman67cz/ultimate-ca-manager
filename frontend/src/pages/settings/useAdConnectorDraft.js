@@ -71,4 +71,3 @@ export function useAdConnectorDraft(config, { defaults = {}, prefillName = false
 
   return { config, formData, updateField, rows, updateRow, removeRow, addRow, servers, testResults, setTestResults, payload, secretTarget }
 }
-

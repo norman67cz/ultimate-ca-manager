@@ -50,4 +50,3 @@ export const emptyDnsProvider = (provider, type = 'manual') => ({
   credentials: {},
   is_default: provider?.is_default || false,
 })
-

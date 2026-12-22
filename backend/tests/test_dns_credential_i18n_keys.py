@@ -37,4 +37,3 @@ def test_every_registry_field_has_its_en_key_with_the_server_text():
 def test_no_orphan_key_in_en_json():
     orphans = set(_en_texts()) - set(_registry_texts())
     assert not orphans, f'en.json keys without a registry field: {sorted(orphans)[:10]}'
-
