@@ -113,6 +113,8 @@ describe('locale file guards', () => {
   // Identical to English only where the text is a protocol, product or token name (measured: 3.5%
   // of the keys, ukrainian 3.8%). Placeholders carry examples and commands and are left alone.
   const SAME_AS_ENGLISH = new Set([
+    // Assistants: protocol and product names
+    "HTTP", "OCSP", "CRL", "Microsoft Intune", "Windows", "iOS/iPadOS", "Intune Windows", "Intune iOS", "MDM", "ktutil addent", "ktutil wkt", "ktutil quit",
   // Templates with no word of their own (#491, #492)
   "{{name}} ({{kind}})", "{{label}} #{{id}}", "{{type}}: {{usage}}",
   "ACL", "ACME", "AD", "AES", "API", "AWS CloudHSM", "Active Directory", "Active Directory, OpenLDAP",
@@ -124,7 +126,7 @@ describe('locale file guards', () => {
   "JKS (Java KeyStore)", "Kerberos", "Kerberos / SPNEGO", "Keytab", "LDAP", "LDAP / Active Directory",
   "LET'S ENCRYPT", "Let's Encrypt", "ML-DSA (FIPS 204)", "Microsoft AD CS", "Microsoft CA",
   "Microsoft Entra ID (Azure AD)", "NIST P-256 (ECDSA)", "NIST P-384 (ECDSA)", "NIST P-521 (ECDSA)",
-  "OAuth2", "OAuth2 (XOAUTH2)", "OAuth2 / OIDC", "OCSP Must-Staple (RFC 6066)", "OID", "OPNsense",
+  "OAuth2", "OAuth2 (XOAUTH2)", "OAuth2 / OIDC", "OpenID Connect", "OCSP Must-Staple (RFC 6066)", "OID", "OPNsense",
   "Okta, ADFS, Keycloak", "OpenLDAP", "PEM", "PKCS#1 v1.5", "PKCS#12 (.p12)", "PKCS12 (.p12/.pfx)",
   "PKCS7 (.p7b)", "PKI", "Posh-ACME", "Python", "QcCClegislation", "QcCompliance", "QcLimitValue", "QcPDS",
   "QcRetentionPeriod", "QcSSCD", "QcType", "RBAC", "RFC 5280", "RSA", "RSA 2048", "RSA 3072", "RSA 4096",
@@ -133,7 +135,7 @@ describe('locale file guards', () => {
   "acme.sh", "cert-manager", "certbot", "lego", "member (OpenLDAP / RFC 2307)",
   "memberOf (Active Directory)", "permit-X11-forwarding", "permit-agent-forwarding",
   "permit-port-forwarding", "permit-pty", "permit-user-rc", "ssh-certificate",
-  "uniqueMember (OpenLDAP groupOfUniqueNames)", "win-acme", "{{action}}: {{name}}", "{{page}}: {{view}}", "{{resource}}: {{actions}}", "{{action}} {{name}}", "{{label}}: {{value}}", "{{method}} ({{provider}})", "{{term}}: ", "{{what}}.", ": ", ": {{fields}}.", "{{cas}}, {{certs}}",
+  "uniqueMember (OpenLDAP groupOfUniqueNames)", "win-acme", "{{action}}: {{name}}", "{{page}}: {{view}}", "{{resource}}: {{actions}}", "{{action}} {{name}}", "{{label}}: {{value}}", "{{zone}}: {{message}}", "{{method}} ({{provider}})", "{{term}}: ", "{{what}}.", ": ", ": {{fields}}.", "{{cas}}, {{certs}}",
   "DNS: {{value}}", "IP: {{value}}", "URI: {{value}}", "{{what}}: {{subject}}.", "{{name}} (PDF)", "{{count}}", "{{time}} UTC", "Esc", "⚫ GitHub", "🔵 Google",
   "🟦 Microsoft Entra"
   ])

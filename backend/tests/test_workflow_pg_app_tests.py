@@ -318,3 +318,46 @@ def test_the_regenerated_weights_keep_the_deselected_ha_files(tmp_path):
     (backend / 'tests' / 'ha' / 'test_plain.py').write_text('pytestmark = pytest.mark.ha\n')
     (backend / 'tests' / 'ha' / 'test_unit.py').write_text('def test_x(): pass\n')
     assert module.deselected_files(backend) == {'tests/ha/test_marked.py': 0.0, 'tests/ha/test_plain.py': 0.0}
+
+
+APT_INSTALL = ROOT / 'scripts' / 'ci' / 'apt-install.sh'
+
+
+def test_apt_install_keeps_only_distribution_sources(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'ubuntu.sources').write_text('Types: deb\nURIs: mirror+file:///etc/apt/apt-mirrors.txt\n')
+    (src / 'old.list').write_text('deb http://archive.ubuntu.com/ubuntu noble main\n')
+    (src / 'microsoft-prod.list').write_text('deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n')
+    # Sources use_mirror rewrote to a fallback mirror are distribution sources too
+    (src / 'princeton.list').write_text('deb https://mirror.math.princeton.edu/pub/ubuntu/ noble main\n')
+    (src / 'halifax.list').write_text('deb https://ftp.halifax.rwth-aachen.de/ubuntu/ noble main\n')
+    out = tmp_path / 'parts'
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; distro_sourceparts {src} {out}; echo "$SOURCEPARTS"'],
+                         check=True, capture_output=True, text=True)
+    assert sorted(p.name for p in out.iterdir()) == ['halifax.list', 'old.list', 'princeton.list', 'ubuntu.sources']
+    assert run.stdout.strip() == str(out)
+
+
+def test_apt_install_keeps_every_source_when_none_is_recognised(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'vendor.list').write_text('deb https://packages.example.test/apt stable main\n')
+    out = tmp_path / 'parts'
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; distro_sourceparts {src} {out}; echo "$SOURCEPARTS"'],
+                         check=True, capture_output=True, text=True)
+    lines = run.stdout.strip().splitlines()
+    assert lines[0].startswith('::warning::')
+    assert lines[-1] == str(src)
+
+
+def test_apt_install_installs_from_the_sources_it_updated(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'old.list').write_text('deb http://archive.ubuntu.com/ubuntu noble main\n')
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp_path), 'UCM_APT_SOURCEPARTS': str(src)}
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; APT=echo; install some-package'],
+                         check=True, capture_output=True, text=True, env=env)
+    update, install = run.stdout.strip().splitlines()
+    assert 'update' in update and 'install -y some-package' in install
+    assert all('Dir::Etc::sourceparts=' in line for line in (update, install))

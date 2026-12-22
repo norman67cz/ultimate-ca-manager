@@ -84,11 +84,15 @@ Open **Certificates** in the top bar.
 
 **Certificates of a CA held without its key.** UCM signs no CRL or OCSP answer for a CA imported without its key (a public CA), nor for a certificate linked to no CA: **Delete** removes a valid certificate of such a CA without revoking it, and says so. A revocation made there was never published: an administrator lifts it with **Lift revocation** in the certificate's actions, after a confirmation, recorded in the audit log, and the certificate stays valid when it is imported again. A revocation recorded by an earlier release asks to acknowledge that it may have been published. Under a CA whose key UCM holds, an offline CA or one with a delegated OCSP responder, a revocation is never lifted, except a hold with **Remove Hold**.
 
+**Deploying to a server.** **Deploy to a server**, in the ⋯ menu of a certificate's details or beside **Attach target** in its **Deployment** section (administrators), links it to an SSH or HTTP target in four steps: the target, access (UCM's public key, the command that authorizes it and a connection test), the files, then the first delivery and whether automatic renewal will renew and redeploy it, with a box that turns that global setting on where it is off and would renew the certificate.
+
 ### Certificate Authorities
 
 Open **Authorities** in the top bar.
 
 **Creating a CA.** Click **Create CA**. The dialog chooses what to make: a self-signed root, an intermediate signed by a parent CA, or a CA signed by an external CA (CSR). Set the common name, organization, key type and validity. **Without expiry** makes a root, or an intermediate under a CA without expiry, whose notAfter is 9999-12-31; it is not offered in the CA/Browser Forum mode. RSA 4096 or ECDSA P-384 are sensible choices; ML-DSA keys are offered too. EdDSA (Ed25519, Ed448) suits only clients that verify it (OpenSSL, Go, Java 15 and later): web browsers, Windows (CryptoAPI/CNG) and SCEP clients reject what such a CA issues. **Import** brings in an existing CA certificate, with or without its private key.
+
+**Setting up a PKI.** **Set up a PKI**, in the page head and on the empty page (the first-run card of the overview leads there too), builds a first hierarchy in one dialog of four steps. **Address**: the protocol address every CRL, OCSP and AIA pointer starts with; it must be plain HTTP and reachable by the clients, and it can be set there with `write:settings` and `admin:settings` (a global setting). **Root**: an existing root, or a new one from a name, organization, country, key type and validity in years, its CRL, OCSP and AIA pointers turned on. **Issuing CA**: the root is read again, then an existing issuing CA is reused or a new one created under it, and the first CRLs are produced with `write:crl`. **Check**: the pointers the issuing CA's certificate actually carries, and those of the certificates it will issue. The certificate of an intermediate CA copies its parent's CRL, OCSP and AIA pointers as they are when it is signed, and nothing adds them afterwards: a pointer turned on later on the parent only reaches a new intermediate. Each step saves when **Next** is pressed; closing keeps what was created and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**. It needs `write:cas` and `read:settings`.
 
 **Duplicating a CA.** **Duplicate**, under **Other actions** in the panel of a CA, opens the creation dialog prefilled from it: type, parent CA (only while it can sign), the subject without its common name, key type and size (on the same HSM provider while it is connected), validity, path length, name constraints, the CA name in URLs, digest, RSA scheme, compliance profile, key usage, serverAuth, and the policy constraints, inhibitAnyPolicy and SIA addresses. The common name is left empty on purpose: RFC 5280 allows two CAs with the same name, but many clients then build the wrong chain, so enter a new one. A new key is always generated; the serial number, key identifiers, signature and dates are never copied. The CRL distribution point, OCSP, AIA, the CPS and the other settings of the CA details are not taken at creation: set them again on the new CA. A notice above the form lists what was not carried over. A revoked, expired or keyless CA can be duplicated too. It needs the right to create a CA (write:cas).
 
@@ -346,6 +350,7 @@ Open **Modules** > **Administration** > **Settings** (administrators), or **Sett
 - **Scheduler** shows the scheduled tasks, with their last run and a **Run now**.
 - **Windows Autoenrollment** holds the XCEP and WSTEP profiles described above.
 - **About** shows system information and, for administrators, **Check FIPS readiness** and **Check profile** (the compliance profile check), which list what would be refused and change nothing; **Default profile for new CAs** sets the profile a CA receives when none is chosen.
+- **Deployment** lists the deploy targets; **Deploy a certificate** opens the four-step deployment assistant, which asks for the certificate at its third step.
 
 ---
 
@@ -357,7 +362,7 @@ UCM supports external identity providers for authentication:
 - **OAuth2**: Google, GitHub, Azure AD, or any OpenID Connect provider
 - **SAML 2.0**: Enterprise identity providers (Okta, Azure AD, ADFS)
 
-Configure SSO in **Settings** > **SSO** (administrators only). Each provider type supports automatic role mapping based on group membership.
+Configure SSO in **Settings** > **SSO** (administrators only). Each provider type supports automatic role mapping based on group membership. **Configure** opens a five-step wizard that saves the provider disabled, tries a real sign-in (for LDAP, a read of a named user) and sets the role rules from the groups received before it activates the provider; **Resume setup** reopens it on a provider still disabled.
 
 ---
 

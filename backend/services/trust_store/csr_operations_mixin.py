@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import List, NamedTuple, Optional, Tuple
 
 from cryptography import x509
-from utils.csr_extensions import csr_extensions
+from utils.csr_extensions import requested_extensions
 from utils.request_names import (RequestRejected, cn_implied_names, cn_may_name_host,
                                  cn_without_name_notice, refuse_malformed_request,
                                  subject_email_names)
@@ -508,7 +508,7 @@ def certificate_names(csr, cert_type='server_cert', *, csr_exts=None, override_s
     """Subject and SAN entries of the certificate *csr* is signed into (see sign_csr's arguments),
     template SAN types and name syntax checked; the one rule of the signature and its preview."""
     if csr_exts is None:
-        csr_exts = csr_extensions(csr)
+        csr_exts = requested_extensions(csr)
     # Effective subject: an override (if any) wins outright; otherwise
     # fall back to populating CN from the CSR's own first SAN DNS name
     # or IP address if the CSR's subject is empty.
@@ -578,9 +578,9 @@ def certificate_names(csr, cert_type='server_cert', *, csr_exts=None, override_s
         allowed = allowed_san_types(san_template)
         if allowed is not None and override_san is None and not has_csr_san:
             effective_sans = [n for n in effective_sans if san_type_of(n) in allowed]
-    # Subject bounds and the syntax of the names that land; an override subject is the caller's
-    refuse_malformed_request(subject if override_subject is None else None,
-                             effective_sans, renewal_of)
+    # Subject bounds and the syntax of the names that land; an override subject's bounds are the caller's
+    refuse_malformed_request(subject, effective_sans, renewal_of,
+                             caller_subject=override_subject is not None)
     return CertificateNames(subject, effective_sans, san_rebuilt, has_csr_san, override_san)
 
 
@@ -810,7 +810,7 @@ class CSROperationsMixin:
 
         # Load CSR
         csr = x509.load_pem_x509_csr(csr_pem, default_backend())
-        csr_exts = csr_extensions(csr)
+        csr_exts = requested_extensions(csr)
 
         # Key-strength floor. Enforced here rather than at each caller so every
         # issuance path (admin sign-CSR, ACME finalize, EST/SCEP, renewal)
@@ -909,12 +909,13 @@ class CSROperationsMixin:
         builder = builder.issuer_name(ca_cert.subject)
         builder = builder.public_key(csr.public_key())
         builder = builder.serial_number(x509.random_serial_number())
-        start = not_before or cert_not_before()
+        now = utc_now()  # one clock for both ends: the span is exact
+        start = not_before or cert_not_before(now)
         if not_after is not None and clamp_not_after(not_after, ca_cert) != not_after:
             raise ValueError('The requested notAfter is later than the issuing CA certificate expires')
         builder = builder.not_valid_before(start)
         builder = builder.not_valid_after(not_after if not_after is not None else granted_not_after(
-            (not_before or utc_now()), duration, ca_cert))
+            (not_before or now), duration, ca_cert))
 
         # Copy only extensions appropriate for the requested certificate role.
         # CA-only constraints from an enrollee CSR must never reach a leaf.

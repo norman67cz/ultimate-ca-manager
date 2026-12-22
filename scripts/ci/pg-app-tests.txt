@@ -43,8 +43,12 @@ tests/test_renewal_failure_after_commit.py
 tests/test_session_end_cuts_sockets.py
 tests/test_websocket_periodic_revalidation.py
 tests/test_dashboard*.py
+tests/test_null_source_renewal.py
+tests/test_auto_renewal_approval_source.py
+tests/test_cert_source_filter.py
 tests/test_protocol_approval_*.py
 tests/test_approval_decision_rights.py
+tests/test_policy_approval_validation.py
 tests/test_approval_legacy_hex_serial.py
 tests/test_serial*.py
 tests/test_scheduled_claims_pg.py
@@ -238,3 +242,4 @@ tests/test_cabf_scep_ra.py
 tests/test_migration_190*.py
 tests/test_scep_ra_cert*.py
 tests/test_ca_parent_gone_routes.py
+tests/test_last_admin_concurrency.py

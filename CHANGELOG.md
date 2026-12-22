@@ -7,6 +7,56 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 
 ---
 
+## [3.11] - 2026-12-21
+
+### Added
+
+- ACME: **Set up the proxy** sets up the ACME proxy in one four-step dialog (DNS provider, domains, upstream CA account from a preset such as Let's Encrypt, ZeroSSL, Google Trust Services or HARICA, clients) and ends with the proxy directory URL and certbot, acme.sh and Traefik configurations to copy.
+- Certificate Authorities: **Set up a PKI** creates a root and an issuing CA in one four-step dialog, turns on CRL, OCSP and AIA on the root before the issuing CA is signed, and shows the pointers its certificate actually carries.
+- SCEP: **SCEP setup** connects Microsoft Intune (Windows, iOS/iPadOS), another MDM or a network device in one dialog (Entra app registration, profile with its CA, template and challenge password) and ends with the values to report, the Windows URL without `/pkiclient.exe`, the Root Certificate with its SHA-1 thumbprint and the trusted certificates to download; each profile's **Values to report** shows them again.
+- Deployment: **Deploy to a server** links a certificate to an SSH or HTTP target in one four-step dialog (target, access with the key to authorize and a test, files, first delivery) and says whether automatic renewal will renew and redeploy it, with an option to turn it on.
+- SSO: **Configure** connects an OIDC, SAML or LDAP provider in five steps: presets, the values exchanged with the provider, a real trial on the saved provider while it is still disabled, role rules from the groups the trial received, and the activation last; **Resume setup** takes a disabled provider back where it stood.
+- Windows enrollment: **Add a forest** sets up one Active Directory forest in five steps (shared settings, AD connector, profile, keytab, stations), gives the domain controller commands composed from the service name, the realm and the account, and describes the GPO.
+- SSO: the sign-in test on the provider page says when the last active administrator keeps the role the rule would have changed, and names that role.
+- HTTPS: choosing a certificate checks its names against the address of the interface, the Base URL, `UCM_FQDN` and `FQDN`; a name not covered is named under the selector and the apply asks a second confirmation, which warns when HSTS is on. `GET /api/v2/system/https/name-check` gives the same answer and `POST /api/v2/system/https/apply` returns it as `name_check`.
+- Command palette: **Set up a PKI** opens the PKI assistant, listed before **Create New CA** for whoever holds `write:cas` and `read:settings`.
+- Dashboard: the health card counts, for holders of `read:settings`, the stored certificates and CAs that strict X.509 readers refuse (non-ASCII e-mail address or domainComponent, empty or non-ASCII subjectAltName); `GET /api/v2/dashboard/health` lists them and the start of the service logs their count and refids once.
+- Windows enrollment: **Withdraw Windows enrollment**, once no profile remains, turns off XCEP, WSTEP and Kerberos, clears the SPN and clears the flags of the templates left ticked (with a common name pattern that needs **Build subject from Active Directory**), saying how many templates keep one; a refused connector deletion links each profile that uses it (#511).
+
+### Fixed
+
+- Windows enrollment: the default profile could not be deleted even as the last one, so the profile and its connector stayed for good; the last profile is now deleted when no valid certificate depends on it (#511).
+- ACME: DNS provider credential labels and help texts are translated; the server keeps the English text for API clients.
+- Searched lists: user certificates, discovered certificates, the bulk actions list, the command palette and the backup list could show a slower earlier answer over the latest one (the bulk list could show another resource type's rows); only the latest request now applies its data, loading state and error, as do the SSH certificate and host lists.
+- Certificate picker: on a large database the list asked on opening could arrive after the search results and replace them, so the certificate searched for never showed; only the latest answer is shown now.
+- Windows enrollment: with the `gssapi` module but without `krb5` (both come with `pyspnego[kerberos]`), or with a `gssapi` build lacking a function pyspnego uses, the Kerberos library read as present while every Kerberos request was refused with 401; it now reads as missing, and the settings and the forest wizard say so.
+- Windows enrollment: a Kerberos ticket under a key version the keytab lacks (keytab made before the last password reset of the account) was logged as an unexpected error; it is now a warning that names both key versions and says the keytab is older than the key of the KDC; a ticket for a principal the keytab lacks, or of an older key held by the client, gets its own warning.
+- Auto-renewal: a certificate without a stored source, shown as `manual`, was never renewed automatically; it now renews as a manual one, and the dashboard follows.
+- Auto-renewal: a certificate issued by an approved request could never renew automatically, since the settings dropped its source `approval`; **Approved requests** can now be selected as a renewal source (#510).
+- Backup: scheduled backups could be turned on, or their password cleared, with no backup password, and every run then failed; both are now refused, and **Clear** turns the schedule off with the password.
+- E-mail: certificate expiry alerts could be on without a recipient, and **Check now** said 0 alerts sent; turning them on without a recipient is now refused, and the screen and the check say no e-mail is sent.
+- EST: a username, or the empty username allowed, could be saved without a password, which leaves HTTP Basic off; the configuration now refuses it, and a username with a colon, and shows a configuration saved so before.
+- SCEP: auto-approval could be saved without a challenge password on a profile or on the default endpoint, so that every enrollment was refused; it is now refused at save, and a profile or configuration saved so before is shown as refusing enrollments.
+- Policies: the API accepted any `min_approvers` (0, 500, text), an unknown approval group, and a policy needing more approvals than users can give, whose requests then waited until they expired; these are now refused with a `400`, a policy needing every approver it has is saved with a warning, and the list marks **Cannot be approved** on a stored policy no request can pass.
+- ACME: with **Allow loopback ACME CA** on, a CA on this machine was still refused by the connection test, the creation and registration of its account and the directory and proxy upstream URLs of the settings; they now follow the setting, and a refusal says which setting lifts it.
+- Connection tests: the ACME proxy setup and SSO setup dialogs and the ACME page showed a failed test as a raw code in parentheses or the server's English text; they now say the reason in the reader's language, with the server's or provider's own answer after it, and the domain test names a record the provider refused to create or delete.
+- Certificate Authorities and SSH CAs: an HSM provider never tested since its creation or last change, or whose last test failed, was left out of the creation form and of **Use a key from the HSM**, which then said no provider was connected; every provider is now listed with its state, and one not connected says why and can be tested from the form.
+- ACME: a redirect from https to http on a request to an upstream CA is now refused (RFC 8555 section 6.1); the proxy connection test names `acme_account_id` in `details.field` when the refused URL is an account's, and no field when it comes from the settings.
+- Phone: the Ko-fi card floated over the bottom of every page, covering the settings save bar, the selection bar and the pagination; at 800 px and less it now shows only in the overview's flow.
+- Dialogs: the sticky actions at the foot of a long dialog left the scrolled content visible in the side margins and could hide the field just focused; they now span the dialog's width and a focused field stops above them.
+- Issuance: a non-ASCII subject e-mail address or domainComponent, and a serialNumber off the PrintableString alphabet, were written into certificates that Go and newer cryptography releases refuse to read; they are now refused on every issuance path (a protocol renewal keeps a serialNumber stored as a readable UTF8String), a request already waiting for approval included: a `400` from the API, the protocol's own error from ACME, EST, SCEP and WSTEP.
+- CSR signing (Sign CSR, ACME, EST, SCEP, WSTEP): an empty subjectAltName, a non-ASCII e-mail address, URI or DNS name in it, an extension that cannot be read or is requested twice, and an x400Address or ediPartyName were signed as sent or failed with a server error; they are now refused with the protocol's own error and a readable reason.
+- Renewal: a certificate with an empty subjectAltName is renewed without it; one carrying a non-ASCII value in its subjectAltName or subject is refused with the reason, also by auto-renewal, which reports it, instead of being reproduced or answered with a misleading `409`. Such a subject copied from a stored CA or responder (CA CSR renewal, serial reissue, SCEP RA and EST key generator certificates, OCSP responder renewal) is refused the same way.
+- Windows enrollment: the directory mail is trimmed before use and a non-ASCII one is logged and left out on renewal too; a non-ASCII domainComponent read from the directory refuses the enrollment and is logged.
+- ACME proxy: an order, authorization or certificate URL is matched to the upstream on its full origin, port included, and a redirect within one origin written with and without the default port keeps its credentials.
+- Build: the frontend builds on Windows and macOS again; the helper of the list save was named `sslBatchSave.js` beside the component `SslBatchSave.jsx`, and on a case-insensitive filesystem the import of the component read the helper (`MISSING_EXPORT`). The helper is now `sslBatchZip.js`, and a test fails when two source files differ only by case, by @Hemsby.
+
+### Security
+
+- SSO: the role sync at sign-in could demote the last active administrator and leave the installation without one; it now keeps that account's admin role, lets the sign-in through and records `role_change_skipped` in the audit log.
+- Users: two administrators demoting, deactivating or deleting each other at the same moment could leave no active administrator; these changes now run one at a time and one of the two is refused.
+- Outbound requests: a URL whose host two URL parsers read differently passed the SSRF guard on one host and connected to another, so webhooks, SSO, ACME and the other configured URLs could reach cloud metadata or this machine; the guard now judges the host the request joins, refuses such URLs, and no connection goes to a host it did not check.
+
 ## [3.10] - 2026-12-18
 
 ### Added

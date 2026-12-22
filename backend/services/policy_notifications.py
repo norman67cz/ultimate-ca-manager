@@ -87,6 +87,43 @@ def recipients(policy, ca_ids=None) -> list:
     return found[:MAX_RECIPIENTS]
 
 
+def approver_pool() -> list:
+    """Every active user who may vote on some request, read once: ``(admin, holds write:approvals
+    on every CA, CA ids it holds it on, group ids)``."""
+    from auth.permissions import access_prefetch, get_access
+    from auth.unified import has_permission
+    from models import User
+    # A bounded number of queries whatever the number of accounts
+    prefetched = access_prefetch()
+    pool = []
+    for user in User.query.all():
+        if not user.active:
+            continue
+        if user.role == 'admin':
+            pool.append((True, True, frozenset(), frozenset()))
+            continue
+        access = get_access(user, prefetched)
+        groups = frozenset(group_id for group_id, _, _ in prefetched.group_rows.get(user.id, ()))
+        everywhere = has_permission('write:approvals', access.global_perms)
+        cas = access.scoped.get('write:approvals', frozenset())
+        if everywhere or cas:
+            pool.append((False, everywhere, frozenset(cas), groups))
+    return pool
+
+
+def eligible_approvers(ca_id, group_id, pool=None) -> int:
+    """How many users can vote on a request of a policy on *ca_id* (None: every CA) with approval
+    group *group_id*, by the rules of the vote: an admin always; else write:approvals on every CA or
+    on the policy's CA, and membership of the group when one is named."""
+    count = 0
+    for admin, everywhere, cas, groups in (approver_pool() if pool is None else pool):
+        if admin:
+            count += 1
+        elif (everywhere or (ca_id is not None and ca_id in cas)) and (not group_id or group_id in groups):
+            count += 1
+    return count
+
+
 def _current_requester():
     try:
         from flask import g, has_request_context, request

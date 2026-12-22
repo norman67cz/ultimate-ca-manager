@@ -809,6 +809,7 @@
     "sanEmailInvalid": "无效的电子邮件地址：{{value}}",
     "sanUriUseUri": "{{value}} 是 URI：请使用带方案的 URI 类型（https://…）",
     "sanUriInvalid": "URI 必须包含方案，例如 https://example.com（收到：{{value}}）",
+    "sanUriNotAscii": "URI 必须为 ASCII：请对路径进行百分号编码，并以 A-label 形式 (xn--) 书写主机名（收到：{{value}}）",
     "sanUpnInvalid": "无效的 UPN：{{value}}（应为 user@domain）",
     "keySizeRsa2048": "2048 位",
     "keySizeRsa3072": "3072 位",
@@ -1330,7 +1331,6 @@
       "keys": "匹配的密钥",
       "keyId": "密钥 ID",
       "reading": "正在读取提供商的密钥…",
-      "noProviders": "没有已启用的 HSM 提供商。",
       "noMatch": "此提供商中没有与 CA 证书公钥匹配的密钥。",
       "heldBy": "已被使用：{{holder}}",
       "confirmText": "CA 将使用 HSM 密钥 {{label}}（ID {{id}}，{{algorithm}}）签名。其私钥保留在 HSM 中。",
@@ -1469,7 +1469,12 @@
       "keyStorageHsm": "HSM",
       "hsmProvider": "HSM 提供商",
       "hsmProviderRequired": "选择 HSM 提供商",
-      "hsmNoProviders": "没有已连接的 HSM 提供商。请先在 HSM 管理中配置。",
+      "hsmNoProviderConfigured": "尚未配置 HSM 提供商。请在 <link>HSM 管理</link>中添加。",
+      "hsmProviderNotTestedOption": "{{name}}（{{type}}）：未测试",
+      "hsmProviderTestFailedOption": "{{name}}（{{type}}）：上次测试失败",
+      "hsmProviderUntested": "此提供商自创建或上次更改后尚未测试。请先测试连接再使用。",
+      "hsmProviderLastTestFailed": "此提供商上次连接测试失败：{{error}}",
+      "hsmAskAdmin": "请让具有 HSM 权限的管理员在 HSM 管理中进行测试。",
       "hsmKeyMode": "HSM 密钥",
       "hsmKeyModeGenerate": "生成新密钥",
       "hsmKeyModeExisting": "使用现有密钥",
@@ -1874,7 +1879,99 @@
     },
     "validityDaysHelpEnd": "至少 1 天，须在 9999 年 12 月 31 日之前结束。中间 CA 的有效期不会超过其上级 CA。",
     "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280)：该 CA 永不过期，只有吊销才能使其失效。此后它可以签发无到期时间的证书。",
-    "noExpiryRefused": "无到期时间需要根 CA，或无到期时间的上级 CA，且不能处于 CA/Browser Forum 模式。"
+    "noExpiryRefused": "无到期时间需要根 CA，或无到期时间的上级 CA，且不能处于 CA/Browser Forum 模式。",
+    "pkiWizard": {
+      "open": "设置 PKI",
+      "title": "设置 PKI",
+      "progress": "设置步骤",
+      "stepAddress": "地址",
+      "stepRoot": "根 CA",
+      "stepIssuing": "颁发 CA",
+      "stepCheck": "检查",
+      "intro0": "写入证书的 CRL、OCSP 和 AIA 指针以此地址开头。客户端必须能通过普通 HTTP 访问它。",
+      "intro1": "根 CA 为颁发 CA 签名。在签发颁发 CA 之前启用根 CA 的指针，使颁发 CA 的证书包含这些指针。",
+      "intro2": "颁发 CA 为您的证书签名。其证书沿用签名时根 CA 的指针。",
+      "intro3": "颁发 CA 的证书包含的内容，以及它将颁发的证书所包含的内容。",
+      "addressCurrent": "协议地址",
+      "addressForms": "写入证书的形式：",
+      "caPlaceholder": "CA",
+      "addressEdit": "修改地址",
+      "addressField": "协议地址 (http://)",
+      "addressHint": "普通 HTTP，所有验证证书的客户端都能访问。",
+      "addressGlobal": "全局设置：适用于所有 CA。已颁发的证书保留旧地址，旧地址必须保持可访问。",
+      "addressMissing": "没有协议地址：没有它，指针无法写入证书。",
+      "addressFallbackPort": "否则，服务器会写入您的浏览器访问它所用的地址，并使用 HTTP 端口。",
+      "addressFallbackLoop": "否则，服务器会写入管理界面的 HTTPS 地址，这会在客户端形成循环（用 TLS 验证 TLS）。",
+      "addressAskAdmin": "请管理员在以下位置设置：",
+      "addressSettingsLink": "设置 > 常规",
+      "addressRequired": "请输入协议地址。",
+      "addressStillMissing": "服务器仍然没有协议地址：请检查该值后重试。",
+      "check": "检查地址",
+      "checkDns": "DNS",
+      "checkHttp": "HTTP",
+      "checkSkipped": "未检测",
+      "checkNote": "从服务器检查：失败不会阻止下一步。",
+      "rootMode": "要使用的根 CA",
+      "rootExisting": "使用现有根 CA",
+      "rootNew": "创建根 CA",
+      "rootPick": "根 CA",
+      "rootChoose": "请选择根 CA。",
+      "cabfListed": "{{name}}：CA/Browser Forum 模式，仅限完整表单",
+      "cabfHint": "CA/Browser Forum 模式下的根 CA 需通过完整表单创建其颁发 CA。",
+      "fullFormRoot": "HSM 上的根 CA、由外部 CA 签名的 CA 或高级设置：使用完整表单。",
+      "fullFormIssuing": "HSM 上的颁发 CA 或高级设置：使用完整表单。",
+      "openFullForm": "打开完整表单",
+      "requireHsm": "合规配置文件要求 CA 密钥保存在 HSM 上：请使用完整表单创建此 CA。",
+      "policyBlocks": "策略未留下任何密钥类型、签名哈希或签名方案：请使用完整表单创建此 CA。",
+      "importCa": "导入 CA",
+      "pointers": "根 CA 的指针",
+      "pointersIssuing": "其将颁发的证书中的指针",
+      "pointerCdp": "吊销列表 (CRL)",
+      "pointerOcsp": "OCSP",
+      "pointerAia": "AIA（CA 颁发者）",
+      "crlServer": "由服务器在创建时启用",
+      "unchecked": "取消勾选后，颁发 CA 的证书将缺少此指针，只有新的颁发 CA 才能包含它。",
+      "willTurnOn": "将在 {{name}} 上启用这些指针（{{pointers}}）：其此后颁发的证书将包含它们。",
+      "rootElsewhere": "{{name}} 在另一个地址（{{url}}）发布其指针：颁发 CA 将沿用该地址，而不是第 1 步的地址。向导不会更改它：请在 CRL 和 OCSP 页面修改根 CA 的 URL，然后返回。",
+      "rootElsewhereLink": "编辑根 CA 的 URL",
+      "created": "已创建：{{name}}，{{key}}，有效期至 {{date}}。",
+      "issuingMode": "要使用的颁发 CA",
+      "issuingExisting": "使用现有颁发 CA",
+      "issuingNew": "创建颁发 CA",
+      "issuingPick": "颁发 CA",
+      "issuingChoose": "请选择颁发 CA。",
+      "boundByRoot": "限制在根 CA 有效期结束之前（{{date}}）。",
+      "rootLost": "根 CA 不再发布 {{pointers}}：请返回“根 CA”步骤。",
+      "backToRoot": "返回“根 CA”步骤",
+      "nameRequired": "请输入名称。",
+      "nameTooLong": "名称最多 64 个字符。",
+      "countryInvalid": "国家为两个大写字母（FR、DE…），或留空。",
+      "sameAsRoot": "名称、组织和国家与根 CA 相同：请为颁发 CA 取另一个名称，否则其证书将成为自颁发证书（RFC 5280）。",
+      "crlFailed": "{{name}} 的首个 CRL 未生成：{{message}}",
+      "inCert": "颁发 CA 的证书中",
+      "forIssued": "用于其将颁发的证书",
+      "state": {
+        "present": "存在",
+        "missing": "缺失",
+        "notRequested": "未请求",
+        "https": "HTTPS"
+      },
+      "missingWhy": "此颁发 CA 创建于根 CA 发布此指针之前；只有新的颁发 CA 才会包含它。",
+      "httpsWhy": "https:// 地址：客户端需要 TLS 才能验证 TLS。",
+      "noneActive": "无。",
+      "crl": "CRL",
+      "crlLine": "{{name}}：{{status}}，下次更新 {{next}}",
+      "crlPublished": "已发布",
+      "crlNone": "尚未生成",
+      "crlNoPermission": "CRL 将在首次请求分发点时生成。",
+      "crlPage": "CRL 和 OCSP 页面",
+      "nextSteps": "后续",
+      "issueCert": "颁发证书",
+      "enableProtocol": "启用协议",
+      "rootOffline": "将根 CA 设为离线",
+      "rootOfflineWhy": "设为离线之前：为其 CRL 设置较长的有效期并重新生成，并为其颁发一个委托 OCSP 响应器（CRL 和 OCSP 页面）；否则 OCSP 将不再为颁发 CA 的证书作出响应。",
+      "delegatedLink": "根 CA 的委托响应器"
+    }
   },
   "csrs": {
     "uploadCSR": "上传 CSR",
@@ -1931,6 +2028,7 @@
     "sanEmailInvalid": "无效的电子邮件地址：{{value}}",
     "sanUriUseUri": "{{value}} 是 URI：请使用带方案的 URI 类型（https://…）",
     "sanUriInvalid": "URI 必须包含方案，例如 https://example.com（收到：{{value}}）",
+    "sanUriNotAscii": "URI 必须为 ASCII：请对路径进行百分号编码，并以 A-label 形式 (xn--) 书写主机名（收到：{{value}}）",
     "sanUpnInvalid": "无效的 UPN：{{value}}（应为 user@domain）",
     "certTypeForSign": "证书类型",
     "generateFailed": "CSR 生成失败",
@@ -3119,7 +3217,77 @@
     "changeDnsProvider": "更改 DNS 提供商",
     "changeDnsProviderConfirm": "将所选订单改用其他 DNS 提供商。下次续期将使用它。",
     "chooseDnsProvider": "选择 DNS 提供商",
-    "orderDnsProviderUpdated": "DNS 提供商已更新"
+    "orderDnsProviderUpdated": "DNS 提供商已更新",
+    "proxyWizard": {
+      "open": "设置代理",
+      "title": "设置 ACME 代理",
+      "unsetHint": "尚无上游账户为代理提供服务：在一个对话框中设置 DNS 提供商、其域名和公共 CA 账户。",
+      "progress": "设置步骤",
+      "stepDns": "DNS 提供商",
+      "stepDomains": "域名",
+      "stepAccount": "上游 CA 账户",
+      "stepClients": "客户端",
+      "intro0": "UCM 通过此提供商写入客户端的 _acme-challenge TXT 记录。",
+      "intro1": "客户端为其名称申请证书的区域。",
+      "intro2": "UCM 在公共 CA 持有、用于客户端订单的账户。",
+      "intro3": "将此目录和以下任一配置交给客户端。",
+      "testFailedZones": "测试失败：",
+      "zoneMessage": "{{zone}}: {{message}}",
+      "dnsMode": "DNS 提供商",
+      "dnsExisting": "使用现有提供商",
+      "dnsNew": "添加提供商",
+      "dnsProvider": "提供商",
+      "dnsChoose": "请选择 DNS 提供商。",
+      "dnsTypeRequired": "请选择提供商类型。",
+      "dnsManualUnusable": "{{name}}：手动类型，不写入任何 TXT 记录",
+      "zonesLinked": "已由 {{name}} 服务的区域",
+      "zonesNone": "暂无。",
+      "zonesAdd": "要添加的区域",
+      "zonesHint": "每行一个或以逗号分隔，例如 example.com。",
+      "zonesRequired": "请至少添加一个区域。",
+      "zoneElsewhere": "{{zone}} 已由 {{name}} 服务：代理将通过 {{name}} 处理它。",
+      "wildcard": "允许通配符证书",
+      "singleTxt": "{{name}} 每个名称只保存一个 TXT 值：域名与其通配符不能在同一订单中，请依次申请。",
+      "accountMode": "上游账户",
+      "accountExisting": "使用现有账户",
+      "accountNew": "创建账户",
+      "account": "账户",
+      "accountChoose": "请选择账户。",
+      "preset": "证书颁发机构",
+      "presetOther": "其他 CA",
+      "haricaToken": "HARICA 令牌或目录 URL",
+      "haricaHint": "您在 HARICA CertManager 中 ACME 账户的令牌，或从中复制的完整目录 URL。连接测试不会验证令牌：错误的令牌会在注册时被拒绝。",
+      "haricaTokenRequired": "请输入 HARICA 令牌或目录 URL。",
+      "directoryUrl": "目录 URL",
+      "urlRequired": "请输入 CA 的 https:// 目录 URL。",
+      "email": "联系邮箱",
+      "emailHint": "CA 会就该账户向此地址发信。需要公共域名。",
+      "emailInvalid": "请输入有效的邮箱地址。",
+      "emailPrivate": "邮箱域名必须是公共域名：不能是 .local、.lan 或 .internal。",
+      "label": "标签",
+      "labelRequired": "请输入标签。",
+      "eabKid": "EAB 密钥 ID",
+      "eabHmac": "EAB HMAC 密钥",
+      "eabHint": "CA 提供的 External Account Binding 凭据。",
+      "gtsEabHint": "Google Trust Services 提供一次性密钥，有效期 7 天：重新尝试可能需要新的密钥。",
+      "eabFieldsRequired": "此 CA 需要 External Account Binding：请输入密钥 ID 和 HMAC 密钥。",
+      "tosLink": "{{ca}} 的服务条款",
+      "tosAccept": "我接受 {{ca}} 的服务条款",
+      "tosRequired": "请接受该 CA 的服务条款。",
+      "tosNone": "{{ca}} 未发布服务条款：无需接受任何内容。",
+      "caUnreachable": "CA 未响应：{{message}}",
+      "defaultPathFallback": "此账户将服务 /acme/proxy/directory：此前通过其他账户（默认账户、旧设置或 staging）使用该 URL 的客户端将改经此账户。",
+      "ownPath": "{{name}} 已在服务 /acme/proxy/directory：此账户将获得自己的路径，默认路径不变。",
+      "slugExhausted": "未找到此标签可用的代理路径：请更改标签。",
+      "settingsReadFailed": "无法重新读取代理设置：{{message}}。未激活任何内容，请重试。",
+      "abandoned": "为 {{url}} 创建的账户 {{label}} 未被使用。",
+      "abandonedDeleteConfirm": "删除账户 {{label}}？",
+      "proxyUrl": "代理目录 URL",
+      "trustUcm": "客户端必须信任 UCM 的 HTTPS 证书。",
+      "eabUcm": "UCM 的 ACME 服务器需要 EAB：在这些配置中，<EAB_KID> 和 <EAB_HMAC> 是 UCM 的 EAB 视图中的凭据，而不是上游 CA 的凭据。",
+      "eabUcmLink": "打开 EAB 视图",
+      "clients": "客户端配置"
+    }
   },
   "scep": {
     "title": "SCEP 协议",
@@ -3300,7 +3468,124 @@
     "raPreviousUntil": "在 {{date}} 前仍可解密",
     "raNotIssued": "没有可用的 RA 证书：下次请求时或点击“续订 RA 证书”时会签发新证书。",
     "raRenew": "续订 RA 证书",
-    "raRenewed": "RA 证书已续订"
+    "raRenewed": "RA 证书已续订",
+    "wizard": {
+      "open": "SCEP 向导",
+      "title": "配置 SCEP",
+      "progress": "配置步骤",
+      "valuesAction": "需填写的值",
+      "draftPending": "请先保存或撤销“配置”视图中的更改：SCEP 向导关闭时会重新读取页面。",
+      "step_client": "客户端",
+      "step_app": "Entra 应用注册",
+      "step_profile": "配置文件",
+      "step_values": "需填写的值",
+      "intro_client": "谁将向此 SCEP 端点申请证书？此步骤不保存任何内容。",
+      "intro_app": "UCM 通过此应用注册向 Microsoft 验证每个 Intune 挑战密码。“下一步”会保存它，然后进行测试。",
+      "intro_profile": "SCEP 配置文件：其 URL 片段、签名的 CA 以及决定证书形式的模板。“下一步”会保存它。",
+      "intro_values_intune": "请将这些值填入 Intune 的 SCEP 证书配置文件，每个平台一个配置文件。",
+      "intro_values_other": "请将这些值填入 MDM 或设备。",
+      "typeLegend": "客户端",
+      "type_intune": "Microsoft Intune",
+      "type_mdm": "其他 MDM（共享挑战密码）",
+      "type_device": "网络设备或 SCEP 客户端",
+      "platforms": "平台",
+      "platform_windows": "Windows",
+      "platform_ios": "iOS/iPadOS",
+      "platformsRequired": "请至少勾选一个平台。",
+      "sameProfileBoth": "同一个 UCM 配置文件可服务两个平台，使用 RA 证书时除外。",
+      "challengeLifetime": "挑战密码最长有效 30 天（720 小时）：之后需要重新生成并重新部署。",
+      "fips": "在 FIPS 模式下，UCM 拒绝 RSA PKCS#1 v1.5 密钥传输和 SHA-1 签名：不支持 RSAES-OAEP 和 SHA-2 的客户端将会失败。",
+      "scepOff": "SCEP 服务器已禁用：没有配置文件会响应。",
+      "enableScep": "启用 SCEP 服务器（全局设置）",
+      "scepEnabled": "SCEP 服务器已启用（全局设置）。",
+      "configReadFailed": "无法重新读取 SCEP 设置，未做任何更改：{{message}}",
+      "loadFailed": "无法读取 SCEP 设置、配置文件或应用注册：{{message}}",
+      "retry": "重试",
+      "appHelp": "在 Microsoft Entra ID 中，应用注册需要两项应用程序权限，即 Intune scep_challenge_provider 和 Microsoft Graph Application.Read.All，并需管理员同意。",
+      "appHelpLink": "Intune 指南第 2 步",
+      "appMode": "应用注册",
+      "appExisting": "使用现有应用注册",
+      "appNew": "创建应用注册",
+      "appLastTest": "上次测试：{{date}}，{{result}}",
+      "appFieldsRequired": "名称、租户 ID、客户端 ID 和客户端密钥均为必填项。",
+      "appChoose": "请选择一个应用注册。",
+      "appTwin": "已有应用注册使用此租户和客户端 ID：将使用 {{name}}，未创建任何内容。",
+      "abandoned": "此处创建的应用注册 {{name}} 已不再使用。",
+      "abandonedDeleteConfirm": "删除应用注册 {{name}}？没有配置文件在使用它。",
+      "nameIntune": "Intune",
+      "nameIntuneWindows": "Intune Windows",
+      "nameIntuneIos": "Intune iOS",
+      "nameMdm": "MDM",
+      "nameDevice": "网络设备",
+      "nameRequired": "请为配置文件命名。",
+      "slugInvalid": "URL 片段由 1 到 64 个小写字母、数字或连字符组成，开头和结尾不能是连字符。",
+      "caRequired": "请选择一个 CA。",
+      "noCa": "此处没有可用于 SCEP 的 CA：需要一个其密钥由 UCM 以软件方式保存的 RSA CA。",
+      "noCaLink": "打开 CA",
+      "templateChoose": "选择模板",
+      "templateRequired": "请选择一个模板：Intune 的值采用其密钥用法和有效期。",
+      "noTemplates": "无法读取任何模板：配置文件将按 CA 的默认值签发。",
+      "rootCertLegend": "在 Intune 中声明为 Root Certificate 的证书",
+      "rootCertIssuing": "签发 CA {{name}}（推荐）",
+      "rootCertRoot": "根 CA {{name}}：UCM 为此配置文件签发 RA 证书",
+      "rootCertRootHidden": "根 CA（此处不可见，参见 CA 页面）：UCM 为此配置文件签发 RA 证书",
+      "rootCertRootOutside": "UCM 之外的根 CA：UCM 为此配置文件签发 RA 证书",
+      "raCabf": "不可用：{{name}} 处于 CA/Browser Forum 模式，该模式不签发 RA 证书。",
+      "raRefused": "配置文件未创建。可以在不使用 RA 证书的情况下创建。",
+      "raRefusedKept": "配置文件未更改。可以保持不使用 RA 证书。",
+      "raWithout": "不使用 RA 证书",
+      "rootOutside": "UCM 之外的根 CA",
+      "caHidden": "此处不可见的 CA：参见 CA 页面",
+      "challengeGenerate": "生成挑战密码",
+      "challengeOwn": "自行输入",
+      "challengeOwnLabel": "要使用的挑战密码",
+      "challengeRequired": "请输入挑战密码。",
+      "challengeKeep": "留空以保留已保存的挑战密码。",
+      "autoApprove": "无需人工批准即签发",
+      "autoApproveAny": "任何出示该挑战密码的请求都会按其申请的名称获得证书。",
+      "manualQueue": "每个请求都会在“请求”视图中等待操作员处理。",
+      "validityNow": "挑战密码在创建 {{hours}} 小时后过期（全局设置：所有配置文件和各 CA 的挑战密码）。",
+      "validityChange": "挑战密码有效期（小时，全局设置）",
+      "validityApplies": "可选，介于 {{min}} 和 {{max}} 之间。新时长立即适用于正在使用的挑战密码。",
+      "validityLower": "早于 {{hours}} 小时的在用挑战密码将立即不再被接受，适用于所有配置文件和 CA。",
+      "validityMoved": "已保存的时长在此期间被更改：现在为 {{hours}} 小时。请阅读下方警告，然后再次点击“下一步”。",
+      "validityRange": "时长为 {{min}} 到 {{max}} 之间的整数小时。",
+      "publicBase": "UCM 面向设备的公共地址",
+      "publicBaseHint": "不保存。设备必须能通过 HTTPS 访问此地址（指南第 4 步）。",
+      "windowsUrl": "不带 /pkiclient.exe：Windows 客户端会自行添加。",
+      "rootCertIsRoot": "根 CA：配置文件的 RA 证书补全证书链。",
+      "rootCertIsIssuing": "签发 CA，即为设备证书签名的 CA。",
+      "sha1": "SHA-1 指纹",
+      "sha256": "SHA-256 指纹",
+      "seeCasPage": "参见 CA 页面",
+      "days": "{{days}} 天",
+      "validityNote": "此值不会传到 UCM：由模板决定。",
+      "trustedTitle": "需先创建的受信任证书，分配给同一组",
+      "store": "存储：{{store}}",
+      "role_root": "根 CA",
+      "role_intermediate": "中间 CA",
+      "role_issuing": "签发 CA",
+      "download": "下载 (.cer)",
+      "downloadCa": "下载 {{name}} (.cer)",
+      "httpUrl": "HTTP 地址",
+      "httpSeeSettings": "HTTP 地址：参见 设置 > 常规。",
+      "challengeEnds": "于 {{date}} 过期。",
+      "caToDeclare": "需声明的 CA",
+      "keyUsage": "密钥用法",
+      "eku": "扩展密钥用法",
+      "validity": "有效期",
+      "keySize": "密钥",
+      "keySizeRsa": "RSA，2048 位或以上",
+      "plainHttpOff": "不支持 HTTPS 的客户端需要通过明文 HTTP 提供的 SCEP（“配置”视图，全局设置）。",
+      "plainHttpLink": "打开配置",
+      "regenerateConfirm": "重新生成此配置文件的挑战密码？当前挑战密码将立即失效：使用它配置的设备需要新的挑战密码。",
+      "editProfile": "编辑配置文件",
+      "profileGone": "此配置文件已不存在。"
+    },
+    "enrollmentRefused": "注册被拒绝",
+    "enrollmentRefusedNotice": "已启用自动批准但没有挑战密码：所有新的注册都会被拒绝。请设置挑战密码，或关闭自动批准。",
+    "autoApproveNeedsChallenge": "自动批准需要挑战密码：请设置一个，或关闭自动批准，让请求等待手动审批。",
+    "autoApproveNeedsCaChallenge": "自动批准需要 CA {{name}} 的挑战密码：请先在“挑战”下生成。"
   },
   "crlOcsp": {
     "crl": "证书吊销列表",
@@ -3542,7 +3827,74 @@
     "kindColumn": "类型",
     "connectionColumn": "连接",
     "deliveryColumn": "发送内容",
-    "lastSuccessColumn": "上次成功"
+    "lastSuccessColumn": "上次成功",
+    "wizard": {
+      "title": "将证书部署到服务器",
+      "progress": "部署步骤",
+      "open": "部署到服务器",
+      "openSettings": "部署证书",
+      "stepTarget": "目标",
+      "stepAccess": "访问",
+      "stepFiles": "文件",
+      "stepSend": "交付与续期",
+      "intro0": "选择接收证书的服务器，或新建一个。",
+      "intro1": "请在 {{host}} 上为账户 {{username}} 授权此公钥，然后运行测试。",
+      "intro1Http": "点击“下一步”将测试与 API 的连接。",
+      "intro2": "指明服务器接收文件的位置；点击“下一步”将保存部署并将首次交付加入队列。",
+      "intro3": "首次交付从 UCM 队列发出。下方说明自动续期将如何处理此证书。",
+      "loadFailed": "无法读取部署数据。",
+      "mode": "目标",
+      "modeExisting": "使用现有目标",
+      "modeNew": "创建目标",
+      "targetDisabled": "已禁用",
+      "targetBound": "已关联：请选择它",
+      "targetRequired": "请选择目标。",
+      "publicKey": "UCM 公钥",
+      "authorizeCommand": "请在服务器上以 {{username}} 身份运行的命令",
+      "authorizeCommandLabel": "authorized_keys 命令",
+      "testScopeSsh": "测试仅检查连接和 SFTP；不会运行重载命令，也不会检查文件夹。",
+      "testScopeHttp": "测试会向该 URL 发送 HEAD 请求：仅验证地址和 TLS 信任，不验证正文模板。",
+      "testOkSsh": "连接和 SFTP 正常。已记录主机密钥指纹：{{fingerprint}}。",
+      "compareFingerprint": "请与服务器上的指纹比对。",
+      "testOkHttp": "API 可访问（HTTP {{status}}）。",
+      "authHint": "公钥可能尚未为 {{username}} 授权。",
+      "hostKeyReset": "主机密钥可在设置 › 部署中目标 {{name}} 的表单里重置。",
+      "noCertificate": "未选择证书",
+      "chooseCertificate": "选择",
+      "certificateRequired": "请选择要部署的证书。",
+      "bindingExists": "此证书已部署到该目标：您的更改将修改此部署。",
+      "bindingRaced": "此部署刚刚在别处创建：您的更改现在将修改它。请检查各字段，然后点击“下一步”。",
+      "bindingDisabled": "此部署已禁用：保存后不会向目标发送任何内容。",
+      "foldersHint": "每个路径所在的文件夹必须已存在于服务器上。",
+      "firstDelivery": "首次交付",
+      "renewal": "续期",
+      "waiting": "正在等待首次交付：UCM 每 30 秒处理一次队列。",
+      "stalled": "仍在等待：调度器似乎未在运行。",
+      "delivered": "已于 {{date}} 部署",
+      "httpStatus": "API 响应：HTTP {{status}}",
+      "reloadExit": "重载：退出代码 {{code}}",
+      "pinnedAtDelivery": "首次交付时记录的主机密钥指纹：{{fingerprint}}。请与服务器上的指纹比对。",
+      "deliveryFailed": "交付失败：{{message}}",
+      "noMoreRetry": "不再自动重试。",
+      "noDelivery": "此部署尚无交付记录。",
+      "noneQueued": "未将任何交付加入队列：目标或此部署已被禁用。",
+      "coverage": {
+        "acme_client": "此证书由 UCM ACME 客户端按其订单设置续期；每次续期后都会重新部署。",
+        "windows": "此证书通过 Windows 注册续期。",
+        "no_key": "UCM 未持有此证书的私钥：它通过自身协议或手动续期。如果设备以出示此证书的方式续期，部署将跟随新证书；新的请求会创建另一张证书，需要重新关联。",
+        "source_excluded": "自动续期不涵盖此证书的来源“{{source}}”。",
+        "source_excluded_disabled": "自动续期已禁用，且不涵盖此证书的来源“{{source}}”。",
+        "too_short": "此证书有效期不足 {{hours}} 小时：它通过自身协议续期，而非自动续期。",
+        "no_expiry": "此证书不会过期。",
+        "covered": "自动续期将从 {{date}} 起处理它（每 12 小时一轮）；成功后，证书将重新部署到 {{target}}。",
+        "coveredDue": "自动续期将在下一轮处理它（每 12 小时一轮）；成功后，证书将重新部署到 {{target}}。",
+        "disabled": "自动续期已禁用：此证书在 {{date}} 过期前既不会续期，也不会重新部署。",
+        "unknown": "无法读取自动续期状态：{{message}}。"
+      },
+      "renewalSettings": "设置 › 自动续期",
+      "enableRenewal": "启用自动续期",
+      "enableRenewalHint": "全局设置：适用于 UCM 持有私钥的所有证书，而不仅是此证书。已进入续期窗口的证书将在下一次轮询时续期。"
+    }
   },
   "crlDeploy": {
     "title": "CRL 部署",
@@ -4209,7 +4561,6 @@
     "backupPasswordNotSet": "未设置密码",
     "backupPasswordKeepHelper": "留空以保留当前密码",
     "clearBackupPassword": "清除密码",
-    "clearBackupPasswordConfirm": "清除自动备份密码？在设置新密码之前，计划备份将失败。",
     "backupPasswordCleared": "备份密码已清除",
     "autoBackupsDesc": "每日加密备份保存到 /opt/ucm/data/backups",
     "automaticBackups": "自动备份",
@@ -4763,6 +5114,7 @@
     "autoRenewalSource_scep": "SCEP",
     "autoRenewalSource_acme": "ACME",
     "autoRenewalSource_est": "EST",
+    "autoRenewalSource_approval": "已批准的请求",
     "autoRenewalNotifications": "通知",
     "autoRenewalNotifyOnRenewal": "续期成功时发送邮件通知",
     "autoRenewalNotifyOnFailure": "续期失败时发送邮件通知",
@@ -5106,7 +5458,9 @@
       "required": "请输入一个值。",
       "host": "主机名无效，例如 smtp.example.com 或 192.0.2.25。",
       "email": "地址无效：例如 pki@example.com。",
-      "url": "URL 无效：完整地址，例如 https://pki.example.com。"
+      "url": "URL 无效：完整地址，例如 https://pki.example.com。",
+      "backupPasswordRequired": "请设置备份密码以启用定时备份。",
+      "expiryRecipientsRequired": "请至少添加一个收件人，或关闭提醒。"
     },
     "history": {
       "general": "常规已修改",
@@ -5141,7 +5495,18 @@
       "family": "主题",
       "mode": "模式",
       "following": "实例主题（{{theme}}）"
-    }
+    },
+    "backupScheduleActive": "定时备份已启用：请先将其关闭，或设置新密码而不是清除。",
+    "backupScheduleNoPassword": "定时备份已启用但未设置密码：设置密码之前不会备份任何内容。",
+    "clearBackupPasswordScheduleOff": "清除备份密码？在设置新密码之前，定时备份将被关闭。",
+    "expiryAlertsNoRecipient": "到期提醒已启用但没有收件人：不会发送电子邮件。",
+    "expiryCheckNoRecipient": "未发送电子邮件：到期提醒没有收件人。",
+    "httpsNameMismatchTitle": "证书与此服务器的名称不匹配",
+    "httpsNameMismatchBody": "该证书涵盖 {{names}}，但此界面是通过 {{hosts}} 访问的。浏览器将显示证书错误。",
+    "httpsNameMismatchNoSan": "该证书没有使用者可选名称：浏览器会对所有地址拒绝它。",
+    "httpsNameMismatchHsts": "HSTS 已启用：浏览器将拒绝连接，且无法选择继续。",
+    "httpsNameMismatchApply": "仍然应用",
+    "httpsNameNotCovered": "此证书不涵盖 {{hosts}}。"
   },
   "account": {
     "profile": "个人资料",
@@ -5735,6 +6100,7 @@
     "signInTestGroupSource": "读取自",
     "signInTestRole": "授予的角色",
     "signInTestRoleChange": "（由 {{from}} 变为 {{to}}）",
+    "signInTestRoleKept": "（保留：最后一个活跃管理员，规则给出 {{role}}）",
     "signInTestAccount": "账户",
     "signInTestAccountOpen": "将打开现有账户 {{username}}",
     "signInTestAccountCreate": "将创建账户 {{username}}",
@@ -5758,7 +6124,97 @@
     "signInTestCompleteBack": "返回 SSO 提供商",
     "signInTestLaunching": "正在打开身份提供商…",
     "signInTestCompleteClose": "此窗口未自动关闭：请关闭它以返回提供商界面。",
-    "signInTestCancel": "取消"
+    "signInTestCancel": "取消",
+    "wizard": {
+      "title": "接入身份提供方",
+      "progress": "设置步骤",
+      "resume": "继续设置",
+      "stepType": "类型",
+      "stepExchange": "交换",
+      "stepTrial": "试用",
+      "stepRoles": "角色",
+      "stepActivate": "启用",
+      "intro0": "选择协议，如果列表中有，再选择您的提供方。此步骤不保存任何内容。",
+      "intro1_oauth2": "在提供方处登记 UCM，然后把提供方的值抄到这里。“下一步”会以停用状态保存提供方，然后检查其授权地址是否响应。",
+      "intro1_saml": "在身份提供方处登记 UCM，然后把其值抄到这里。“下一步”会以停用状态保存提供方，然后检查其证书能否读取。",
+      "intro1_ldap": "“下一步”会以停用状态保存提供方，然后检查服务账户能否绑定、基准能否读取。",
+      "intro2_sso": "使用一个应当进入 UCM 的账户在提供方处登录。试用针对已保存且停用的提供方进行：不会创建任何账户，也不会打开任何会话。",
+      "intro2_ldap": "填写一个目录用户：UCM 使用服务账户绑定，然后读取该用户及其组。不会创建任何内容。",
+      "intro3": "规则为提供方发送的组赋予 UCM 角色。“下一步”会将规则与默认角色一起保存。",
+      "intro4": "检查提供方将放行哪些人，然后启用它：启用后它会出现在登录页面上。",
+      "typeLegend": "协议",
+      "type_oauth2": "OpenID Connect",
+      "type_saml": "SAML 2.0",
+      "type_ldap": "LDAP / Active Directory",
+      "typeTaken": "已配置：请使用“编辑”或“继续设置”。",
+      "typeLocked": "提供方保存后，类型不再更改。",
+      "preset_oauth2": "提供方",
+      "preset_saml": "身份提供方的值",
+      "preset_ldap": "目录",
+      "presetOther": "其他（Keycloak、Authentik…）",
+      "samlMetadata": "通过元数据 URL",
+      "samlManual": "手动输入",
+      "ldapOther": "其他",
+      "fullForm": "使用完整表单",
+      "fullFormHint": "请求签名、多个 Entra 租户、强制双因素认证和默认提供方在那里设置。",
+      "nameRequired": "请为提供方命名。",
+      "tenantId": "目录（租户）ID",
+      "tenantHint": "Entra 目录的 GUID。common 和 organizations 在完整表单中设置。",
+      "tenantNotGuid": "目录 ID 是 GUID，而不是域名。",
+      "tenantRequired": "请输入目录（租户）ID：URL 中仍含有 {tenant}。",
+      "declare": "需在提供方处登记",
+      "copy": "需从提供方处抄录",
+      "ldapNothing": "目录无需登记任何内容：一个只读的服务账户即可。",
+      "groupSearch": "组搜索",
+      "foundDisabled": "在此期间已保存了一个此类型的提供方 {{name}}：其值已加载到这里。请检查后点“下一步”保存。",
+      "foundEnabled": "{{name}} 已配置并已启用：请使用“编辑”。",
+      "passed_oauth2": "测试通过：授权地址有响应。",
+      "passed_saml": "测试通过：证书可以读取。",
+      "passed_ldap": "测试通过：服务账户可以绑定，基准可以读取。",
+      "mappedRetry": "{{name}} 现在作为组读取并已保存：请重新试用。",
+      "trialUser": "要试用的用户",
+      "trialRun": "试用",
+      "skipTrial": "在没有成功试用的情况下继续",
+      "trialNeeded_sso": "请先试用：提供方必须返回一个身份。",
+      "trialNeeded_ldap": "请先试用一个目录用户。",
+      "trialProtocol": "提供方在返回身份之前就拒绝了：请修正交换步骤后重新试用。",
+      "trialNotFound": "目录中没有该用户：请尝试其他名称，或在交换步骤检查用户搜索。",
+      "groupsReceived": "收到的组",
+      "addRule": "添加规则",
+      "addRuleFor": "为 {{group}} 添加规则",
+      "groupCut": "这些组在 64 个字符处被截断：请在规则中输入完整名称。",
+      "groupsMore": "另有 {{number}} 个组未列出。",
+      "noGroupsUntested": "没有组：没有成功的试用。",
+      "noGroups_oauth2": "提供方没有发送组声明：请将其配置为发送，或手动输入规则。",
+      "noGroups_saml": "没有属性被读取为组。",
+      "noGroups_samlCandidates": "没有属性被读取为组。收到：{{names}}。可在试用步骤将其中之一读取为组。",
+      "noGroups_ldap": "目录没有为该用户返回任何组：请检查组搜索。",
+      "toTrial": "返回试用",
+      "toExchange": "返回交换步骤",
+      "defaultRoleNone": "无：拒绝不匹配任何规则的人",
+      "autoCreate": "首次登录时创建账户",
+      "syncRole": "每次登录时同步角色",
+      "syncWarning": "匹配的规则可能会在管理员下次登录时取消其角色。最后一个活跃管理员会保留其角色：请创建第二个管理员。",
+      "summaryProof": "试用",
+      "summaryRules": "角色规则",
+      "summarySync": "每次登录时同步角色",
+      "proofNone": "没有成功的试用",
+      "proofLdap": "目录已读取 {{username}} 及其组",
+      "proofAccepted": "提供方返回了 {{username}}，已接受",
+      "proofAccount": "提供方返回了 {{username}}，在账户步骤被拒绝",
+      "retryTrial": "请用这些角色重新试用（推荐）：它会显示每个账户将获得的角色。",
+      "demote": "账户 {{username}} 将在下次登录时从 {{from}} 变为 {{role}}。",
+      "keptLastAdmin": "账户 {{username}} 保留管理员角色：它是最后一个活跃管理员。在存在第二个管理员之前，授予 {{role}} 的规则不会应用于此账户。",
+      "confirmUntested": "没有成功的试用：没有任何迹象表明登录可用。",
+      "confirmLdapSync": "试用无法说明现有账户的角色是否会在其下次登录时改变。",
+      "confirmAnyone": "{{name}} 认证的任何账户都将以 {{role}} 身份进入。",
+      "confirmNoRules": "没有角色规则：只由默认角色决定谁能进入。",
+      "confirm": "我已阅读以上内容并启用该提供方。",
+      "activate": "启用",
+      "activated": "{{name}} 已启用：它出现在登录页面上。",
+      "alreadyEnabled": "{{name}} 之前已启用：它出现在登录页面上。",
+      "keptDisabled": "关闭后提供方保持停用；每个步骤已保存的内容仍会保留。"
+    }
   },
   "notifications": {
     "certificateIssued": "证书已签发：{{name}}",
@@ -6952,7 +7408,14 @@
     "saveFailed": "保存策略失败",
     "scope": "范围",
     "searchPlaceholder": "搜索策略…",
-    "selectGroup": "选择用户组…",
+    "anyApprover": "任何有权审批的人（无组）",
+    "approvalGroupHelp": "未选择组时，所有拥有审批权限的用户都可投票。管理员始终可以投票。",
+    "minApproversRange": "请输入 1 到 10 之间的整数。",
+    "eligibleApprovers": "可审批的用户",
+    "cannotBeApproved": "无法审批",
+    "approverMayBeRequester_other": "只有 {{count}} 名用户可以审批：其中任何一人提出的请求永远无法获得 {{count}} 个审批，因为任何人都不能审批自己的请求。",
+    "notEnoughApprovers_other": "此策略需要 {{min}} 个审批，但只有 {{count}} 名用户可以审批其请求：请添加审批人或降低数量。",
+    "approvalGroupNotFound": "此审批组已不存在：请选择其他审批组。",
     "unit_one": "{{count}} 条策略",
     "unit_other": "{{count}} 条策略",
     "range_one": "{{shown}} / 共 {{count}} 条策略",
@@ -6989,7 +7452,9 @@
     "state": {
       "applied": "已应用",
       "inactive": "已停用"
-    }
+    },
+    "approverMayBeRequester_one": "只有 {{count}} 名用户可以审批：其中任何一人提出的请求永远无法获得 {{count}} 个审批，因为任何人都不能审批自己的请求。",
+    "notEnoughApprovers_one": "此策略需要 {{min}} 个审批，但只有 {{count}} 名用户可以审批其请求：请添加审批人或降低数量。"
   },
   "reports": {
     "daily": "每日",
@@ -7389,7 +7854,11 @@
       "list": "注册端点"
     },
     "emptyTitle": "未配置 EST 端点",
-    "emptyText": "EST 通过 HTTPS 使用客户端证书注册设备，需要一个签发 CA。"
+    "emptyText": "EST 通过 HTTPS 使用客户端证书注册设备，需要一个签发 CA。",
+    "passwordRequired": "请输入密码，或清空用户名。",
+    "usernameColon": "用户名不能包含冒号（:）。",
+    "usernameHint": "留空则仅接受客户端证书。",
+    "basicWithoutPassword": "已保存用户名但没有密码：密码认证处于关闭状态。"
   },
   "discovery": {
     "adHocScan": "临时扫描",
@@ -7891,6 +8360,185 @@
       "connectorDomain": "realm 与 AD 连接器的域一致",
       "templates": "至少有一个模板允许自动注册（当前 {{count}} 个）",
       "enabled": "配置文件已启用"
+    },
+    "forestWizard": {
+      "open": "添加林",
+      "pendingChanges": "请先保存或放弃共享设置中待处理的更改。",
+      "title": "添加 Active Directory 林",
+      "progress": "林配置步骤",
+      "stepSettings": "设置",
+      "stepConnector": "AD 连接器",
+      "stepProfile": "配置文件",
+      "stepKeytab": "Keytab",
+      "stepStations": "终端",
+      "intro0": "这些设置是全局的：它们服务于所有林，服务名称由所有林共享。",
+      "intro1": "AD 连接器为此林的请求读取目录；它的域将成为配置文件的域。",
+      "intro2": "该域的配置文件：签名的 CA 和提供的模板。",
+      "intro3": "Keytab 保存服务账户的密钥：下面的命令在林一侧生成它，然后在此上传。",
+      "intro4": "终端需要的内容：策略地址、GPO 以及检查终端的命令。此步骤不保存任何内容。",
+      "services": "服务",
+      "alreadyOn": "已启用",
+      "wstepTls": "启用 WSTEP 会将整个 HTTPS 端口的 TLS 限制为 1.2，并重新加载监听器。",
+      "wstepUnreadable": "以您的权限无法读取 WSTEP 的状态：向导保持其不变。",
+      "wstepPermission": "WSTEP 已关闭，启用它需要 write:wstep 权限。",
+      "libraryMissing": "缺少 Kerberos 库：安装之前无法上传任何 keytab。",
+      "checkAgain": "重新检查",
+      "serviceHost": "服务主机名",
+      "hostHint": "终端访问 UCM 所用的 DNS 名称。为所有林保存的 SPN：{{spn}}",
+      "hostShared": "已配置的林共享此名称：更改它会使它们的密钥失效。",
+      "hostSharedLink": "在共享设置中更改",
+      "spnNotHttp": "已保存的 SPN {{spn}} 不是 HTTP 服务：对于 HTTPS 地址，终端请求 HTTP/<主机>。向导保留其服务。",
+      "hostHttps": "终端必须通过此名称以 HTTPS 访问 UCM。",
+      "hostAlias": "如果终端通过 DNS 别名（CNAME）访问 UCM，Windows 会为别名指向的名称请求票据：SPN 必须使用该名称，HTTPS 证书必须覆盖该别名。最简单的方法：在每个林的 DNS 中使用 A 记录。",
+      "hostNotComputer": "服务名称不能是域中某台计算机的名称：setspn 检测不到这一点，该计算机的 Web 服务将失去 Kerberos。",
+      "hostTrust": "终端必须信任 UCM 的 HTTPS 证书，且该证书必须覆盖此名称。",
+      "hostProblem": {
+        "required": "请输入终端使用的主机名。",
+        "scheme": "主机名不包含协议（https://）。",
+        "spaces": "主机名不包含空格。",
+        "path": "主机名不包含路径。",
+        "port": "主机名不包含端口。",
+        "noDot": "请输入带域名的完整 DNS 名称（ucm.example.com）。",
+        "ip": "IP 地址不能承载 Kerberos 服务名称：请输入 DNS 名称。",
+        "label": "这不是有效的 DNS 名称。"
+      },
+      "connectorMode": "连接器",
+      "connectorExisting": "使用现有连接器",
+      "connectorNew": "添加连接器",
+      "connectorNoRead": "您的权限不允许读取 AD 连接器。",
+      "connectorAdminOnly": "由管理员在 Active Directory 选项卡中创建连接器。",
+      "connectorNone": "没有可选择的连接器。",
+      "connectorHealth": "状态：{{state}}。上次测试：{{result}}。",
+      "healthUnknown": "未知",
+      "realmFromConnector": "连接器的域，配置文件将使用它。",
+      "ldapsCertificate": "LDAPS 需要域控制器上的证书；没有 CA 的林没有证书：请先签发，并将其 CA 粘贴到 CA 证书包字段中。",
+      "defaultGetsConnector": "服务器会将此连接器分配给没有连接器的默认配置文件 {{name}}。",
+      "defaultRealmDiffers": "它的域 {{realm}} 不同：该配置文件将被标记为域与其连接器的域不一致。",
+      "defaultTakesRealm": "它将获得域 {{realm}} 并成为此林的配置文件：下一步将继续使用它。",
+      "connectorChoose": "请选择一个连接器。",
+      "connectorNameRequired": "请为连接器命名。",
+      "connectorServersRequired": "请至少添加一个域控制器。",
+      "connectorBaseDn": "基准 DN 必须包含 DC= 组件（DC=corp,DC=example）。",
+      "connectorBindRequired": "已启用的连接器需要绑定 DN 及其密码。",
+      "connectorNoRealm": "无法读取此连接器的域：其基准 DN 中没有 DC= 组件。",
+      "connectorPartial": "只有部分域控制器作出了响应。",
+      "savedTestFailed": "连接器已保存，但测试失败：{{message}}",
+      "connectorFixLink": "在 Active Directory 选项卡中更正",
+      "templatesNone": "未勾选任何项：将提供该 CA 的模板。",
+      "templatesUnreadable": "您的权限无法读取模板：此处无法选择模板。",
+      "autoenroll": "自动注册",
+      "noAutoenroll": "没有启用自动注册的活动模板：通过 GPO 的自动注册将不会请求任何内容。",
+      "templatesLink": "打开模板",
+      "machineTemplate": "计算机证书需要计算机类型的模板。",
+      "profileResumed": "配置文件 {{name}} 已在服务此域：向导将补全它。",
+      "profileElsewhere": "有效期、策略 CA、固定字段和共享账户在配置文件编辑器中设置。",
+      "profileNameRequired": "请为配置文件命名。",
+      "profileCaRequired": "请选择签发 CA。",
+      "tool": "工具",
+      "tool_ktpass": "新账户（ktpass，在域控制器上）",
+      "tool_ktutil": "现有账户（ktutil，在 Linux 上）",
+      "account": "服务账户（sAMAccountName）",
+      "accountHint": "在此林中承载服务名称的账户。",
+      "accountProblem": {
+        "required": "请输入账户名称。",
+        "length": "最多 20 个字符。",
+        "chars": "仅限字母、数字、点、下划线和连字符。",
+        "dot": "名称不能以点结尾。",
+        "dash": "名称不能以连字符开头。"
+      },
+      "kvno": "账户的 kvno",
+      "kvnoHint": "msDS-KeyVersionNumber，由第一条命令读取。",
+      "kvnoProblem": "大于等于 1 的整数。",
+      "salt": "读取的盐值",
+      "saltHint": "盐值命令输出的引号之间的文本。",
+      "saltProblem": "仅限字母、数字和 . - _ / @，不含引号。",
+      "where": {
+        "dc": "在该林的域控制器上，以域管理员身份运行 PowerShell。",
+        "linux": "在能访问该域、装有 MIT Kerberos 的 Linux 主机上。"
+      },
+      "blockLabel": {
+        "account": "新服务帐户",
+        "setspn": "帐户上的 SPN",
+        "ktpass": "通过 ktpass 生成 keytab",
+        "check": "帐户检查",
+        "salt": "读取盐值",
+        "addent": "ktutil addent",
+        "wkt": "ktutil wkt",
+        "quit": "ktutil quit",
+        "klist": "服务票据",
+        "gpupdate": "策略更新",
+        "pulse": "触发自动注册",
+        "getCertificate": "直接请求"
+      },
+      "ktpass": {
+        "accountNote": "创建专用账户。它的初始密码只用于创建：ktpass 会将其替换为无人需要知道的随机密码。",
+        "passwordRefused": "如果密码被拒绝，账户会以禁用状态创建：请先删除它（Remove-ADUser {{account}}）再重新运行命令。",
+        "setspnNote": "在账户上注册服务名称；重复的 SPN 会使其中止。",
+        "ktpassNote": "为账户设置随机密码，将其 UPN 改写为服务名称（即使之后失败也会改写），并写出 keytab。以这种方式，一个账户只承载一个服务。成功时显示 Key created.（失败时退出码也可能为 0）。",
+        "secretOutput": "ktpass 会以明文显示密钥：不要将其输出复制到任何地方。",
+        "lastFile": "每次运行 ktpass 都会更改密钥：请上传最后生成的文件。",
+        "checkNote": "检查 SPN，然后检查账户：其 kvno、加密类型（AES256 为 16）和 UPN。账户必须保持其密码，否则密钥会改变，Kerberos 会失败。"
+      },
+      "ktutil": {
+        "setspnNote": "在现有账户上注册服务名称，然后读取其 kvno、加密类型（必须包含 AES256 的 16）和 UPN。",
+        "saltNote": "kinit 在输出盐值后会故意失败。盐值取决于账户上次更改密码时的 UPN：请读取它，不要自行拼接。",
+        "ktutilNote": "在 ktutil 中每个提示输入一行；addent 会询问账户的密码。",
+        "waiting": "输入 kvno 和读取的盐值以获得 ktutil 命令。"
+      },
+      "spnMissing": "尚未保存 SPN：请在第一步设置服务主机名。",
+      "realmUnexpected": "意外的域 {{realm}}：未生成命令。仍可上传 keytab。",
+      "spnUnexpected": "已保存的 SPN {{spn}} 不符合预期：未生成命令。",
+      "keytabReplace": "替换 keytab（可选）",
+      "keytabNoAes": "有条目没有 AES256 密钥（enctype 18）：终端会请求 AES。",
+      "keytabRequired": "请选择命令生成的 keytab 文件。",
+      "keytabUploaded": "Keytab 已上传。",
+      "keytabDelete": "请从生成 keytab 文件的域控制器或主机上删除该文件：它等同于账户的密码。",
+      "kerberosServed": "已为 {{realm}} 提供 Kerberos。",
+      "readiness": "检查清单",
+      "ready": {
+        "xcep": "XCEP 已启用",
+        "wstep": "WSTEP 已启用",
+        "kerberos": "Kerberos 已启用",
+        "library": "Kerberos 库已安装",
+        "spn": "SPN 已设置",
+        "realmKey": "已提供该域的密钥",
+        "connector": "连接器已启用且可访问",
+        "templates": "已提供一个自动注册模板",
+        "enabled": "配置文件已启用",
+        "served": "已为配置文件提供 Kerberos"
+      },
+      "todo": "待处理",
+      "policyUrl": "终端看到的地址",
+      "policyUrlHint": "SPN 主机上的 Kerberos 策略地址。如果终端经过代理，请修改它；它不会被保存。",
+      "gpo": "组策略",
+      "gpoWhere": "在 {{gpmc}} 中，编辑链接到该林计算机的 GPO，位于 {{computer}} 下（用户证书位于 {{user}} 下）。",
+      "gpoPolicy": "{{enrollPolicy}}：{{model}} 设为 {{enabled}}；以 {{auth}} 身份验证添加上面的地址，然后执行 {{validate}}，并勾选 {{autoFlag}}。如果该林有自己的企业 CA，请保留 {{adPolicy}}，否则向其自动注册将停止。",
+      "gpoAuto": "{{autoEnroll}}：{{model}} 设为 {{enabled}}，勾选 {{renew}} 和 {{update}}。没有它，Windows 不会请求任何内容：没有任何请求到达 UCM，两端也都没有错误。",
+      "gpoRoots": "将签发 CA 的根证书和 UCM HTTPS 证书的根证书放入 {{roots}}。",
+      "stationCheck": "检查终端",
+      "station": {
+        "klist": "在域成员上，以管理员身份运行 PowerShell：服务名称的票据，使用 AES256。",
+        "gpupdate": "立即应用 GPO。",
+        "pulse": "立即启动自动注册。",
+        "getCertificate": "不经 GPO 的直接请求，使用第一个提供的自动注册模板。"
+      },
+      "stationErrors": "终端上出现 0x803d0005：密钥不匹配（旧 keytab、其他域、缺少 SPN），UCM 不会写入审计。0x803d0013：服务器拒绝了请求，审计日志会说明原因。在自动注册下，打开 事件查看器 > Windows 日志 > 应用程序，查看来源 CertificateServicesClient-AutoEnrollment（事件 6）和 CertificateServicesClient-CertEnroll（事件 13 和 82）：UCM 的拒绝在那里显示为 0x80090022 (NTE_SILENT_CONTEXT)。",
+      "auditLink": "在审计日志中查看拒绝记录"
+    },
+    "withdraw": {
+      "title": "撤除 Windows 注册",
+      "description": "已没有任何注册配置文件。撤除将关闭 XCEP、WSTEP 和 Kerberos，并清除服务主体名称。",
+      "effects": "将关闭 XCEP、WSTEP 和 Kerberos，并清除服务主体名称。关闭 WSTEP 会解除监听器的 TLS 1.2 上限，监听器随之重新加载。",
+      "action": "撤除 Windows 注册",
+      "confirm": "撤除",
+      "templatesIntro": "以下模板仍带有 Windows 注册标志。勾选的模板将失去这两个标志；取消勾选可保留其标志。",
+      "templatesNeedWrite": "清除模板标志需要模板的写入权限：所有模板都将保留其标志。",
+      "noTemplates": "没有模板带有 Windows 注册标志。",
+      "losesCnPattern": "将失去其通用名称模式",
+      "templatesLeft_one": "{{count}} 个模板仍带有 Windows 注册标志（允许自动注册或从 Active Directory 构建主体）。",
+      "templatesLeft_other": "{{count}} 个模板仍带有 Windows 注册标志（允许自动注册或从 Active Directory 构建主体）。",
+      "done": "已撤除 Windows 注册",
+      "failed": "未能撤除 Windows 注册"
     }
   },
   "adConnector": {
@@ -9175,6 +9823,7 @@
       "smtp": "邮件",
       "webhooks": "Webhooks",
       "auto_renewal": "自动续期",
+      "strict_readers": "严格的 X.509 解析器",
       "witness": {
         "smtp": {
           "not_configured": "未配置",
@@ -9192,6 +9841,11 @@
         "auto_renewal": {
           "enabled": "已启用",
           "disabled": "已禁用"
+        },
+        "strict_readers": {
+          "ok": "没有被拒绝的已存储证书",
+          "found_one": "{{count}} 个已存储证书需要续期或重新签发",
+          "found_other": "{{count}} 个已存储证书需要续期或重新签发"
         },
         "unavailable": "状态不可用"
       },
@@ -9633,7 +10287,35 @@
     "pageActions": "{{name}} 页面的其他操作",
     "pageActionsTitle": "页面操作",
     "tableView": "表格视图",
-    "chartView": "图表视图"
+    "chartView": "图表视图",
+    "stepDone": "已完成",
+    "wizard": {
+      "close": "关闭",
+      "previous": "上一步",
+      "next": "下一步",
+      "finish": "完成",
+      "keptNote": "关闭后，每个步骤已保存的内容仍会保留。",
+      "testFailed": "测试失败：{{message}}",
+      "fix": "修改",
+      "continueAnyway": "仍然继续"
+    }
+  },
+  "connectionTest": {
+    "reasons": {
+      "unreachable": "无法连接到服务器。",
+      "timeout": "服务器未在规定时间内应答。",
+      "tls": "TLS 连接失败（证书或协议）。",
+      "auth": "凭据被拒绝。",
+      "secret_unreadable": "此节点无法读取已保存的密钥。",
+      "record_create_failed": "提供商拒绝创建测试记录。",
+      "record_delete_failed": "测试记录已创建，但无法删除。",
+      "loopback_blocked": "此地址位于本机（环回）。要使用托管在本机的 CA，请在 ACME 客户端设置中启用“允许回环 ACME CA”。",
+      "forbidden_target": "此地址是云元数据端点，无法使用。",
+      "not_https": "目录 URL 必须以 https:// 开头。",
+      "unresolvable": "无法解析服务器名称。",
+      "failed": "测试失败。"
+    },
+    "answer": "应答：{{message}}"
   },
   "protocols": {
     "copyValue": "复制{{name}}",
@@ -9793,6 +10475,502 @@
       "root_validity_too_long": "根 CA 证书的有效期最多为 25 年 (9132 天)，此证书为 {{days}} 天",
       "validity_too_long": "此类证书的有效期最多为 {{limit}} 天，此证书为 {{days}} 天",
       "validity_too_short": "此类证书的有效期至少为 {{limit}} 天，此证书为 {{days}} 天"
+    }
+  },
+  "dnsProviderFields": {
+    "custom_command": {
+      "create_command": {
+        "label": "创建 TXT 记录的命令",
+        "help": "/etc/ucm/dns-hooks 中某个钩子的名称，后跟其参数，例如 ucm-dns.sh --zone example.com：记录通过环境变量 $RECORD_NAME / $RECORD_VALUE 传入。"
+      },
+      "delete_command": {
+        "label": "删除 TXT 记录的命令（可选）",
+        "help": "同一目录中的钩子，环境变量相同；留空则跳过清理。"
+      },
+      "timeout_seconds": {
+        "label": "命令超时（秒）"
+      },
+      "working_directory": {
+        "label": "工作目录（可选）"
+      }
+    },
+    "ovh": {
+      "application_key": {
+        "label": "Application Key"
+      },
+      "application_secret": {
+        "label": "Application Secret"
+      },
+      "consumer_key": {
+        "label": "Consumer Key"
+      },
+      "endpoint": {
+        "label": "端点"
+      }
+    },
+    "hetzner": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "console.hetzner.cloud > Project > Security > API Tokens"
+      }
+    },
+    "gandi": {
+      "api_key": {
+        "label": "API 密钥 / PAT",
+        "help": "来自 account.gandi.net 的个人访问令牌"
+      }
+    },
+    "infomaniak": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "获取地址：manager.infomaniak.com/v3/ng/accounts/token"
+      }
+    },
+    "scaleway": {
+      "api_token": {
+        "label": "API 密钥（Secret Key）",
+        "help": "console.scaleway.com > IAM > API Keys > Secret Key"
+      }
+    },
+    "ionos": {
+      "public_prefix": {
+        "label": "公共前缀",
+        "help": "IONOS API 公共前缀（例如 abc123）"
+      },
+      "api_key": {
+        "label": "API Secret",
+        "help": "IONOS API 密钥（Secret Key）"
+      }
+    },
+    "netcup": {
+      "customer_number": {
+        "label": "客户编号",
+        "help": "Netcup 客户编号"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "customercontrolpanel.de > Stammdaten > API"
+      },
+      "api_password": {
+        "label": "API 密码",
+        "help": "API 密码（不是登录密码）"
+      }
+    },
+    "inwx": {
+      "username": {
+        "label": "用户名",
+        "help": "INWX 用户名"
+      },
+      "password": {
+        "label": "密码",
+        "help": "INWX 密码"
+      },
+      "shared_secret": {
+        "label": "2FA 共享密钥",
+        "help": "用于 2FA 的 TOTP 共享密钥（可选）"
+      },
+      "sandbox": {
+        "label": "使用沙盒",
+        "help": "使用沙盒环境进行测试"
+      }
+    },
+    "bookmyname": {
+      "username": {
+        "label": "Handle",
+        "help": "您的 BookMyName handle（例如 HANDLE-FREE）"
+      },
+      "password": {
+        "label": "密码",
+        "help": "Handle 密码或域名 Authinfo"
+      }
+    },
+    "cloudflare": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "推荐。在 dash.cloudflare.com/profile/api-tokens 创建"
+      },
+      "api_key": {
+        "label": "全局 API 密钥（旧版）",
+        "help": "仅在不使用 API 令牌时使用"
+      },
+      "email": {
+        "label": "电子邮件（旧版）",
+        "help": "使用全局 API 密钥时必填"
+      }
+    },
+    "digitalocean": {
+      "api_token": {
+        "label": "个人访问令牌",
+        "help": "获取地址：cloud.digitalocean.com/account/api/tokens"
+      }
+    },
+    "route53": {
+      "aws_access_key_id": {
+        "label": "访问密钥 ID",
+        "help": "AWS IAM 访问密钥 ID"
+      },
+      "aws_secret_access_key": {
+        "label": "秘密访问密钥",
+        "help": "AWS IAM 秘密访问密钥"
+      },
+      "aws_region": {
+        "label": "区域",
+        "help": "AWS 区域（默认：us-east-1）"
+      }
+    },
+    "gcloud": {
+      "project_id": {
+        "label": "项目 ID",
+        "help": "Google Cloud 项目 ID"
+      },
+      "service_account_json": {
+        "label": "服务账号 JSON",
+        "help": "粘贴完整的服务账号 JSON 密钥文件内容"
+      }
+    },
+    "azure": {
+      "tenant_id": {
+        "label": "租户 ID",
+        "help": "Azure 门户 > Azure Active Directory > 概述 中的 Azure AD 租户 ID（目录 ID）"
+      },
+      "client_id": {
+        "label": "客户端 ID",
+        "help": "Azure 门户 > 应用注册 中的应用程序（客户端）ID"
+      },
+      "client_secret": {
+        "label": "客户端密码",
+        "help": "应用注册 > 证书和密码 中的客户端密码"
+      },
+      "subscription_id": {
+        "label": "订阅 ID",
+        "help": "Azure 门户 > 订阅 中的 Azure 订阅 ID"
+      },
+      "resource_group": {
+        "label": "资源组",
+        "help": "包含 DNS 区域的资源组"
+      }
+    },
+    "linode": {
+      "api_token": {
+        "label": "个人访问令牌",
+        "help": "cloud.linode.com > Account > API Tokens（需要 domains:read_write）"
+      }
+    },
+    "vultr": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "my.vultr.com > Account > API"
+      }
+    },
+    "godaddy": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "developer.godaddy.com > API Keys"
+      },
+      "api_secret": {
+        "label": "API Secret",
+        "help": "GoDaddy API Secret"
+      }
+    },
+    "namecheap": {
+      "api_user": {
+        "label": "API 用户",
+        "help": "Namecheap 用户名"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "namecheap.com > Profile > Tools > API Access"
+      },
+      "client_ip": {
+        "label": "客户端 IP",
+        "help": "已加入白名单的 IP 地址"
+      },
+      "sandbox": {
+        "label": "使用沙盒",
+        "help": "使用沙盒环境进行测试"
+      }
+    },
+    "desec": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "desec.io > Account > Token Management"
+      }
+    },
+    "tencentcloud": {
+      "secret_id": {
+        "label": "SecretId",
+        "help": "腾讯云 API SecretId"
+      },
+      "secret_key": {
+        "label": "SecretKey",
+        "help": "腾讯云 API SecretKey"
+      }
+    },
+    "duckdns": {
+      "token": {
+        "label": "令牌",
+        "help": "您的 DuckDNS 令牌（登录 duckdns.org 后显示）"
+      }
+    },
+    "freedns": {
+      "username": {
+        "label": "用户名/电子邮件",
+        "help": "FreeDNS afraid.org 用户名或电子邮件"
+      },
+      "password": {
+        "label": "密码",
+        "help": "FreeDNS afraid.org 密码"
+      }
+    },
+    "dynu": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "Dynu Control Panel > API Credentials"
+      }
+    },
+    "dnsimple": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "dnsimple.com > Account > Access Tokens"
+      },
+      "account_id": {
+        "label": "账号 ID",
+        "help": "来自 URL 或 API 的数字账号 ID"
+      }
+    },
+    "dnsmadeeasy": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "dnsmadeeasy.com > Config > Account Info"
+      },
+      "secret_key": {
+        "label": "Secret Key",
+        "help": "HMAC 密钥"
+      }
+    },
+    "easydns": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "cp.easydns.com > User > API Keys"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "EasyDNS API 密钥"
+      }
+    },
+    "dreamhost": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "panel.dreamhost.com > Web Panel API"
+      }
+    },
+    "cloudns": {
+      "auth_id": {
+        "label": "Auth ID",
+        "help": "ClouDNS API 用户 auth-id"
+      },
+      "auth_password": {
+        "label": "Auth 密码",
+        "help": "ClouDNS API auth-password"
+      },
+      "sub_auth_id": {
+        "label": "Sub Auth ID",
+        "help": "可选：使用 sub-auth-id 代替 auth-id"
+      }
+    },
+    "domeneshop": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "domeneshop.no > My Pages > API"
+      },
+      "api_secret": {
+        "label": "API Secret",
+        "help": "来自 Domeneshop 的 API Secret"
+      }
+    },
+    "porkbun": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "porkbun.com > Account > API Access"
+      },
+      "secret_api_key": {
+        "label": "Secret API 密钥",
+        "help": "Porkbun Secret API 密钥"
+      }
+    },
+    "vercel": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "vercel.com > Settings > Tokens"
+      },
+      "team_id": {
+        "label": "团队 ID",
+        "help": "仅适用于团队拥有的域名：设置中的团队 ID（team_...）"
+      }
+    },
+    "bunny": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "bunny.net > Account Settings > API Key"
+      }
+    },
+    "alwaysdata": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "admin.alwaysdata.com > Profile > API Keys"
+      },
+      "account": {
+        "label": "账号名称",
+        "help": "仅适用于其他账号的令牌：该账号的名称"
+      }
+    },
+    "corenetworks": {
+      "username": {
+        "label": "用户名",
+        "help": "Core-Networks 账号用户名"
+      },
+      "password": {
+        "label": "密码",
+        "help": "Core-Networks 账号密码"
+      }
+    },
+    "checkdomain": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "checkdomain.de > API Access"
+      }
+    },
+    "netlify": {
+      "api_token": {
+        "label": "个人访问令牌",
+        "help": "app.netlify.com > User Settings > Applications > Personal access tokens"
+      }
+    },
+    "ns1": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "my.nsone.net > Account Settings > API Keys"
+      }
+    },
+    "constellix": {
+      "api_key": {
+        "label": "API 密钥"
+      },
+      "secret_key": {
+        "label": "Secret Key",
+        "help": "Constellix portal > User Administration > API"
+      }
+    },
+    "rackspace": {
+      "username": {
+        "label": "用户名"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "Account Settings > Rackspace API Key"
+      }
+    },
+    "powerdns": {
+      "server_url": {
+        "label": "服务器 URL",
+        "help": "例如 http://pdns.example.com:8081"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "在 pdns.conf 中设置：api-key=your-key"
+      }
+    },
+    "hostinger": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "hPanel > Account > API Token"
+      }
+    },
+    "hover": {
+      "username": {
+        "label": "用户名/电子邮件"
+      },
+      "password": {
+        "label": "密码"
+      }
+    },
+    "namecom": {
+      "username": {
+        "label": "用户名"
+      },
+      "api_token": {
+        "label": "API 令牌",
+        "help": "name.com > Account > API Token"
+      }
+    },
+    "epik": {
+      "api_key": {
+        "label": "API 密钥",
+        "help": "Epik > Account > API key"
+      }
+    },
+    "hurricane": {
+      "password": {
+        "label": "DDNS 密钥",
+        "help": "dns.he.net > Edit Zone > 在 TXT 记录上启用 DDNS > 复制生成的密钥"
+      }
+    },
+    "mythicbeasts": {
+      "api_key": {
+        "label": "API 密钥"
+      },
+      "api_secret": {
+        "label": "API Secret",
+        "help": "mythic-beasts.com > API Keys"
+      }
+    },
+    "rcodezero": {
+      "api_token": {
+        "label": "API 令牌",
+        "help": "my.rcodezero.at > API Tokens：具有区域读写权限的令牌，而不是仅限 ACME 权限的令牌"
+      }
+    },
+    "rfc2136": {
+      "server": {
+        "label": "DNS 服务器",
+        "help": "权威 DNS 服务器的 IP 或主机名"
+      },
+      "port": {
+        "label": "端口"
+      },
+      "zone": {
+        "label": "区域",
+        "help": "DNS 区域（留空则自动检测）"
+      },
+      "tsig_key_name": {
+        "label": "TSIG 密钥名称",
+        "help": "例如 acme-update.example.com"
+      },
+      "tsig_key_secret": {
+        "label": "TSIG 密钥 Secret",
+        "help": "Base64 编码的 TSIG Secret"
+      },
+      "tsig_algorithm": {
+        "label": "TSIG 算法"
+      }
+    },
+    "plesk": {
+      "server_url": {
+        "label": "Plesk 服务器 URL",
+        "help": "Plesk 面板 URL，例如 https://plesk.example.com:8443"
+      },
+      "api_key": {
+        "label": "API 密钥",
+        "help": "有权管理托管 DNS 区域的 Plesk 密钥"
+      },
+      "verify_ssl": {
+        "label": "验证 TLS 证书",
+        "help": "仅当 Plesk 服务器使用不受信任的自签名证书时才禁用"
+      },
+      "propagation_delay_seconds": {
+        "label": "DNS 传播延迟（秒）",
+        "help": "创建 TXT 记录后，等待这么久再开始 ACME 验证"
+      }
     }
   }
 }

@@ -217,10 +217,14 @@ def reissue(ca: CA, username: str = 'system', *, validity_days: Optional[int] = 
     if not_after <= now:
         raise ReissueRefused('The CA certificate has expired: choose a validity for the new certificate')
 
+    from utils.request_names import subject_encoding_error
+    err = subject_encoding_error(old.subject, kept=True)
+    if err:
+        raise ReissueRefused(f'The CA subject cannot be copied: {err}', 400)
     new_serial = x509.random_serial_number()
     builder = (x509.CertificateBuilder()
                .subject_name(old.subject).issuer_name(old.subject).public_key(old.public_key())
-               .serial_number(new_serial).not_valid_before(cert_not_before()).not_valid_after(not_after))
+               .serial_number(new_serial).not_valid_before(cert_not_before(now)).not_valid_after(not_after))
     for value, critical in _rebuilt_extensions(old, new_serial):
         builder = builder.add_extension(value, critical=critical)
     key = _signing_key(ca, old)

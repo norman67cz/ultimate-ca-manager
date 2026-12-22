@@ -61,7 +61,10 @@ KIND_SCOPE = {
     'deploy_binding_left_behind': 'read:certificates', 'https_binding_left_behind': 'read:certificates',
     'truststore_expiring': 'read:truststore',
 }
-WITNESS_PERMISSION = {'smtp': 'read:settings', 'webhooks': 'read:settings', 'auto_renewal': 'read:settings'}
+WITNESS_PERMISSION = {'smtp': 'read:settings', 'webhooks': 'read:settings', 'auto_renewal': 'read:settings',
+                      'strict_readers': 'read:settings'}
+# Rows of the strict readers witness the API lists; its count covers them all
+STRICT_READERS_MAX_ITEMS = 50
 # A protocol series counts over every CA: for who reads that protocol everywhere (#464)
 PROTOCOL_PERMISSION = {'acme': 'read:acme', 'scep': 'read:scep', 'est': 'read:est'}
 # Python's compliance grade calls a lifetime long from 399 whole days on
@@ -450,7 +453,8 @@ def _manual_renewal_conditions(now, config):
     source it skips, or auto-renewal off). Excludes: a declined renewal, a delegated OCSP
     responder (its own task), client-renewed sources and UCM's ACME client, a superseded one,
     one under a revoked chain."""
-    skipped = [_no_key(), Certificate.source.is_(None), Certificate.source.notin_(config['renewal_sources'] or [''])]
+    from services.auto_renewal_service import stored_source_in
+    skipped = [_no_key(), ~stored_source_in(config['renewal_sources'])]
     from utils.cert_status import short_lived_early_condition
     return [
         *_live_until(now, EXPIRY_WINDOW_DAYS),
@@ -469,8 +473,8 @@ def _auto_renewed(config):
     """The certificates the auto-renewal pass picks up (stored key, a source it renews)."""
     if not config['enabled']:
         return false()
-    return and_(~_no_key(), Certificate.source.isnot(None),
-                Certificate.source.in_(config['renewal_sources'] or ['']))
+    from services.auto_renewal_service import stored_source_in
+    return and_(~_no_key(), stored_source_in(config['renewal_sources']))
 
 
 def _under_refusing_ca():
@@ -825,7 +829,37 @@ def _auto_renewal_witness():
     return _witness('enabled' if _renewal_config()['enabled'] else 'disabled')
 
 
-_WITNESSES = {'smtp': _smtp_witness, 'webhooks': _webhooks_witness, 'auto_renewal': _auto_renewal_witness}
+def _in_read_scope(items):
+    """The CAs under read:cas, the certificates of the CAs under read:certificates (#464);
+    every row outside a request."""
+    from flask import has_request_context
+    from auth.ca_scope import ALL, read_scope_of, scope_condition
+    if not has_request_context():
+        return items
+    cas, certificates = read_scope_of('read:cas'), read_scope_of('read:certificates')
+    ids = [i['id'] for i in items if i['type'] == 'certificate']
+    if certificates is ALL or not ids:
+        readable = set(ids) if certificates else set()
+    else:
+        readable = set()
+        for start in range(0, len(ids), 500):
+            readable.update(db.session.scalars(select(Certificate.id).where(
+                Certificate.id.in_(ids[start:start + 500]), scope_condition(certificates))))
+    return [i for i in items if (i['id'] in readable if i['type'] == 'certificate'
+                                 else cas is ALL or i['id'] in cas)]
+
+
+def _strict_readers_witness():
+    """Stored certificates and CAs strict X.509 readers refuse (services.strict_reader_inventory)."""
+    from services.strict_reader_inventory import cached_inventory
+    items = _in_read_scope(cached_inventory())
+    witness = _witness('found' if items else 'ok', bool(items), len(items))
+    witness['items'] = items[:STRICT_READERS_MAX_ITEMS]
+    return witness
+
+
+_WITNESSES = {'smtp': _smtp_witness, 'webhooks': _webhooks_witness, 'auto_renewal': _auto_renewal_witness,
+              'strict_readers': _strict_readers_witness}
 
 
 def witness_health(name, session):

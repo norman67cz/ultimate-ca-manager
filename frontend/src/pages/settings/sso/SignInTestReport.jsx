@@ -24,7 +24,7 @@ const attributeName = (candidate) => candidate.replace(/ \([^()]*\)$/, '')
 const ROLE_TONE = { admin: 'bad', operator: 'warn' }
 
 /** What the login would have done with the identity the IdP returned to a sign-in test, as the mockup's props. */
-export default function SignInTestReport({ report, formData, handleChange }) {
+export default function SignInTestReport({ report, formData, handleChange, mapWrites = false }) {
   const { t } = useTranslation()
   const accepted = report.verdict === 'accepted'
   const account = report.account || {}
@@ -77,6 +77,10 @@ export default function SignInTestReport({ report, formData, handleChange }) {
           {report.role_change && (
             <> <span className="muted">{t('sso.signInTestRoleChange', { from: report.role_change[0], to: report.role_change[1] })}</span></>
           )}
+          {/* The sync never demotes the last active administrator: the rule's role is said, not applied */}
+          {report.role_change_skipped === 'last_active_admin' && (
+            <> <span className="muted">{t('sso.signInTestRoleKept', { role: report.mapped_role })}</span></>
+          )}
         </>],
         accountLine && [t('sso.signInTestAccount'), accountLine],
         report.diagnosis && { label: t('sso.signInTestDiagnosis'), value: report.diagnosis, long: true },
@@ -89,7 +93,8 @@ export default function SignInTestReport({ report, formData, handleChange }) {
             {report.candidates.map(name => {
               const attribute = attributeName(name)
               return (
-                <button key={name} type="button" className="btn" disabled={mapped[attribute] === 'groups' || undefined} onClick={() => mapToGroups(attribute)}>
+                <button key={name} type="button" className="btn" data-write={mapWrites ? '' : undefined}
+                  disabled={mapped[attribute] === 'groups' || undefined} onClick={() => mapToGroups(attribute)}>
                   {t('sso.signInTestMapToGroups', { name })}
                 </button>
               )

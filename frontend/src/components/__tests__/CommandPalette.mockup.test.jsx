@@ -59,6 +59,7 @@ describe('CommandPalette, the mockup palette', () => {
   it.each([
     ['commands.actions.newCertificate', '/certificates?action=create'],
     ['commands.actions.newCA', '/cas?action=create'],
+    ['cas.pkiWizard.open', '/cas?action=setup-pki'],
     ['commands.actions.uploadCSR', '/csrs?action=upload'],
   ])('%s opens its form on its page', (label, to) => {
     const onOpenChange = vi.fn()
@@ -66,6 +67,14 @@ describe('CommandPalette, the mockup palette', () => {
     fireEvent.click(screen.getByText(label))
     expect(mocks.navigate).toHaveBeenCalledWith(to)
     expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  it('a search for the CA form also finds the PKI assistant, listed before it', () => {
+    render(<CommandPalette open onOpenChange={vi.fn()} can={can(['*'])} />)
+    fireEvent.change(screen.getByPlaceholderText('commandPalette.searchPlaceholder'), { target: { value: 'newCA' } })
+    const shown = names()
+    expect(shown).toContain('cas.pkiWizard.open')
+    expect(shown.indexOf('cas.pkiWizard.open')).toBeLessThan(shown.indexOf('commands.actions.newCA'))
   })
 
   it('finds the ACME accounts and SCEP profiles, named by their type, each opening in its page', async () => {

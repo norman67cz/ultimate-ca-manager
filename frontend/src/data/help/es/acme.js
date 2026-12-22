@@ -85,6 +85,7 @@ export default {
       {
         title: 'Proxy ACME',
         items: [
+          { label: 'Configurar el proxy', text: 'Configurar el proxy (en cualquier vista del cliente ACME) lo hace en cuatro pasos: un proveedor DNS (creado y luego probado), sus zonas (cada una probada y luego añadida), una cuenta de CA de origen (existente, o creada desde un preajuste: Let\'s Encrypt por defecto, ZeroSSL, Google Trust Services, HARICA, otra CA; probada, creada, registrada y luego puesta en /acme/proxy/directory o en su propia ruta), y por último la URL del proxy y las configuraciones de certbot, acme.sh y Traefik para copiar. Cada paso guarda al pulsar Siguiente: cerrar conserva lo guardado y la siguiente apertura lo retoma' },
           { label: 'Cuenta de CA de origen', text: 'Seleccione una de las cuentas de Autoridades de certificación (CA): su URL de directorio (Let\'s Encrypt, ZeroSSL, cualquier CA RFC 8555) y las credenciales EAB se definen en esa cuenta' },
           { label: 'Estado de cuenta', text: 'Muestra si UCM está registrado con la CA upstream. Las cuentas se registran automáticamente en la primera solicitud proxy' },
           { label: 'Probar conexión', text: 'Verifique la conectividad con la CA upstream y compruebe si se requieren credenciales EAB' },
@@ -143,7 +144,7 @@ export default {
         content: 'La validación HTTP-01 y TLS-ALPN-01 funciona de forma nativa para destinos RFC1918, loopback, .lan / .local / .corp, el modelo de despliegue principal de UCM.',
         items: [
           { label: 'Conmutador', text: 'ACME → ACME Local → Permitir direcciones privadas e internas (predeterminado: activado)' },
-          { label: 'Conmutador', text: 'Ajustes del cliente → Permitir CA ACME en loopback, para una CA coubicada en 127.0.0.1 (predeterminado: desactivado)' },
+          { label: 'Conmutador', text: 'Ajustes del cliente → Permitir CA ACME en loopback, para una CA alojada en 127.0.0.1 (predeterminado: desactivado); también rige la prueba de conexión, la creación y el registro de una cuenta de CA, y las URL de directorio y de origen del proxy de los ajustes' },
           { label: 'Siempre bloqueado', text: 'Las IP de metadatos cloud (169.254.169.254, fd00:ec2::254, etc.) se bloquean incondicionalmente' },
         ]
       },

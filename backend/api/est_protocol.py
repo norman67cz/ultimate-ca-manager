@@ -22,7 +22,7 @@ from utils.est_key_encryption import (
     UnsupportedCapabilities, choose_key_encryption, recipient_refusal, smime_capabilities,
 )
 from utils.csr_diagnostics import WEAK_CSR_HASH_ALGORITHMS, weak_csr_hash_algorithm
-from utils.csr_extensions import csr_extensions, extensions_of
+from utils.csr_extensions import extensions_of, requested_extensions
 import base64
 import hmac
 import json
@@ -265,7 +265,7 @@ def _reenroll_san_matches(client_cert_obj, csr):
 
 def _copy_csr_extensions(builder, csr):
     """Copy requested extensions while replacing the ignored CSR public key."""
-    for extension in csr_extensions(csr):
+    for extension in requested_extensions(csr):
         builder = builder.add_extension(extension.value, extension.critical)
     return builder
 
@@ -612,6 +612,10 @@ def _validate_est_csr(csr):
     cn_attrs = csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
     if not cn_attrs or not str(cn_attrs[0].value).strip():
         return False, Response('CSR subject must include a non-empty CN', status=400)
+    try:
+        requested_extensions(csr)
+    except RequestRejected as e:  # an empty SAN, an extension that cannot be read
+        return False, Response(str(e), status=400)
 
     linking = _tls_unique_refusal(csr)
     if linking is not None:
@@ -783,6 +787,21 @@ def _refuse_claim(approval):
         from services import protocol_approval
         db.session.rollback()
         protocol_approval.close_withdrawn(approval, protocol_approval.REFUSED_AT_ISSUANCE)
+
+
+def _key_generator_refused(error, approval, subject_cn, auth_method, username, remote_ip):
+    """A CA subject the key generator cannot copy refuses the request for good: logged, audited."""
+    logger.warning(f"EST serverkeygen refused: {error}")
+    _refuse_claim(approval)
+    AuditService.log_action(
+        action='est_serverkeygen_denied',
+        resource_type='est',
+        resource_name=subject_cn,
+        details=(f'EST /serverkeygen subject_cn={subject_cn} refused: {error} '
+                 f'(auth={auth_method}, user={username}, ip={remote_ip})'),
+        success=False,
+    )
+    return Response(str(error), status=400)
 
 
 def _link_issued(approval, cert, ca):
@@ -1135,6 +1154,10 @@ def server_keygen(label=None):
         linking = _tls_unique_refusal(csr)
         if linking is not None:
             return linking
+        try:
+            requested_extensions(csr)
+        except RequestRejected as e:
+            return Response(str(e), status=400)
         key_identifiers = _server_keygen_identifiers(csr)
         mtls_cert_obj = None
         if auth_method == 'mtls':
@@ -1211,6 +1234,26 @@ def server_keygen(label=None):
         if held is not None:
             return held
 
+        # The key generator first: a CA subject it cannot copy refuses before any key is generated
+        if recipient_cert is not None:
+            try:
+                from services.est_key_generator import key_generator
+                ca_cert = _ca_certificate(ca)
+                signer_key, signer_cert = key_generator(ca, ca_cert)
+            except DelegateRenewedMeanwhile:
+                _release_claim(approved)
+                return Response('The EST key generator certificate was renewed meanwhile; '
+                                'retry the request', status=409)
+            except RequestRejected as e:
+                return _key_generator_refused(e, approved, subject_cn, auth_method, username, remote_ip)
+            except Exception as e:
+                logger.error(f"EST serverkeygen: the key generator could not be issued: {e}")
+                _release_claim(approved)
+                return Response(
+                    'Server key generation failed: the key generator certificate could not be issued',
+                    status=500,
+                )
+
         # Audit BEFORE issuing — keeps a record even if signing fails
         # mid-flight or the response is dropped on the wire.
         AuditService.log_action(
@@ -1252,17 +1295,10 @@ def server_keygen(label=None):
             key_content_type = 'application/pkcs8'
         else:
             try:
-                from services.est_key_generator import key_generator
-                ca_cert = _ca_certificate(ca)
-                signer_key, signer_cert = key_generator(ca, ca_cert)
                 key_der = build_server_generated_key_cms(
                     key, signer_key, signer_cert, recipient_cert, chain=(ca_cert,),
                     key_encryption=key_encryption,
                 )
-            except DelegateRenewedMeanwhile:
-                _release_claim(approved)
-                return Response('The EST key generator certificate was renewed meanwhile; '
-                                'retry the request', status=409)
             except Exception as e:
                 logger.error(f"EST serverkeygen: the key package could not be signed: {e}")
                 _release_claim(approved)

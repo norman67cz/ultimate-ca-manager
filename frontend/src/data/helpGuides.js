@@ -954,7 +954,7 @@ View all SCEP enrollment requests:
 Configure the SCEP server:
 - **Enable/Disable**: Toggle the SCEP service
 - **Signing CA**: Select which CA signs SCEP-enrolled certificates. Devices encrypt their request to this CA, so it must hold an RSA key in software: EC, HSM-backed, keyless, offline and revoked CAs are not listed (v2.248)
-- **Auto-Approve**: Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued
+- **Auto-Approve**: Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued. Auto-approval needs a challenge password, or Intune validation on a profile: without one every new enrollment is refused, so it is not saved; a profile or a setting saved so before shows Enrollment refused
 - **Serve on plain HTTP**: off by default. Also answers SCEP on the HTTP protocol port (8080 by default) for clients that cannot use HTTPS, such as sscep. RFC 8894 §7.10: SCEP messages are already protected, so TLS is not required; the CMS envelope keeps the challenge password private
 
 ### Profiles
@@ -1052,6 +1052,9 @@ Intune doesn't support a static challenge password: it issues its own encrypted,
 3. In Intune, point the device SCEP profile's server URL at this profile's \`/scep/<segment>/pkiclient.exe\` endpoint
 
 Intune-enabled profiles must have **Auto-Approve** on. Intune's enrollment flow is a synchronous validate-then-issue round trip, with no queue on Intune's side for a human to review.
+
+### SCEP setup
+**SCEP setup**, at the head of the profiles, does this in one dialog: the client (Intune for Windows or iOS/iPadOS, another MDM, a network device), the Entra app registration for Intune, created then tested by its id, the profile with its CA, template and challenge password, then a sheet of the values to report. Intune gets the SCEP Server URL of each platform (Windows without \`/pkiclient.exe\`, which its client appends), the Root Certificate and its SHA-1 thumbprint, the key usages and validity of the template and the trusted certificates to deploy first, each downloadable as a DER \`.cer\`; an MDM or a device gets the URL, the challenge password, the CA's thumbprints and, for a device, the Cisco IOS snippet. The public address of the sheet is not saved. **Values to report**, in a profile's detail, opens the sheet of an existing profile.
 `
   },
 
@@ -1512,6 +1515,7 @@ Username and password authentication over HTTPS. Configured in EST Settings.
 - **Less secure**: credentials transmitted per request (protected by HTTPS)
 - **Use when** mTLS infrastructure is not available
 - **Password only**: with \`allow_empty_username\` set through \`PATCH /api/v2/est/config\`, a client may send an empty username with the password (RFC 7030 §3.2.3, v2.252)
+- **A password is required**: A username is saved only with a password, and without a colon (:); leave the username empty to accept client certificates only. A username saved without a password before shows a notice: Basic stays off until a password is saved
 
 A CSR whose key was revoked as compromised is refused with 400, and every enrollment refusal, rate limiting included, comes as a plain-text message saying why (RFC 8951 §5, v2.252).
 
@@ -2370,7 +2374,7 @@ Settings › Scheduler surfaces the background tasks.
 
 ## Auto-renewal
 The auto-renewal settings drive the renewal scheduler.
-- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol
+- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol. Certificates issued by an approved request ("approval") are renewed once that source is ticked; the scheduler asks for a new approval only under a policy that governs renewals
 - **Awaiting approval**: a certificate whose renewal is queued for approval is left to that decision, as long as it can come before the certificate expires
 - **Renewed meanwhile**: a certificate an operator renewed during the batch is not renewed a second time; one deleted during the batch is skipped
 - **Run now**: runs a renewal pass at once and reports the expiring certificates it left alone, counted by reason: not yet in the last third of their lifetime, private key not held by the server, source not selected
@@ -2389,7 +2393,7 @@ Settings › Backup enables automatic backups.
 
 UCM's own LDAP connection to Active Directory, independent of any LDAP provider configured under SSO. That one is for logging into UCM; this one is used for certificate-related AD lookups and works whether or not SSO is configured at all.
 
-- **Connectors**: One per directory (forest or domain), listed under Settings → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them
+- **Connectors**: One per directory (forest or domain), listed under Settings → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them, each a link to its editor
 - **Purpose**: Resolves a Kerberos machine or user principal to its AD object, so UCM can derive a certificate subject/SAN the same way a real Windows CA would
 - **Domain Controllers**: One per row, each by its own hostname, without port or scheme, tried in order: lookups fail over to the next one when a DC is down. A bare domain name fails certificate verification, since a domain controller certificate names only its own host
 - **LDAPS**: Toggle to use LDAP over SSL/TLS; **Verify SSL Certificate** validates the DC's certificate (optionally against a custom CA bundle when it isn't publicly trusted)
@@ -2413,7 +2417,7 @@ One **profile per Active Directory realm**. UCM routes a client to its profile b
 - **Templates**: The subset offered; none selected offers the templates of the CA. A required AD group and pinned subject fields can replace the template's own for the whole profile
 - **State**: Complete, Keytab missing, Connector failing or Disabled. A disabled profile refuses the machines of its realm; its keys stay in the served keytab so that the refusal is made and audited by realm
 
-The **default profile** is the one a 2.x installation turned into; it serves the UsernamePassword binding and holds its accounts. A new installation has none: while no profile is the default, the profile editor offers **Default profile** (on a new profile or a saved one), and the accounts appear once it is checked. The default is then neither withdrawn nor moved, from this screen or the API. Without a realm, Kerberos is refused until one is set (in capitals, or read from its keytab); the screen says so.
+The **default profile** is the one a 2.x installation turned into; it serves the UsernamePassword binding and holds its accounts. A new installation has none: while no profile is the default, the profile editor offers **Default profile** (on a new profile or a saved one), and the accounts appear once it is checked. The default is then neither withdrawn nor moved, from this screen or the API; it is deleted only as the last profile. Without a realm, Kerberos is refused until one is set (in capitals, or read from its keytab); the screen says so.
 
 ### Setup Checklist, per profile
 
@@ -2438,9 +2442,13 @@ Binds the Kerberos-authenticated XCEP/WSTEP endpoints used for silent GPO autoen
 - **Service Principal Name (SPN)**: e.g. \`HTTP/ucm.example.com@EXAMPLE.COM\`, shared by every profile with the XCEP, WSTEP and Kerberos switches
 - **Keytab**: One per profile, generated with \`ktpass\` or \`ktutil\` on the domain controller of its realm. Every entry must be \`HTTP/<host>@<realm of the profile>\`; the form lists the entries of the chosen file by realm and flags a realm that is not the profile's. The keytabs of all profiles are served as one file
 
-> ⚠ Kerberos requires the server-side **\`gssapi\` backend** (the Python \`gssapi\` library plus the system Kerberos libraries): the base SPNEGO package alone is not enough. Without it, Kerberos authentication won't work even when enabled here, and the Kerberos binding is not advertised; a warning is shown on the tab.
+> ⚠ Kerberos requires the server-side **\`gssapi\` backend** (the Python \`gssapi\` and \`krb5\` modules, both installed by \`pyspnego[kerberos]\`, plus the system Kerberos libraries): the base SPNEGO package alone is not enough. Without it, Kerberos authentication won't work even when enabled here, and the Kerberos binding is not advertised; a warning is shown on the tab.
 
 The Docker images ship this backend since v2.251.
+
+**Add a forest**: the button of the tab opens a wizard that sets up one Active Directory forest in five steps: the shared switches and the service name (the SPN \`HTTP/<host>\`, shared by every forest and read-only once a keytab is served), an AD connector tested before it is created, the profile of its realm, the keytab, then the GPO and the checks of a station. The domain controller commands (service account, SPN, keytab by \`ktpass\` on a new account or \`ktutil\` on an existing one) are composed from the service name, the realm and the account typed, so they are not repeated here; the keytab is dry run, then uploaded. Each step saves through the same routes as the tab, and closing keeps what is saved.
+
+**Withdraw Windows enrollment**: once no profile remains and a switch, the SPN or a template flag is left, the action under the profiles turns off XCEP, WSTEP and Kerberos and clears the SPN in one step. It lists the templates that still carry **Allow autoenrollment** or **Build subject from Active Directory**, all ticked: the ticked ones lose both flags, an unticked one keeps them, and the section then says how many templates keep a flag (a template still flagged is offered again if Windows enrollment is turned back on). A ticked user template whose common name pattern needs **Build subject from Active Directory** loses that pattern too, and the dialog marks it. Delete the profiles first (a profile through which valid certificates were issued is refused: revoke them first; the default one goes last), then the AD connectors. Turning WSTEP off reloads the TLS listener, which lifts the TLS 1.2 cap of the HTTPS port. The action needs write:xcep, write:wstep and write:kerberos, and write:templates with read:templates to clear template flags (the templates are named to read:templates only). The Kerberos library installed by hand stays: the Administration Guide says how to remove it.
 
 ### Enrollment Policy URLs
 
@@ -2455,7 +2463,7 @@ Besides Username/Password and Kerberos, WSTEP supports **client-certificate rene
 
 Such a client discovers the policy over the **Certificate policy URL** (\`/ADPolicyProvider_CEP_Certificate/service.svc\`), under the same conditions as the renewal: a certificate stored here, issued through Windows enrollment under an enabled profile, not revoked, expired or superseded, from the profile's issuing CA or a former CA it lists, presented as TLS client certificate (mTLS on, or a proxy that forwards it). It reads the templates of that profile, announced for key-based renewal: this URL renews only. The renewal keeps the subject and SAN of the certificate, signs the request with its key, and Windows archives the old certificate. A client without Kerberos, where the Kerberos binding is refused in FIPS mode for instance, thus enrolls once over Username/Password and renews with its certificate alone.
 
-For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the same policy ID on this URL's entry and on the entry of first enrollment, so both serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (\`NTE_SILENT_CONTEXT\`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy, Windows reads the policy and requests nothing; \`certreq -machine -q -enroll -cert <thumbprint> renew\` renews in either case.
+For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the box **Enable for automatic enrollment and renewal** checked on this URL's entry and on the entry of first enrollment; the same policy ID on this URL's entry and on the entry of first enrollment, so both serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (\`NTE_SILENT_CONTEXT\`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy or that box, Windows asks for nothing: no request reaches UCM, and no error shows on either side; \`certreq -machine -q -enroll -cert <thumbprint> renew\` renews in either case.
 
 XML-DSig has no ML-DSA signature method, so an **ML-DSA** certificate cannot renew this way: UCM names the key in its refusal, and the client enrolls a new certificate instead.
 
@@ -2874,7 +2882,7 @@ Supported key types:
 5. Click **Test** on the new provider to verify the connection
 
 ### Testing Connection
-Always test the connection after creating or modifying a provider. UCM verifies it can communicate with the HSM and authenticate. For a PKCS#11 module, the test also records what the module reports (library, manufacturer, library and firmware versions), shown on the provider's page.
+Always test the connection after creating or modifying a provider. UCM verifies it can communicate with the HSM and authenticate. Until it connects, the provider is listed in the CA and SSH CA creation forms with its state, and no CA can be created on it; the form offers the test to whoever holds \`write:hsm\`. For a PKCS#11 module, the test also records what the module reports (library, manufacturer, library and firmware versions), shown on the provider's page.
 
 ### Provider Status
 Each provider shows a connection status indicator:
@@ -3232,8 +3240,8 @@ The \`allowed_signature_schemes\` rule, set through the API only (the policy for
 When **Require Approval** is enabled, certificate issuance is paused until the required number of approvers from the assigned group have approved the request.
 
 ### Configuration
-- **Approval Group**: Select a user group responsible for approvals
-- **Min Approvers**: Number of approvals required (e.g. 2 of 3 group members)
+- **Approval Group**: Select a user group responsible for approvals. **Anyone allowed to approve (no group)** lets every user holding the approval permission vote; administrators can always vote
+- **Min Approvers**: Number of approvals required, from 1 to 10 (e.g. 2 of 3 group members). It cannot exceed the users who can approve: the active administrators, and the active users holding write:approvals on every CA or on the policy's CA, members of the group when one is chosen. An active policy needing more is refused when saved; when they are exactly as many, it is saved with a warning, since nobody approves their own request. A policy already stored that can no longer be approved (its group emptied since, for instance) shows **Cannot be approved** in the list and the inspector, with the number of users who can approve
 - **Notifications**: e-mail when the policy refuses an operation (a rule broken) or holds one for approval. They go to the policy's notification addresses, else to its approvers (the members of its approval group, or every user who may approve). Each held request is reported once, with a link to it; the same refusal repeated, by an ACME client retrying for instance, once per hour. SMTP must be configured
 
 > 💡 Use approval workflows for high-value certificates like code signing and wildcard certificates.
@@ -3293,6 +3301,10 @@ Beyond the issue form, a policy that requires approval also queues:
 - The **renewal scheduler**, under a renewal policy: it queues the renewal once, and the approval performs it as the scheduler would have
 
 Administrators bypass the queue on every path.
+
+## Who decides
+
+An administrator can always vote. Otherwise a user holding write:approvals, on every CA or on the CA of the request, votes; when the policy names an approval group, only its members do. Nobody approves their own request. A policy that fewer users can approve than it needs is refused when saved; one already stored that way shows **Cannot be approved** on the Policies page.
 
 ## Requests closed for you
 - A queued request whose target an administrator **signed or renewed directly** meanwhile is closed as approved by that action and linked to the certificate

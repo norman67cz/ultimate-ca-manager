@@ -542,13 +542,22 @@ class AcmeProxyService:
         parsed = urlparse(url)
         if parsed.scheme not in ('https',):
             raise ValueError("Proxy ID does not target https")
-        upstream_host = urlparse(self.upstream_directory_url).hostname
-        if not upstream_host or parsed.hostname != upstream_host:
+        # Both origins read as the request will join them, the default port made explicit
+        try:
+            _scheme, host, port = ssrf_protection.request_origin(url)
+            _scheme, upstream_host, upstream_port = ssrf_protection.request_origin(self.upstream_directory_url)
+        except ValueError:
+            raise ValueError("Proxy ID host does not match upstream ACME server")
+        if host != upstream_host:
             logger.warning(
                 "ACME proxy: rejected ID with foreign host %s (expected %s)",
-                parsed.hostname, upstream_host
+                host, upstream_host
             )
             raise ValueError("Proxy ID host does not match upstream ACME server")
+        if port != upstream_port:
+            logger.warning("ACME proxy: rejected ID on port %s of %s (upstream port %s)",
+                           port, host, upstream_port)
+            raise ValueError("Proxy ID port does not match upstream ACME server")
         return url
 
     @staticmethod
@@ -783,6 +792,7 @@ class AcmeProxyService:
                 resp = ssrf_protection.safe_request_get(
                     self.upstream_directory_url,
                     allow_loopback=acme_allow_loopback_upstream(),
+                    keep_https=True,
                     timeout=self._http_timeout(),
                     verify=self.verify_ssl,
                     headers={'User-Agent': outbound.USER_AGENT},
@@ -849,6 +859,7 @@ class AcmeProxyService:
         resp = ssrf_protection.safe_request_post(
             url,
             allow_loopback=acme_allow_loopback_upstream(),
+            keep_https=True,
             json=data,
             headers=headers,
             timeout=self._http_timeout(),
@@ -982,6 +993,7 @@ class AcmeProxyService:
             resp = ssrf_protection.safe_request_get(
                 url,
                 allow_loopback=acme_allow_loopback_upstream(),
+                keep_https=True,
                 timeout=self._http_timeout(),
                 verify=self.verify_ssl,
                 headers={'User-Agent': outbound.USER_AGENT},

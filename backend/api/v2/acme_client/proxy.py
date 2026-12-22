@@ -13,17 +13,21 @@ from api.v2.acme_client import bp, _set_config, _coerce_bool
 from auth.unified import require_auth
 from utils.response import (success_response, error_response, test_passed_response, test_verdict_response,
                             connection_failure_reason)
-from utils.ssrf_protection import HostUnresolvable, validate_url_not_cloud_metadata, safe_request_get
+from utils.ssrf_protection import ForbiddenTarget, safe_request_get
 from models import db, SystemConfig
 from models.acme_client_account import AcmeClientAccount
 from services.acme.acme_proxy_account import resolve_proxy_account
+from services.acme.dns_selfcheck import acme_allow_loopback_upstream
+from services.acme.outbound import UpstreamUrlRefused, upstream_refusal_reason, validate_upstream_directory_url
 from services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_test_url(data: dict) -> str:
-    """Resolve upstream directory URL for connection test."""
+def _resolve_test_url(data: dict) -> tuple:
+    """(upstream directory URL for the connection test, body field it came from or None
+    when it came from the stored settings)."""
+    field = 'acme_account_id' if data.get('acme_account_id') else 'proxy_acme_account_id'
     account_id = data.get('acme_account_id') or data.get('proxy_acme_account_id')
     if account_id is not None:
         try:
@@ -32,28 +36,28 @@ def _resolve_test_url(data: dict) -> str:
             acct = None
         if not acct:
             raise ValueError('ACME CA account not found')
-        return acct.directory_url
+        return acct.directory_url, field
 
     url = (data.get('url') or '').strip()
     if url:
-        return url
+        return url, 'url'
 
     try:
-        return resolve_proxy_account().directory_url
+        return resolve_proxy_account().directory_url, None
     except RuntimeError:
         pass
 
     cfg = SystemConfig.query.filter_by(key='acme.proxy.upstream_url').first()
     url = (cfg.value if cfg else '').strip()
     if url:
-        return url
+        return url, None
 
     mode_cfg = SystemConfig.query.filter_by(key='acme.proxy.upstream_mode').first()
     mode = mode_cfg.value if mode_cfg else 'staging'
     if mode == 'production':
-        return AcmeClientAccount.LE_PRODUCTION_URL
+        return AcmeClientAccount.LE_PRODUCTION_URL, None
     if mode == 'staging':
-        return AcmeClientAccount.LE_STAGING_URL
+        return AcmeClientAccount.LE_STAGING_URL, None
     raise ValueError('No upstream URL configured')
 
 
@@ -65,20 +69,20 @@ def test_proxy_connection():
 
     data = request.json or {}
     try:
-        url = _resolve_test_url(data)
+        url, field = _resolve_test_url(data)
     except ValueError as e:
         return error_response(str(e), 400)
 
-    if not url.startswith('https://'):
-        return error_response('URL must use HTTPS', 400)
-
     try:
-        validate_url_not_cloud_metadata(url)
-    except HostUnresolvable as e:
+        validate_upstream_directory_url(url, label='URL')
+    except UpstreamUrlRefused as e:
         # Nothing to reach is a failed test; a name resolved to a forbidden address stays refused
-        return test_verdict_response(f'Connection failed: {e}', reason='unreachable')
-    except ValueError:
-        return error_response('URL cannot target cloud metadata or loopback', 400)
+        if e.reason == 'unresolvable':
+            return test_verdict_response(f'Connection failed: {e.__cause__}', reason='unreachable')
+        details = {'reason': e.reason}
+        if field:
+            details['field'] = field
+        return error_response(str(e), 400, details=details)
 
     cfg = SystemConfig.query.filter_by(key='acme.proxy.verify_ssl').first()
     verify_ssl = _coerce_bool(cfg.value if cfg else None, True)
@@ -87,7 +91,8 @@ def test_proxy_connection():
         # safe_request_get re-resolves, re-validates (cloud-metadata/loopback deny-list)
         # AND pins the TCP connection to that IP — closing the DNS-rebinding window the
         # previous validate-then-urlopen left open (urlopen re-resolved independently).
-        resp = safe_request_get(url, headers={'User-Agent': 'UCM-ACME-Proxy'},
+        resp = safe_request_get(url, allow_loopback=acme_allow_loopback_upstream(),
+                                keep_https=True, headers={'User-Agent': 'UCM-ACME-Proxy'},
                                 timeout=10, verify=verify_ssl)
         directory = resp.json()
 
@@ -116,6 +121,9 @@ def test_proxy_connection():
             'eab_required': meta.get('externalAccountRequired', False),
             'endpoints': list(directory.keys()),
         })
+    except ForbiddenTarget as e:
+        # A redirect hop the guard refused: named as the door names it
+        return test_verdict_response(f'Connection failed: {e}', reason=upstream_refusal_reason(e))
     except (ValueError, requests.RequestException) as e:
         return test_verdict_response(f'Connection failed: {e}', reason=connection_failure_reason(e))
     except Exception as e:

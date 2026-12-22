@@ -219,6 +219,9 @@ def check_renewable(cert: Certificate, trigger: str = 'manual') -> None:
                 raise RenewalError.from_fips(e) from e
 
     # After the refusals above, before the first decoding of the certificate below
+    refusal = _strict_refusal(cert)
+    if refusal is not None:
+        raise refusal
     if _stored(cert) is None:
         raise _unreadable(cert.id, False, link=cert.related_certificate_id is not None)
 
@@ -427,12 +430,54 @@ def _refuse_unreadable(row, related=False):
     read: a corrupt row never unlinks a pair in silence."""
     from services.cert.related_pair import row_certificate
     from utils.related_cert import read_related_certificate
+    refusal = _strict_refusal(row, related)
+    if refusal is not None:  # its reason, not the link a stricter reader cannot see
+        raise refusal
     try:
         certificate = row_certificate(row)
         if certificate is not None:
             read_related_certificate(certificate)
     except ValueError as e:  # RelatedCertError included
         raise _unreadable(row.id, related) from e
+
+
+def _strict_refusal(row, related=False) -> 'RenewalError | None':
+    """Refusal of a stored certificate whose renewal would reproduce what strict readers
+    refuse, read on the DER; an empty subjectAltName alone is dropped by _builder."""
+    from utils.strict_readers import certificate_defects
+    try:
+        defects = certificate_defects(x509.load_pem_x509_certificate(b64decode(row.crt)).public_bytes(
+            serialization.Encoding.DER)) if row.crt else None
+    except ValueError:
+        defects = _pem_defects(row.crt)
+    if not defects:
+        return None
+    what = f'Related certificate {row.id}' if related else f'Certificate {row.id}'
+    if defects.subject:
+        label, string_type = defects.subject[0]
+        reason = (f'its subject {label} is not ASCII (IA5String)' if string_type == 'IA5String'
+                  else f'its subject {label} is off the PrintableString alphabet')
+    elif defects.san:
+        kind, value = defects.san[0]
+        reason = f'its subjectAltName {kind} {value!r} is not ASCII (IA5String)'
+    elif defects.empty_san and defects.empty_subject:
+        return RenewalError(f'{what} cannot be renewed: its subjectAltName and its subject are '
+                            'both empty (RFC 5280 section 4.2.1.6)', 400)
+    else:
+        return None
+    return RenewalError(f'{what} cannot be renewed: {reason}, which strict readers refuse; '
+                        'issue a new certificate with an ASCII value instead', 400)
+
+
+def _pem_defects(crt):
+    """Defects of a stored certificate pyca cannot load, read from its PEM."""
+    from utils.strict_readers import certificate_defects
+    try:
+        pem = b64decode(crt).decode('ascii')
+        body = ''.join(line for line in pem.splitlines() if line and not line.startswith('-----'))
+        return certificate_defects(b64decode(body))
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 def _unreadable(row_id, related, link=True) -> 'RenewalError':
@@ -582,7 +627,7 @@ def _stage_renewal(cert, ca, *, rekey, trigger, known_serial, validity_days, rel
 
     builder = _builder(original, ca, ca_cert, public_key, not_after,
                        _template_policy_oids(getattr(cert, 'template_id', None)), related_to,
-                       _template_custom_extensions(getattr(cert, 'template_id', None)))
+                       _template_custom_extensions(getattr(cert, 'template_id', None)), now=now)
     # A key UCM generated, now or at creation: a CA in CA/Browser Forum mode refuses it for TLS (BR 6.1.1.3)
     generated = ((new_key.public_key(),) if new_key is not None
                  else (public_key,) if cert.imported_from in ('generated', 'csr_generated') else ())
@@ -849,7 +894,7 @@ def _is_ca_certificate(certificate) -> bool:
 
 
 def _builder(original, ca, ca_cert, public_key, not_after, template_oids=(),
-             related_to=None, template_extensions=()) -> x509.CertificateBuilder:
+             related_to=None, template_extensions=(), now=None) -> x509.CertificateBuilder:
     """The original's subject and extensions; the issuer's own rebuilt from the CA,
     and the link to *related_to* (A) from A as it is now. The template's custom
     extensions replace the original's of the same OID and join the others."""
@@ -863,7 +908,7 @@ def _builder(original, ca, ca_cert, public_key, not_after, template_oids=(),
         .issuer_name(ca_cert.subject)
         .public_key(public_key)
         .serial_number(x509.random_serial_number())
-        .not_valid_before(cert_not_before())
+        .not_valid_before(cert_not_before(now))  # the clock of not_after: the span is exact
         .not_valid_after(not_after)
     )
     ekus = []
@@ -876,6 +921,8 @@ def _builder(original, ca, ca_cert, public_key, not_after, template_oids=(),
             continue
         if ext.oid == ExtensionOID.EXTENDED_KEY_USAGE:
             ekus = list(ext.value)
+        if ext.oid == ExtensionOID.SUBJECT_ALTERNATIVE_NAME and not list(ext.value):
+            continue  # an empty SAN names nothing (RFC 5280 §4.2.1.6); _strict_refusal keeps a subject
         try:
             builder = builder.add_extension(ext.value, critical=ext.critical)
         except Exception as e:

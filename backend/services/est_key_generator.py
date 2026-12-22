@@ -48,7 +48,10 @@ def delegate_key_label(ca_public_key):
 
 
 def delegate_subject(ca_subject, common_name=SUBJECT_CN):
-    """Every RDN of the CA subject but its CN, in order, then the CN: dirName constraints hold."""
+    """Every RDN of the CA subject but its CN, in order, then the CN: dirName constraints hold.
+    A CA subject strict readers refuse is refused (RequestRejected), never copied."""
+    from utils.request_names import refuse_copied_subject
+    refuse_copied_subject(ca_subject, 'The CA subject')
     rdns = []
     for rdn in ca_subject.rdns:
         kept = [a for a in rdn if a.oid != NameOID.COMMON_NAME]
@@ -70,14 +73,15 @@ def _issue(ca, ca_cert, key):
     CASigningMixin._check_ca_offline(ca)
     check_issuer_window(ca_cert)
     ca_key = get_ca_signing_key(ca)
-    not_after = clamp_not_after(utc_now() + timedelta(days=LIFETIME_DAYS), ca_cert)
+    now = utc_now()  # one clock for both ends: the span is exact
+    not_after = clamp_not_after(now + timedelta(days=LIFETIME_DAYS), ca_cert)
     builder = (
         x509.CertificateBuilder()
         .subject_name(delegate_subject(ca_cert.subject))
         .issuer_name(ca_cert.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(cert_not_before())
+        .not_valid_before(cert_not_before(now))
         .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.KeyUsage(
@@ -183,6 +187,8 @@ def key_generator(ca, ca_cert):
     current = _usable(link, ca, fingerprint, ca_cert)
     if current is not None:
         return current
+    from utils.request_names import refuse_copied_subject
+    refuse_copied_subject(ca_cert.subject, 'The CA subject')  # before the key is generated
     key = key_algorithms.generate(delegate_key_label(ca_cert.public_key()))
     from models.generated_key import remember_generated_key
     remember_generated_key(key.public_key())  # a key pair UCM generated (BR 6.1.1.3)
