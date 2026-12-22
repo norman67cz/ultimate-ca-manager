@@ -153,33 +153,44 @@ class Active24DnsProvider(BaseDnsProvider):
             return None, message
         if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             return None, "Invalid response from ACTIVE24 API"
-        services = [
-            item for item in payload["items"]
-            if isinstance(item, dict) and item.get("serviceName") == "domain"
-            and isinstance(item.get("name"), str) and item.get("id") is not None
-        ]
+        services = []
+        for item in payload["items"]:
+            if not isinstance(item, dict) or not item.get("serviceName"):
+                return None, "Invalid response from ACTIVE24 API"
+            if item["serviceName"] != "domain":
+                continue
+            name, service_id = item.get("name"), item.get("id")
+            if (not isinstance(name, str) or not name.strip()
+                    or type(service_id) not in (int, str) or not str(service_id).strip()):
+                return None, "Invalid response from ACTIVE24 API"
+            try:
+                zone = self._domain(name)
+            except UnicodeError:
+                return None, "Invalid response from ACTIVE24 API"
+            if not zone:
+                return None, "Invalid response from ACTIVE24 API"
+            services.append((zone, str(service_id)))
         return services, ""
 
     def _resolve(self, domain):
         name = self._domain(domain)
         if name in self._zones:
-            return self._zones[name]
-        services, _ = self._services()
+            return self._zones[name], ""
+        services, message = self._services()
         if services is None:
-            return None
+            return None, message
         matches = []
-        for service in services:
-            zone = self._domain(service["name"])
+        for zone, service_id in services:
             if name == zone or name.endswith("." + zone):
-                matches.append((zone, str(service["id"])))
+                matches.append((zone, service_id))
         if not matches:
-            return None
+            return None, "No ACTIVE24 DNS zone is available for this domain"
         result = max(matches, key=lambda item: len(item[0]))
         self._zones[name] = result
-        return result
+        return result, ""
 
     def get_zone_for_domain(self, domain):
-        result = self._resolve(domain)
+        result, _ = self._resolve(domain)
         return result[0] if result else None
 
     def _records(self, service_id, record_name=None, record_value=None):
@@ -191,11 +202,17 @@ class Active24DnsProvider(BaseDnsProvider):
         ok, data, message = self._request("GET", f"/v2/service/{service_id}/dns/record", params=params)
         if not ok:
             return None, message
-        if isinstance(data, list):
-            return data, ""
         if isinstance(data, dict):
-            return next((data[key] for key in ("records", "data", "items") if isinstance(data.get(key), list)), []), ""
-        return [], ""
+            data = next((data[key] for key in ("records", "data", "items") if isinstance(data.get(key), list)), None)
+        if not isinstance(data, list) or not all(
+            isinstance(record, dict)
+            and isinstance(record.get("type"), str) and record["type"]
+            and isinstance(record.get("name"), str)
+            and (record["type"] != "TXT" or isinstance(self._value(record), str))
+            for record in data
+        ):
+            return None, "Invalid response from ACTIVE24 API"
+        return data, ""
 
     @staticmethod
     def _value(record):
@@ -215,9 +232,9 @@ class Active24DnsProvider(BaseDnsProvider):
         return self.get_relative_record_name(self._domain(record_name), zone).rstrip(".")
 
     def create_txt_record(self, domain, record_name, record_value, ttl=300):
-        resolved = self._resolve(domain)
-        if not resolved:
-            return False, "No ACTIVE24 DNS zone is available for this domain"
+        resolved, message = self._resolve(domain)
+        if resolved is None:
+            return False, message
         zone, service_id = resolved
         name = self._relative(record_name, zone)
         records, message = self._records(service_id, name, record_value)
@@ -232,9 +249,9 @@ class Active24DnsProvider(BaseDnsProvider):
     def delete_txt_record(self, domain, record_name, record_value=None):
         if not record_value:
             return False, "ACTIVE24 cleanup requires the DNS TXT challenge value"
-        resolved = self._resolve(domain)
-        if not resolved:
-            return True, "TXT record is already absent"
+        resolved, message = self._resolve(domain)
+        if resolved is None:
+            return False, message
         zone, service_id = resolved
         name = self._relative(record_name, zone)
         records, message = self._records(service_id, name, record_value)

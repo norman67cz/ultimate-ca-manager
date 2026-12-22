@@ -82,6 +82,51 @@ def test_create_and_exact_cleanup(provider, monkeypatch):
     assert provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "missing") == (True, "TXT record is already absent")
 
 
+@pytest.mark.parametrize(("reply", "error"), [
+    (Response(500, {}), "ACTIVE24 API error (HTTP 500)"),
+    (requests.Timeout(), "ACTIVE24 API timeout"),
+    (requests.ConnectionError(), "ACTIVE24 API is unavailable"),
+    (Response(200, ValueError()), "Invalid response from ACTIVE24 API"),
+    (Response(200, {}), "Invalid response from ACTIVE24 API"),
+    (Response(200, {"items": [{"serviceName": "domain", "name": "example.cz"}]}),
+     "Invalid response from ACTIVE24 API"),
+    (Response(200, {"items": []}), "No ACTIVE24 DNS zone is available for this domain"),
+])
+def test_cleanup_cannot_confirm_absence_without_resolving_zone(provider, reply, error):
+    provider.session.request = Mock(side_effect=[reply])
+    result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+    assert result == (False, error)
+    assert provider.session.request.call_count == 1
+
+
+@pytest.mark.parametrize("body", [
+    None,
+    {},
+    {"records": None},
+    [{"type": "TXT", "name": "_acme-challenge"}],
+])
+def test_cleanup_rejects_incomplete_record_listing(provider, body):
+    provider.session.request = Mock(side_effect=[
+        Response(200, {"items": [{"serviceName": "domain", "name": "example.cz", "id": 7}]}),
+        Response(200, body),
+    ])
+    result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+    assert result == (False, "Invalid response from ACTIVE24 API")
+    assert provider.session.request.call_count == 2
+
+
+def test_cleanup_is_idempotent_after_a_complete_empty_listing(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(200, {"items": [{"serviceName": "domain", "name": "example.cz", "id": 7}]}),
+        Response(200, {"records": []}),
+        Response(200, {"records": []}),
+    ])
+    for _ in range(2):
+        result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+        assert result == (True, "TXT record is already absent")
+    assert provider.session.request.call_count == 3
+
+
 @pytest.mark.parametrize("status,message", [(401, "Invalid ACTIVE24 credentials"), (403, "Invalid ACTIVE24 credentials"),
                                              (429, "ACTIVE24 API rate limit reached"), (500, "ACTIVE24 API error")])
 def test_http_errors_are_safe(provider, monkeypatch, status, message):
@@ -158,8 +203,8 @@ def test_active24_live_create_and_cleanup():
     try:
         success, message = provider.create_txt_record(zone, record_name, value)
         assert success, message
-        resolved = provider._resolve(zone)
-        assert resolved is not None
+        resolved, message = provider._resolve(zone)
+        assert resolved is not None, message
         records, message = provider._records(resolved[1])
         assert records is not None, message
         assert any(record.get("name") == label and provider._value(record) == value for record in records)
