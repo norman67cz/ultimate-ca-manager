@@ -10478,6 +10478,17 @@
     }
   },
   "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "API キー"
+      },
+      "api_secret": {
+        "label": "API シークレット"
+      },
+      "api_base_url": {
+        "label": "API ベース URL（詳細設定）"
+      }
+    },
     "custom_command": {
       "create_command": {
         "label": "TXT レコード作成コマンド",

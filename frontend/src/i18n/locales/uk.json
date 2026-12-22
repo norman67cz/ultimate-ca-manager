@@ -11122,6 +11122,17 @@
     }
   },
   "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "Ключ API"
+      },
+      "api_secret": {
+        "label": "Секрет API"
+      },
+      "api_base_url": {
+        "label": "Базова URL-адреса API (розширені налаштування)"
+      }
+    },
     "custom_command": {
       "create_command": {
         "label": "Команда створення запису TXT",

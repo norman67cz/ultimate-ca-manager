@@ -10478,6 +10478,17 @@
     }
   },
   "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "Clé API"
+      },
+      "api_secret": {
+        "label": "Secret API"
+      },
+      "api_base_url": {
+        "label": "URL de base de l’API (avancé)"
+      }
+    },
     "custom_command": {
       "create_command": {
         "label": "Commande de création de l’enregistrement TXT",

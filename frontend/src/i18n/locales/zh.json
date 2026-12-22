@@ -10478,6 +10478,17 @@
     }
   },
   "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "API 密钥"
+      },
+      "api_secret": {
+        "label": "API 机密"
+      },
+      "api_base_url": {
+        "label": "API 基础 URL（高级）"
+      }
+    },
     "custom_command": {
       "create_command": {
         "label": "创建 TXT 记录的命令",
