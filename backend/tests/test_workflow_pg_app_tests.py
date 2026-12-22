@@ -57,7 +57,7 @@ def test_the_shards_together_are_every_test_file_once(n):
 def test_the_pg_shards_together_are_the_listed_files_once():
     listed = sorted({f'tests/{f.name}' for p in _step_patterns()
                      for f in (ROOT / 'backend').glob(p)})
-    dealt = [f for k in (1, 2, 3) for f in _shard(k, 3, str(LIST))]
+    dealt = [f for part in _job_shards('test-backend-postgres-app') for f in part]
     assert listed and sorted(dealt) == listed
 
 

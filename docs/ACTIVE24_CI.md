@@ -115,7 +115,7 @@ Velký kandidátní archiv má retenci 14 dní; release scan/gate/publikační e
 
 ## Shoda regresních a runtime Python závislostí
 
-Autoritou je `runtime-python.json` z `/opt/ucm/venv/bin/python` skutečného kandidáta, nikoli odhad z requirements. Každý níže uvedený úspěšný job ukládá inventář svého testovacího interpreteru po testech. Generátor odvodí očekávané sloty z upstream matice; současné L3 vyžaduje všech 21 inventářů, L2 šest. Změnu neznámé struktury matice generátor odmítne.
+Autoritou je `runtime-python.json` z `/opt/ucm/venv/bin/python` skutečného kandidáta, nikoli odhad z requirements. Každý níže uvedený úspěšný job ukládá inventář svého testovacího interpreteru po testech. Generátor odvodí očekávané sloty z upstream matice; současné L3 vyžaduje všech 22 inventářů, L2 šest. Změnu neznámé struktury matice generátor odmítne.
 
 | Autoritativní job | Profil | L3 sloty | Požadavek |
 |---|---|---:|---|
