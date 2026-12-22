@@ -10,7 +10,7 @@ import pytest
 from models import db, User
 from models.sso import SSOProvider, SSOSession
 
-GITHUB_ADDRESS = '140.82.112.5'
+GITHUB_ADDRESS = '203.0.113.10'
 ENTRA = 'https://login.microsoftonline.com/{tenant}'
 
 
@@ -78,7 +78,6 @@ class _Resp:
 def github(app, monkeypatch):
     """A provider as the GitHub preset saves it: no ID token, verification off."""
     from api.v2.sso import login_routes
-    from utils import ssrf_protection
 
     with app.app_context():
         others = step_aside('oauth2')
@@ -95,28 +94,22 @@ def github(app, monkeypatch):
         db.session.commit()
         pid = row.id
 
-    # The SSRF guard resolves the host: pin it to a public address, whatever the runner's DNS says
-    import socket
-    real = socket.getaddrinfo
-    monkeypatch.setattr(socket, 'getaddrinfo', lambda host, *a, **k: (
-        [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (GITHUB_ADDRESS, 0))]
-        if host in ('api.github.com', 'github.com') else real(host, *a, **k)))
-
-    state = {}
-    original_resolve = ssrf_protection.socket.getaddrinfo
+    # Resolve only the mocked GitHub endpoints while exercising the real target guard.
+    state = {'userinfo_address': GITHUB_ADDRESS}
+    original_resolve = socket.getaddrinfo
 
     def resolve(host, port, *args, **kwargs):
         if host in {'github.com', 'api.github.com'}:
-            address = state['userinfo_address'] if host == 'api.github.com' else '203.0.113.10'
+            address = state['userinfo_address'] if host == 'api.github.com' else GITHUB_ADDRESS
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (address, port or 0))]
         return original_resolve(host, port, *args, **kwargs)
 
-    monkeypatch.setattr(ssrf_protection.socket, 'getaddrinfo', resolve)
+    monkeypatch.setattr(socket, 'getaddrinfo', resolve)
     monkeypatch.setattr(login_routes, 'safe_request_post',
                         lambda *_a, **_k: _Resp({'access_token': 'gho_example', 'scope': 'read:user'}))
     monkeypatch.setattr(login_routes, 'safe_request_get', lambda *_a, **_k: _Resp(state['userinfo']))
 
-    def login(userinfo, *, userinfo_address='203.0.113.10', client=None):
+    def login(userinfo, *, userinfo_address=GITHUB_ADDRESS, client=None):
         state['userinfo'] = dict(userinfo)
         state['userinfo_address'] = userinfo_address
         if client is None:
