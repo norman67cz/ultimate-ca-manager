@@ -11,6 +11,7 @@ export UCM_ENV=test UCM_DEV_MODE=true HTTP_REDIRECT=false CSRF_DISABLED=true
 export SECRET_KEY=active24-isolated-test-only INITIAL_ADMIN_PASSWORD=changeme123
 mode=${1:?usage: validate-active24.sh MODE [SHARD]}
 shard=${2:-1}
+pg_app_shards=4
 pytest_run() { (cd backend; "$PYTHON" -m pytest --tb=short "$@"); }
 sharded() {
   local count=$1 list=$2 distribution=$3 files
@@ -42,7 +43,7 @@ case "$mode" in
         tests/test_migration_runner_pg.py tests/test_scep_intune_ca_lock_pg.py ;;
       *) echo 'Unknown PG partition' >&2; exit 2 ;;
     esac ;;
-  pg-app) : "${UCM_TEST_APP_PG_URL:?isolated PG application database required}"; sharded 3 ../scripts/ci/pg-app-tests.txt serial ;;
+  pg-app) : "${UCM_TEST_APP_PG_URL:?isolated PG application database required}"; sharded "$pg_app_shards" ../scripts/ci/pg-app-tests.txt serial ;;
   ha)
     : "${UCM_TEST_PG_URL:?isolated unprivileged PG service required}"
     export UCM_TEST_HA=1
@@ -75,7 +76,7 @@ case "$mode" in
     if [[ "$mode" = full ]]; then
       for part in 1 2 3 4 5 6 7; do "$ROOT/scripts/ci/validate-active24.sh" faults "$part"; done
       "$ROOT/scripts/ci/validate-active24.sh" sequential
-      for part in 1 2 3; do "$ROOT/scripts/ci/validate-active24.sh" pg-app "$part"; done
+      for ((part=1; part<=pg_app_shards; part++)); do "$ROOT/scripts/ci/validate-active24.sh" pg-app "$part"; done
       for part in crash-crl jobs restore rest; do "$ROOT/scripts/ci/validate-active24.sh" ha "$part"; done
     fi
     echo 'Test profile complete; Docker/FIPS build, image scan and smoke are separate required build stages.' ;;

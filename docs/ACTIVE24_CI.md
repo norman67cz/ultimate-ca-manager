@@ -124,7 +124,7 @@ Autoritou je `runtime-python.json` z `/opt/ucm/venv/bin/python` skutečného kan
 | `test-backend-faults` | base | 7 | Stejný požadavek pro každý fault shard. |
 | `test-backend-sequential` | base | 1 | Stejný požadavek; testovací doplňky mohou být navíc. |
 | `test-backend-postgres` | base | 2 | Oba upstream testovací profily. |
-| `test-backend-postgres-app` | base | 3 | Každý aplikační PostgreSQL shard. |
+| `test-backend-postgres-app` | base | 4 | Každý aplikační PostgreSQL shard. |
 | `test-ha-bench` | base | 4 | Každý HA shard. |
 | `test-e2e` | base | 1 | Python prostředí serveru browser testů. |
 

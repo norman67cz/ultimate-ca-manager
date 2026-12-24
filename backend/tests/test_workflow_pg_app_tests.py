@@ -361,3 +361,48 @@ def test_apt_install_installs_from_the_sources_it_updated(tmp_path):
     update, install = run.stdout.strip().splitlines()
     assert 'update' in update and 'install -y some-package' in install
     assert all('Dir::Etc::sourceparts=' in line for line in (update, install))
+
+
+def test_local_pg_app_selection_matches_both_workflows(tmp_path):
+    import shutil
+
+    stub = tmp_path / 'python'
+    stub.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@"\n')
+    stub.chmod(0o700)
+    env = {**os.environ, 'PYTHON': str(stub), 'UCM_TEST_APP_PG_URL': 'selection-only'}
+    runner = ROOT / 'scripts/ci/validate-active24.sh'
+    expected = []
+    actual = []
+    for job_file in ('tests.yml', 'active24-tests.yml'):
+        job = load(job_file)['jobs']['test-backend-postgres-app']
+        shards = job['strategy']['matrix']['shard']
+        assert shards == [1, 2, 3, 4]
+        command, = (line.strip() for step in job['steps']
+                    for line in step.get('run', '').splitlines() if 'shard-tests.sh' in line)
+        assert 'matrix.shard }} '+str(len(shards))+' ' in command
+        expected.append([_shard(n, len(shards), str(LIST)) for n in shards])
+    for n in range(1, 6):
+        result = subprocess.run([runner, 'pg-app', str(n)], env=env, text=True, capture_output=True)
+        if n == 5:
+            assert result.returncode == 2 and not result.stdout
+        else:
+            assert result.returncode == 0, result.stderr
+            args = result.stdout.splitlines()
+            assert args[:4] == ['-m', 'pytest', '--tb=short', '--durations=30']
+            actual.append(args[4:])
+    assert actual == expected[0] == expected[1]
+    listed = {path for pattern in _step_patterns()
+              for path in (str(p.relative_to(ROOT / 'backend')) for p in (ROOT / 'backend').glob(pattern))}
+    flattened = [path for shard in actual for path in shard]
+    assert len(flattened) == len(set(flattened)) and set(flattened) == listed
+
+    scripts = tmp_path / 'scripts/ci'
+    scripts.mkdir(parents=True)
+    full = scripts / 'full.sh'
+    shutil.copyfile(runner, full)
+    wrapper = scripts / 'validate-active24.sh'
+    wrapper.write_text('#!/bin/sh\nprintf \'%s %s\\n\' "$1" "$2"\n')
+    wrapper.chmod(0o700)
+    calls = subprocess.check_output(['bash', str(full), 'full'], text=True).splitlines()
+    assert [line for line in calls if line.startswith('pg-app ')] == [
+        f'pg-app {n}' for n in range(1, 5)]
