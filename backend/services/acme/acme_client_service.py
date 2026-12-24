@@ -42,7 +42,7 @@ from utils.ca_profile import default_digest_for_key_type
 from utils.signing_hash import HASH_BY_NAME, signing_hash_for
 from utils.san_parse import strip_wildcard
 from services.acme.dns_txt_lock import txt_record_lock
-from services.acme.single_txt_value import apex_and_wildcard_refusal, keep_for_another_order, txt_lock_name
+from services.acme.single_txt_value import apex_and_wildcard_refusal, holds_one_value, keep_for_another_order, txt_lock_name
 from services.acme.order_lease import LEASE_LOST
 from services.acme import compromised_keys
 from utils.kept_keys import KEY_KEPT, key_kept
@@ -2082,11 +2082,11 @@ class AcmeClientService:
                     continue
                 name = challenge['dns_txt_name']
                 lock_name = txt_lock_name(provider, name)
-                target = (lock_name,) if getattr(provider, 'SINGLE_TXT_VALUE', False) else (lock_name, value)
+                target = (lock_name,) if holds_one_value(provider) else (lock_name.lower().rstrip('.'), value)
                 if target in attempted:
                     continue
                 try:
-                    with txt_record_lock(lock_name):
+                    with txt_record_lock(lock_name, required=True):
                         if keep_for_another_order(provider, name, getattr(order, 'id', None)):
                             attempted.add(target)
                             continue
@@ -2102,7 +2102,7 @@ class AcmeClientService:
                 except Exception as exc:
                     logger.warning("DNS cleanup stopped: TXT lock or order sharing check raised %s",
                                    type(exc).__name__)
-                    return False, "DNS cleanup stopped: TXT lock or order sharing check failed"
+                    return False, "; ".join([*failed, "DNS cleanup stopped: TXT lock or order sharing check failed"])
                 if isinstance(result, tuple) and not result[0]:
                     logger.warning("DNS cleanup of %s failed: %s", name, result[1])
                     failed.append(result[1] if len(challenges) == 1 else "DNS cleanup refused for " + name)

@@ -18,7 +18,7 @@ def held():
     names = []
 
     @contextmanager
-    def _recording(name):
+    def _recording(name, *, required=False):
         names.append(name)
         yield
         names.remove(name)

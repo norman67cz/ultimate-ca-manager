@@ -63,3 +63,39 @@ def test_alias_after_uncertain_delete_is_not_repeated(monkeypatch):
     ok,_=AcmeClientService.cleanup_dns_challenge(item)
     assert not ok
     assert [c.kwargs['domain'] for c in provider.delete_txt_record.call_args_list] == ['one.invalid','other.invalid']
+
+
+def test_previous_failure_survives_lock_failure(monkeypatch):
+    from contextlib import contextmanager
+    provider=Mock(SINGLE_TXT_VALUE=False)
+    provider.single_value_key.side_effect=lambda n:n.lower().rstrip('.')
+    provider.delete_txt_record.return_value=False,'refused'
+    monkeypatch.setattr(module.db.session,'get',lambda *_: SimpleNamespace(provider_type='cloudflare'))
+    monkeypatch.setattr(module,'saved_credentials',lambda *_: {})
+    monkeypatch.setattr(module,'create_provider',lambda *_: provider)
+    monkeypatch.setattr(module,'keep_for_another_order',lambda *_: False)
+    @contextmanager
+    def lock(name,*,required=False):
+        assert required
+        if name.endswith('two.invalid'):raise RuntimeError('synthetic private lock message')
+        yield
+    monkeypatch.setattr(module,'txt_record_lock',lock)
+    result=AcmeClientService.cleanup_dns_challenge(order(['one.invalid','two.invalid','three.invalid']))
+    assert result[0] is False and 'one.invalid' in result[1] and 'lock or order sharing' in result[1]
+    assert 'synthetic private lock message' not in result[1]
+    assert provider.delete_txt_record.call_count==1
+
+
+def test_equivalent_name_alias_and_distinct_value(monkeypatch):
+    provider=Mock(SINGLE_TXT_VALUE=False)
+    provider.single_value_key.side_effect=lambda n:n.lower().rstrip('.')
+    provider.delete_txt_record.side_effect=[(False,'refused'),(True,'ok')]
+    monkeypatch.setattr(module.db.session,'get',lambda *_: SimpleNamespace(provider_type='cloudflare'))
+    monkeypatch.setattr(module,'saved_credentials',lambda *_: {})
+    monkeypatch.setattr(module,'create_provider',lambda *_: provider)
+    monkeypatch.setattr(module,'keep_for_another_order',lambda *_: False)
+    item=order(['one.invalid','alias.invalid','distinct.invalid'])
+    item.challenges_dict['alias.invalid']={'dns_txt_name':'_ACME-CHALLENGE.ONE.INVALID.','dns_txt_value':'value-one.invalid'}
+    item.challenges_dict['distinct.invalid']={'dns_txt_name':'_ACME-CHALLENGE.ONE.INVALID.','dns_txt_value':'VALUE-one.invalid'}
+    assert AcmeClientService.cleanup_dns_challenge(item)[0] is False
+    assert [c.kwargs['domain'] for c in provider.delete_txt_record.call_args_list]==['one.invalid','distinct.invalid']
