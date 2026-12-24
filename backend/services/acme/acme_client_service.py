@@ -2072,23 +2072,45 @@ class AcmeClientService:
             provider = create_provider(dns_provider_model.provider_type, credentials)
             
             challenges = order.challenges_dict
+            failed = []
+            attempted = set()
             for domain, challenge in challenges.items():
                 value = challenge.get('dns_txt_value')
                 if not value:
                     # Deleting by name alone would take other orders' values with it
                     logger.warning("DNS cleanup skipped for %s: no TXT value recorded", challenge['dns_txt_name'])
                     continue
-                with txt_record_lock(txt_lock_name(provider, challenge['dns_txt_name'])):
-                    if keep_for_another_order(provider, challenge['dns_txt_name'], getattr(order, 'id', None)):
-                        continue
-                    result = provider.delete_txt_record(
-                        domain=strip_wildcard(domain),
-                        record_name=challenge['dns_txt_name'],
-                        record_value=value,
-                    )
+                name = challenge['dns_txt_name']
+                lock_name = txt_lock_name(provider, name)
+                target = (lock_name,) if getattr(provider, 'SINGLE_TXT_VALUE', False) else (lock_name, value)
+                if target in attempted:
+                    continue
+                try:
+                    with txt_record_lock(lock_name):
+                        if keep_for_another_order(provider, name, getattr(order, 'id', None)):
+                            attempted.add(target)
+                            continue
+                        # Do not repeat an ambiguous deletion through an alias.
+                        attempted.add(target)
+                        try:
+                            result = provider.delete_txt_record(
+                                domain=strip_wildcard(domain), record_name=name, record_value=value)
+                        except Exception as exc:
+                            logger.warning("DNS cleanup of %s raised %s", name, type(exc).__name__)
+                            failed.append("DNS cleanup failed for " + name)
+                            continue
+                except Exception as exc:
+                    logger.warning("DNS cleanup stopped: TXT lock or order sharing check raised %s",
+                                   type(exc).__name__)
+                    return False, "DNS cleanup stopped: TXT lock or order sharing check failed"
                 if isinstance(result, tuple) and not result[0]:
-                    logger.warning("DNS cleanup of %s failed: %s", challenge['dns_txt_name'], result[1])
-                    return False, result[1]
+                    logger.warning("DNS cleanup of %s failed: %s", name, result[1])
+                    failed.append(result[1] if len(challenges) == 1 else "DNS cleanup refused for " + name)
+                elif not isinstance(result, tuple) or not result[0]:
+                    failed.append("DNS cleanup returned an invalid result for " + name)
+
+            if failed:
+                return False, "; ".join(failed)
             
             return True, "DNS records cleaned up"
             
