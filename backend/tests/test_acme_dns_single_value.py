@@ -328,7 +328,7 @@ def test_the_txt_lock_is_taken_on_the_single_value_key(rows, monkeypatch):
     held = []
 
     @contextmanager
-    def recording(name):
+    def recording(name, *, required=False):
         held.append(name)
         yield
     for module, attr in ((client_mod, 'txt_record_lock'), (proxy_mod, '_txt_record_lock'),

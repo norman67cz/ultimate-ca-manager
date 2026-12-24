@@ -78,7 +78,8 @@ def txt_record_lock(record_name, *, required=False):
         try:
             stack.enter_context(process_lock(
                 Path(Config.DATA_DIR) / f'.acme_dns_txt-{digest}.lock', timeout=LOCK_WAIT_SECONDS,
-                purpose='publishing a dns-01 TXT record', subject='DNS TXT update'))
+                purpose='publishing a dns-01 TXT record', subject='DNS TXT update',
+                fail_open=not required))
         except LockBusyError:
             if required:
                 raise

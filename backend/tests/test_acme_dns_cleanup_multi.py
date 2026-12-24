@@ -99,3 +99,31 @@ def test_equivalent_name_alias_and_distinct_value(monkeypatch):
     item.challenges_dict['distinct.invalid']={'dns_txt_name':'_ACME-CHALLENGE.ONE.INVALID.','dns_txt_value':'VALUE-one.invalid'}
     assert AcmeClientService.cleanup_dns_challenge(item)[0] is False
     assert [c.kwargs['domain'] for c in provider.delete_txt_record.call_args_list]==['one.invalid','distinct.invalid']
+
+
+def test_required_local_lock_refuses_contention(monkeypatch, tmp_path):
+    import hashlib
+    import subprocess
+    import sys
+    from services.acme import dns_txt_lock
+    from utils.process_lock import LockBusyError
+    monkeypatch.setattr(dns_txt_lock, '_cluster_wide', lambda: False)
+    monkeypatch.setattr(dns_txt_lock.Config, 'DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(dns_txt_lock, 'LOCK_WAIT_SECONDS', 0)
+    name = '_acme-challenge.example.invalid'
+    digest = hashlib.sha256(name.lower().encode()).hexdigest()[:16]
+    path = tmp_path / f'.acme_dns_txt-{digest}.lock'
+    code = ("import fcntl,sys; f=open(sys.argv[1],'a+'); "
+            "fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()")
+    child = subprocess.Popen([sys.executable, '-c', code, str(path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == 'ready'
+        with pytest.raises(LockBusyError):
+            with dns_txt_lock.txt_record_lock(name, required=True):
+                pytest.fail('A held TXT target must not be deleted')
+    finally:
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+    with dns_txt_lock.txt_record_lock(name, required=True):
+        pass
