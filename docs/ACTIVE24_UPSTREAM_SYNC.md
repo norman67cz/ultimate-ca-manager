@@ -1,9 +1,13 @@
 # Maintaining the ACTIVE24 fork
 
-The upstream base of deployed ACTIVE24 3.8.3 is UCM 3.8 commit
-`42fc09d2180ea469f58fe53efa81df308bc98524`. Fork main at the start of this work is
-`3d2542dd3e2487b967a96d9b8840df33af72743c`. A newer remote main is not the base of
-an already deployed release. Record both explicitly.
+The deployed ACTIVE24 3.10.0 release is based on upstream UCM v3.10.
+UCM v3.11 is the target of the current local integration candidate.
+Record the deployed fork SHA, its upstream base and the candidate SHA separately.
+A newer remote main does not change the base of an already deployed release.
+
+Historically, ACTIVE24 3.8.3 was based on upstream commit
+`42fc09d2180ea469f58fe53efa81df308bc98524`. Fork main at the start of
+that work was `3d2542dd3e2487b967a96d9b8840df33af72743c`.
 
 ## Historical thin-fork checkpoint (2026-12-18)
 
