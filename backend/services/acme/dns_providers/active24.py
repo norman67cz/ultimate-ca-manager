@@ -25,6 +25,8 @@ class Active24DnsProvider(BaseDnsProvider):
     OPTIONAL_CREDENTIALS = ["api_base_url"]
     DEFAULT_BASE_URL = "https://rest.active24.cz"
     TIMEOUT = (5, 30)
+    MAX_RECORD_PAGES = 100
+    INVALID_RESPONSE = "Invalid response from ACTIVE24 API"
 
     def __init__(self, credentials: Dict[str, Any]):
         super().__init__(credentials)
@@ -65,6 +67,8 @@ class Active24DnsProvider(BaseDnsProvider):
         except requests.RequestException as exc:
             logger.warning("ACTIVE24 API request failed: %s", self.redact_secrets(exc))
             return False, None, "ACTIVE24 API is unavailable"
+        if response.status_code == 206:
+            return False, None, "Incomplete response from ACTIVE24 API (HTTP 206)"
         if response.status_code in (401, 403):
             return False, None, "Invalid ACTIVE24 credentials"
         if response.status_code == 429:
@@ -153,12 +157,24 @@ class Active24DnsProvider(BaseDnsProvider):
             return None, message
         if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             return None, "Invalid response from ACTIVE24 API"
+        items = payload["items"]
+        # The public v1 example documents an unpaged result. It does not
+        # specify request parameters or total-count semantics for a finite page.
+        if "pager" in payload:
+            pager = payload["pager"]
+            if (not isinstance(pager, dict) or type(pager.get("page")) is not int
+                    or pager["page"] != 1 or "pagesize" not in pager or pager["pagesize"] is not None
+                    or type(pager.get("items")) is not int or pager["items"] != len(items)):
+                return None, "Cannot verify completeness of ACTIVE24 v1 service listing"
         services = []
-        for item in payload["items"]:
-            if not isinstance(item, dict) or not item.get("serviceName"):
-                return None, "Invalid response from ACTIVE24 API"
-            if item["serviceName"] != "domain":
+        zones = set()
+        service_ids = set()
+        for item in items:
+            service_type = item.get("serviceName") if isinstance(item, dict) else None
+            if service_type in ("hosting", "The Hosting"):
                 continue
+            if service_type != "domain":
+                return None, "Cannot identify service type in ACTIVE24 v1 listing"
             name, service_id = item.get("name"), item.get("id")
             if (not isinstance(name, str) or not name.strip()
                     or type(service_id) not in (int, str) or not str(service_id).strip()):
@@ -167,9 +183,12 @@ class Active24DnsProvider(BaseDnsProvider):
                 zone = self._domain(name)
             except UnicodeError:
                 return None, "Invalid response from ACTIVE24 API"
-            if not zone:
-                return None, "Invalid response from ACTIVE24 API"
-            services.append((zone, str(service_id)))
+            identity = str(service_id)
+            if not zone or zone in zones or identity in service_ids:
+                return None, self.INVALID_RESPONSE
+            zones.add(zone)
+            service_ids.add(identity)
+            services.append((zone, identity))
         return services, ""
 
     def _resolve(self, domain):
@@ -199,11 +218,63 @@ class Active24DnsProvider(BaseDnsProvider):
             params["filters[name]"] = record_name
         if record_value is not None:
             params["filters[content]"] = record_value
-        ok, data, message = self._request("GET", f"/v2/service/{service_id}/dns/record", params=params)
-        if not ok:
-            return None, message
-        if isinstance(data, dict):
-            data = next((data[key] for key in ("records", "data", "items") if isinstance(data.get(key), list)), None)
+        path = f"/v2/service/{service_id}/dns/record"
+        records, ids = [], set()
+        expected = page_shape = None
+        # Let the server select the first page. Its returned currentPage
+        # establishes the index base for this snapshot (0 or 1).
+        for _ in range(self.MAX_RECORD_PAGES):
+            ok, payload, message = self._request("GET", path, params=params)
+            if not ok:
+                return None, message
+            data, page = self._record_page(payload)
+            if data is None or (expected is not None and page is None):
+                return None, self.INVALID_RESPONSE
+            for record in data:
+                identity = self._record_id(record)
+                if identity is not None:
+                    if identity in ids:
+                        return None, "Duplicate record ID in ACTIVE24 DNS listing"
+                    ids.add(identity)
+                elif page is not None:
+                    return None, self.INVALID_RESPONSE
+            if page is None:
+                return data, ""
+            current, size, pages, total = page
+            if expected is None:
+                if current not in (0, 1) or pages > self.MAX_RECORD_PAGES:
+                    return None, "Cannot verify completeness of ACTIVE24 DNS listing"
+                page_shape = size, pages, total
+            elif current != expected or (size, pages, total) != page_shape:
+                return None, "Inconsistent pagination in ACTIVE24 DNS listing"
+            remaining = total - len(records)
+            if len(data) != min(size, remaining):
+                return None, "Incomplete page in ACTIVE24 DNS listing"
+            records.extend(data)
+            if len(records) == total:
+                return records, ""
+            expected = current + 1
+            params = {**params, "page": expected, "rowsPerPage": size}
+        return None, "Cannot verify completeness of ACTIVE24 DNS listing"
+
+    def _record_page(self, payload):
+        page = None
+        data = payload
+        if isinstance(payload, dict):
+            lists = [payload[key] for key in ("records", "data", "items") if key in payload]
+            if len(lists) != 1 or any(key in payload for key in ("pager", "pagination", "next", "nextPage")):
+                return None, None
+            data = lists[0]
+            keys = ("currentPage", "rowsPerPage", "totalPages", "totalRecords")
+            if any(key in payload for key in keys):
+                page = tuple(payload.get(key) for key in keys)
+                if "data" not in payload or any(type(value) is not int for value in page):
+                    return None, None
+                _, size, pages, total = page
+                if size <= 0 or total < 0:
+                    return None, None
+                if pages != (total + size - 1) // size and not (total == 0 and pages == 1):
+                    return None, None
         if not isinstance(data, list) or not all(
             isinstance(record, dict)
             and isinstance(record.get("type"), str) and record["type"]
@@ -211,8 +282,18 @@ class Active24DnsProvider(BaseDnsProvider):
             and (record["type"] != "TXT" or isinstance(self._value(record), str))
             for record in data
         ):
-            return None, "Invalid response from ACTIVE24 API"
-        return data, ""
+            return None, None
+        return data, page
+
+    @staticmethod
+    def _record_id(record):
+        for key in ("id", "record_id", "recordId"):
+            if key in record:
+                value = record[key]
+                if type(value) in (str, int) and str(value).strip():
+                    return str(value)
+                return None
+        return None
 
     @staticmethod
     def _value(record):
@@ -258,11 +339,11 @@ class Active24DnsProvider(BaseDnsProvider):
         if records is None:
             return False, message
         matches = self._matching_txt_records(records, name, record_value)
-        for record in matches:
-            record_id = record.get("id") or record.get("record_id") or record.get("recordId")
-            if record_id is None:
-                logger.warning("ACTIVE24 TXT record response lacks a record ID for cleanup")
-                return False, "Invalid response from ACTIVE24 API"
+        ids = [self._record_id(record) for record in matches]
+        if None in ids:
+            logger.warning("ACTIVE24 TXT record response lacks a record ID for cleanup")
+            return False, self.INVALID_RESPONSE
+        for record_id in ids:
             ok, _, message = self._request("DELETE", f"/v2/service/{service_id}/dns/record/{record_id}")
             if not ok:
                 return False, message

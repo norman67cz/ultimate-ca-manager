@@ -365,3 +365,116 @@ def test_validation_detail_redacts_txt_value_from_list_filter(provider, caplog):
     assert 'content: Invalid ***' in message
     assert token not in message
     assert token not in caplog.text
+
+
+def _dns_page(number, total, records, size=1):
+    return {"currentPage": number, "rowsPerPage": size, "totalPages": total,
+            "totalRecords": total, "data": records}
+
+
+def _dns_record(identifier, value="challenge", name="_acme-challenge"):
+    return {"id": identifier, "type": "TXT", "name": name, "content": value}
+
+
+def _dns_service(identifier=7, name="example.cz"):
+    return {"serviceName": "domain", "name": name, "id": identifier}
+
+
+def _dns_calls(provider):
+    return [(args[0], args[1].removeprefix(provider.base_url), kwargs['params'])
+            for args, kwargs in provider.session.request.call_args_list]
+
+
+@pytest.mark.parametrize('first', [0, 1])
+def test_paginated_cleanup_collects_matches_before_deleting(provider, first):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(first, 4, [_dns_record(1, 'other')])),
+        Response(data=_dns_page(first + 1, 4, [_dns_record(2)])),
+        Response(data=_dns_page(first + 2, 4, [_dns_record(3, name='other')])),
+        Response(data=_dns_page(first + 3, 4, [_dns_record(4)])),
+        Response(status=204, content=False), Response(status=204, content=False),
+    ])
+    assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    calls = _dns_calls(provider)
+    assert [method for method, _, _ in calls] == ['GET'] * 5 + ['DELETE'] * 2
+    assert [path.rsplit('/', 1)[-1] for _, path, _ in calls[-2:]] == ['2', '4']
+    filters = calls[1][2]
+    assert filters == {'filters[type][0]':'TXT', 'filters[name]':'_acme-challenge', 'filters[content]':'challenge'}
+    assert [params for _, _, params in calls[2:5]] == [
+        dict(filters, page=n, rowsPerPage=1) for n in range(first + 1, first + 4)]
+
+
+def test_paginated_create_checks_later_matching_value(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 2, [_dns_record(1, 'other')])),
+        Response(data=_dns_page(2, 2, [_dns_record(2)])),
+    ])
+    assert provider.create_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge') == (
+        True, 'TXT record already exists')
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 3
+
+
+@pytest.mark.parametrize('second', [
+    Response(status=500, data={}),
+    Response(status=206, data=[]),
+    Response(data=_dns_page(1, 2, [_dns_record(2)])),
+    Response(data=_dns_page(3, 2, [_dns_record(2)])),
+    Response(data=_dns_page(2, 3, [_dns_record(2)])),
+    Response(data=_dns_page(2, 2, [_dns_record(1)])),
+    Response(data=_dns_page(2, 2, [])),
+])
+def test_uncertain_second_page_cannot_mutate_dns(provider, second):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 2, [_dns_record(1)])),
+        second,
+    ])
+    assert not provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 3
+
+
+@pytest.mark.parametrize('reply', [
+    Response(status=206, data=[]),
+    Response(data={'data': [], 'records': [_dns_record(1)]}),
+    Response(data={'data': [], 'currentPage': 1}),
+    Response(data=_dns_page(1, 101, [_dns_record(1)])),
+])
+def test_incomplete_listing_never_confirms_absence(provider, reply):
+    provider.session.request = Mock(side_effect=[Response(data={"items": [_dns_service()]}), reply])
+    assert not provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 2
+
+
+def test_paginated_empty_listing_is_idempotent(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 0, [])),
+    ])
+    assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge') == (
+        True, 'TXT record is already absent')
+
+
+def test_mixed_services_select_longest_zone(provider):
+    provider.session.request = Mock(return_value=Response(data={
+        "items": [{"serviceName": "The Hosting"}, _dns_service(), _dns_service(8, "sub.example.cz")],
+        "pager": {"page": 1, "pagesize": None, "items": 3},
+    }))
+    assert provider.get_zone_for_domain('host.sub.example.cz') == 'sub.example.cz'
+
+
+@pytest.mark.parametrize('item', [{}, {"serviceName": "localized domain description"}])
+def test_ambiguous_service_is_not_skipped(provider, item):
+    provider.session.request = Mock(return_value=Response(data={"items": [_dns_service(), item]}))
+    assert provider.get_zone_for_domain('host.sub.example.cz') is None
+    assert not provider._zones
+
+
+def test_service_page_may_hide_more_specific_zone(provider):
+    first = {"items": [_dns_service()], "pager": {"page": 1, "pagesize": 1, "items": 2}}
+    second = {"items": [_dns_service(8, "sub.example.cz")], "pager": {"page": 2, "pagesize": 1, "items": 2}}
+    provider.session.request = Mock(side_effect=[Response(data=first), Response(data=second)])
+    assert not provider.delete_txt_record('host.sub.example.cz', '_acme-challenge.host.sub.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET']
+    assert not provider._zones
