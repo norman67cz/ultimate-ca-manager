@@ -6,6 +6,8 @@ this node's DATA_DIR would never see it.
 import os
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -190,3 +192,88 @@ def test_keepalives_refused_by_the_server_still_take_the_lock(app, ha, other_nod
             txt_record_lock(NAME):
         assert _holder(other_node, dns_txt_lock.advisory_key(NAME)) is not None
     assert any('keepalives' in record.getMessage() for record in caplog.records)
+
+
+def _client_order(*domains):
+    return SimpleNamespace(
+        challenge_type='dns-01', dns_provider_id=7, id=9,
+        challenges_dict={domain: {
+            'dns_txt_name': f'_acme-challenge.{domain}', 'dns_txt_value': f'value-{domain}',
+        } for domain in domains},
+    )
+
+
+def _client_provider(monkeypatch, provider):
+    from services.acme import acme_client_service as module
+    monkeypatch.setattr(module.db.session, 'get', lambda *_: SimpleNamespace(provider_type='cloudflare'))
+    monkeypatch.setattr(module, 'saved_credentials', lambda *_: {})
+    monkeypatch.setattr(module, 'create_provider', lambda *_: provider)
+    sharing = Mock(return_value=False)
+    monkeypatch.setattr(module, 'keep_for_another_order', sharing)
+    return sharing
+
+
+@pytest.mark.postgres
+def test_client_cleanup_stops_on_held_ha_lock_and_preserves_prior_failure(app, ha, other_node, monkeypatch):
+    from services.acme.acme_client_service import AcmeClientService
+    provider = Mock(SINGLE_TXT_VALUE=False)
+    provider.single_value_key.side_effect = lambda name: name.lower().rstrip('.')
+    provider.delete_txt_record.return_value = False, 'synthetic refusal'
+    sharing = _client_provider(monkeypatch, provider)
+    monkeypatch.setattr(dns_txt_lock, 'LOCK_WAIT_SECONDS', 0.2)
+    blocked = '_acme-challenge.b.invalid'
+    key = dns_txt_lock.advisory_key(blocked)
+    other_node.execute(text('SELECT pg_advisory_lock(:k)'), {'k': key})
+    try:
+        with app.app_context():
+            started = time.monotonic()
+            ok, detail = AcmeClientService.cleanup_dns_challenge(
+                _client_order('a.invalid', 'b.invalid', 'c.invalid'))
+            assert time.monotonic() - started >= 0.2
+        assert not ok and 'a.invalid' in detail and 'DNS cleanup stopped' in detail
+        assert '0 processed, 0 left for another order, 0 without TXT value, 2 failed' in detail
+        assert [c.kwargs['domain'] for c in provider.delete_txt_record.call_args_list] == ['a.invalid']
+        assert [c.args[1] for c in sharing.call_args_list] == ['_acme-challenge.a.invalid']
+        assert _holder(other_node, dns_txt_lock.advisory_key('_acme-challenge.a.invalid')) is None
+    finally:
+        other_node.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+    with app.app_context(), txt_record_lock(blocked, required=True):
+        assert _holder(other_node, key) is not None
+
+
+@pytest.mark.postgres
+def test_client_cleanup_waits_for_ha_lock_then_releases_after_provider_error(app, ha, on_postgresql,
+                                                                             other_node, monkeypatch):
+    from services.acme.acme_client_service import AcmeClientService
+    provider = Mock(SINGLE_TXT_VALUE=False)
+    provider.single_value_key.side_effect = lambda name: name.lower().rstrip('.')
+    provider.delete_txt_record.side_effect = RuntimeError('private provider exception')
+    _client_provider(monkeypatch, provider)
+    monkeypatch.setattr(dns_txt_lock, 'LOCK_WAIT_SECONDS', 3)
+    name = '_acme-challenge.a.invalid'
+    key = dns_txt_lock.advisory_key(name)
+    ready = threading.Event()
+    released = threading.Event()
+
+    def holder():
+        with on_postgresql.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+            conn.execute(text('SELECT pg_advisory_lock(:k)'), {'k': key})
+            ready.set()
+            time.sleep(0.35)
+            conn.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+            released.set()
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+    try:
+        with app.app_context():
+            started = time.monotonic()
+            ok, detail = AcmeClientService.cleanup_dns_challenge(_client_order('a.invalid'))
+            assert time.monotonic() - started >= 0.3
+        assert released.wait(5) and not ok and detail == 'DNS cleanup failed for ' + name
+        provider.delete_txt_record.assert_called_once()
+        assert other_node.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key}).scalar() is True
+        other_node.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+    finally:
+        thread.join(5)
