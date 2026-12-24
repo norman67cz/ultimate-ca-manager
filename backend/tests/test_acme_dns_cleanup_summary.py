@@ -61,11 +61,24 @@ def test_refused_shared_and_missing_keep_all_counts(setup_cleanup, monkeypatch):
     provider.delete_txt_record.assert_called_once()
 
 
+def test_confirmed_absence_then_failure_counts_processed_target(setup_cleanup):
+    provider = setup_cleanup
+    provider.delete_txt_record.side_effect = [(True, 'already absent'), (False, 'private response')]
+    item = _order(['a.invalid', 'b.invalid', 'c.invalid'])
+    item.challenges_dict['c.invalid'].pop('dns_txt_value')
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    assert not ok
+    assert '1 processed, 0 left for another order, 1 without TXT value, 1 failed' in detail
+    assert 'private response' not in detail
+    assert [call.kwargs['domain'] for call in provider.delete_txt_record.call_args_list] == [
+        'a.invalid', 'b.invalid']
+
+
 @pytest.mark.parametrize('stop_at', ['lock', 'sharing'])
 def test_stop_preserves_prior_errors_and_does_not_count_remainder(setup_cleanup, monkeypatch, stop_at):
     provider = setup_cleanup
     provider.delete_txt_record.side_effect = [(False, 'private refusal'), RuntimeError('private exception')]
-    item = _order(['a.invalid', 'b.invalid', 'c.invalid', 'd.invalid', 'e.invalid'])
+    item = _order(['a.invalid', 'b.invalid', 'c.invalid', 'd.invalid', 'e.invalid', 'f.invalid'])
     item.challenges_dict['d.invalid'].pop('dns_txt_value')
     # Keep one target before the first failure; stop after two independent failures.
     def keep(_provider, name, _order_id):
@@ -103,6 +116,18 @@ def test_actual_success_and_all_shared(setup_cleanup, monkeypatch):
     ok, detail = AcmeClientService.cleanup_dns_challenge(_order(['a.invalid', 'b.invalid']))
     assert ok and '0 processed, 2 left for another order' in detail
     provider.delete_txt_record.assert_not_called()
+
+
+def test_alias_after_provider_exception_is_not_retried(setup_cleanup):
+    provider = setup_cleanup
+    provider.delete_txt_record.side_effect = [RuntimeError('private exception'), (True, 'ok')]
+    item = _order(['a.invalid', 'alias.invalid', 'b.invalid'])
+    item.challenges_dict['alias.invalid'] = {
+        'dns_txt_name': '_ACME-CHALLENGE.A.INVALID.', 'dns_txt_value': 'value-a.invalid'}
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    assert not ok and '1 processed' in detail and '1 failed' in detail
+    assert [call.kwargs['domain'] for call in provider.delete_txt_record.call_args_list] == [
+        'a.invalid', 'b.invalid']
 
 
 def test_required_local_lock_waits_for_other_process_then_recovers(monkeypatch, tmp_path):

@@ -63,3 +63,22 @@ def test_duckdns_alias_cleared_once_and_wildcard_stripped(monkeypatch):
     assert ok and detail == 'DNS records cleaned up'
     assert len(calls) == 1 and calls[0][0]['domains'] == 'foo'
     assert calls[0][0]['txt'] == '' and calls[0][0]['clear'] == 'true'
+
+
+def test_manual_provider_requires_no_automatic_cleanup(monkeypatch):
+    monkeypatch.setattr(module.db.session, 'get', lambda *_: SimpleNamespace(provider_type='manual'))
+    assert AcmeClientService.cleanup_dns_challenge(_order([(
+        'example.cz', '_acme-challenge.example.cz', 'synthetic')])) == (True, 'Manual cleanup required')
+
+
+def test_provider_initialization_failure_does_not_attempt_delete(monkeypatch):
+    monkeypatch.setattr(module.db.session, 'get', lambda *_: SimpleNamespace(provider_type='cloudflare'))
+    monkeypatch.setattr(module, 'saved_credentials', lambda *_: {})
+
+    def fail(_type, _credentials):
+        raise ValueError('synthetic invalid provider configuration')
+
+    monkeypatch.setattr(module, 'create_provider', fail)
+    ok, detail = AcmeClientService.cleanup_dns_challenge(_order([(
+        'example.cz', '_acme-challenge.example.cz', 'synthetic')]))
+    assert not ok and detail == 'synthetic invalid provider configuration'
