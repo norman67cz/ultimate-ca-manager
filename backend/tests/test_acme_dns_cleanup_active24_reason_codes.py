@@ -62,7 +62,7 @@ def _transport(provider, monkeypatch, mode, *, name_a=A, name_b=B):
                 zones = [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7}]
             elif mode == 'zone_changed' and service_reads == 2:
                 zones = [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7},
-                         {'serviceName': 'domain', 'name': 'a.example.cz', 'id': 8}]
+                         {'serviceName': 'domain', 'name': name_a.removeprefix('_acme-challenge.'), 'id': 8}]
             else:
                 zones = [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7}]
             return _reply(200, {'items': zones})
@@ -177,17 +177,14 @@ def test_non_active24_provider_cannot_claim_active24_category(monkeypatch, caplo
     assert all('ACTIVE24 API_TIMEOUT' not in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.parametrize('mode,code', [('still_present', 'TXT_STILL_PRESENT'),
-                                      ('http206', 'INCOMPLETE_LISTING'),
-                                      ('timeout', 'API_TIMEOUT'),
-                                      ('http500', 'API_UNAVAILABLE')])
+@pytest.mark.parametrize('mode,code', CASES)
 def test_housekeeping_persists_active24_category(app, monkeypatch, caplog, mode, code):
     with app.app_context():
         suffix = uuid.uuid4().hex[:8]
         provider_row = DnsProvider(name=f'h07-{suffix}', provider_type='active24', credentials='{}')
         db.session.add(provider_row)
         db.session.flush()
-        domain = f'a.{suffix}.example.cz'
+        domain = f'a.{suffix}.other.cz' if mode == 'zone_unavailable' else f'a.{suffix}.example.cz'
         name = f'_acme-challenge.{domain}'
         stale = AcmeClientOrder(domains=json.dumps([domain]), challenge_type='dns-01',
                                 dns_provider_id=provider_row.id, status='pending',
@@ -205,7 +202,9 @@ def test_housekeeping_persists_active24_category(app, monkeypatch, caplog, mode,
         db.session.remove()
         assert db.session.get(AcmeClientOrder, order_id) is None
         row = AuditLog.query.filter_by(action='acme_order_cancel', resource_id=str(order_id)).one()
-        reason = f'DNS cleanup refused for {name}: ACTIVE24 {code}'
+        reason = f'DNS cleanup refused for {name}'
+        if code is not None:
+            reason += f': ACTIVE24 {code}'
         assert reason in row.details and MARKER not in row.details
         assert f'Removed ACME order {order_id}' in row.details
         assert reason in [r.getMessage() for r in caplog.records if r.name == client_module.logger.name]
@@ -213,3 +212,69 @@ def test_housekeeping_persists_active24_category(app, monkeypatch, caplog, mode,
                    if r.name in (client_module.logger.name, order_housekeeping.logger.name))
         db.session.delete(db.session.get(DnsProvider, provider_id))
         db.session.commit()
+
+
+def test_active24_mixed_reasons_keep_skip_and_stop_remain_ordered(monkeypatch, caplog):
+    from contextlib import contextmanager
+
+    provider = Active24DnsProvider({'api_key': 'synthetic', 'api_secret': 'synthetic'})
+    _wire(monkeypatch, provider)
+    calls = []
+
+    def delete(domain, record_name, record_value):
+        calls.append((domain, record_name, record_value))
+        if record_name == A:
+            return False, 'ACTIVE24 API timeout'
+        if record_name == B:
+            return False, 'Invalid ACTIVE24 credentials'
+        return True, 'TXT record deleted'
+
+    @contextmanager
+    def lock(name, *, required=False):
+        assert required
+        if name == '_acme-challenge.e.example.cz':
+            raise PermissionError(MARKER)
+        yield
+
+    monkeypatch.setattr(provider, 'delete_txt_record', delete)
+    monkeypatch.setattr(client_module, 'txt_record_lock', lock)
+    monkeypatch.setattr(client_module, 'keep_for_another_order',
+                        lambda _provider, name, _id: name == '_acme-challenge.c.example.cz')
+    item = _order()
+    item.challenges_dict['*.a.example.cz'] = {'dns_txt_name': A.upper() + '.',
+                                               'dns_txt_value': VALUE_A}
+    item.challenges_dict['c.example.cz'] = {'dns_txt_name': '_acme-challenge.c.example.cz',
+                                            'dns_txt_value': 'synthetic-c'}
+    item.challenges_dict['d.example.cz'] = {'dns_txt_name': '_acme-challenge.d.example.cz'}
+    item.challenges_dict['g.example.cz'] = {'dns_txt_name': '_acme-challenge.g.example.cz',
+                                            'dns_txt_value': 'synthetic-g'}
+    item.challenges_dict['e.example.cz'] = {'dns_txt_name': '_acme-challenge.e.example.cz',
+                                            'dns_txt_value': 'synthetic-e'}
+    item.challenges_dict['f.example.cz'] = {'dns_txt_name': '_acme-challenge.f.example.cz',
+                                            'dns_txt_value': 'synthetic-f'}
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    assert (ok, detail) == (False,
+        f'DNS cleanup refused for {A}: ACTIVE24 API_TIMEOUT; '
+        f'DNS cleanup refused for {B}: ACTIVE24 AUTH_FAILED; '
+        'DNS cleanup stopped: TXT lock or order sharing check failed; '
+        'DNS cleanup summary: 1 processed, 1 left for another order, '
+        '1 without TXT value, 3 failed')
+    assert calls == [('a.example.cz', A, VALUE_A), ('b.example.cz', B, VALUE_B),
+                     ('g.example.cz', '_acme-challenge.g.example.cz', 'synthetic-g')]
+    client_logs = [r.getMessage() for r in caplog.records if r.name == client_module.logger.name]
+    assert f'DNS cleanup refused for {A}: ACTIVE24 API_TIMEOUT' in client_logs
+    assert f'DNS cleanup refused for {B}: ACTIVE24 AUTH_FAILED' in client_logs
+    assert MARKER not in detail and all(MARKER not in line for line in client_logs)
+
+
+def test_active24_single_refusal_has_category_without_summary(monkeypatch, caplog):
+    provider = Active24DnsProvider({'api_key': 'synthetic', 'api_secret': 'synthetic'})
+    _wire(monkeypatch, provider)
+    monkeypatch.setattr(provider, 'delete_txt_record',
+                        lambda **_: (False, 'ACTIVE24 API rate limit reached'))
+    item = _order()
+    item.challenges_dict.pop('b.example.cz')
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    reason = f'DNS cleanup refused for {A}: ACTIVE24 RATE_LIMITED'
+    assert (ok, detail) == (False, reason)
+    assert [r.getMessage() for r in caplog.records if r.name == client_module.logger.name] == [reason]
