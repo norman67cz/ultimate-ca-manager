@@ -2074,11 +2074,13 @@ class AcmeClientService:
             challenges = order.challenges_dict
             failed = []
             attempted = set()
+            removed = kept = skipped = 0
             for domain, challenge in challenges.items():
                 value = challenge.get('dns_txt_value')
                 if not value:
                     # Deleting by name alone would take other orders' values with it
                     logger.warning("DNS cleanup skipped for %s: no TXT value recorded", challenge['dns_txt_name'])
+                    skipped += 1
                     continue
                 name = challenge['dns_txt_name']
                 lock_name = txt_lock_name(provider, name)
@@ -2089,6 +2091,7 @@ class AcmeClientService:
                     with txt_record_lock(lock_name, required=True):
                         if keep_for_another_order(provider, name, getattr(order, 'id', None)):
                             attempted.add(target)
+                            kept += 1
                             continue
                         # Do not repeat an ambiguous deletion through an alias.
                         attempted.add(target)
@@ -2108,10 +2111,14 @@ class AcmeClientService:
                     failed.append(result[1] if len(challenges) == 1 else "DNS cleanup refused for " + name)
                 elif not isinstance(result, tuple) or not result[0]:
                     failed.append("DNS cleanup returned an invalid result for " + name)
+                else:
+                    removed += 1
 
             if failed:
                 return False, "; ".join(failed)
             
+            if kept or skipped:
+                return True, f"DNS cleanup completed: {removed} removed, {kept} left for another order, {skipped} without TXT value"
             return True, "DNS records cleaned up"
             
         except Exception as e:

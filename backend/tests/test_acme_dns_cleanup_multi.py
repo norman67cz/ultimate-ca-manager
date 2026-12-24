@@ -127,3 +127,17 @@ def test_required_local_lock_refuses_contention(monkeypatch, tmp_path):
         assert child.wait(timeout=5) == 0
     with dns_txt_lock.txt_record_lock(name, required=True):
         pass
+
+
+def test_shared_and_missing_value_are_reported_without_delete(monkeypatch):
+    provider=Mock(SINGLE_TXT_VALUE=True)
+    provider.single_value_key.side_effect=lambda n:n.lower().rstrip('.')
+    monkeypatch.setattr(module.db.session,'get',lambda *_: SimpleNamespace(provider_type='duckdns'))
+    monkeypatch.setattr(module,'saved_credentials',lambda *_: {})
+    monkeypatch.setattr(module,'create_provider',lambda *_: provider)
+    monkeypatch.setattr(module,'keep_for_another_order',lambda *_: True)
+    item=order(['shared.invalid','missing.invalid'])
+    item.challenges_dict['missing.invalid'].pop('dns_txt_value')
+    ok,detail=AcmeClientService.cleanup_dns_challenge(item)
+    assert ok and '1 left for another order' in detail and '1 without TXT value' in detail
+    provider.delete_txt_record.assert_not_called()
