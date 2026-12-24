@@ -66,7 +66,7 @@ def test_provider_lookup_exception_is_controlled_without_deletion(monkeypatch, c
 
 def test_missing_or_manual_provider_keeps_existing_result(monkeypatch):
     for value in (None, SimpleNamespace(provider_type='manual', id=7)):
-        monkeypatch.setattr(module.db.session, 'get', lambda *_: value)
+        monkeypatch.setattr(module.db.session, 'get', lambda *_, value=value: value)
         assert AcmeClientService.cleanup_dns_challenge(_order()) == (True, 'Manual cleanup required')
 
 
