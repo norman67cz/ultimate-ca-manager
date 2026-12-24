@@ -179,3 +179,37 @@ def test_required_local_lock_propagates_system_error(monkeypatch):
     with pytest.raises(PermissionError):
         with dns_txt_lock.txt_record_lock('_acme-challenge.invalid', required=True):
             pytest.fail('A system error cannot enter the protected section')
+
+
+def test_client_stops_before_sharing_check_when_local_lock_is_held(setup_cleanup, monkeypatch, tmp_path):
+    import hashlib
+    import subprocess
+    import sys
+
+    from services.acme import dns_txt_lock
+
+    provider = setup_cleanup
+    provider.delete_txt_record.return_value = False, 'synthetic refusal'
+    sharing = Mock(return_value=False)
+    monkeypatch.setattr(module, 'keep_for_another_order', sharing)
+    monkeypatch.setattr(dns_txt_lock, '_cluster_wide', lambda: False)
+    monkeypatch.setattr(dns_txt_lock.Config, 'DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(dns_txt_lock, 'LOCK_WAIT_SECONDS', .1)
+    name = '_acme-challenge.b.invalid'
+    digest = hashlib.sha256(name.lower().encode()).hexdigest()[:16]
+    path = tmp_path / f'.acme_dns_txt-{digest}.lock'
+    code = ("import fcntl,sys; f=open(sys.argv[1],'a+'); "
+            "fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()")
+    child = subprocess.Popen([sys.executable, '-c', code, str(path)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == 'ready'
+        ok, detail = AcmeClientService.cleanup_dns_challenge(_order([
+            'a.invalid', 'b.invalid', 'c.invalid']))
+        assert not ok and 'a.invalid' in detail and 'DNS cleanup stopped' in detail
+        assert '0 processed, 0 left for another order, 0 without TXT value, 2 failed' in detail
+        assert [c.kwargs['domain'] for c in provider.delete_txt_record.call_args_list] == ['a.invalid']
+        assert [c.args[1] for c in sharing.call_args_list] == ['_acme-challenge.a.invalid']
+    finally:
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
