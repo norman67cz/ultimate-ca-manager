@@ -82,3 +82,67 @@ def test_provider_initialization_failure_does_not_attempt_delete(monkeypatch):
     ok, detail = AcmeClientService.cleanup_dns_challenge(_order([(
         'example.cz', '_acme-challenge.example.cz', 'synthetic')]))
     assert not ok and detail == 'synthetic invalid provider configuration'
+
+
+def test_cloudflare_alias_exception_case_and_foreign_value(monkeypatch):
+    provider = CloudflareDnsProvider({'api_token': 'synthetic'})
+    provider._zone_cache.update({'example.cz': 'zone', 'alias.example.cz': 'zone', 'b.example.cz': 'zone'})
+    _wire(monkeypatch, provider, 'cloudflare')
+    calls = []
+    name = '_acme-challenge.example.cz'
+    alias = '_ACME-CHALLENGE.EXAMPLE.CZ.'
+
+    def request(method, path, data=None, params=None):
+        calls.append((method, path, dict(params or {})))
+        if method == 'GET':
+            assert params['type'] == 'TXT'
+            if params['name'] == name:
+                return True, [{'id': 'foreign', 'content': 'foreign'},
+                              {'id': 'a', 'content': 'a'}]
+            if params['name'] == alias:
+                return True, [{'id': 'foreign-alias', 'content': 'foreign'},
+                              {'id': 'A', 'content': 'A'}]
+            assert params['name'] == '_acme-challenge.b.example.cz'
+            return True, [{'id': 'b', 'content': 'b'}, {'id': 'other-b', 'content': 'other'}]
+        assert method == 'DELETE'
+        if path.endswith('/a'):
+            raise RuntimeError('synthetic transport exception')
+        return True, {}
+
+    monkeypatch.setattr(provider, '_request', request)
+    item = _order([('example.cz', name, 'a'), ('*.example.cz', alias, 'a'),
+                   ('alias.example.cz', alias, 'A'),
+                   ('b.example.cz', '_acme-challenge.b.example.cz', 'b')])
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    assert not ok and '2 processed' in detail and '1 failed' in detail
+    assert [p for m, p, _ in calls if m == 'DELETE'] == [
+        '/zones/zone/dns_records/a', '/zones/zone/dns_records/A', '/zones/zone/dns_records/b']
+    assert len([1 for m, _, params in calls if m == 'GET' and params.get('name') == name]) == 1
+    assert 'foreign' not in [p.rsplit('/', 1)[-1] for m, p, _ in calls if m == 'DELETE']
+
+
+def test_duckdns_alias_and_independent_domain_after_transport_failure(monkeypatch):
+    from services.acme.dns_providers import duckdns
+    import requests
+
+    provider = DuckDnsDnsProvider({'token': 'synthetic'})
+    _wire(monkeypatch, provider, 'duckdns')
+    calls = []
+
+    def get(_url, *, params, timeout):
+        calls.append((dict(params), timeout))
+        if params['domains'] == 'foo':
+            raise requests.Timeout('synthetic transport exception')
+        assert params['domains'] == 'bar'
+        return SimpleNamespace(text='OK')
+
+    monkeypatch.setattr(duckdns.requests, 'get', get)
+    item = _order([('foo.duckdns.org', '_acme-challenge.foo.duckdns.org', 'a'),
+                   ('*.foo.duckdns.org', '_ACME-CHALLENGE.FOO.DUCKDNS.ORG.', 'A'),
+                   ('bar.duckdns.org', '_acme-challenge.bar.duckdns.org', 'b')])
+    ok, detail = AcmeClientService.cleanup_dns_challenge(item)
+    assert not ok and '1 processed' in detail and '1 failed' in detail
+    assert [params['domains'] for params, _ in calls] == ['foo', 'bar']
+    assert all(params['clear'] == 'true' and params['txt'] == '' and timeout == 30
+               for params, timeout in calls)
+    assert DuckDnsDnsProvider.single_value_key('_ACME-CHALLENGE.FOO.DUCKDNS.ORG.') == 'foo'

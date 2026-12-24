@@ -277,3 +277,72 @@ def test_client_cleanup_waits_for_ha_lock_then_releases_after_provider_error(app
         other_node.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
     finally:
         thread.join(5)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize('provider_raises', [False, True])
+def test_client_holds_new_ha_lock_during_provider_call(app, ha, on_postgresql, other_node,
+                                                       monkeypatch, provider_raises):
+    """Observe the new holder from another session while the provider call is paused."""
+    from services.acme.acme_client_service import AcmeClientService
+
+    provider = Mock(SINGLE_TXT_VALUE=False)
+    provider.single_value_key.side_effect = lambda name: name.lower().rstrip('.')
+    _client_provider(monkeypatch, provider)
+    name = '_acme-challenge.a.invalid'
+    key = dns_txt_lock.advisory_key(name)
+    first_holder_ready = threading.Event()
+    release_first = threading.Event()
+    provider_entered = threading.Event()
+    resume_provider = threading.Event()
+    result = []
+    observations = []
+
+    def first_holder():
+        with on_postgresql.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+            conn.execute(text('SELECT pg_advisory_lock(:k)'), {'k': key})
+            first_holder_ready.set()
+            assert release_first.wait(5)
+            conn.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+
+    def delete(**_kwargs):
+        provider_entered.set()
+        assert resume_provider.wait(5)
+        if provider_raises:
+            raise RuntimeError('synthetic provider failure')
+        return True, 'deleted'
+
+    provider.delete_txt_record.side_effect = delete
+
+    def cleanup():
+        with app.app_context():
+            result.append(AcmeClientService.cleanup_dns_challenge(_client_order('a.invalid')))
+
+    first_thread = threading.Thread(target=first_holder, daemon=True)
+    cleanup_thread = threading.Thread(target=cleanup, daemon=True)
+    monkeypatch.setattr(dns_txt_lock, 'LOCK_WAIT_SECONDS', 3)
+    first_thread.start()
+    assert first_holder_ready.wait(5)
+    original_pid = _holder(other_node, key)
+    assert original_pid is not None
+    cleanup_thread.start()
+    try:
+        assert not provider_entered.wait(0.15)
+        release_first.set()
+        assert provider_entered.wait(5)
+        new_pid = _holder(other_node, key)
+        observations.append((original_pid, new_pid,
+                             other_node.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key}).scalar()))
+        assert new_pid is not None and new_pid != original_pid
+        assert observations[-1][2] is False
+    finally:
+        release_first.set()
+        resume_provider.set()
+        first_thread.join(5)
+        cleanup_thread.join(5)
+    assert not first_thread.is_alive() and not cleanup_thread.is_alive()
+    assert result and result[0][0] is not provider_raises
+    provider.delete_txt_record.assert_called_once()
+    assert _holder(other_node, key) is None
+    assert other_node.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key}).scalar() is True
+    other_node.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})

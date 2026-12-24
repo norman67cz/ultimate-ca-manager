@@ -141,3 +141,61 @@ def test_delete_404_requires_complete_confirmation(monkeypatch, outcome):
     ok, detail = AcmeClientService.cleanup_dns_challenge(item)
     assert ok is (outcome == 'confirmed_absent')
     assert 'removed' not in detail
+
+@pytest.mark.parametrize('outcome', ['confirmed_absent', 'still_present', 'zone_changed',
+                                     'http206', 'http500'])
+def test_delete_404_with_independent_domain_uses_real_http_status(monkeypatch, outcome):
+    """The real ACTIVE24 request parser sees 404/206/500; B is still processed once."""
+    from urllib.parse import urlsplit
+
+    provider = Active24DnsProvider({'api_key': 'synthetic', 'api_secret': 'synthetic'})
+    _client(monkeypatch, provider)
+    calls = []
+    service_reads = 0
+    a_reads = 0
+
+    def reply(status, payload=None):
+        return SimpleNamespace(status_code=status, content=b'' if payload is None else b'{}',
+                               json=lambda: payload)
+
+    def request(method, url, *, headers, json=None, params=None, timeout):
+        nonlocal service_reads, a_reads
+        path = urlsplit(url).path
+        calls.append((method, path, dict(params or {})))
+        if path == '/v1/user/self/service':
+            service_reads += 1
+            zone = 'other.cz' if outcome == 'zone_changed' and service_reads == 2 else 'example.cz'
+            return reply(200, {'items': [{'serviceName': 'domain', 'name': zone, 'id': 7}]})
+        if method == 'DELETE':
+            return reply(404 if path.endswith('/a') else 200)
+        assert method == 'GET' and path == '/v2/service/7/dns/record'
+        name, value = params['filters[name]'], params['filters[content]']
+        assert value == 'value-a.example.cz' if name.endswith('.a') else value == 'value-b.example.cz'
+        if name.endswith('.a'):
+            a_reads += 1
+            if a_reads == 2:
+                if outcome == 'http206':
+                    return reply(206)
+                if outcome == 'http500':
+                    return reply(500)
+                if outcome == 'confirmed_absent':
+                    return reply(200, [])
+            return reply(200, [{'id': 'a', 'type': 'TXT', 'name': name, 'content': value}])
+        return reply(200, [{'id': 'b', 'type': 'TXT', 'name': name, 'content': value},
+                           {'id': 'foreign', 'type': 'TXT', 'name': name, 'content': 'foreign'}])
+
+    monkeypatch.setattr(provider.session, 'request', request)
+    ok, detail = AcmeClientService.cleanup_dns_challenge(_order())
+    assert ok is (outcome == 'confirmed_absent')
+    if ok:
+        assert detail == 'DNS records cleaned up'
+    else:
+        assert '1 processed' in detail and '1 failed' in detail
+        assert '_acme-challenge.a' in detail
+    assert [path for method, path, _ in calls if method == 'DELETE'] == [
+        '/v2/service/7/dns/record/a', '/v2/service/7/dns/record/b']
+    assert [params['filters[name]'] for method, _, params in calls if method == 'GET' and params] == (
+        ['_acme-challenge.a', '_acme-challenge.b'] if outcome == 'zone_changed' else
+        ['_acme-challenge.a', '_acme-challenge.a', '_acme-challenge.b'])
+    assert len([1 for method, path, _ in calls if path == '/v1/user/self/service']) == (
+        3)
