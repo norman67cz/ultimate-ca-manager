@@ -81,7 +81,7 @@ def test_provider_initialization_failure_does_not_attempt_delete(monkeypatch):
     monkeypatch.setattr(module, 'create_provider', fail)
     ok, detail = AcmeClientService.cleanup_dns_challenge(_order([(
         'example.cz', '_acme-challenge.example.cz', 'synthetic')]))
-    assert not ok and detail == 'synthetic invalid provider configuration'
+    assert not ok and detail == 'DNS provider initialization failed'
 
 
 def test_cloudflare_alias_exception_case_and_foreign_value(monkeypatch):

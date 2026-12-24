@@ -74,8 +74,8 @@ def delete_order(order) -> list:
     if order.challenge_type == 'dns-01' and order.dns_provider_id:
         try:
             ok, message = AcmeClientService.cleanup_dns_challenge(order)  # no CA account: it may be gone
-        except Exception as exc:
-            ok, message = False, str(exc)
+        except Exception:
+            ok, message = False, "DNS cleanup failed during ACME order removal"
         if not ok:
             logger.warning("TXT records of ACME order %s not removed: %s", order.id, message)
             notes.append(f'TXT records not removed: {message}')

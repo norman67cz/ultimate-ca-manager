@@ -2063,14 +2063,30 @@ class AcmeClientService:
         if order.challenge_type != 'dns-01' or not order.dns_provider_id:
             return True, "No cleanup needed"
         
-        dns_provider_model = db.session.get(DnsProvider, order.dns_provider_id)
+        try:
+            dns_provider_model = db.session.get(DnsProvider, order.dns_provider_id)
+        except Exception:
+            logger.warning("DNS cleanup could not look up the configured provider")
+            return False, "DNS provider lookup failed"
         if not dns_provider_model or dns_provider_model.provider_type == 'manual':
             return True, "Manual cleanup required"
-        
+
         try:
             credentials = saved_credentials(dns_provider_model)
+        except Exception as exc:
+            from utils.encryption import SecretUnreadable
+            if isinstance(exc, SecretUnreadable):
+                logger.warning("DNS provider %s credentials cannot be decrypted", dns_provider_model.id)
+                return False, f"DNS provider {dns_provider_model.id} credentials cannot be decrypted"
+            logger.warning("DNS cleanup could not load provider credentials")
+            return False, "DNS provider credentials could not be loaded"
+        try:
             provider = create_provider(dns_provider_model.provider_type, credentials)
-            
+        except Exception:
+            logger.warning("DNS cleanup could not initialize the provider")
+            return False, "DNS provider initialization failed"
+
+        try:
             challenges = order.challenges_dict
             failed = []
             attempted = set()
@@ -2117,8 +2133,8 @@ class AcmeClientService:
                         reasons.append(summary(len(failed) + 1))
                     return False, "; ".join(reasons)
                 if isinstance(result, tuple) and not result[0]:
-                    logger.warning("DNS cleanup of %s failed: %s", name, result[1])
-                    failed.append(result[1] if len(challenges) == 1 else "DNS cleanup refused for " + name)
+                    logger.warning("DNS cleanup of %s was refused by the DNS provider", name)
+                    failed.append("DNS cleanup refused for " + name)
                 elif not isinstance(result, tuple) or not result[0]:
                     failed.append("DNS cleanup returned an invalid result for " + name)
                 else:
@@ -2135,6 +2151,6 @@ class AcmeClientService:
                               f"{kept} left for another order, {skipped} without TXT value")
             return True, "DNS records cleaned up"
             
-        except Exception as e:
-            logger.warning(f"DNS cleanup error: {e}")
-            return False, str(e)
+        except Exception:
+            logger.warning("DNS cleanup failed unexpectedly")
+            return False, "DNS cleanup failed unexpectedly"
