@@ -17,6 +17,10 @@ from .base import BaseDnsProvider
 logger = logging.getLogger(__name__)
 
 
+class _RecordNotFound(Exception):
+    """A DELETE of a known record returned HTTP 404."""
+
+
 class Active24DnsProvider(BaseDnsProvider):
     PROVIDER_TYPE = "active24"
     PROVIDER_NAME = "ACTIVE24"
@@ -67,6 +71,8 @@ class Active24DnsProvider(BaseDnsProvider):
         except requests.RequestException as exc:
             logger.warning("ACTIVE24 API request failed: %s", self.redact_secrets(exc))
             return False, None, "ACTIVE24 API is unavailable"
+        if method == "DELETE" and response.status_code == 404:
+            raise _RecordNotFound
         if response.status_code == 206:
             return False, None, "Incomplete response from ACTIVE24 API (HTTP 206)"
         if response.status_code in (401, 403):
@@ -191,8 +197,10 @@ class Active24DnsProvider(BaseDnsProvider):
             services.append((zone, identity))
         return services, ""
 
-    def _resolve(self, domain):
+    def _resolve(self, domain, *, refresh=False):
         name = self._domain(domain)
+        if refresh:
+            self._zones.pop(name, None)
         if name in self._zones:
             return self._zones[name], ""
         services, message = self._services()
@@ -344,10 +352,26 @@ class Active24DnsProvider(BaseDnsProvider):
             logger.warning("ACTIVE24 TXT record response lacks a record ID for cleanup")
             return False, self.INVALID_RESPONSE
         for record_id in ids:
-            ok, _, message = self._request("DELETE", f"/v2/service/{service_id}/dns/record/{record_id}")
+            try:
+                ok, _, message = self._request("DELETE", f"/v2/service/{service_id}/dns/record/{record_id}")
+            except _RecordNotFound:
+                return self._confirm_absence_after_delete(domain, resolved, name, record_value)
             if not ok:
                 return False, message
         return True, "TXT record deleted" if matches else "TXT record is already absent"
+
+    def _confirm_absence_after_delete(self, domain, original_zone, name, value):
+        current_zone, message = self._resolve(domain, refresh=True)
+        if current_zone is None:
+            return False, message
+        if current_zone != original_zone:
+            return False, "ACTIVE24 DNS zone changed during cleanup"
+        records, message = self._records(current_zone[1], name, value)
+        if records is None:
+            return False, message
+        if self._matching_txt_records(records, name, value):
+            return False, "ACTIVE24 DNS TXT value is still present after DELETE HTTP 404"
+        return True, "TXT record is already absent"
 
     def test_connection(self):
         services, message = self._services()

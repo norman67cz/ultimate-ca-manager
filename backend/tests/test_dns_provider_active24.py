@@ -478,3 +478,74 @@ def test_service_page_may_hide_more_specific_zone(provider):
     assert not provider.delete_txt_record('host.sub.example.cz', '_acme-challenge.host.sub.example.cz', 'challenge')[0]
     assert [method for method, _, _ in _dns_calls(provider)] == ['GET']
     assert not provider._zones
+
+
+@pytest.mark.parametrize(('confirmation', 'present', 'expected'), [
+    ('same', [], True),
+    ('same', [_dns_record(1)], False),
+    ('same', [_dns_record(2)], False),
+    ('failed-records', [], False),
+    ('failed-zone', [], False),
+    ('changed-zone', [], False),
+])
+def test_delete_404_requires_fresh_complete_absence(provider, confirmation, present, expected):
+    listing = Response(data={"items": [_dns_service()]})
+    responses = [listing, Response(data=[_dns_record(1), _dns_record(2)]),
+                 Response(status=404, data={})]
+    if confirmation == 'failed-zone':
+        responses.append(Response(status=404, data={}))
+    elif confirmation == 'changed-zone':
+        responses.append(Response(data={"items": [_dns_service(8)]}))
+    else:
+        responses.append(listing)
+        responses.append(Response(status=500, data={}) if confirmation == 'failed-records'
+                         else Response(data=present))
+    provider.session.request = Mock(side_effect=responses)
+    ok, _ = provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')
+    assert ok is expected
+    calls = _dns_calls(provider)
+    assert [method for method, _, _ in calls] == ['GET', 'GET', 'DELETE', 'GET'] + (
+        [] if confirmation in ('failed-zone', 'changed-zone') else ['GET'])
+    assert calls[2][1].endswith('/7/dns/record/1')
+    if len(calls) == 5:
+        assert calls[-1][1:] == calls[1][1:]
+
+
+def test_transport_retry_then_delete_404_confirms_absence(provider):
+    # Exercise the actual requests/urllib3 retry configuration through a local
+    # scripted connection; the adapter exposes only the final 404 to _request.
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    methods = []
+    replies = iter([
+        (200, {"items": [_dns_service()]}), (200, [_dns_record(1)]),
+        (500, {}), (404, {}), (200, {"items": [_dns_service()]}), (200, []),
+    ])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self):
+            import json
+            methods.append(self.command)
+            status, body = next(replies)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        do_GET = respond
+        do_DELETE = respond
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        try:
+            assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+        finally:
+            server.shutdown()
+            thread.join()
+    assert methods == ['GET', 'GET', 'DELETE', 'DELETE', 'GET', 'GET']
