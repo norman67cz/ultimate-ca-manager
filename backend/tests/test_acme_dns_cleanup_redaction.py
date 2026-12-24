@@ -53,6 +53,23 @@ def test_single_provider_refusal_is_safe_in_return_and_log(monkeypatch, caplog):
     provider.delete_txt_record.assert_called_once()
 
 
+def test_provider_lookup_exception_is_controlled_without_deletion(monkeypatch, caplog):
+    provider = Mock(SINGLE_TXT_VALUE=False)
+    def fail(*_args):
+        raise RuntimeError(MARKER)
+    monkeypatch.setattr(module.db.session, 'get', fail)
+    ok, detail = AcmeClientService.cleanup_dns_challenge(_order())
+    assert (ok, detail) == (False, 'DNS provider lookup failed')
+    provider.delete_txt_record.assert_not_called()
+    _clean_logs(caplog)
+
+
+def test_missing_or_manual_provider_keeps_existing_result(monkeypatch):
+    for value in (None, SimpleNamespace(provider_type='manual', id=7)):
+        monkeypatch.setattr(module.db.session, 'get', lambda *_: value)
+        assert AcmeClientService.cleanup_dns_challenge(_order()) == (True, 'Manual cleanup required')
+
+
 def test_provider_initialization_error_is_safe_in_return_and_log(monkeypatch, caplog):
     _wire(monkeypatch, failure='provider construction')
     ok, detail = AcmeClientService.cleanup_dns_challenge(_order())
@@ -177,9 +194,10 @@ def test_combined_refusal_and_stop_keep_safe_ordered_summary(monkeypatch, caplog
                                           'dns_txt_value': 'synthetic-e'}
     ok, detail = AcmeClientService.cleanup_dns_challenge(item)
     assert not ok
-    assert detail.index('DNS cleanup refused for _acme-challenge.a.invalid') < detail.index(
-        'DNS cleanup stopped: TXT lock or order sharing check failed')
-    assert '0 processed, 1 left for another order, 1 without TXT value, 2 failed' in detail
+    assert detail == ('DNS cleanup refused for _acme-challenge.a.invalid; '
+                      'DNS cleanup stopped: TXT lock or order sharing check failed; '
+                      'DNS cleanup summary: 0 processed, 1 left for another order, '
+                      '1 without TXT value, 2 failed')
     assert MARKER not in detail
     _clean_logs(caplog)
     provider.delete_txt_record.assert_called_once()

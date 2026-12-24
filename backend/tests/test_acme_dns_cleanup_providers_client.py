@@ -79,9 +79,13 @@ def test_provider_initialization_failure_does_not_attempt_delete(monkeypatch):
         raise ValueError('synthetic invalid provider configuration')
 
     monkeypatch.setattr(module, 'create_provider', fail)
+    delete_calls = []
+    monkeypatch.setattr(CloudflareDnsProvider, 'delete_txt_record',
+                        lambda *_args, **_kwargs: delete_calls.append(True))
     ok, detail = AcmeClientService.cleanup_dns_challenge(_order([(
         'example.cz', '_acme-challenge.example.cz', 'synthetic')]))
-    assert not ok and detail == 'DNS provider initialization failed'
+    assert (ok, detail) == (False, 'DNS provider initialization failed')
+    assert delete_calls == []
 
 
 def test_cloudflare_alias_exception_case_and_foreign_value(monkeypatch):
@@ -114,7 +118,10 @@ def test_cloudflare_alias_exception_case_and_foreign_value(monkeypatch):
                    ('alias.example.cz', alias, 'A'),
                    ('b.example.cz', '_acme-challenge.b.example.cz', 'b')])
     ok, detail = AcmeClientService.cleanup_dns_challenge(item)
-    assert not ok and '2 processed' in detail and '1 failed' in detail
+    assert (ok, detail) == (False,
+        'DNS cleanup failed for _acme-challenge.example.cz; '
+        'DNS cleanup summary: 2 processed, 0 left for another order, '
+        '0 without TXT value, 1 failed')
     assert [p for m, p, _ in calls if m == 'DELETE'] == [
         '/zones/zone/dns_records/a', '/zones/zone/dns_records/A', '/zones/zone/dns_records/b']
     assert len([1 for m, _, params in calls if m == 'GET' and params.get('name') == name]) == 1
@@ -141,7 +148,10 @@ def test_duckdns_alias_and_independent_domain_after_transport_failure(monkeypatc
                    ('*.foo.duckdns.org', '_ACME-CHALLENGE.FOO.DUCKDNS.ORG.', 'A'),
                    ('bar.duckdns.org', '_acme-challenge.bar.duckdns.org', 'b')])
     ok, detail = AcmeClientService.cleanup_dns_challenge(item)
-    assert not ok and '1 processed' in detail and '1 failed' in detail
+    assert (ok, detail) == (False,
+        'DNS cleanup refused for _acme-challenge.foo.duckdns.org; '
+        'DNS cleanup summary: 1 processed, 0 left for another order, '
+        '0 without TXT value, 1 failed')
     assert [params['domains'] for params, _ in calls] == ['foo', 'bar']
     assert all(params['clear'] == 'true' and params['txt'] == '' and timeout == 30
                for params, timeout in calls)

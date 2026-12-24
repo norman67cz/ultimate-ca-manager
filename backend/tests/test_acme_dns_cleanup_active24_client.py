@@ -190,8 +190,11 @@ def test_delete_404_with_independent_domain_uses_real_http_status(monkeypatch, o
     if ok:
         assert detail == 'DNS records cleaned up'
     else:
-        assert '1 processed' in detail and '1 failed' in detail
-        assert '_acme-challenge.a' in detail
+        codes = {'still_present': 'TXT_STILL_PRESENT', 'zone_changed': 'ZONE_CHANGED',
+                 'http206': 'INCOMPLETE_LISTING', 'http500': 'API_UNAVAILABLE'}
+        assert detail == (f'DNS cleanup refused for _acme-challenge.a.example.cz: ACTIVE24 {codes[outcome]}; '
+                          'DNS cleanup summary: 1 processed, 0 left for another order, '
+                          '0 without TXT value, 1 failed')
     assert [path for method, path, _ in calls if method == 'DELETE'] == [
         '/v2/service/7/dns/record/a', '/v2/service/7/dns/record/b']
     assert [params['filters[name]'] for method, _, params in calls if method == 'GET' and params] == (

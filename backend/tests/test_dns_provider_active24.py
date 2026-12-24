@@ -279,7 +279,8 @@ def test_client_and_proxy_use_active24_value_cleanup(app, monkeypatch):
                 return request(self, method, path, payload, params)
 
             monkeypatch.setattr(Active24DnsProvider, '_request', refused_delete)
-            assert service.cleanup_dns_challenge(order) == (False, 'DNS cleanup refused for ' + name)
+            assert service.cleanup_dns_challenge(order) == (
+                False, 'DNS cleanup refused for ' + name + ': ACTIVE24 API_UNAVAILABLE')
             assert any(r['content'] == 'ours' and r['name'] == '_acme-challenge' for r in records)
         finally:
             db.session.delete(row)
