@@ -2074,7 +2074,14 @@ class AcmeClientService:
             challenges = order.challenges_dict
             failed = []
             attempted = set()
-            removed = kept = skipped = 0
+            processed = kept = skipped = 0
+
+            def summary(failed_count):
+                # A successful provider reply can also confirm that the record is
+                # already absent; it does not prove that a DELETE took place.
+                return (f"DNS cleanup summary: {processed} processed, "
+                        f"{kept} left for another order, {skipped} without TXT value, "
+                        f"{failed_count} failed")
             for domain, challenge in challenges.items():
                 value = challenge.get('dns_txt_value')
                 if not value:
@@ -2105,20 +2112,27 @@ class AcmeClientService:
                 except Exception as exc:
                     logger.warning("DNS cleanup stopped: TXT lock or order sharing check raised %s",
                                    type(exc).__name__)
-                    return False, "; ".join([*failed, "DNS cleanup stopped: TXT lock or order sharing check failed"])
+                    reasons = [*failed, "DNS cleanup stopped: TXT lock or order sharing check failed"]
+                    if len(challenges) > 1:
+                        reasons.append(summary(len(failed) + 1))
+                    return False, "; ".join(reasons)
                 if isinstance(result, tuple) and not result[0]:
                     logger.warning("DNS cleanup of %s failed: %s", name, result[1])
                     failed.append(result[1] if len(challenges) == 1 else "DNS cleanup refused for " + name)
                 elif not isinstance(result, tuple) or not result[0]:
                     failed.append("DNS cleanup returned an invalid result for " + name)
                 else:
-                    removed += 1
+                    processed += 1
 
             if failed:
-                return False, "; ".join(failed)
+                reasons = [*failed]
+                if len(challenges) > 1:
+                    reasons.append(summary(len(failed)))
+                return False, "; ".join(reasons)
             
             if kept or skipped:
-                return True, f"DNS cleanup completed: {removed} removed, {kept} left for another order, {skipped} without TXT value"
+                return True, (f"DNS cleanup completed: {processed} processed, "
+                              f"{kept} left for another order, {skipped} without TXT value")
             return True, "DNS records cleaned up"
             
         except Exception as e:
