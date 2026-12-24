@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 from models import db, SystemConfig, Certificate, DnsProvider, AcmeClientOrder
 from services.acme.dns_providers import create_provider, get_provider_class, saved_credentials
+from services.acme.dns_providers.active24 import Active24DnsProvider
 from services.acme.dns_selfcheck import acme_allow_loopback_upstream
 from services.acme.jwk_thumbprint import jwk_thumbprint
 from services.acme import outbound
@@ -51,6 +52,22 @@ if TYPE_CHECKING:
     from models.acme_client_account import AcmeClientAccount
 
 logger = logging.getLogger(__name__)
+
+# Only exact, whole replies emitted by our ACTIVE24 provider are eligible for a
+# stable cleanup category. Unknown text, including API validation details, is
+# never copied into the client result, its log, or the order audit.
+_ACTIVE24_CLEANUP_REFUSALS = {
+    'ACTIVE24 DNS TXT value is still present after DELETE HTTP 404': 'TXT_STILL_PRESENT',
+    'ACTIVE24 DNS zone changed during cleanup': 'ZONE_CHANGED',
+    'No ACTIVE24 DNS zone is available for this domain': 'ZONE_UNAVAILABLE',
+    'Incomplete response from ACTIVE24 API (HTTP 206)': 'INCOMPLETE_LISTING',
+    'ACTIVE24 API timeout': 'API_TIMEOUT',
+    'ACTIVE24 API is unavailable': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 500)': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 503)': 'API_UNAVAILABLE',
+    'Invalid ACTIVE24 credentials': 'AUTH_FAILED',
+    'ACTIVE24 API rate limit reached': 'RATE_LIMITED',
+}
 
 AUTHZ_INVALID_USER_MSG = (
     'Authorization is invalid for this order. Delete it and request a new certificate.'
@@ -2133,8 +2150,15 @@ class AcmeClientService:
                         reasons.append(summary(len(failed) + 1))
                     return False, "; ".join(reasons)
                 if isinstance(result, tuple) and not result[0]:
-                    logger.warning("DNS cleanup of %s was refused by the DNS provider", name)
-                    failed.append("DNS cleanup refused for " + name)
+                    refusal = "DNS cleanup refused for " + name
+                    if (dns_provider_model.provider_type == 'active24'
+                            and isinstance(provider, Active24DnsProvider)
+                            and len(result) > 1 and isinstance(result[1], str)):
+                        code = _ACTIVE24_CLEANUP_REFUSALS.get(result[1])
+                        if code:
+                            refusal += ': ACTIVE24 ' + code
+                    logger.warning("%s", refusal)
+                    failed.append(refusal)
                 elif not isinstance(result, tuple) or not result[0]:
                     failed.append("DNS cleanup returned an invalid result for " + name)
                 else:
