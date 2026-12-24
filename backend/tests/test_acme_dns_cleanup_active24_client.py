@@ -164,8 +164,10 @@ def test_delete_404_with_independent_domain_uses_real_http_status(monkeypatch, o
         calls.append((method, path, dict(params or {})))
         if path == '/v1/user/self/service':
             service_reads += 1
-            zone = 'other.cz' if outcome == 'zone_changed' and service_reads == 2 else 'example.cz'
-            return reply(200, {'items': [{'serviceName': 'domain', 'name': zone, 'id': 7}]})
+            zones = [{'serviceName': 'domain', 'name': 'example.cz', 'id': 7}]
+            if outcome == 'zone_changed' and service_reads == 2:
+                zones.append({'serviceName': 'domain', 'name': 'a.example.cz', 'id': 8})
+            return reply(200, {'items': zones})
         if method == 'DELETE':
             return reply(404 if path.endswith('/a') else 200)
         assert method == 'GET' and path == '/v2/service/7/dns/record'

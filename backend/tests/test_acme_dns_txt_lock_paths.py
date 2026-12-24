@@ -104,8 +104,7 @@ def test_cleanups_log_a_refused_delete(app, monkeypatch, caplog):
         db.session.add(row)
         db.session.commit()
         AcmeClientService.cleanup_dns_challenge(_order(row.id))
-        assert any('was refused by the DNS provider' in r.getMessage()
-                   and NAME in r.getMessage() and 'zone is locked' not in r.getMessage()
+        assert any(r.getMessage() == f'DNS cleanup refused for {NAME}'
                    and r.name == client_mod.logger.name for r in caplog.records)
         caplog.clear()
         AcmeProxyService._delete_dns_record(provider, 'example.com', NAME, 'v')
