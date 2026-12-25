@@ -34,7 +34,9 @@ CASES = [
     ('timeout', 'API_TIMEOUT'),
     ('unavailable', 'API_UNAVAILABLE'),
     ('http500', 'API_UNAVAILABLE'),
+    ('http502', 'API_UNAVAILABLE'),
     ('http503', 'API_UNAVAILABLE'),
+    ('http504', 'API_UNAVAILABLE'),
     ('auth', 'AUTH_FAILED'),
     ('rate', 'RATE_LIMITED'),
     ('http422', None),
@@ -81,8 +83,12 @@ def _transport(provider, monkeypatch, mode, *, name_a=A, name_b=B):
                     raise requests.ConnectionError(MARKER)
                 if mode == 'http500':
                     return _reply(500)
+                if mode == 'http502':
+                    return _reply(502)
                 if mode == 'http503':
                     return _reply(503)
+                if mode == 'http504':
+                    return _reply(504)
                 if mode == 'auth':
                     return _reply(401)
                 if mode == 'rate':

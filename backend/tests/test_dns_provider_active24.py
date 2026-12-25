@@ -556,7 +556,9 @@ def test_transport_retry_then_delete_404_confirms_absence(provider):
 @pytest.mark.parametrize('statuses,message', [
     ([429] * 3, 'ACTIVE24 API rate limit reached'),
     ([500] * 3, 'ACTIVE24 API error (HTTP 500)'),
+    ([502] * 3, 'ACTIVE24 API error (HTTP 502)'),
     ([503] * 3, 'ACTIVE24 API error (HTTP 503)'),
+    ([504] * 3, 'ACTIVE24 API error (HTTP 504)'),
     ([503, 200], ''),
 ])
 def test_real_adapter_retry_status(provider, statuses, message, caplog):
