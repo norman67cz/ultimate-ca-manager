@@ -86,6 +86,10 @@ All API responses follow this structure:
 
 An error carries `details` too when the route gives any.
 
+### Request bodies
+
+Except for file uploads, a body is a JSON object sent with `Content-Type: application/json`. An action whose body is optional may be called without one; a body it cannot read, or that is not an object, answers `400` (`415` on some routes for another content type) and nothing is done.
+
 ### Sorting
 
 The lists whose section below names a `sort_by` key sort with `sort_by` (a key the list names) and `sort_order` (`asc` or `desc`; an empty value takes the list's default). Text is compared without regard to ASCII letter case, byte by byte otherwise, the same on SQLite and PostgreSQL; rows with no value in the sorted column come last in both directions; ties are broken by `id` in the same direction, so two pages never share a row. A key or direction the list does not know answers `400`, with the keys it accepts in `details.allowed_sort_by`:
@@ -193,7 +197,7 @@ POST /api/v2/auth/login/2fa/webauthn/options
 POST /api/v2/auth/login/2fa/webauthn/verify
 { "response": { ... } }  // from navigator.credentials.get()
 ```
-Failures with either factor count toward the same 2FA lockout.
+A recovery code is matched whatever its case, spaces or dashes. Failures with either factor count toward the same 2FA lockout.
 
 A user can also make a key the second factor of password logins without enforcement:
 ```http
@@ -386,7 +390,7 @@ A new `email` on an account with a local password needs `current_password` (`403
 ### Two-Factor Authentication (2FA/TOTP)
 
 ```http
-# Enable 2FA - returns QR code
+# Enable 2FA - returns the QR code (qr_code) and the secret it holds (secret)
 POST /api/v2/account/2fa/enable
 
 # Confirm 2FA with TOTP code
@@ -404,12 +408,14 @@ Content-Type: application/json
 {
   "code": "123456"
 }
+# or, without the authenticator: { "backup_code": "1A2B-3C4D-5E6F-7A8B" }
 
-# Get recovery codes
+# How many recovery codes are left (`count`); the codes themselves are never returned again
 GET /api/v2/account/2fa/recovery-codes
 
 # Regenerate recovery codes
 POST /api/v2/account/2fa/recovery-codes/regenerate
+{ "code": "123456" }   // authenticator code only; answers the new backup_codes, shown once
 ```
 
 A code checked by `2fa/disable` or `2fa/recovery-codes/regenerate` counts against the same `max_login_attempts` as the second step of a login for that account; past it, both answer 429 until `lockout_duration` has passed, and a code accepted resets the count. `2fa/confirm` answers 409 once TOTP is enabled.
@@ -614,9 +620,12 @@ GET /api/v2/account/activity?limit=50
 GET /api/v2/cas
 GET /api/v2/cas?page=1&per_page=20
 GET /api/v2/cas?for=write:certificates
+GET /api/v2/cas?ca_tag=Production
 ```
 
 Permission `read:cas`, held on every CA or on some (see [CA scope](#what-a-limited-account-gets)), and included on every CA in `write:cas`: the list holds the CAs the caller reads. With `for=<permission>` no permission is required: the list holds the CAs on which the caller holds that permission and only them (the CAs it may issue from with `for=write:certificates`, none when it holds it nowhere), and the caller acts on each with that permission even without `read:cas`; a CA it does not read through `read:cas` carries only `id`, `refid`, `descr`, `name`, `common_name`, `caref`, `parent_id`, `is_root`, `type`, `status`, `revoked`, `revoked_in_chain`, `on_hold`, `on_hold_in_chain`, `pending`, `offline`, `has_private_key`, `uses_hsm`, `issuance_hidden`, `valid_from`, `valid_to`, `issued`, `expires` and `expiry`. A `for` value that is not a permission a role may limit to CAs (`meta.scopable` of `GET /api/v2/rbac/permissions`) answers `400`: `read:audit`, `write:cas` and a wildcard (`read:*`) included. Each CA's certificate count is that of the certificates the caller reads: 0 for a CA outside its `read:certificates` scope.
+
+`ca_tag`, repeatable, keeps the CAs whose effective tag is one of the values, whatever the case; an empty value (`ca_tag=`) keeps those without a tag, and a tag no CA carries gives an empty list. It narrows the list above, never widens it: with `for=`, a CA the caller does not read through `read:cas` is left out of every `ca_tag` filter, the empty one included, so the filter does not tell its tag. Each CA read carries `tag` (its own, or `null`), `effective_tag` (its own, else that of its nearest tagged ancestor, else `null`) and `tag_inherited` (`true` when an ancestor gives it; which one is not told). A tag sorts CAs in lists: no permission, certificate, CRL or issuance decision reads it (#499).
 
 **Response:**
 ```json
@@ -726,7 +735,7 @@ resolving). Returned as `url_slug` (null when not opted in).
 }
 ```
 
-`parentCAId` is required for `type: intermediate`: without it the request answers `400` instead of creating a self-signed root. A `root` or `external` (CSR) CA takes none.
+`parentCAId` is required for `type: intermediate`: without it the request answers `400` instead of creating a self-signed root. A `root` or `external` (CSR) CA takes none. `tag` is optional, under the rules of [Update CA](#update-ca).
 
 ### Get CA Details
 ```http
@@ -749,7 +758,8 @@ Content-Type: application/json
 
 {
   "name": "Updated Name",
-  "description": "Issues the VPN gateways"
+  "description": "Issues the VPN gateways",
+  "tag": "Production"
 }
 ```
 
@@ -759,6 +769,11 @@ characters, line feed and tab kept; `""` or `null` clears it, and the CA object 
 `description` (`""` when there is none). Neither touches the certificate, whose subject keeps
 its Common Name. A refused field leaves the CA as it was, and the `ca_updated` audit entry names
 the old and the new value of each.
+
+`tag` is the CA's own tag, at most 64 characters: trimmed, inner spaces reduced to one, no control
+character; `""` or `null` removes it, and the CA then reads its nearest tagged ancestor's as
+`effective_tag`. A tag another CA already carries under another case is stored in that spelling.
+It follows the same audit and refusal rules.
 
 `issuanceHidden` (`true` or `false`, nothing else) keeps the CA out of the CA lists of the manual
 issuance forms (Issue Certificate, Sign CSR, bulk CSR signing, user mTLS certificates, TSA signing
@@ -1260,6 +1275,7 @@ GET /api/v2/certificates?search=example.com
 | `status` | string | Filter, repeatable: `valid`, `expiring`, `expired`, `revoked`, `orphan`, `archived`; `valid` and `expiring` leave out a certificate under a revoked CA (`chain_revoked=true` selects it) |
 | `chain_revoked` | boolean | `true`: neither revoked nor expired, issued by a CA held in UCM that is revoked or sits under a revoked CA, or whose chain loops; see [Certificate under a revoked CA](#certificate-under-a-revoked-ca) |
 | `ca_id` | integer | Filter by issuing CA |
+| `ca_tag` | string | Filter, repeatable: the effective tag of the issuing CA (its own, else its nearest tagged ancestor's), whatever the case; empty (`ca_tag=`) for none, certificates without a CA known here included; an unknown tag gives an empty list. Only the CAs the caller reads through `read:cas` answer: a certificate under another CA is left out, whatever the value, the empty one included |
 | `validation_type` | string | Filter, repeatable: `dv`, `ov`, `iv`, `ev` (the CA/Browser Forum validation type each item carries in `validation_type`) or `none`; another value answers `400` |
 | `search` | string | Contained in the subject, issuer, display name (`descr`), comment or serial number, or a whole serial in hex |
 | `sort_by` | string | `subject` (default; the CN, else the description), `subject_cn`, `descr`, `comment`, `issuer`, `valid_to`, `valid_from`, `created_at`, `serial_number`, `key_algo`, `source` (none reads `manual`), `revoked`, `status` (revoked, expired, expiring, valid), `compliance_grade`; see [Sorting](#sorting) |
@@ -1574,7 +1590,7 @@ POST /api/v2/certificates/import
 Content-Type: multipart/form-data
 ```
 
-Form fields: `file` (PEM, DER, PKCS#12 or PKCS#7) or `pem_content` (pasted PEM, which may hold the key), with optional `password` (PKCS#12), `name`, `ca_id`, `import_key` (default `true`) and `update_existing` (default `true`). A JSON body is not read: it answers `400` (`No file or PEM content provided`).
+Form fields: `file` (PEM, DER, PKCS#12 or PKCS#7) or `pem_content` (pasted PEM, which may hold the key), with optional `password` (PKCS#12), `name`, `ca_id`, `import_key` (default `true`) and `update_existing` (default `true`); a CA certificate also takes `description` and `tag`, as `POST /api/v2/cas/import` does. A JSON body is not read: it answers `400` (`No file or PEM content provided`).
 
 ### Deploy Bindings Left Behind by a Renewal
 ```http
@@ -2400,6 +2416,31 @@ GET /api/v2/acme/history?source=all
 ```
 `DELETE` (`delete:acme`) removes one local order with its authorizations and challenges (`404` when unknown). `purge` (`delete:acme`) runs the expired-order purge now and returns the counts of orders, authorizations and challenges removed. `history` (`read:acme`) lists certificates issued through ACME, local and external CAs; `source` filters. `history` filters on `status` (`valid` or `revoked`), `ca` (an issuer name listed in `meta.cas`) and `search`, sorts by `sort_by` (`common_name`, `valid_to`, `source`, `status`, `created_at`; `status` puts valid before revoked) and `sort_order` (rows with no value come last in both directions), and pages with `page` and `per_page` (default 50, 100 at most); `meta` carries `total` and `cas`.
 
+### Attested Devices
+Devices allowed to obtain a certificate by ACME device attestation (`device-attest-01`, an IETF draft). See the
+[administration guide](ADMIN_GUIDE.md#acme-device-attestation-apple-devices).
+
+```http
+GET /api/v2/acme/devices?search=C02&enabled=true&page=1&per_page=50
+POST /api/v2/acme/devices
+GET /api/v2/acme/devices/{device_id}
+PATCH /api/v2/acme/devices/{device_id}
+DELETE /api/v2/acme/devices/{device_id}
+POST /api/v2/acme/devices/import
+GET /api/v2/acme/devices/settings
+PATCH /api/v2/acme/devices/settings
+```
+Reads need `read:acme`, writes and the import `write:acme`, `DELETE` `delete:acme`.
+
+- The list answers `items` and `meta` (`page`, `per_page`, `total`); `search` looks in the identifier and the name, `enabled` takes `true` or `false`, `sort_by` one of `created_at` (default, newest first), `name`, `identifier`, `enabled`, `last_issued_at`. Each item carries `last_certificate_id`.
+- `POST` body: `identifier` (serial number or UDID, 255 bytes at most, no slash, its case kept) and `name` (the CN of the certificates, 64 bytes at most in UTF-8: an accented letter takes two) required; `san_dns` and `san_email` (lists, 20 names each at most) and `enabled` (a boolean, default `true`) optional. `409` when the identifier is already listed; `400` with `details.field` for a refused value.
+- `PATCH` takes the same fields except `identifier`, which never changes (`400`).
+- Reading one device adds `valid_certificates` (`id`, `serial_number`, `subject`, `valid_from`, `valid_to`). `DELETE` answers the same list: those certificates stay valid, `POST /api/v2/certificates/bulk/revoke` revokes them.
+- `import` takes a CSV in the multipart field `file` (UTF-8, first line `identifier,name` with `san_email` and `san_dns` if needed, 1 MB and 5000 devices at most). It answers `imported`, `skipped` and `errors` (`{line, error}`, the first 100); a device already listed is skipped, never changed.
+- `settings`: `enabled`, `issuing_ca_id` (id or refid), `profile` (the name of an ACME profile, empty for 90 days of client authentication) and `identifier_in_san` (default `false`). The answer adds `directory_url`, `problem` (why nothing can be issued now, or `null`) and `warnings` (`code`: `acme_disabled`, `ca_post_quantum`, `approval_policy`, `older_nodes`). `409` when the service is turned on while a running node of the cluster is older than 3.12 (`details.nodes`). `400` when the service is turned on, or the CA or profile changed, with a CA that cannot issue these certificates or a profile that does not grant client authentication.
+
+The ACME side is `GET /acme/device/directory` and `POST /acme/device/new-account`, which answer `503` while the service is off, or while a running node of the cluster is older than 3.12; every other resource is the one of the ACME server. `PATCH /api/v2/acme/settings` answers `409` when `profiles` drops the profile the devices use.
+
 ### External Account Binding
 ```http
 GET /api/v2/acme/eab-credentials?status=active
@@ -2881,13 +2922,15 @@ Content-Type: application/json
 
 { "reason": "Server rebuilt after a disk failure" }
 ```
-Opens a request (`201`). `reason` is required and at most 2000 characters; `400` when missing or when the certificate has no archived private key; `404` for an unknown certificate.
+Opens a request (`201`). `reason` is required, a string of at most 2000 characters; `400` when missing or when the certificate has no archived private key; `404` for an unknown certificate.
 
 ```http
 GET /api/v2/key-recovery?status=pending
 GET /api/v2/key-recovery/{id}
 ```
-The list returns `requests` and `dual_control`, whether the approver must differ from the requester; it pages with `page` and `per_page` (default 500, 500 at most), `meta` carries `total`, and it sorts by `sort_by`: `id` (default, newest first), `requested_at`, `status` (pending, approved, recovered, rejected, cancelled), `cert_cn`, `requested_by` (see [Sorting](#sorting)). `GET /{id}` reads one request whatever its age. A request carries `requested_by` and `decided_by`, the account names, and `requested_by_id` and `decided_by_id`, their account ids (`null` on a request opened before 3.1, and once that account is deleted; a restore points them at the account of the same username, or leaves them `null`).
+The list returns `requests` and `dual_control`, whether the approver must differ from the requester; it pages with `page` and `per_page` (default 500, 500 at most), `meta` carries `total`, and it sorts by `sort_by`: `id` (default, newest first), `requested_at`, `status` (pending, approved, recovered, expired, rejected, cancelled), `cert_cn`, `requested_by` (see [Sorting](#sorting)). `GET /{id}` reads one request whatever its age. A request carries `requested_by` and `decided_by`, the account names, and `requested_by_id` and `decided_by_id`, their account ids (`null` on a request opened before 3.1, and once that account is deleted; a restore points them at the account of the same username, or leaves them `null`).
+
+An approval stands until `expires_at`: the approval date plus `key_recovery_approval_hours` ([Settings](#settings), 1 to 720 hours, default 168), or plus 168 hours for one given before 3.12. Past it, `status` reads `expired`; a change of the setting moves no deadline already set. `?status=approved` leaves the expired requests out and `?status=expired` lists them. `expires_at` is `null` on a request never approved, and stays on a recovered one. A pending request does not expire.
 
 ```http
 POST /api/v2/key-recovery/{id}/approve
@@ -2896,7 +2939,7 @@ Content-Type: application/json
 
 { "note": "Ticket 1234" }
 ```
-`admin:key_recovery`. `note` is optional; a longer note is cut to its first 2000 characters. `409` when the request is no longer pending. `approve` answers `403` when dual control is on and the caller is the requester (the same account id, or the same name), and `410` when the certificate no longer exists.
+`admin:key_recovery`. `note` is optional; a longer note is cut to its first 2000 characters, one that is not a string, or a body that is not a JSON object, answers `400` and decides nothing. `409` when the request is no longer pending, an expired approval included: open a new request on the certificate. `approve` answers `403` when dual control is on and the caller is the requester (the same account id, or the same name), and `410` when the certificate no longer exists.
 
 ```http
 POST /api/v2/key-recovery/{id}/recover
@@ -2904,7 +2947,7 @@ Content-Type: application/json
 
 { "password": "at-least-8-chars", "legacy": false }
 ```
-Returns the key and certificate as a PKCS#12 download, once, after approval. `password` is required (`400` when it does not meet the export password rules); `legacy` selects the 3DES/SHA-1 profile. These are the only options, in a JSON object body, read as described under Export Certificate (where the options go). `409` when the request is not approved, a concurrent download included: the first one claims the request and the others get `409`; a download that fails before the bundle is returned leaves it approved. `403` unless the caller is the requester's account (by id: a later account with the same name is not) or holds `admin:key_recovery`, `410` when the certificate or key is gone.
+Returns the key and certificate as a PKCS#12 download, once, after approval. `password` is required (`400` when it does not meet the export password rules); `legacy` selects the 3DES/SHA-1 profile. These are the only options, in a JSON object body, read as described under Export Certificate (where the options go). `409` when the request is not approved, a concurrent download included: the first one claims the request and the others get `409`; a download that fails before the bundle is returned leaves it approved, with the same deadline. An expired approval answers `409` to everyone, administrators included, and the refusal is audited (`key_recovery.recover_denied`, reason `approval_expired`). `403` unless the caller is the requester's account (by id: a later account with the same name is not) or holds `admin:key_recovery`, `410` when the certificate or key is gone.
 
 ---
 
@@ -3196,7 +3239,7 @@ POST /api/v2/rbac/roles
 GET /api/v2/rbac/effective-permissions/{user_id}
 GET /api/v2/groups/available-permissions
 ```
-Permission `admin:users` for the first two, `read:groups` for the third. `POST` creates a custom role: `name` (required, letters, digits, spaces, hyphens and underscores, not a built-in name: `409`; unique: `409`), `description`, `permissions` (a list drawn from `GET /api/v2/rbac/permissions`) and `inherits_from`. `effective-permissions` returns exactly what authorization applies to a user. `available-permissions` returns the sorted list of permissions a group may grant.
+Permission `admin:users` for the first two, `read:groups` for the third. `POST` creates a custom role: `name` (required, letters, digits, spaces, hyphens and underscores, not a built-in name: `409`; unique: `409`), `description`, `permissions` (a list drawn from `GET /api/v2/rbac/permissions`) and `inherits_from`, the id of the parent role: a custom role, or the built-in Operator, Auditor or Viewer row of `GET /api/v2/rbac/roles` (Administrator, No access and any other built-in row: `400`). `PUT` applies the same rule, and accepts the parent a role already has. `effective-permissions` returns exactly what authorization applies to a user. `available-permissions` returns the sorted list of permissions a group may grant.
 
 The built-in roles are `admin`, `operator`, `auditor`, `viewer` and `none`. `none` grants no permission: the account holds what its custom role and groups give, nothing more. It is accepted wherever a built-in role is chosen (account creation and update, CSV import, SSO role mapping and `default_role`) and its name is reserved.
 
@@ -3205,7 +3248,7 @@ The built-in roles are `admin`, `operator`, `auditor`, `viewer` and `none`. `non
 - `scoped_permissions`: permissions granted on the CAs of `ca_ids` only. Allowed: `meta.scopable` of `GET /api/v2/rbac/permissions` for a role (`read:certificates`, `write:certificates`, `delete:certificates`, `read:private_keys`, `read:csrs`, `write:csrs`, `delete:csrs`, `read:cas`, `read:approvals`, `write:approvals`, `read:key_recovery`, `write:key_recovery`), `meta.scopable` of `GET /api/v2/groups/available-permissions` for a group (the same, less `delete:certificates` and `read:private_keys`). Another permission answers `400` `Permission cannot be limited to CAs: <name>`; one also in `permissions`, sent in the same request or already stored, answers `400` `Permission both global and limited to CAs: <name>`, except a stored `read:cas` beside `write:cas` (below). `write:cas` includes `read:cas` on every CA, so a `read:cas` limited beside a `write:cas` of the role or group is stored in `permissions` instead, `ca_ids` unchanged: on creation and on every update, a partial one included (sending only `permissions` with `write:cas`, or only `scoped_permissions` with `read:cas` to one already holding `write:cas`); the answer and the `GET` show the stored lists.
 - `ca_ids`: the ids of the CAs, a flat list (a CA does not cover its sub-CAs). An unknown id answers `400` `CA not found: <id>`. A deleted CA leaves every list, with an audit entry on each role and group concerned; a list left empty grants nothing.
 
-A custom role also returns, read only, what its parent chain grants (the stored row of a built-in parent, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. With `write:cas` up the chain, `read:cas` is in `inherited_permissions` and never in `inherited_scopes`; `all_permissions` also lists `read:cas` beside `write:cas`. Both are empty without a parent and for a built-in role.
+A custom role also returns, read only, what its parent chain grants (for a built-in parent, what that role grants in the running version, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. With `write:cas` up the chain, `read:cas` is in `inherited_permissions` and never in `inherited_scopes`; `all_permissions` also lists `read:cas` beside `write:cas`. Both are empty without a parent and for a built-in role.
 
 The permissions of every source are united: a permission granted on every CA by the built-in role, a link of the custom role or a group is global; otherwise it covers the union of the CAs of the sources that limit it. `GET /api/v2/rbac/effective-permissions/{user_id}` lists the global ones in `data` and the limited ones in `meta.ca_scopes`, `{"read:certificates": [3, 5]}` (empty for an administrator); `write:cas` adds `read:cas` to `data`, and the session and `/auth/verify` list it the same way. A route that does not apply the CA scope refuses a permission held on some CAs only with `403`: certificate discovery, the Microsoft CA connections, the OPNsense import, the smart import (`/api/v2/import/analyze`, `/execute`) and the TSA signer certificate, whose certificates have no CA of UCM or span every CA. The guide is [Access Control](RBAC.md).
 
@@ -3628,7 +3671,7 @@ Content-Type: application/json
 }
 ```
 
-Some keys need `admin:settings`: `enforce_2fa`, `session_timeout`, `session_max_lifetime`, `max_login_attempts`, `lockout_duration`, `metrics_token`, `key_recovery_dual_control`, the password policy (`min_password_length`, `max_password_length`, `password_require_uppercase`, `password_require_lowercase`, `password_require_numbers`, `password_require_special`), `hsts_enabled`, `hsts_include_subdomains`, `hsts_max_age`, the public addresses (`base_url`, `protocol_base_url`, `acme_public_vhost`, `acme_public_port`, `acme_public_tls_cert_id`), the whole backup schedule (`auto_backup_enabled`, `backup_frequency`, `backup_retention_days`, `backup_max_total_mb`, `backup_password`, `backup_kdf`, `clear_backup_password`), OCSP responder renewal (`ocsp_responder_auto_renew`, `ocsp_responder_renew_days`), the CRL housekeeping (`crl_auto_delete_expired_revoked`, `crl_auto_purge_stale_serials`), `audit_retention_days`, `admin_allowed_networks` and `compliance_profile_default`. Without it they are dropped, and the response lists them in `data.ignored_keys` (empty when nothing was dropped); a body made only of such keys is refused with 403. `base_url` changes only in a signed-in session: an API key that sends a value other than the stored one gets 403 naming it, whatever its scopes.
+Some keys need `admin:settings`: `enforce_2fa`, `session_timeout`, `session_max_lifetime`, `max_login_attempts`, `lockout_duration`, `metrics_token`, `key_recovery_dual_control`, `key_recovery_approval_hours`, the password policy (`min_password_length`, `max_password_length`, `password_require_uppercase`, `password_require_lowercase`, `password_require_numbers`, `password_require_special`), `hsts_enabled`, `hsts_include_subdomains`, `hsts_max_age`, the public addresses (`base_url`, `protocol_base_url`, `acme_public_vhost`, `acme_public_port`, `acme_public_tls_cert_id`), the whole backup schedule (`auto_backup_enabled`, `backup_frequency`, `backup_retention_days`, `backup_max_total_mb`, `backup_password`, `backup_kdf`, `clear_backup_password`), OCSP responder renewal (`ocsp_responder_auto_renew`, `ocsp_responder_renew_days`), the CRL housekeeping (`crl_auto_delete_expired_revoked`, `crl_auto_purge_stale_serials`), `audit_retention_days`, `admin_allowed_networks` and `compliance_profile_default`. Without it they are dropped, and the response lists them in `data.ignored_keys` (empty when nothing was dropped); a body made only of such keys is refused with 403. `base_url` changes only in a signed-in session: an API key that sends a value other than the stored one gets 403 naming it, whatever its scopes.
 
 Scheduled backups never run without a backup password: turning `auto_backup_enabled` on with no password stored or sent in the same body answers `400` with `details.reason` `backup_password_required` (`details.field` `backup_password`), and `clear_backup_password` while the schedule stays on answers `400` with `details.reason` `backup_schedule_active`; send `auto_backup_enabled: false` with it. A schedule already stored on without a password does not block a save that leaves both unchanged.
 
@@ -4695,7 +4738,7 @@ cross_mode: auto                  # Optional: auto | attach | replace | refuse (
 }
 ```
 
-A CA certificate takes `name` and `description` under the rules of `POST /api/v2/cas/import`: a blank
+A CA certificate takes `name`, `description` and `tag` under the rules of `POST /api/v2/cas/import`: a blank
 `name` means the CN, an invalid one answers `400`, a re-import keeps the stored name unless `name` is
 sent, and the `ca_updated` audit entry names the old and the new value of each label that changes.
 
@@ -4715,6 +4758,7 @@ Content-Type: multipart/form-data
 file: <CA certificate file>       # Required
 name: "My Root CA"                # Optional: display name (default: the CN)
 description: "Partner root"       # Optional: free text, at most 1000 characters
+tag: "Production"                 # Optional: sorts CAs in lists, at most 64 characters; a re-import without it keeps the stored one
 password: "pkcs12password"        # Optional: for PKCS12 files
 import_key: true                  # Optional: import private key (default: true)
 
@@ -5063,6 +5107,10 @@ With `"include_pem": true` each `certificate` object of `data.objects` also carr
 
 `content` is one string: PEM text, or a DER value in base64 without a header line; any other JSON type is refused with 400. Instead of `content`, both routes take `parts`, one entry per file read one after the other: `[{"name": "root.pem", "content": "…"}, {"name": null, "content": "…"}]` (1 to 1000 parts, each `content` a non-empty string, a name of at most 255 characters or `null`, 5 MB in all); a request with both `content` and `parts` is refused with 400. Text around a PEM block is ignored, as OpenSSL ignores it. `X509 CERTIFICATE` and `X.509 CERTIFICATE` are read as `CERTIFICATE` under the backwards-compatibility exception of RFC 7468 section 5.1, with a warning per block (`"root.pem, block 1 (X509 CERTIFICATE) read as CERTIFICATE for backwards compatibility"`), `TRUSTED CERTIFICATE` as its certificate alone (UCM keeps no per-usage trust settings: settings that reject a use or do not decode give a warning naming the block and its subject, the others one warning for the whole request, and the alias is never repeated), a certificate block whose `END` label is not its `BEGIN` label is an error, and a key encrypted under `Proc-Type`/`DEK-Info` headers is opened with the password. A PKCS#12 sent without a password is reported as `the PKCS#12 needs its password`. A block or a file that gives no object is an entry of `validation.errors`, `"root.pem, block 2 (CERTIFICATE) could not be read"` or, without a name, `"Block 2 (CERTIFICATE) could not be read"`, followed by the reason when one is known. A certificate that is not DER (RFC 5280 section 4.1) names its defect: `"…could not be read: not DER: the attributes of a multi-valued RDN in its issuer are not in DER order (X.690 11.6); the tool that made it must be fixed or the certificate regenerated"`, or `"not DER: <kind> at <field>"` for another rule DER adds to BER (`invalid length at subjectPublicKeyInfo`), `"not DER: <kind>"` when no field is named (`extra data`); the certificate, CA and trust store imports and the certificate installation of an external CA (`POST /api/v2/cas/<id>/certificate`) refuse it with 400 and `"The certificate cannot be imported: not DER: …"`. A `CERTIFICATE` block that holds another structure, an element missing or of another type, reads `"not a certificate: <kind> at <field>"` or `"not a certificate: <kind>"` (`not a certificate: unexpected tag at tbsCertificate` for a key); the certificate, CA, trust store and external CA routes refuse such a block with 400 and `"The certificate cannot be imported: not a certificate: …"`; DER outside such a block that is another object (a CRL, a public key) keeps the general reason. A constructed string (X.690 10.2) reads `"not DER: constructed string at <field>"`. A block of a type the import does not read (`PUBLIC KEY`, `EC PARAMETERS`) is one of `validation.warnings`. The execution lists both among its `warnings`.
 
+A part may carry an archive instead of a `content` (both together are refused with 400): `[{"name": "backup.zip", "archive": "<base64>"}, {"name": "root.pem", "content": "…"}]`. ZIP (stored or deflated entries), TAR and TAR.GZ are read, told apart by their content and not by their name, in memory. Each file named `.pem`, `.crt`, `.cer`, `.key`, `.csr`, `.p7b`, `.p7c`, `.der`, `.p12` or `.pfx` becomes a part of its own named `backup.zip/folder/file.pem` (control characters replaced, `..` and leading `/` dropped, cut in its middle past 255 characters), then read as any other part. `__MACOSX`, `.DS_Store`, `Thumbs.db`, `._*` and folders are ignored; another file, a link or a device (a document that is a ZIP, such as a `.docx` or a `.jar`, included) is one of `validation.warnings` (100 named per archive, the others counted; the same for the errors), and a file of those extensions that holds none of the formats read is one of `validation.errors`.
+
+Refused with 400 and the reason, nothing being imported: an archive that is not valid base64, damaged, truncated, of another format (RAR, 7z, bzip2, xz), with oversized headers (more than 8 KB for one TAR extension header, more than 100 digits in a row in a PAX header, 2 KB for the global headers of a TAR, 4 KB for the extra field of a ZIP entry) or with nothing to import, in which case the message names the first files that could not be read; an entry that is encrypted (the import passwords are not tried on it), that uses another compression method, or that is itself an archive under the extension of one (`.zip`, `.tar`, `.tgz`, `.gz`, `.7z`, `.rar`, `.bz2`, `.xz`) or of a file the import reads. Refused with 413, on the bytes actually unpacked: more than 5 MB of files read, the other parts included (a binary file counts as its base64, another one for no less than its size on disk), more than 5 MB of archives as sent, more than 20 MB for the unpacked TAR.GZ archives, files left out included, more than 5000 entries, folders and ignored files included, more than 2000 gzip members, or more than 1000 files read.
+
 ### Execute Import
 ```http
 POST /api/v2/import/execute
@@ -5080,7 +5128,8 @@ Content-Type: application/json
 `objects` list to import (all of them when absent; a position outside the list is refused).
 `ca_labels` names and describes the CAs imported: `{"<position>": {"name": "…", "description":
 "…"}}`, the same rules as `PATCH /api/v2/cas/{ca_id}`; a CA it leaves out is named by its CN, and
-an invalid entry imports nothing.
+an invalid entry imports nothing. `ca_tag` is the tag given to every CA the import creates, under
+the same rules; a CA already held, or completed by the import, keeps its own.
 `write:cas` is required only when a CA certificate is among the objects imported.
 
 Both routes also take `file_passwords`, an object or a list of passwords (one per uploaded file,
@@ -5997,6 +6046,7 @@ Content-Type: application/json
   "requires_approval": true,
   "approval_group_id": 1,
   "min_approvers": 2,
+  "acme_renewal_without_approval": false,
   "notify_on_violation": true,
   "is_active": true,
   "priority": 10,
@@ -6019,11 +6069,14 @@ With `notify_on_violation`, a refusal by the policy's rules or a request held fo
 
 When a policy requires approval, `POST /certificates/{id}/revoke`, `POST /certificates/bulk/revoke` (under `pending_approval`), `POST /user-certificates/{id}/revoke` and `POST /cas/{id}/revoke` (held by the policies of the parent CA and of the CA itself) answer `approval_required: true` with the `approval_id` and the `request_type` (`revocation` or `ca_revocation`) instead of revoking; the approval revokes with the stored reason and invalidity date. ACME `revokeCert` answers `403 unauthorized` for such a certificate (it revokes the certificate presented and never its related one), and removing an mTLS enrolment `409` until its certificate is revoked (administrators bypass). A pending request whose requester performs the action directly, or approves a duplicate, is closed as `cancelled`.
 
+`acme_renewal_without_approval` (boolean, `false` by default) lets the ACME orders that renew a certificate near its end pass a policy that holds issuance for approval, under the conditions of [ACME renewals without approval](ADMIN_GUIDE.md#acme-renewals-without-approval). It has no effect on a policy without `requires_approval`, without `issuance` among its `operations`, or with `renewal` among them.
+
 The approval fields are checked (`400`, `details.reason` and `details.field`):
 
 | `details.reason` | Refused value |
 |---|---|
 | `requires_approval_invalid` | `requires_approval` that is not `true` or `false` |
+| `acme_renewal_without_approval_invalid` | `acme_renewal_without_approval` that is not `true` or `false` |
 | `min_approvers_invalid` | `min_approvers` that is not a whole number from 1 to 10 |
 | `approval_group_not_found` | `approval_group_id` that names no group (`null` is no group) |
 | `not_enough_approvers` | an active policy requiring approval whose `min_approvers` is above the users who can approve its requests; `details.eligible` and `details.min_approvers` give both numbers |
@@ -6066,6 +6119,8 @@ GET /api/v2/approvals/{request_id}
 ```
 
 Each request, listed or read, carries `decision_rights`: for `approve` and `reject`, `null` when the signed-in user may take that decision, else the reason the server would refuse it, the first that applies: `no_permission` (the user holds `write:approvals` on no CA), `not_in_scope` (the user holds `write:approvals` on some CAs, not on the request's), `not_in_group` (the policy names an approver group the user is not in; an administrator passes), `already_voted`, or `own_request` (approve only: a requester may still reject, to withdraw, their own request).
+
+`request_summary.posed_names` lists every name of the certificate when UCM sets them itself, for an order of [ACME device attestation](#attested-devices) (`CN=...`, `DNS:...`, `email:...`, and `permanent-identifier` when the serial number or UDID goes in the SAN): the CSR then gives its public key alone. It is empty for any other request, whose names are those of the request.
 
 ### Approve Request
 ```http
@@ -6429,7 +6484,7 @@ These endpoints are not part of the `/api/v2` management API. Clients such as AC
 
 | Protocol | Paths | Guide |
 |----------|-------|-------|
-| ACME (RFC 8555) | `/acme/directory`, `/acme/new-nonce`, `/acme/new-account`, `/acme/new-order`, `/acme/new-authz`, `/acme/order/{id}`, `/acme/order/{id}/finalize`, `/acme/authz/{id}`, `/acme/challenge/{id}`, `/acme/cert/{id}`, `/acme/cert/{id}/alt/{variant}`, `/acme/acct/{id}`, `/acme/acct/{id}/orders`, `/acme/key-change`, `/acme/revoke-cert`, `/acme/renewalInfo/{certid}`, `/acme/terms`, `/acme/health` | [User guide](USER_GUIDE.md#acme), [admin guide](ADMIN_GUIDE.md#acme-administration) |
+| ACME (RFC 8555) | `/acme/directory`, `/acme/new-nonce`, `/acme/new-account`, `/acme/new-order`, `/acme/new-authz`, `/acme/order/{id}`, `/acme/order/{id}/finalize`, `/acme/authz/{id}`, `/acme/challenge/{id}`, `/acme/cert/{id}`, `/acme/cert/{id}/alt/{variant}`, `/acme/acct/{id}`, `/acme/acct/{id}/orders`, `/acme/key-change`, `/acme/revoke-cert`, `/acme/renewalInfo/{certid}`, `/acme/terms`, `/acme/health`, and `/acme/device/directory`, `/acme/device/new-account` for [attested devices](#attested-devices) | [User guide](USER_GUIDE.md#acme), [admin guide](ADMIN_GUIDE.md#acme-administration) |
 | ACME proxy | `/acme/proxy/` and `/acme/proxy/{slug}/` followed by `directory`, `new-nonce`, `new-account`, `new-order`, `order/{id}`, `order/{id}/finalize`, `authz/{id}`, `challenge/{id}`, `cert/{id}`, `acct/{id}`, `acct/{id}/orders`, `key-change`, `revoke-cert`, `renewal-info/{certid}`; the proxy has no terms, health or new-authz route | [Admin guide](ADMIN_GUIDE.md#acme-administration), [proxy clients](integrations/acme-proxy-clients.md) |
 | ACME HTTP-01 | `/.well-known/acme-challenge/{token}` | [Admin guide](ADMIN_GUIDE.md#acme-client-http-01-challenges) |
 | SCEP | `/scep/pkiclient.exe`, `/scep/{profile_slug}/pkiclient.exe`, `/cgi-bin/pkiclient.exe` | [User guide](USER_GUIDE.md#scep), [admin guide](ADMIN_GUIDE.md#scep-administration), [Intune](integrations/intune-scep.md) |

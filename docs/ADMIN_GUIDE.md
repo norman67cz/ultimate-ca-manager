@@ -416,7 +416,7 @@ A restore **replaces** the instance with the archive: for every section the arch
 - An archive written by an older version is repaired as the migrations repaired the source: legacy EAB keys, dead and `ldap_*` settings, SAML providers, group permissions, duplicated ACME renewal orders.
 - ACME client orders: a merge keeps the order here when it is further along, was renewed or is being finalized since the archive was taken; a replacement restores the archived one and names the certificate it gives up.
 - Revocations: a merge never lowers a revocation made here, final or a suspension, of a certificate or a CA, with or without its revocation record; an archive that revokes it for good replaces a suspension, and between two revocations of the same weight the earlier date stays.
-- Other revocations: a merge also keeps what was revoked or ended here after the archive was taken, whatever the archive says: SSH certificates (so the KRL still lists them), SSH hosts (renewals stay ended), cross-certificates, API keys, authentication certificates, deactivated ACME accounts, EAB credentials (revoked or consumed: a credential used here stays bound to its account) and DNS UPDATE keys. An archive can still revoke them; a credential used here and revoked in the archive comes back revoked and still bound. Key recovery requests recovered, rejected or cancelled here keep that state: a recovered key is not handed out again. Approval requests approved, rejected, expired or cancelled here, and SCEP requests approved or rejected here, keep that state too, with the certificate an approval issued: a merge never makes them pending again, so they are never approved a second time. An ACME account keeps the key it has here: a key changed after the archive was taken (RFC 8555 §7.3.5) is never replaced by the archived one. Only final states are kept: a state that can be switched back here, such as a disabled user account or WebAuthn key, follows the archive. A merge keeps no trace of a deletion either: a row deleted here (a revoked API key, a used EAB credential) comes back from the archive as it was there.
+- Other revocations: a merge also keeps what was revoked or ended here after the archive was taken, whatever the archive says: SSH certificates (so the KRL still lists them), SSH hosts (renewals stay ended), cross-certificates, API keys, authentication certificates, deactivated ACME accounts, EAB credentials (revoked or consumed: a credential used here stays bound to its account) and DNS UPDATE keys. An archive can still revoke them; a credential used here and revoked in the archive comes back revoked and still bound. Key recovery requests recovered, rejected or cancelled here keep that state: a recovered key is not handed out again; an approval keeps the earlier of its two deadlines, here and in the archive, and one expired here stays expired. Approval requests approved, rejected, expired or cancelled here, and SCEP requests approved or rejected here, keep that state too, with the certificate an approval issued: a merge never makes them pending again, so they are never approved a second time. An ACME account keeps the key it has here: a key changed after the archive was taken (RFC 8555 §7.3.5) is never replaced by the archived one. Only final states are kept: a state that can be switched back here, such as a disabled user account or WebAuthn key, follows the archive. A merge keeps no trace of a deletion either: a row deleted here (a revoked API key, a used EAB credential) comes back from the archive as it was there.
 - Every session is revoked and a restart is requested: no session begun before the restore is accepted after it, the restoring operator's included, on every node and whatever the session store (files, database or Redis). A restore is refused (409) while a backend migration, another restore or a backup is running.
 - In HA mode the other nodes refuse writes for the whole restore and restart in turn after it: see [HA.md](HA.md#restoring-a-backup).
 
@@ -1009,6 +1009,145 @@ View ACME accounts and orders in the ACME page, or via API:
 ```bash
 curl -k -b cookies.txt https://localhost:8443/api/v2/acme/accounts
 ```
+
+### ACME renewals without approval
+
+A policy that requires approval and governs issuance holds every order of the ACME server, renewals included: an
+ACME client that renews by itself then waits for an approver at each renewal, and its certificate expires when nobody
+answers. **Don't require approval for ACME renewals**, under **Require approval before issuance** in the policy form
+(`acme_renewal_without_approval` in the API), lets a renewal through. It is off by default and on existing policies.
+
+An order is a renewal when the newest certificate UCM's ACME server issued to the same ACME account, for the same
+names, under the same issuing CA and the same ACME profile (with the same template), meets all of these:
+
+- its account is active, and the certificate is neither revoked nor on hold;
+- it is still valid, and in the last third of its lifetime or in the renewal window UCM announces for it (ARI,
+  RFC 9773), whichever starts first: from about 32 days before the end of a 90-day certificate, 100 days before the
+  end of a 300-day one;
+- neither its order nor the new one asks for dates (`notBefore`, `notAfter`): a client that chooses the dates of its
+  certificates chooses when they end, so each of these orders waits for approval;
+- the CSR asks for the same subject as the CSR of the previous order (O, OU, C and the others, in the same order). The
+  common name (CN) is not compared: it can only be one of the names of the order. The key may change;
+- the CSR asks for no more than that previous CSR: no added key usage or extended key usage (what UCM grants by default
+  counts when a CSR asks for none; a template that sets them decides alone), the same TLS features (Must-Staple), no
+  added `ocspNoCheck`. Asking for less passes;
+- it has not exempted another order yet: one certificate lets one renewal through.
+
+Anything else waits for approval as before: a first certificate, a changed list of names, **a client that renews
+before that window**, a renewal after the certificate expired, or a case UCM cannot verify: a certificate of the same
+names that may have been the newest was deleted, or an issued order of these names was deleted (its account's next
+renewal of them then waits). With certificates of a few days, deleting the old ones can hold every renewal for about two
+weeks. The `replaces` field of an order grants nothing more. Set the client's renewal lead time
+within the window, or let it follow ARI.
+
+The application log says why such an order waits: search for `not exempt from approval as a renewal`. The line names the
+order, the previous certificate when there is one and, for a renewal that comes too early, the date from which it is
+exempt.
+
+**Traefik** does not read the lifetime of the certificate to choose when to renew: it assumes 90 days, and renews
+30 days before the end. For certificates of another lifetime, set `certificatesDuration` (in hours) on the resolver, for
+example `certificatesDuration: 720` for 30 days: it then renews 10 days before the end, within the window. Left
+at its default, Traefik renews a 30-day certificate at every daily check, and each order placed before the window waits for approval.
+
+Every matching policy that holds issuance must have the option: one without it still holds the order. A policy that
+also governs renewals always holds it, and the form then disables the option. The rules (validity, key types, names)
+apply as to any order. Turning the option on does not release the requests already waiting: decide them in
+**Approvals**. Each certificate issued this way is audited as `acme.order.approval_waived`, with the policy, the previous
+certificate and the new one; an order let through and then refused leaves no such entry.
+
+The option concerns UCM's own ACME server only. EST, SCEP and WSTEP requests are held as before, and the orders of the
+ACME proxy, issued by the upstream CA, are not subject to approval. Orders of attested devices (see below) never benefit
+from it: each of their certificates waits for approval, renewals included.
+
+Backups do not carry the orders of the ACME server. On a server rebuilt from a backup, the first renewal of each
+certificate waits for approval, whatever the option.
+
+### ACME device attestation (Apple devices)
+
+**ACME > Devices** issues certificates to Apple devices that prove, by an attestation of Apple, which device holds the
+key (`device-attest-01`, [draft-ietf-acme-device-attest](https://datatracker.ietf.org/doc/draft-ietf-acme-device-attest/)).
+The standard is still an IETF draft. The feature is off by default and covers the `apple` attestation format only.
+
+**Setting it up**
+
+1. Choose the issuing CA. A CA in CA/Browser Forum mode is refused: it issues TLS server certificates only. If the CA
+   later becomes unable to sign, device orders are refused; no other CA takes over.
+2. Choose an ACME profile when 90 days and client authentication do not suit. The template of the profile must grant
+   client authentication. The default ACME profile, chosen for servers, does not apply to devices.
+3. Add the devices, one by one or from a CSV file whose first line is `identifier,name` (then `san_email` and
+   `san_dns` if needed, several names separated by spaces; 1 MB and 5000 devices at most). The identifier is the serial
+   number or the UDID, compared character for character: keep its exact case. The name becomes the common name (CN) of
+   the certificates: 64 bytes at most in UTF-8, where an accented letter takes two.
+4. Turn the service on, and put the ACME certificate payload (`com.apple.security.acme`) in the MDM profile:
+
+| Key | Value |
+|-----|-------|
+| `DirectoryURL` | the device directory shown in the tab, `https://<host>/acme/device/directory` (https is required) |
+| `ClientIdentifier` | the serial number or UDID of the device, as in the list |
+| `KeyType` | `ECSECPrimeRandom` |
+| `KeySize` | `256` or `384` |
+| `HardwareBound` | `true` |
+| `Attest` | `true` |
+| `Subject` | required by Apple, ignored by UCM |
+| `SubjectAltName` | leave out |
+
+The device must reach that address and trust the TLS certificate of UCM: put its root CA in the same profile. If the ACME
+server is reached through another name, set the public URL of ACME.
+
+**Several nodes (HA)**. An older node does not know that a device account orders device certificates only. The service
+is therefore turned on once every running node is on 3.12 or later: until then the change is refused and the nodes to
+update are named. If an older node runs while the service is on (after a restore, or a node brought back), the device
+directory answers 503 and takes neither account, order nor attestation until that node is updated or stopped. Do not
+run an older node beside device accounts that exist already: it would treat them as ordinary ones.
+
+**What is checked**
+
+- The attestation chains to the Apple Enterprise Attestation Root CA, embedded in UCM, answers the challenge of this very
+  order, and names the serial number or UDID the order asks for.
+- The device is on the list and enabled, once its attestation is verified and again when the certificate is issued. An
+  unlisted device learns it only after its attestation: the list cannot be probed from outside. The refusal and the
+  number are in the audit log.
+- The key of the certificate is the attested key. Of the request, nothing but that key reaches the certificate; a name
+  it asks for that is neither the identifier of the device nor a name of its entry refuses it.
+
+A device whose attestation holds neither serial number nor UDID, which Apple omits under User Enrollment, cannot be
+identified and is refused.
+
+**What the device directory is for.** Apple's payload cannot send an external account binding, so this directory asks for
+none, even when the ordinary one requires it. An account created there orders device certificates only: no DNS name, no IP
+address, no pre-authorization, no use of the ACME proxy. An account created by the ordinary directory never orders a
+device certificate.
+
+Anyone who reaches the directory may register an account, so what an account may leave behind is bounded: the rate limit
+of the ACME server applies per address (addresses of the local network pass it by default, `RATE_LIMIT_TRUST_LAN`), and
+an account holds 10 open orders at most (`rateLimited` beyond). A purge runs every 6 hours: it deletes the orders that
+issued nothing once they expire, 7 days after they were placed, then the device accounts older than a day that are left
+without any order.
+
+**Afterwards**
+
+- Removing or disabling a device refuses its new orders and the ones still open. The certificates already issued stay
+  valid; the removal lists them and offers to revoke them.
+- A device may hold several certificates at once: **Revoke old certificate after renewal** does not apply to them.
+- Approval policies and policy rules apply, judged on the names UCM sets. If the entry changes between a request for
+  approval and the approval, the order is refused and the device orders again.
+- A backup carries the list and the settings. A restore puts back the devices as the archive holds them, a device disabled
+  or removed since included: check the list after restoring an older archive.
+
+**What is kept of an attestation.** The draft (section 7.3) asks servers to say how they handle attestation data. UCM
+reads the serial number, the UDID, the freshness code and the public key, only to authorize the order. It keeps the
+SHA-256 fingerprint of the attested key and the format with the order, neither stores nor logs the rest (the operating
+system version of the security processor, for example), and shares none of it.
+
+The serial number or UDID an order names is personal data of its own, kept with or without a certificate:
+
+- in the order and its authorization: until the purge that follows the expiry of the order (7 days) when nothing was
+  issued; for as long as the order or its account is not deleted when it issued a certificate;
+- in the approval request, when a policy held the order;
+- in the audit log, for the retention set for that log: without limit by default.
+
+Removing the device from the list erases none of them. The serial number or UDID stays out of the certificate unless **Put the serial number or UDID in
+the certificate** is ticked: every server the device signs in to could read it.
 
 ### ACME client: HTTP-01 challenges
 

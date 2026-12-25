@@ -44,7 +44,9 @@ from .restore.replace import plan_replacement, remove_after_writes, remove_befor
 from utils import ssh_serials as SSHSerials
 from .restore.setting_refs import deferred_keys, prune_doomed_settings, restore_setting_references
 from .restore.settings import restore_encrypted_settings
-from .restore_rbac import fold_archived_read_cas, restore_nested_webauthn, upgrade_archived_permissions
+from .restore_rbac import (
+    detach_archived_builtin_children, fold_archived_read_cas, restore_nested_webauthn, upgrade_archived_permissions,
+)
 from .restore.tsa_signer import upgrade_archived_tsa_signer
 from .restore.windows_profiles import link_restored_connectors, upgrade_archived_windows_profiles
 
@@ -149,6 +151,7 @@ GENERIC_SECTIONS = (
     'custom_role_ca_scopes',
     'group_ca_scopes',
     'acme_client_accounts',
+    'acme_devices',
     # After its proxy account, EAB credential and creator (users and
     # acme_eab_credentials have their own restorers, run before these).
     'acme_dns_update_keys',
@@ -485,6 +488,8 @@ class RestoreCoreMixin:
                         if db.session.get_bind().dialect.name == 'postgresql' else [])
         self._check_serial_duplicates(backup_data)
         upgrade_archived_permissions(backup_data)
+        # Before the fold: a role may gain write:cas here
+        detach_archived_builtin_children(backup_data)
         fold_archived_read_cas(backup_data)
         archive_repairs = repair_archive(backup_data)
         windows_warnings: List[str] = []
@@ -1494,6 +1499,8 @@ class RestoreCoreMixin:
                 existing.status = acme_data.get('status', 'valid')
                 existing.terms_of_service_agreed = acme_data.get('terms_of_service_agreed', False)
                 existing.external_account_binding = acme_data.get('external_account_binding')
+                # A device account never becomes an ordinary one, whatever the archive says
+                existing.device_attestation = bool(existing.device_attestation or acme_data.get('device_attestation'))
                 put_back('acme_accounts', existing, held)
             else:
                 new_acme = AcmeAccount(
@@ -1504,6 +1511,7 @@ class RestoreCoreMixin:
                     status=acme_data.get('status', 'valid'),
                     terms_of_service_agreed=acme_data.get('terms_of_service_agreed', False),
                     external_account_binding=acme_data.get('external_account_binding'),
+                    device_attestation=bool(acme_data.get('device_attestation')),
                 )
                 db.session.add(new_acme)
                 target = new_acme

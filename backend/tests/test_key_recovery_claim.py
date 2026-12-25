@@ -82,6 +82,52 @@ def test_two_downloads_past_the_status_check_hand_the_key_out_once(app, auth_cli
     assert _status(app, rid) == 'recovered'
 
 
+@pytest.mark.parametrize('decision', ['approve', 'reject'])
+def test_a_decision_read_as_pending_does_not_reopen_a_recovered_request(app, auth_client, create_cert,
+                                                                        monkeypatch, decision):
+    cert = create_cert(cn=f'claim-late-{decision}.example.test')
+    r = _post(auth_client, f"/api/v2/certificates/{cert['id']}/key-recovery", {'reason': 'lost laptop'})
+    rid, other = r.get_json()['data']['id'], _admin(app)
+    real, inner = key_recovery._decide, []
+
+    def decided_and_recovered_meanwhile(*args, **kw):
+        if not inner:
+            inner.append(None)
+            assert _post(other, f'/api/v2/key-recovery/{rid}/approve').status_code == 200
+            inner[0] = _post(other, f'/api/v2/key-recovery/{rid}/recover', PW)
+        return real(*args, **kw)
+    monkeypatch.setattr(key_recovery, '_decide', decided_and_recovered_meanwhile)
+    late = _post(auth_client, f'/api/v2/key-recovery/{rid}/{decision}', {'note': 'too late'})
+    assert inner[0].status_code == 200, inner[0].data
+    assert late.status_code == 409, late.data
+    assert 'recovered' in late.get_json()['message']
+    assert _status(app, rid) == 'recovered'
+    assert _post(auth_client, f'/api/v2/key-recovery/{rid}/recover', PW).status_code == 409
+
+
+@pytest.mark.parametrize('body', [{'note': 5}, {'note': ['a']}, {'note': False}, ['x'], [], 'x', 0])
+@pytest.mark.parametrize('decision', ['approve', 'reject'])
+def test_a_note_that_is_no_text_is_refused_and_decides_nothing(app, auth_client, create_cert, decision, body):
+    cert = create_cert(cn='claim-note.example.test')
+    r = _post(auth_client, f"/api/v2/certificates/{cert['id']}/key-recovery", {'reason': 'lost laptop'})
+    rid = r.get_json()['data']['id']
+    url = f'/api/v2/key-recovery/{rid}/{decision}'
+    r = auth_client.post(url, data=json.dumps(body), content_type='application/json')
+    assert r.status_code == 400, r.data
+    assert _status(app, rid) == 'pending'
+    r = _post(auth_client, url, {'note': None})
+    assert r.status_code == 200, r.data
+    assert r.get_json()['data']['decision_note'] is None
+
+
+@pytest.mark.parametrize('body', [{'reason': 5}, {'reason': ['a']}, ['x'], 'x'])
+def test_a_reason_that_is_no_text_is_refused(app, auth_client, create_cert, body):
+    cert = create_cert(cn='claim-reason.example.test')
+    r = auth_client.post(f"/api/v2/certificates/{cert['id']}/key-recovery", data=json.dumps(body),
+                         content_type='application/json')
+    assert r.status_code == 400, r.data
+
+
 def _admin(app):
     client = app.test_client()
     assert _post(client, '/api/v2/auth/login', {'username': 'admin', 'password': 'changeme123'}).status_code == 200

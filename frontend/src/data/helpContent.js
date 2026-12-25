@@ -202,6 +202,7 @@ export const helpContent = {
           { label: 'Compliance profile', text: 'ANSSI, BSI or EU ACM: rules aligned with a reference text bind what the CA issues (key types, digests, RSA scheme, date horizons, and for EU ACM an HSM-held CA key). Pick one at creation (an intermediate CA is offered its parent profile, otherwise the default set in Settings, About). On an existing CA, the field in the details attaches, changes or removes it: the profile check runs on that CA first, its findings are listed, and you confirm that the rules apply to future issuance only, nothing already issued is re-signed. Needs write:cas, and admin:system to attach or change' },
           { label: 'Issuance pickers', text: 'Hide from issuance, in the CA details, keeps a CA (a root, typically) out of the CA lists of Issue Certificate, Sign CSR, the bulk signing of CSRs and the user mTLS certificates (My Account, Users & Groups) and the TSA signing certificate. A link under those lists, Show hidden CAs, brings it back when needed, and a CA already chosen stays listed. Protocol settings (ACME, EST, SCEP, XCEP/WSTEP), the parent of a new CA and cross-signing still list it. Needs write:cas' },
           { label: 'Name and description', text: 'Edit, beside Display name in the CA details, changes the name UCM shows for the CA everywhere (tree, lists, pickers, protocol settings, audit entries from then on) and a free-text description of up to 1000 characters. The certificate is not touched: its subject keeps its Common Name. The CA import, the certificate import of a CA and the smart import take both too, the CN being the default name, and a re-import keeps the name given since. Both come back from a backup, and each change is audited with the old and new values. Needs write:cas' },
+          { label: "Tag", text: "A free word per CA (a client, a site, production, test; 64 characters at most) that sorts the CAs and the certificates in lists. It grants and removes no right, and never enters a certificate, a CRL or an issuance decision. Set it when creating the CA, with Edit beside Display name, or in Smart Import for the CAs it creates (a CA already here keeps its own). A CA without a tag takes that of its nearest tagged parent, at once when that one changes: the details then read Inherited from a parent CA. Prod and prod are one tag, stored in the spelling another CA already gives it. Once a CA carries one, both views show it and the toolbar filters by tag, or by none; the filter is part of the address. Needs write:cas to change" },
           { label: 'Unique subject', text: 'Enforce, in the CA details, makes the CA refuse a certificate whose subject (RFC 5280 §4.1.2.6) a certificate of another entity already carries under it, valid, expired, revoked or superseded alike: a name once certified stays bound to its entity. The same entity is recognised by the same public key, by a renewal of one of its certificates (renew, automatic renewal, EST simplereenroll, SCEP RenewalReq, WSTEP renewal), by the same ACME account or the same Windows SID. An empty subject, CA certificates and the services UCM certifies for itself are not checked. Issue Certificate and Sign CSR then name the certificate holding the subject and offer Issue to the same entity: the operator attests that the new certificate is for the entity that already carries the subject, the certificate joins that entity (the old and the new one then renew as usual, automatic renewal included) and the audit log records the attestation; protocols get no override. A subject several entities already carry (shared before the option was turned on, or imported) stays shared: nothing tells which entity is meant, so its renewals are refused as they are and its automatic renewal fails; only Issue Certificate and Sign CSR go through, with that confirmation. Turning the option on is allowed with subjects already shared: their count and the first of them are shown. Off by default. Needs write:cas' },
           { label: 'Short certificates', text: 'In the CA details: a certificate of 7 days or less issued by the CA carries no CRL or OCSP pointer (noRevAvail, RFC 9608) unless Keep pointers is on, an exemption for clients that require one. CAs created before 3.7 have it on' },
           { label: 'Unverifiable parent', text: 'A CA whose parent\'s key UCM cannot check (SLH-DSA, GOST) is imported without a parent. Its details name the probable parent (same subject as its issuer, same key identifier when both carry one) and the algorithm; Link to this parent asks for an explicit confirmation, checks everything again and records who confirmed it and when. Chain repair keeps the link, a re-import too while that CA is still the probable parent, and Withdraw the link removes it. A signature that does not verify is never linked. Needs write:cas' },
@@ -448,7 +449,7 @@ export const helpContent = {
     ],
     tips: [
       'Star ⭐ important certificates to add them to your favorites list',
-      'The tabs above the list filter by state and count each one; the tab is part of the address, so a reload or a shared link keeps it. The search, the sort, the page and the CA, source, template and validation type filters are part of the address too; a bare address shows the whole list, the browser keeping no filter aside. The certificates open in the inspector are part of the address as well (item for the one shown, open when there are several), so a reload reopens each of them',
+      'The tabs above the list filter by state and count each one; the tab is part of the address, so a reload or a shared link keeps it. The search, the sort, the page and the CA, CA tag, source, template and validation type filters are part of the address too; a bare address shows the whole list, the browser keeping no filter aside. The certificates open in the inspector are part of the address as well (item for the one shown, open when there are several), so a reload reopens each of them',
       'A click anywhere on a row opens its certificate in the inspector, except on its checkbox or buttons or at the end of a text selection; from the keyboard the name and the chevron do it. A row keeps one action, Export. The inspector heading has Export and Renew; its ⋯ opens the Certificate actions dialog: copy the common name, view its activity in the audit log, revoke, then duplicate, create a template from it, lint, key upload, rename, favorites, adding the issuing CA to the trust store, and delete. Tick rows to compare two certificates or to export them; while rows are ticked, names and row actions wait. Inspect the authority, in the chain, opens it on the Authorities page. Escape closes the inspector from anywhere on the page',
       'The Expiry column gives hours and minutes below two days, days below 60, then months, then years and months (5 h 12 min, 45 d, 16 mo, 1 y 4 mo, 9 y, Expired), the end with its hour for a short-lived certificate; hover it for the exact date and time. The list shows 12 certificates a page by default (25, 50 or 100 on choice, remembered), with a page number field to go to any page. Columns opens a dialog to choose the columns; the name and the state always show. Each column shows whole while the room allows; short of room the name and the long texts give way together, then the list folds its least needed columns, the description then the qualifiers, and its footer says how many; a folded column stays ticked in Columns. A header that sorts is a button across its cell with a sign of two small triangles, the sorted column reads in bold with an arrow, the order stays in the address, and on a phone a Sort by select and a button showing the direction stand for the headers. The density button switches the rows between 36 and 44 px, on every list of the interface. Under 800 px wide, each certificate is a record with its state and expiry date, and the inspector takes the whole screen; the page scrolls down to its pages. In a narrow inspector the overview keeps two columns, the chain of trust under the validity; More details follows it and, in the dock at the right or a detached window, stays in view at the foot of the panel',
       'Renewing keeps the same record (id, refid, creation date). Renew from the page generates a new key; the automatic renewal keeps the key. A certificate whose key UCM does not hold (SCEP, EST, WSTEP or ACME enrolment, import without the key) is refused (409): renew it through its protocol or sign a new request',
@@ -838,7 +839,7 @@ export const helpContent = {
         items: [
           { label: 'Accounts', text: 'The page opens on the server accounts: chips by state, Contact, Created, State and Orders. An account opens its detail on Account, Orders and Challenges, with Disable the account… (final, RFC 8555 §7.3.6) and Delete' },
           { label: 'Copy the directory URL', text: 'In the page head: the directory URL ACME clients point at' },
-          { label: 'Tabs', text: 'The tabs under the page head reach the views, in three groups set apart: the local ACME server (accounts, orders, domains, EAB credentials, settings), the client (settings, orders, upstream CAs, DNS providers, domains) and the issued certificates. A tab counts what its view lists; the arrow keys move from tab to tab, and the command palette finds each view by its name. The tabs past the room go into More at the end of the row, with their counts; the view shown always stays in the row. The address keeps the view (?tab=)' },
+          { label: 'Tabs', text: 'The tabs under the page head reach the views, in three groups set apart: the local ACME server (accounts, orders, domains, EAB credentials, devices, settings), the client (settings, orders, upstream CAs, DNS providers, domains) and the issued certificates. A tab counts what its view lists; the arrow keys move from tab to tab, and the command palette finds each view by its name. The tabs past the room go into More at the end of the row, with their counts; the view shown always stays in the row. The address keeps the view (?tab=)' },
           { label: 'Client settings', text: 'One form saved in one request, the server bounds checked first (renewal from 1 to 60 days, DNS waits, TLS-ALPN port)' },
         ]
       },
@@ -961,6 +962,19 @@ export const helpContent = {
           { label: 'Audit', text: 'Issuance, rotation and revocation are audited under the operator who performed them' },
           { label: 'Domain restrictions', text: 'Limit a credential to the domains it may request: * (any), *.example.com (all sub-domains), or an explicit list, an empty list blocks issuance entirely. Enforced on new-order/new-authz, server and proxy; only meaningful when EAB is required' },
           { label: 'Validation types, profiles and limits', text: 'Limit a credential to validation types (DV, OV, IV, EV, or No type: no CA/Browser Forum policy), read from the template of the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA\'s own policy with its CPS when it is a reserved OID, and to ACME profiles; add issuance limits such as 10 certificates every 10 minutes, for every type or one. A type or profile left out refuses new-order (unauthorized); a limit reached refuses new-order and finalize (rateLimited, with Retry-After). Built-in ACME server only' },
+        ]
+      },
+      {
+        title: 'Devices (Apple attestation)',
+        icon: Fingerprint,
+        content: 'An Apple device obtains a certificate for a key its hardware protects: Apple attests which device holds the key, and UCM issues only to the devices of the list. The service is off until it is turned on in ACME → Devices.',
+        items: [
+          { label: 'Settings', text: 'The issuing CA (never one in CA/Browser Forum mode), the ACME profile that sets the validity and the template, and whether the serial number or UDID goes in the certificate (off by default)' },
+          { label: 'List', text: 'One entry per device: its serial number or UDID exactly as it shows it, case included, and the name and addresses its certificates carry. Add them one by one or import a CSV' },
+          { label: 'Device profile', text: 'The Apple payload uses the device directory URL shown in the tab, with a hardware-bound key and an attestation (HardwareBound and Attest true). The device directory asks for no external account binding and orders nothing but device certificates' },
+          { label: 'What is issued', text: 'The certificate carries the attested key and the names of the entry. Nothing else of the request is taken over; a name it asks for that is not in the entry refuses it' },
+          { label: 'Remove or disable', text: 'New and open orders are refused. Certificates already issued stay valid: the removal lists them and offers to revoke them' },
+          { label: 'Privacy', text: 'Of an attestation, UCM keeps the fingerprint of the key and the format only. The serial number or UDID an order names also stays in the order and its authorization (deleted about 7 days later when nothing was issued, else kept until the order or its account is deleted), in its approval request if any, and in the audit log for the retention of that log (without limit by default), even once the device is removed' },
         ]
       },
       {
@@ -1142,6 +1156,7 @@ export const helpContent = {
         icon: Key,
         items: [
           { label: 'Create Role', text: 'Define a new role with a name and description' },
+          { label: 'Inherits From', text: 'The role chosen at creation gives its permissions too: a custom role, or the built-in Operator, Auditor or Viewer. Those of a built-in role follow UCM versions; the grid shows inherited permissions checked and read-only' },
           { label: 'Permission Matrix', text: 'The Permissions tab of a custom role shows each resource with check boxes under Read, Write and Delete; the box in the All column grants or removes all of them, and Save Changes records the role' },
           { label: 'Coverage', text: 'The Overview tab gives the n/N count of the permissions granted to the role' },
           { label: 'User Count', text: 'The Users column gives the accounts holding each role; the System and Custom chips above the list narrow it' },
@@ -1527,6 +1542,7 @@ export const helpContent = {
         items: [
           { label: 'Password', text: 'Change your current password. Your other sessions are signed out; this one stays' },
           { label: '2FA (TOTP)', text: 'Enable time-based one-time passwords via authenticator app. Enabling it again while it is on is refused: disable it first. Each code works once: after using one, wait for the next to confirm another action' },
+          { label: 'Backup codes', text: 'One-time codes to sign in, unlock or disable 2FA without your authenticator app. Regenerate replaces them all' },
           { label: 'Security Keys', text: 'Register WebAuthn/FIDO2 keys (YubiKey, fingerprint, etc.). Adding one asks for your password first, or your authenticator code for an account without one' },
           { label: 'mTLS', text: 'Manage client certificates for mutual TLS authentication. Adding one asks for your password first, or your authenticator code for an account without one' },
           { label: 'Forced password change (v2.245)', text: 'An account asked for a new password, such as the first administrator whose password UCM generated at first start, can do nothing else until it changes it, API and WebSocket included; the prompt cannot be skipped and its only other button is Logout. That change removes the file holding the generated password. A password provided through INITIAL_ADMIN_PASSWORD or INITIAL_ADMIN_PASSWORD_FILE does not have to be changed, unless INITIAL_ADMIN_PASSWORD_FORCE_CHANGE is set (the Helm chart sets it for the password it generates)' },
@@ -1576,7 +1592,7 @@ export const helpContent = {
         title: 'Import',
         icon: CloudArrowUp,
         items: [
-          { label: 'Smart Import', text: 'Upload any certificate file, UCM auto-detects format (PEM, DER, P12, P7B)' },
+          { label: 'Smart Import', text: 'Upload any certificate file, UCM auto-detects format (PEM, DER, P12, P7B), or a ZIP, TAR or TAR.GZ of such files' },
           { label: 'OPNsense import', text: 'Connect to an OPNsense firewall and import its certificates and CAs, once per run (no ongoing sync)' },
         ]
       },
@@ -1968,6 +1984,7 @@ export const helpContent = {
         items: [
           { label: 'Approval Groups', text: 'Assign a user group responsible for approving requests; without one, every user holding the approval permission votes. Administrators can always vote' },
           { label: 'Min Approvers', text: 'Number of approvals required before issuance, from 1 to 10, and never more than the users who can approve; a policy left with fewer shows Cannot be approved' },
+          { label: "Don't require approval for ACME renewals", text: 'ACME orders that renew a certificate near its end are issued at once: same account, names, subject, CA and profile, previous certificate valid and not revoked. A first certificate, or a client renewing earlier, still waits. Not available on a policy that governs renewals' },
           { label: 'Notifications', text: 'E-mail when the policy refuses an operation or holds one for approval; to the listed addresses, else to its approvers. A repeated refusal is reported once per hour' },
         ]
       },
@@ -2006,7 +2023,7 @@ export const helpContent = {
           { label: 'Renewal', text: 'Renewing a certificate, alone or in bulk, is queued too; a renewal that could not be honoured (revoked, key not held by the server) is refused at once' },
           { label: 'Revocation', text: 'Revoking a certificate (alone, in bulk, from the user certificates) or an intermediate CA under a revocation policy is queued; the approval revokes with the reason asked for' },
           { label: 'Scheduler', text: 'Under a renewal policy the scheduler queues the renewal; the approval re-signs the key the server holds, as the scheduler would have' },
-          { label: 'Enrolment protocols', text: 'An ACME finalize, an EST enrolment, re-enrolment or server key generation, a SCEP request (even on an auto-approving profile) or a WSTEP enrolment or renewal under a policy that requires approval is held: the client is told the request is pending and polls; the approval issues the certificate through that protocol, a rejection or expiry is reported to the client as a refusal' },
+          { label: 'Enrolment protocols', text: 'An ACME finalize, an EST enrolment, re-enrolment or server key generation, a SCEP request (even on an auto-approving profile) or a WSTEP enrolment or renewal under a policy that requires approval is held: the client is told the request is pending and polls; the approval issues the certificate through that protocol, a rejection or expiry is reported to the client as a refusal. An ACME renewal near the end of its certificate passes when every such policy has the option Don\'t require approval for ACME renewals' },
           { label: 'Administrators', text: 'Bypass the queue on every path, as on the issue form' },
         ]
       },
@@ -2044,6 +2061,7 @@ export const helpContent = {
           { label: 'Request', text: 'A user requests recovery of a specific certificate\'s archived key, with a reason' },
           { label: 'Approve (four-eyes)', text: 'An administrator reviews and approves; with dual control on (the default), the requester cannot approve their own request' },
           { label: 'Download', text: 'Once approved, the key is released as a password-protected PKCS#12 bundle' },
+          { label: 'Expiry (v3.12)', text: 'An approval stands for the time set in Settings › Security (seven days by default). Past it the request reads Expired and the key is not released, not even to an administrator: open a new request' },
           { label: 'Certificate replaced (v2.251)', text: 'Approval and recovery answer 410 unless the request\'s certificate is still the one it was opened on. A replacing restore cancels the open requests on the certificates it removes' },
         ]
       },
@@ -2052,13 +2070,13 @@ export const helpContent = {
         icon: Key,
         items: [
           { label: 'Archived key', text: 'The certificate\'s private key must be stored in the database, recovery cannot reconstruct a key that was never archived' },
-          { label: 'Dual control', text: 'On by default: request and approval are separate actions by different people. Requests, approvals, rejections and downloads are written to the audit trail, as are a self-approval refused by dual control and a download whose archive could not be built; a call refused for any other reason is not' },
+          { label: 'Dual control', text: 'On by default: request and approval are separate actions by different people. Requests, approvals, rejections and downloads are written to the audit trail, as are a self-approval refused by dual control, a download refused because the approval expired and a download whose archive could not be built; a call refused for any other reason is not' },
         ]
       },
     ],
     tips: [
       'Key Recovery is for keys that were not exported when the certificate was issued; it is not a replacement for restricting key export at issuance time.',
-      'Every request, approval, rejection and download is recorded in the audit trail, as are a self-approval refused by dual control and a download whose archive could not be built; a call refused for any other reason is not.',
+      'Every request, approval, rejection and download is recorded in the audit trail, as are a self-approval refused by dual control, a download refused because the approval expired and a download whose archive could not be built; a call refused for any other reason is not.',
     ],
     warnings: [
       'A certificate whose private key was never archived cannot be recovered: there is nothing to release.',

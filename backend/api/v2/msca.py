@@ -9,6 +9,7 @@ from auth.unified import require_auth, has_permission as _has_perm
 from services.settings_registry import as_boolean_word
 from utils.secret_target import (MASKS, SECRET_TARGET_MESSAGE, changed_targets, keeps_saved_secret,
                                  retarget_error)
+from utils.json_body import optional_json_object
 from utils.response import (success_response, error_response, created_response, no_content_response,
                             test_passed_response, test_verdict_response, connection_failure_reason)
 from models import db
@@ -743,7 +744,9 @@ def _test_overrides(msca, data):
 @require_auth(['write:settings'])
 def test_connection(msca_id):
     """Test connectivity to Microsoft CA; a JSON body tests the form's values instead, saving nothing"""
-    data = request.get_json(silent=True)
+    data, refused = optional_json_object()
+    if refused:
+        return refused
     overrides = None
     msca = db.session.get(MicrosoftCA, msca_id)
     if not msca:
@@ -808,7 +811,9 @@ def test_admin_channel(msca_id):
     if not msca:
         return error_response("Connection not found", 404)
 
-    overrides = request.get_json(silent=True) or {}
+    overrides, refused = optional_json_object()
+    if refused:
+        return refused
     cfg, err = _transient_winrm_config(msca, overrides)
     if err:
         return err
@@ -869,7 +874,10 @@ def inventory_sync(msca_id):
     if not MicrosoftCAService.admin_channel_available(msca):
         return error_response("WinRM admin channel is not configured", 400)
 
-    full = bool((request.get_json(silent=True) or {}).get('full', False))
+    data, refused = optional_json_object()
+    if refused:
+        return refused
+    full = bool(data.get('full', False))
     try:
         summary = MicrosoftCAService.inventory_sync(msca_id, username=_actor(), full=full)
         _audit('msca.inventory_sync', msca,

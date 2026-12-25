@@ -130,11 +130,13 @@ def delete_acme_order(order_pk):
     """Delete one local ACME server order with its authorizations and
     challenges (#303). The linked certificate, if any, is not touched."""
     from models.acme_models import AcmeAuthorization, AcmeChallenge
+    from services.acme.renewal_exemption import close_exemptions_beside
 
     order = db.session.get(AcmeOrder, order_pk)
     if not order:
         return error_response('Order not found', 404)
     try:
+        close_exemptions_beside(order)
         for authz in list(order.authorizations):
             AcmeChallenge.query.filter_by(
                 authorization_id=authz.authorization_id
@@ -159,10 +161,10 @@ def delete_acme_order(order_pk):
 @require_auth(['delete:acme'])
 def purge_acme_orders():
     """Run the expired-order purge now (#303)."""
-    from services.acme.order_purge import purge_expired_orders
+    from services.acme.order_purge import REQUEST_PASSES, purge_expired_orders
 
     try:
-        stats = purge_expired_orders()
+        stats = purge_expired_orders(passes=REQUEST_PASSES)
     except Exception:
         return error_response('Purge failed', 500)
     AuditService.log_action(

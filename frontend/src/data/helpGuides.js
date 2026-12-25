@@ -16,7 +16,7 @@ export const helpGuides = {
 The Overview is the home page: a strip of four figures and three counts under it, then the cards of the overview over the live data of your PKI. Each card loads on its own and shows its own loading, empty, error or missing-permission state.
 
 ## First steps
-On an instance without any certificate, an administrator sees three steps above the figures: create a root CA, then an issuing CA, then set up a protocol (ACME, SCEP or EST). Each step leads to the screen that does it; a step waits for the one before. **Later** folds the steps into one line that keeps the progress, **Resume** brings them back. Once the three are done, **Issue a first certificate** opens the certificate form and **Hide** closes the steps for good.
+On an instance without any certificate, an administrator sees three steps above the figures: create a root CA, then an issuing CA, then set up a protocol (ACME, SCEP or EST). Each step leads to the screen that does it (the first two open **Set up a PKI**); a step waits for the one before. **Later** folds the steps into one line that keeps the progress, **Resume** brings them back. Once the three are done, **Issue a first certificate** opens the certificate form and **Hide** closes the steps for good.
 
 ## Figures
 Four figures head the page, each with what situates it. **Certificates**: the full inventory, a curve of the certificates issued per day over 30 days, how many were issued and how many are active (valid or expiring). **To handle**: the items to handle, split in a bar into critical, to do and to watch. **Expiring within 30 days**: the certificates that expire in the coming 30 days, the next 30 UTC days in weekly columns with the busiest day named, and those already expired under it. **Failures today**: the ACME, SCEP and EST failures of the current UTC day, 14 days in columns and the gap with yesterday, a rise in red. Pointing at a figure, or focusing it, shows its details. Certificates and Expiring open the certificate list; To handle shows the To handle card, bringing it back if you had hidden it; the failures show the Automation health card, one row per protocol. A figure the server did not give reads as a dash. Under the figures, one line counts the pending signing requests, the revoked certificates and the SSH certificates; each count opens its list (the pending requests, the certificates filtered on Revoked, the SSH certificates for who may read them).
@@ -102,7 +102,19 @@ Beside the tree (under it on a phone) the selected CA shows its identity, its ke
 ### List View
 Flat table with sortable columns, beside the side panel, 25 authorities a page (10, 50 or 100 on choice). A row carries one action (download the certificate) and a chevron that shows the CA in the panel. On a phone each CA is a card with the same facts and its chevron; a tap anywhere on it shows the CA.
 
+### Tags
+A **Tag** is a free word on a CA (a client, a site, production, test) that sorts CAs and certificates in lists. It grants and removes no right, and never enters a certificate, a CRL or an issuance decision. A CA without a tag takes that of its nearest tagged parent, so tagging a root tags its whole branch; a sub-authority with its own tag keeps it. The filter by tag shows here and on the Certificates page once a CA carries one, with **No tag** for the rest.
+
 ## Creating a CA
+
+### Set up a PKI
+**Set up a PKI**, in the page head and on the empty page, builds a first hierarchy in one dialog of four steps:
+1. **Address**: the protocol address every CRL, OCSP and AIA pointer starts with, in plain HTTP and reachable by the clients (a global setting)
+2. **Root**: an existing root, or a new one with its CRL, OCSP and AIA pointers turned on
+3. **Issuing CA**: an existing issuing CA under that root, or a new one; the first CRLs are produced
+4. **Check**: the pointers the issuing CA's certificate actually carries, and those of the certificates it will issue
+
+An intermediate's certificate copies its parent's pointers when it is signed, and nothing adds them afterwards: this is why the root's are turned on first. Each step saves on **Next**; closing keeps what was created, and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**.
 
 ### Create Root CA
 1. Click **Create CA** and choose the root type in the dialog
@@ -432,6 +444,15 @@ Export formats:
 
 > ⚠ Exporting the **private key** (PKCS#12/PFX, JKS, or key file) requires the admin-only **read:private_keys** permission. Roles without it, including the built-in Operator role, must retrieve archived keys through the approval-gated **Key Recovery** workflow instead.
 
+## Deploying to a Server
+**Deploy to a server**, in the ⋯ menu of a certificate's details or beside **Attach target** in its **Deployment** section (administrators), links the certificate to an SSH or HTTP target in four steps:
+1. **Target**: an existing target, or a new one
+2. **Access**: for SSH, UCM's public key and the command that authorizes it on the server, then a connection test; for HTTP, a test of the API
+3. **Files**: where the server receives the files; **Next** saves the deployment and queues the first delivery
+4. **Delivery and renewal**: the first delivery, and what automatic renewal will do for this certificate; where that global setting is off and would renew it, a box turns it on for every certificate whose key UCM holds
+
+**Deploy a certificate**, in Settings › Deployment, opens the same assistant, which asks for the certificate at its third step.
+
 ## Hybrid Certificate Pairs (RFC 9763)
 
 A hybrid pair links a classical certificate (**A**, RSA or EC) and a post-quantum one (**B**, ML-DSA) for the same subject. B carries the non-critical **relatedCertificate** extension, which names A by its hash, so a relying party can require both.
@@ -474,6 +495,7 @@ A confirmation names the selected certificates. When the server refuses some of 
 
 - **State tabs**: All, To renew, Valid, Expired, Revoked and Archived, plus Orphans and Revoked chain when there are some; each shows its count, except Archived. The tab is part of the address, so a reload or a shared link keeps it
 - **CA filter**: Show certificates from a specific CA
+- **CA tag filter**: Show certificates whose issuing CA carries a tag, its own or a parent's, or none (**No tag**, certificates of no known CA included); offered once a CA carries a tag
 - **Source filter**: Filter by how the certificate entered UCM (issued, imported, ACME, SCEP, etc.)
 - **Validation type filter**: DV, OV, IV, EV or none, the CA/Browser Forum type read from the certificate's own policy OID. The list marks that type after the name, as text (its tooltip gives the full name and the OID), and the inspector's heading beside the state; the filter is part of the address
 - **Template filter** (in the **Filters** dialog at the end of the toolbar, a chip once on): Find certificates **modified from template**: issued from a template but with the key type or validity explicitly overridden at request time. The divergent fields are listed on the certificate detail; the record is frozen at issuance
@@ -1196,6 +1218,13 @@ ACME Proxy lets internal clients request certificates from a public CA (Let's En
 - Centralized DNS-01 challenge handling through UCM's configured DNS providers
 - Audit and tracking of all public certificate issuance
 
+### Setup dialog
+**Set up the proxy**, in any view of the ACME client, sets up the proxy in four steps; each saves on **Next**, so closing keeps what was saved:
+1. **DNS provider**: an existing provider, or a new one, created then tested
+2. **Domains**: each new zone is tested with that provider, then added
+3. **Upstream CA account**: an existing account, or a new one from a preset (Let's Encrypt, ZeroSSL, Google Trust Services, HARICA or another CA), tested, registered with the CA and put on the proxy
+4. **Clients**: the proxy directory URL and configurations to copy for certbot, acme.sh and Traefik
+
 ### Configuration
 1. Open **ACME**, view **Client settings**
 2. Scroll down to the **ACME Proxy** section
@@ -1353,6 +1382,18 @@ Each credential can be restricted to the **domains it may request certificates f
 Restrictions are enforced on new-order and new-authz, on both the built-in ACME server and the proxy. They are only meaningful when **EAB is required**: otherwise clients can simply register without a credential.
 
 Each credential can also be limited to **validation types** (DV, OV, IV, EV, or *No type* for a certificate without a CA/Browser Forum policy), read from the template bound to the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA's own policy with its CPS when it is a reserved OID, and to **ACME profiles**. **Issuance limits** count the certificates issued to the accounts bound to the credential over a sliding window, from 1 second to 10 years, for every type or one (for example 10 DV every 10 minutes and 5 OV every 5 hours); every limit applies. A type or profile left out refuses new-order with \`unauthorized\`; a limit reached refuses new-order and finalize with \`rateLimited\` and a Retry-After that says when the order may succeed. The list shows each limit with its use (\`3 / 10 in 10 minutes\`). These limits apply to the built-in ACME server only.
+
+### Devices (Apple attestation)
+**ACME → Devices** lets listed Apple devices obtain a certificate for a key their hardware protects (IETF draft *device-attest-01*). Off by default.
+
+1. Choose the issuing CA, and an ACME profile if 90 days of client authentication do not suit, then turn the service on
+2. Add the devices: serial number or UDID exactly as the device shows it, case included, and the name its certificates carry
+3. Put the device directory URL in the ACME certificate payload of your MDM, with the values listed under **Values for the Apple profile** (**Settings**), and the root CA of the TLS certificate of UCM in the same profile
+
+- A device enrolled by User Enrollment, whose attestation holds neither serial number nor UDID, cannot be identified and is refused
+- A device missing from the list learns it only after its attestation is verified; the refusal and its number are in the audit log
+- Two certificates of one device live side by side: neither is revoked by the other
+- Removing or disabling a device refuses its new and open orders and revokes nothing by itself
 
 ### Accounts
 View registered ACME client accounts:
@@ -1933,6 +1974,9 @@ Permissions are organized by category:
 - **Key Recovery**: Request recoveries and view requests (approval is admin-only)
 
 A custom role can grant every permission UCM checks except those kept for administrators: full access and wildcards, every administration action (approving key recoveries, system and user administration), account management, SSO, deployments, AD connector and HSM provider changes, system-wide events and deleting the audit trail. A stored permission the role cannot grant is shown as ignored and kept as it is.
+
+### Inheriting from a Role
+**Inherits From**, set when the role is created, adds what another role gives: a custom role, or the built-in **Operator**, **Auditor** or **Viewer**. The permissions of a built-in role are read when they are used, so they follow UCM versions: a permission an update adds to Operator reaches the roles that inherit from it. Admin and No access cannot be a parent.
 
 ### Category Toggles
 Click a category header to enable/disable all permissions in that category at once.
@@ -2515,9 +2559,11 @@ When UCM asks for a new password at login (the first-boot \`admin\` account when
 Add a time-based one-time password using any authenticator app:
 
 1. Click **Enable 2FA**
-2. Scan the QR code with your authenticator app (Google Authenticator, Authy, 1Password, etc.)
+2. Scan the QR code with your authenticator app (Google Authenticator, Authy, 1Password, etc.), or copy the key shown under it into an app that cannot scan
 3. Enter the 6-digit code to confirm
 4. Save the **backup codes**: they are shown only once
+
+Without your authenticator, choose **Use a backup code** when signing in or unlocking. Each backup code works once, and one also disables 2FA. **Regenerate**, next to **Backup codes**, replaces them all against a code from your authenticator.
 
 > ⚠ If you lose access to your authenticator and backup codes, an admin must disable your 2FA.
 
@@ -2601,8 +2647,12 @@ The Smart Import wizard auto-detects file types and processes them:
 - **DER**: Binary certificate, key or CSR
 - **PKCS#12 (P12/PFX)**: Certificate + key + chain (requires password)
 - **PKCS#7 (P7B)**: Certificate chain without keys
+- **ZIP, TAR, TAR.GZ**: Archive of the files above, in any folder
 
-A file is refused when it is added unless it holds a PEM block, one DER value (spaces, line ends or zero bytes after it are ignored) or that value in base64 without a header line. One import takes up to 1000 files and pasted texts. A file or a block that gives nothing is shown as an error naming the file, or the block's position in the pasted text, and its reason when known (a PKCS#12 sent without its password, for instance).
+A file is refused when it is added unless it holds a PEM block, one DER value (spaces, line ends or zero bytes after it are ignored), that value in base64 without a header line, or an archive. One import takes up to 1000 files and pasted texts, those of the archives included, and 5 MB once unpacked. A file or a block that gives nothing is shown as an error naming the file, or the block's position in the pasted text, and its reason when known (a PKCS#12 sent without its password, for instance).
+
+### Archives
+Each file of an archive is read as if it had been added alone, and named after the archive and its folder. The password of an archive opens the encrypted keys and PKCS#12 files inside, not the archive: extract an encrypted archive first. An archive inside an archive is refused; links and files the import does not read are named in a warning and left out. The archives as sent are limited to 5 MB too, and a binary file (DER, PKCS#12) counts for its size in base64, a third more than on disk.
 
 ### How It Works
 1. Click **Import** or drag files onto the drop zone
@@ -2937,6 +2987,9 @@ An HSM key backs one authority, X.509 or SSH. Creating a CA on an HSM key needs 
 
 SSO allows users to authenticate using their organization's Identity Provider (IDP), eliminating the need for separate UCM credentials. UCM supports **SAML 2.0**, **OAuth2/OIDC**, and **LDAP**.
 
+## Setup wizard
+**Configure**, on a protocol without a provider, opens a wizard in five steps: **Type** (a preset: Microsoft Entra ID, Google, GitHub or another OpenID Connect provider; SAML by metadata URL or by hand; Active Directory, OpenLDAP or another directory), **Exchange** (the values to declare at the provider and to copy from it; the provider is saved disabled), **Trial** (a real sign-in on that saved provider; for LDAP, a read of a named user and their groups), **Roles** (rules from the groups the trial received, the default role and account creation) and **Activation**. Each step saves on **Next**. **Resume setup**, on a disabled provider, reopens the wizard where it stood. Options the wizard does not carry stay in the full form (**Edit**).
+
 ## SAML 2.0
 
 ### SP Metadata URL
@@ -3242,6 +3295,7 @@ When **Require Approval** is enabled, certificate issuance is paused until the r
 ### Configuration
 - **Approval Group**: Select a user group responsible for approvals. **Anyone allowed to approve (no group)** lets every user holding the approval permission vote; administrators can always vote
 - **Min Approvers**: Number of approvals required, from 1 to 10 (e.g. 2 of 3 group members). It cannot exceed the users who can approve: the active administrators, and the active users holding write:approvals on every CA or on the policy's CA, members of the group when one is chosen. An active policy needing more is refused when saved; when they are exactly as many, it is saved with a warning, since nobody approves their own request. A policy already stored that can no longer be approved (its group emptied since, for instance) shows **Cannot be approved** in the list and the inspector, with the number of users who can approve
+- **Don't require approval for ACME renewals**: for a policy that governs issuance and not renewals. An ACME order is then issued without approval when it renews the newest certificate the same ACME account got from UCM's ACME server for the same names, CA and profile, with the same subject apart from the common name (CN), no added key usage and no dates asked for, while that certificate is valid, not revoked nor on hold, and in the last third of its lifetime or in the renewal window UCM announces for it (ARI, the earlier of the two; about the last 32 days of a 90-day certificate). A client that renews earlier is held, as is a first certificate. Each certificate exempts one order, every other matching policy requiring approval must have the option too, and the rules still apply. The audit log records each order let through (\`acme.order.approval_waived\`) with the policy and the previous certificate. Requests already waiting stay waiting
 - **Notifications**: e-mail when the policy refuses an operation (a rule broken) or holds one for approval. They go to the policy's notification addresses, else to its approvers (the members of its approval group, or every user who may approve). Each held request is reported once, with a link to it; the same refusal repeated, by an ACME client retrying for instance, once per hour. SMTP must be configured
 
 > 💡 Use approval workflows for high-value certificates like code signing and wildcard certificates.
@@ -3382,14 +3436,17 @@ An administrator reviews the request and approves it. With dual control on (the 
 ### 3. Download
 Once approved, the archived key is released as a **password-protected PKCS#12** bundle. The download is recorded in the audit trail.
 
+An approval stands for a limited time, seven days by default. Past it the request reads **Expired** and the key is not released, not even to an administrator: open a new request on the certificate.
+
 ## The queue
 
-The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**; closed requests (recovered, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the inspector, with its **Request** and **Log** sections.
+The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**, each with the date its approval expires; closed requests (recovered, expired, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the inspector, with its **Request** and **Log** sections.
 
 ## Requirements
 
 - **Archived key**: the certificate's private key must be present in the database. Certificates whose key was never archived cannot be recovered.
 - **Dual control**: on by default, the request and the approval are distinct steps performed by different users. An administrator can turn it off, and then approve their own request.
+- **Approval valid for (hours)**: in **Settings › Security**, from 1 to 720 hours, 168 by default. A change applies to the approvals that follow: it neither extends nor shortens those already given.
 
 ## Permissions
 

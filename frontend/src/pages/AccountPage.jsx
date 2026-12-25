@@ -34,6 +34,7 @@ import { ExportDialog } from './certificates/dialogs/ExportDialog'
 import { ROLE_KEYS } from './users/userFacts'
 import { languages } from '../i18n'
 import ApiKeyList from './account/ApiKeyList'
+import { TotpSecret } from '../components/TotpSecret'
 import { useAccountProof } from '../hooks/useAccountProof'
 import { chooseLanguage } from '../lib/chooseLanguage'
 import { useInFlight } from '../hooks/useInFlight'
@@ -99,6 +100,8 @@ export default function AccountPage() {
   const [selectedAssignCert, setSelectedAssignCert] = useState(null)
 
   const [qrData, setQrData] = useState(null)
+  const [codesLeft, setCodesLeft] = useState(null)
+  const codesRenewed = useRef(false)
   const [confirmCode, setConfirmCode] = useState('')
   // Codes of a change saved without its session: no 401 signs out before they are acknowledged
   const holdingSignOut = useRef(false)
@@ -265,6 +268,54 @@ export default function AccountPage() {
         setShow2FAModal(true)
       }
     } catch (error) {
+      showError(error.message || t('messages.errors.updateFailed.generic'))
+    }
+  }
+
+  useEffect(() => {
+    if (!accountData.two_factor_enabled) {
+      setCodesLeft(null)
+      return undefined
+    }
+    let left = false
+    codesRenewed.current = false
+    ;(async () => {
+      try {
+        const response = await accountService.getRecoveryCodes()
+        // An answer older than a regeneration counts the former codes
+        if (!left && !codesRenewed.current) setCodesLeft((response?.data || response)?.count ?? null)
+      } catch { /* the row does without the figure */ }
+    })()
+    return () => { left = true }
+  }, [accountData.two_factor_enabled])
+
+  // New codes replace the former ones: shown once, in the dialog of the enrolment
+  const showNewCodes = (backup_codes) => {
+    codesRenewed.current = true
+    setCodesLeft(backup_codes.length)
+    setQrData({ backup_codes, confirmed: true, regenerated: true })
+    setShow2FAModal(true)
+  }
+
+  const handleRegenerateCodes = async () => {
+    try {
+      const code = await showPrompt(t('account.regenerateCodesPrompt'), {
+        title: t('account.regenerateCodesTitle'),
+        placeholder: '123456',
+        confirmText: t('account.regenerateCodes')
+      })
+      if (!code) return
+      const regenerated = await accountService.regenerateRecoveryCodes(code)
+      factorChanged('account.backupCodesRegenerated', regenerated)
+      showNewCodes((regenerated?.data || regenerated).backup_codes)
+    } catch (error) {
+      // Saved but the session not kept: the stored codes come with the error, shown once
+      const codes = error?.data?.data?.backup_codes
+      if (codes?.length) {
+        holdSignOut()
+        holdingSignOut.current = true
+        showNewCodes(codes)
+      }
       showError(error.message || t('messages.errors.updateFailed.generic'))
     }
   }
@@ -673,6 +724,10 @@ export default function AccountPage() {
             action={<Btn write tone={accountData.two_factor_enabled ? 'danger' : undefined} onClick={handleToggle2FA}>
               {accountData.two_factor_enabled ? t('common.disable2FA') : t('common.enable2FA')}
             </Btn>} />
+          {accountData.two_factor_enabled && (
+            <RecordRow key="codes" title={t('account.backupCodesTitle')} meta={[t('account.backupCodesRowHint'), codesLeft !== null && t('account.backupCodesLeft', { count: codesLeft })].filter(Boolean).join(' · ')}
+              action={<Btn write onClick={handleRegenerateCodes}>{t('account.regenerateCodes')}</Btn>} />
+          )}
           <RecordRow key="key" title={t('account.keyAsSecondFactor')} badge={onOff(accountData.webauthn_2fa)}
             meta={hasEnabledKey ? t('account.keyAsSecondFactorHint') : t('account.keyAsSecondFactorNoKey')}
             action={<Btn write tone={accountData.webauthn_2fa ? 'danger' : undefined} disabled={(!accountData.webauthn_2fa && !hasEnabledKey) || undefined}
@@ -798,7 +853,7 @@ export default function AccountPage() {
       )}
 
       {show2FAModal && qrData && (
-        <AtelierDialog title={t('account.enableTwoFactor')} size="narrow" onClose={close2FA}>
+        <AtelierDialog title={t(qrData.regenerated ? 'account.backupCodesTitle' : 'account.enableTwoFactor')} size="narrow" onClose={close2FA}>
           <form onSubmit={(e) => { e.preventDefault(); if (!qrData.confirmed && confirmCode.length === 6) handleConfirm2FA() }} noValidate>
             {!qrData.confirmed && (
               <div className="form-fields">
@@ -806,6 +861,7 @@ export default function AccountPage() {
                   <p>{t('account.scanQRCode')}</p>
                   <img src={qrData.qr_code} alt={t('account.qrCodeAlt')} width={192} height={192} />
                 </div>
+                <TotpSecret id="totp-secret" secret={qrData.secret} />
                 <Input id="totp-code" label={t('account.enterDigitCode')} placeholder={t('account.codePlaceholder')} inputMode="numeric" maxLength={6}
                   value={confirmCode} data-autofocus onChange={(e) => setConfirmCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
               </div>

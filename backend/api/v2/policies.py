@@ -18,6 +18,7 @@ import base64
 import uuid
 import fips_mode
 from utils.datetime_utils import cert_not_before, utc_isoformat, utc_now
+from utils.json_body import optional_json_text
 from utils.leaf_key_usage import (key_usage_for_key, key_usage_notice, requested_key_usage,
                                   template_key_usage_flags)
 from utils.revocation_reasons import revocable
@@ -1216,9 +1217,9 @@ def _refusal(message, reason, field, **extra):
 
 def _approval_fields_refusal(data, policy=None):
     """400 for a malformed approval field the request names; a value sent back as stored passes (R0)."""
-    if 'requires_approval' in data and not isinstance(data['requires_approval'], bool) \
-            and not _as_stored(data, policy, 'requires_approval'):
-        return _refusal('requires_approval must be true or false', 'requires_approval_invalid', 'requires_approval')
+    for flag in ('requires_approval', 'acme_renewal_without_approval'):
+        if flag in data and not isinstance(data[flag], bool) and not _as_stored(data, policy, flag):
+            return _refusal(f'{flag} must be true or false', f'{flag}_invalid', flag)
     if 'min_approvers' in data and not _as_stored(data, policy, 'min_approvers'):
         low, high = MIN_APPROVERS_BOUNDS
         value = data['min_approvers']
@@ -1316,6 +1317,7 @@ def create_policy():
         requires_approval=data.get('requires_approval', False),
         approval_group_id=data.get('approval_group_id'),
         min_approvers=data.get('min_approvers', 1),
+        acme_renewal_without_approval=data.get('acme_renewal_without_approval', False),
         notify_on_violation=bool(data.get('notify_on_violation', True)),
         is_active=data.get('is_active', True),
         priority=data.get('priority', 100),
@@ -1396,6 +1398,8 @@ def update_policy(policy_id):
         policy.approval_group_id = data['approval_group_id']
     if 'min_approvers' in data:
         policy.min_approvers = data['min_approvers']
+    if 'acme_renewal_without_approval' in data:
+        policy.acme_renewal_without_approval = data['acme_renewal_without_approval']
     if 'notify_on_violation' in data:
         policy.notify_on_violation = bool(data['notify_on_violation'])
     if 'is_active' in data:
@@ -1600,7 +1604,8 @@ def get_approval(request_id):
 @require_auth(['write:approvals'], ca_scoped=True)
 def approve_request(request_id):
     """Approve a request — triggers certificate issuance if fully approved."""
-    return approve_approval_request(request_id, (request.get_json(silent=True) or {}).get('comment'))
+    comment, refused = optional_json_text('comment')
+    return refused or approve_approval_request(request_id, comment or None)
 
 
 def approve_approval_request(request_id, comment=None):
@@ -1797,7 +1802,8 @@ def approve_approval_request(request_id, comment=None):
 @require_auth(['write:approvals'], ca_scoped=True)
 def reject_request(request_id):
     """Reject a request (race-safe, single vote per user)"""
-    return reject_approval_request(request_id, (request.get_json(silent=True) or {}).get('comment'))
+    comment, refused = optional_json_text('comment')
+    return refused or reject_approval_request(request_id, comment)
 
 
 def reject_approval_request(request_id, comment):
