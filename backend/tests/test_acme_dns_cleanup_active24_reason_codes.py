@@ -278,3 +278,72 @@ def test_active24_single_refusal_has_category_without_summary(monkeypatch, caplo
     reason = f'DNS cleanup refused for {A}: ACTIVE24 RATE_LIMITED'
     assert (ok, detail) == (False, reason)
     assert [r.getMessage() for r in caplog.records if r.name == client_module.logger.name] == [reason]
+
+
+def test_active24_mixed_cleanup_is_persisted_without_provider_details(app, monkeypatch, caplog):
+    """KEEP, SKIP, aliases and a later lock failure retain ordered reasons in committed audit."""
+    from contextlib import contextmanager
+
+    with app.app_context():
+        suffix = uuid.uuid4().hex[:8]
+        provider_row = DnsProvider(name=f'g08-mixed-{suffix}', provider_type='active24', credentials='{}')
+        db.session.add(provider_row)
+        db.session.flush()
+        stale = AcmeClientOrder(domains=json.dumps(['a.example.cz']), challenge_type='dns-01',
+                                dns_provider_id=provider_row.id, status='pending',
+                                created_at=utc_now() - timedelta(days=8),
+                                expires_at=utc_now() - timedelta(days=1))
+        stale.set_challenges_dict({
+            'a.example.cz': {'dns_txt_name': A, 'dns_txt_value': VALUE_A},
+            '*.a.example.cz': {'dns_txt_name': A.upper() + '.', 'dns_txt_value': VALUE_A},
+            'b.example.cz': {'dns_txt_name': B, 'dns_txt_value': VALUE_B},
+            'c.example.cz': {'dns_txt_name': '_acme-challenge.c.example.cz', 'dns_txt_value': 'synthetic-c'},
+            'd.example.cz': {'dns_txt_name': '_acme-challenge.d.example.cz'},
+            'g.example.cz': {'dns_txt_name': '_acme-challenge.g.example.cz', 'dns_txt_value': 'synthetic-g'},
+            'e.example.cz': {'dns_txt_name': '_acme-challenge.e.example.cz', 'dns_txt_value': 'synthetic-e'},
+            'f.example.cz': {'dns_txt_name': '_acme-challenge.f.example.cz', 'dns_txt_value': 'synthetic-f'},
+        })
+        db.session.add(stale)
+        db.session.commit()
+        order_id, provider_id = stale.id, provider_row.id
+        provider = Active24DnsProvider({'api_key': 'synthetic', 'api_secret': 'synthetic'})
+        calls = []
+
+        def delete(domain, record_name, record_value):
+            calls.append((domain, record_name, record_value))
+            if record_name == A:
+                return False, 'ACTIVE24 API timeout'
+            if record_name == B:
+                return False, 'ACTIVE24 API rate limit reached'
+            return True, 'TXT record deleted'
+
+        @contextmanager
+        def lock(name, *, required=False):
+            assert required
+            if name == '_acme-challenge.e.example.cz':
+                raise PermissionError(MARKER)
+            yield
+
+        monkeypatch.setattr(provider, 'delete_txt_record', delete)
+        monkeypatch.setattr(client_module, 'saved_credentials', lambda *_: {})
+        monkeypatch.setattr(client_module, 'create_provider', lambda *_: provider)
+        monkeypatch.setattr(client_module, 'txt_record_lock', lock)
+        monkeypatch.setattr(client_module, 'keep_for_another_order',
+                            lambda _provider, name, _id: name == '_acme-challenge.c.example.cz')
+        assert order_housekeeping.purge_stale_pending_orders() >= 1
+        db.session.remove()
+        assert db.session.get(AcmeClientOrder, order_id) is None
+        audit = AuditLog.query.filter_by(action='acme_order_cancel', resource_id=str(order_id)).one()
+        expected = [f'DNS cleanup refused for {A}: ACTIVE24 API_TIMEOUT',
+                    f'DNS cleanup refused for {B}: ACTIVE24 RATE_LIMITED',
+                    'DNS cleanup stopped: TXT lock or order sharing check failed',
+                    'DNS cleanup summary: 1 processed, 1 left for another order, 1 without TXT value, 3 failed']
+        positions = [audit.details.index(part) for part in expected]
+        assert positions == sorted(positions) and len(positions) == len(set(positions))
+        assert calls == [('a.example.cz', A, VALUE_A), ('b.example.cz', B, VALUE_B),
+                         ('g.example.cz', '_acme-challenge.g.example.cz', 'synthetic-g')]
+        assert all(MARKER not in record.getMessage() for record in caplog.records
+                   if record.name.startswith('services.acme'))
+        assert MARKER not in audit.details and VALUE_A not in audit.details and VALUE_B not in audit.details
+        db.session.delete(db.session.get(DnsProvider, provider_id))
+        db.session.commit()

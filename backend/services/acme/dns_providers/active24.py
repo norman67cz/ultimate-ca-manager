@@ -4,17 +4,32 @@ import hashlib
 import hmac
 import logging
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import ReadTimeoutError
 from urllib3.util.retry import Retry
 
 from .base import BaseDnsProvider
 
 logger = logging.getLogger(__name__)
+_active24_transport = ContextVar("active24_transport", default=False)
+
+
+class _SuppressActive24RetryDetails(logging.Filter):
+    """urllib3 retry warnings include the request URL, including TXT filter parameters."""
+
+    def filter(self, record):
+        return not _active24_transport.get()
+
+
+# The context is set only around this provider's synchronous Session request. Other
+# urllib3 users keep their normal diagnostics, including in concurrent threads.
+logging.getLogger("urllib3.connectionpool").addFilter(_SuppressActive24RetryDetails())
 
 
 class _RecordNotFound(Exception):
@@ -39,7 +54,8 @@ class Active24DnsProvider(BaseDnsProvider):
         self.session = requests.Session()
         retry = Retry(total=2, connect=2, read=2, status=2, backoff_factor=.3,
                       allowed_methods=frozenset(("GET", "DELETE")),
-                      status_forcelist=(429, 500, 502, 503, 504))
+                      status_forcelist=(429, 500, 502, 503, 504),
+                      raise_on_status=False)
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
         self.session.mount("http://", HTTPAdapter(max_retries=retry))
 
@@ -60,21 +76,50 @@ class Active24DnsProvider(BaseDnsProvider):
         return {"Date": datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
                 "Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Basic {auth}"}
 
+    @staticmethod
+    def _is_retry_read_timeout(error):
+        """Inspect typed transport causes; exception text may contain the request URL or secrets."""
+        pending, seen = [error], set()
+        while pending:
+            cause = pending.pop()
+            if cause is None or id(cause) in seen:
+                continue
+            seen.add(id(cause))
+            if isinstance(cause, (requests.Timeout, ReadTimeoutError)):
+                return True
+            pending.extend((getattr(cause, "reason", None),
+                            getattr(cause, "__cause__", None),
+                            getattr(cause, "__context__", None)))
+            if isinstance(cause, BaseException):
+                pending.extend(arg for arg in cause.args if isinstance(arg, BaseException))
+        return False
+
     def _request(self, method, path, payload=None, params=None):
         try:
             headers = {**self._headers(method, path),
                        "User-Agent": "Ultimate-Certificate-Manager Active24DNSProvider"}
-            response = self.session.request(method, f"{self.base_url}{path}", headers=headers,
-                                            json=payload, params=params, timeout=self.TIMEOUT)
+            token = _active24_transport.set(True)
+            try:
+                response = self.session.request(method, f"{self.base_url}{path}", headers=headers,
+                                                json=payload, params=params, timeout=self.TIMEOUT)
+            finally:
+                _active24_transport.reset(token)
         except requests.Timeout:
+            logger.warning("ACTIVE24 API %s timed out", method.upper())
             return False, None, "ACTIVE24 API timeout"
         except requests.RequestException as exc:
-            logger.warning("ACTIVE24 API request failed: %s", self.redact_secrets(exc))
+            if self._is_retry_read_timeout(exc):
+                logger.warning("ACTIVE24 API %s timed out after retries", method.upper())
+                return False, None, "ACTIVE24 API timeout"
+            logger.warning("ACTIVE24 API %s request failed", method.upper())
             return False, None, "ACTIVE24 API is unavailable"
         if method == "DELETE" and response.status_code == 404:
             raise _RecordNotFound
         if response.status_code == 206:
+            logger.warning("ACTIVE24 API %s returned incomplete HTTP 206", method.upper())
             return False, None, "Incomplete response from ACTIVE24 API (HTTP 206)"
+        if response.status_code >= 400:
+            logger.warning("ACTIVE24 API %s returned HTTP %s", method.upper(), response.status_code)
         if response.status_code in (401, 403):
             return False, None, "Invalid ACTIVE24 credentials"
         if response.status_code == 429:
@@ -85,8 +130,6 @@ class Active24DnsProvider(BaseDnsProvider):
                 detail = self._validation_detail(response, headers, payload, params)
                 if detail:
                     message += f": {detail}"
-            logger.warning("ACTIVE24 API %s %s returned HTTP %s: %s",
-                           method.upper(), urlsplit(path).path, response.status_code, message)
             return False, None, message
         if not response.content:
             return True, None, ""

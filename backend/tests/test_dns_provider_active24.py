@@ -329,7 +329,8 @@ def test_validation_detail_redacts_secrets_and_omits_echoed_data(provider, caplo
     assert 'content: Rejected ***' in message
     assert 'name: dns.record.invalid' in message
     assert '\n' not in message and '\x1b' not in message
-    assert message in caplog.text
+    assert 'ACTIVE24 API POST returned HTTP 422' in caplog.text
+    assert message not in caplog.text
     for secret in ['identifier', 'super-secret', token, 'omit-echoed-data',
                    'omit-parameters', 'omit-debug', *echoed_auth]:
         assert secret not in message
@@ -550,3 +551,93 @@ def test_transport_retry_then_delete_404_confirms_absence(provider):
             server.shutdown()
             thread.join()
     assert methods == ['GET', 'GET', 'DELETE', 'DELETE', 'GET', 'GET']
+
+
+@pytest.mark.parametrize('statuses,message', [
+    ([429] * 3, 'ACTIVE24 API rate limit reached'),
+    ([500] * 3, 'ACTIVE24 API error (HTTP 500)'),
+    ([503] * 3, 'ACTIVE24 API error (HTTP 503)'),
+    ([503, 200], ''),
+])
+def test_real_adapter_retry_status(provider, statuses, message, caplog):
+    """Use the real Requests Session, HTTPAdapter and Retry with scripted loopback HTTP."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            seen.append(self.path)
+            status = statuses[len(seen) - 1]
+            body = json.dumps({'ok': True}).encode()
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        try:
+            ok, payload, result = provider._request('GET', '/v2/check')
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(seen) == len(statuses) and all(path == '/v2/check' for path in seen)
+    assert (ok, result) == (not message, message)
+    assert payload == ({'ok': True} if not message else None)
+    assert all('identifier' not in row.getMessage() for row in caplog.records)
+
+
+def test_real_adapter_retry_read_timeout(provider, caplog):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from time import sleep
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            seen.append(self.path)
+            sleep(.25)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{}')
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.daemon_threads = True
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        provider.TIMEOUT = (.2, .05)
+        try:
+            result = provider._request('GET', '/v2/check', params={'filters[content]': 'SYNTHETIC_TXT_VALUE'})
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(seen) == 3
+    assert result == (False, None, 'ACTIVE24 API timeout')
+    assert all('127.0.0.1' not in row.getMessage() and 'SYNTHETIC_TXT_VALUE' not in row.getMessage()
+               for row in caplog.records)
+
+
+def test_provider_warning_omits_raw_request_details(provider, monkeypatch, caplog):
+    marker = 'SYNTHETIC_SECRET_DETAIL'
+    monkeypatch.setattr(provider.session, 'request',
+                        Mock(side_effect=requests.ConnectionError(f'https://example.invalid/?token={marker}')))
+    assert provider._request('GET', '/v2/check')[2] == 'ACTIVE24 API is unavailable'
+    monkeypatch.setattr(provider.session, 'request', lambda *args, **kwargs:
+                        Response(422, {'title': marker}))
+    assert provider._request('POST', '/v2/service/7/dns/record', {'content': marker})[0] is False
+    assert all(marker not in row.getMessage() and 'token=' not in row.getMessage()
+               for row in caplog.records)
