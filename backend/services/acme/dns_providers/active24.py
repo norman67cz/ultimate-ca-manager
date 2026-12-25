@@ -29,7 +29,8 @@ class _SuppressActive24RetryDetails(logging.Filter):
 
 # The context is set only around this provider's synchronous Session request. Other
 # urllib3 users keep their normal diagnostics, including in concurrent threads.
-logging.getLogger("urllib3.connectionpool").addFilter(_SuppressActive24RetryDetails())
+for _urllib3_logger in ("urllib3.connectionpool", "urllib3.util.retry"):
+    logging.getLogger(_urllib3_logger).addFilter(_SuppressActive24RetryDetails())
 
 
 class _RecordNotFound(Exception):
