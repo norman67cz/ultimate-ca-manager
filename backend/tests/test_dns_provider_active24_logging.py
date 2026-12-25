@@ -18,7 +18,8 @@ LIBRARY_LOGGERS = ('urllib3.connectionpool', 'urllib3.util.retry')
 @pytest.mark.parametrize('status', [500, 502, 504])
 def test_real_adapter_retry_debug_does_not_log_txt_value(caplog, status):
     """Use a real Session, HTTPAdapter and Retry with loopback-only responses."""
-    caplog.set_level(logging.DEBUG)
+    for name in (*LIBRARY_LOGGERS, 'services.acme.dns_providers.active24'):
+        caplog.set_level(logging.DEBUG, logger=name)
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -55,7 +56,8 @@ def test_real_adapter_retry_debug_does_not_log_txt_value(caplog, status):
 
 
 def test_retry_filter_is_scoped_to_call_and_thread_even_on_exception(monkeypatch, caplog):
-    caplog.set_level(logging.DEBUG)
+    for name in (*LIBRARY_LOGGERS, 'services.acme.dns_providers.active24'):
+        caplog.set_level(logging.DEBUG, logger=name)
     provider = Active24DnsProvider({'api_key': 'synthetic-key', 'api_secret': 'synthetic-secret'})
     retry_log = logging.getLogger('urllib3.util.retry')
     pool_log = logging.getLogger('urllib3.connectionpool')
