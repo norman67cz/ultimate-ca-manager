@@ -1,7 +1,7 @@
 # Maintaining the ACTIVE24 fork
 
 The deployed ACTIVE24 3.10.0 release is based on upstream UCM v3.10.
-UCM v3.11 is the target of the current local integration candidate.
+UCM v3.12 is the target of the current isolated G08.02 integration candidate.
 Record the deployed fork SHA, its upstream base and the candidate SHA separately.
 A newer remote main does not change the base of an already deployed release.
 
@@ -108,6 +108,10 @@ upstream `CHANGELOG.md` unchanged to avoid recurring release-header conflicts.
    index/platform/config digests and required results.
 9. Request publication/merge/release approval. No production publication is implied
    by a successful local merge or by an application test result.
+
+## Local integration of upstream 3.12
+
+The approved local source pair is ACTIVE24 G07.03h (`accdc599a97d983e47f012682316464169a1da2c`) and upstream v3.12 (`658fcdae5f828158a350e37066a440e7a36a476f`). The common base is upstream v3.11 (`ddb8ee630604f292fcb1c186f5c958b0ab1ad29d`). G08.02 uses a standard two-parent merge and keeps follow-up tests, ACTIVE24 transport changes and [upgrade planning](ACTIVE24_UPGRADE_3.12.md) in separate commits. The candidate must complete independent review and full qualification before any remote integration or release. D07.02 remains unapproved.
 
 ## Integration of upstream 3.11
 
