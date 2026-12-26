@@ -4,6 +4,7 @@ named in the log of a node that starts, which still serves.
 """
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import socket
 import threading
@@ -20,8 +21,16 @@ pytestmark = pytest.mark.ha
 def _own_address():
     """An address of this host the nodes reach and the SSRF guard allows (loopback it refuses)."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.connect(('192.0.2.1', 9))  # no packet is sent: picks the outgoing interface
-        return probe.getsockname()[0]
+        try:
+            probe.connect(('192.0.2.1', 9))  # no packet is sent: picks the outgoing interface
+            return probe.getsockname()[0]
+        except OSError:
+            # An isolated Docker network has no route to TEST-NET-1. Its own
+            # container address is still reachable by both test nodes.
+            address = socket.gethostbyname(socket.gethostname())
+            if ipaddress.ip_address(address).is_loopback or address == '0.0.0.0':
+                raise
+            return address
 
 
 @pytest.fixture
