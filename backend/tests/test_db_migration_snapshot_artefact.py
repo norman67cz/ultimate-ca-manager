@@ -64,33 +64,60 @@ class TestSqliteSnapshot:
     def test_concurrent_writes_leave_a_valid_database(
             self, sqlite_live, snap_dir, monkeypatch):
         monkeypatch.setattr(helpers, 'DB_MIGRATION_KEEP', 10)
-        stop = threading.Event()
-        written = []
+        ready = [threading.Event() for _ in range(3)]
+        release = [threading.Event() for _ in range(3)]
+        committed = [threading.Event() for _ in range(3)]
+        writer_errors = []
 
         def writer():
-            conn = sqlite3.connect(str(sqlite_live), timeout=10)
-            while not stop.is_set():
-                conn.execute('INSERT INTO items (payload) VALUES (?)', ('y' * 500,))
-                conn.commit()
-                written.append(1)
-            conn.close()
+            conn = sqlite3.connect(str(sqlite_live), timeout=10, isolation_level=None)
+            try:
+                for index in range(3):
+                    conn.execute('BEGIN IMMEDIATE')
+                    conn.execute('INSERT INTO items (payload) VALUES (?)', ('y' * 500,))
+                    ready[index].set()
+                    if not release[index].wait(20):
+                        raise TimeoutError('snapshot did not release the writer')
+                    conn.commit()
+                    committed[index].set()
+            except BaseException as exc:
+                writer_errors.append(exc)
+            finally:
+                conn.rollback()
+                conn.close()
+                for event in ready + committed:
+                    event.set()
 
-        thread = threading.Thread(target=writer)
+        thread = threading.Thread(target=writer, daemon=True)
         thread.start()
+        paths = []
         try:
-            while not written:
-                time.sleep(0.001)
-            paths = [helpers._backup_current_db() for _ in range(3)]
+            for index in range(3):
+                assert ready[index].wait(10), 'writer did not start a transaction'
+                assert not writer_errors, f'writer failed: {writer_errors!r}'
+                reasons = []
+                path = helpers._backup_current_db(reasons)
+                assert path is not None, (
+                    f'backup {index + 1} returned no path: '
+                    f'{reasons[-1] if reasons else "no diagnostic"}'
+                )
+                paths.append(path)
+                with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as copy:
+                    assert copy.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+                    # The pending insert is uncommitted and must not enter this copy.
+                    assert copy.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 200 + index
+                release[index].set()
+                assert committed[index].wait(10), 'writer did not commit'
+                assert not writer_errors, f'writer failed: {writer_errors!r}'
         finally:
-            stop.set()
-            thread.join()
-
-        for path in paths:
-            copy = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
-            assert copy.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-            count = copy.execute('SELECT COUNT(*) FROM items').fetchone()[0]
-            copy.close()
-            assert 200 <= count <= 200 + len(written)
+            for event in release:
+                event.set()
+            thread.join(10)
+        assert not thread.is_alive(), 'writer did not stop'
+        assert not writer_errors, f'writer failed: {writer_errors!r}'
+        assert len(paths) == len(set(paths)) == 3
+        with sqlite3.connect(str(sqlite_live)) as source:
+            assert source.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 203
 
     def test_a_writer_holding_the_lock_ends_in_a_bounded_failure(
             self, sqlite_live, snap_dir, monkeypatch):
