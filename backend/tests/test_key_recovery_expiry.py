@@ -263,24 +263,47 @@ def test_the_sort_by_status_places_the_expired_after_the_recovered(auth_client, 
 
 
 def test_the_list_costs_the_same_queries_whatever_its_length(app, auth_client, row_of):
-    def queries():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from flask import has_request_context, request
+    from sqlalchemy import text
+
+    def queries(with_unrelated_work=False):
         seen = []
 
         def count(_conn, _cursor, statement, *_rest):
-            seen.append(statement)
+            # This listener is installed on the shared engine. Only SQL executed for
+            # the measured HTTP request belongs in its query count.
+            if has_request_context() and request.path == URL:
+                seen.append(statement)
+
         with app.app_context():
             engine = db.engine
         event.listen(engine, 'before_cursor_execute', count)
         try:
-            assert auth_client.get(URL).status_code == 200
+            if with_unrelated_work:
+                def background_query():
+                    with app.app_context():
+                        db.session.execute(text('SELECT 1'))
+                        db.session.remove()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(background_query).result()
+            response = auth_client.get(URL)
+            assert response.status_code == 200
+            ids = {row['id'] for row in response.get_json()['data']['requests']}
         finally:
             event.remove(engine, 'before_cursor_execute', count)
-        return len(seen)
-    row_of(decided_at=utc_now())
-    before = queries()
+        return len(seen), ids
+
+    made = {row_of(decided_at=utc_now())}
+    before, ids = queries()
+    assert made <= ids
     for _ in range(5):
-        row_of(decided_at=utc_now() - 200 * HOUR)
-    assert queries() == before
+        made.add(row_of(decided_at=utc_now() - 200 * HOUR))
+    after, ids = queries(with_unrelated_work=True)
+    assert made <= ids
+    assert after == before
 
 
 def test_a_limited_account_lists_the_expired_of_its_cas_only(scoped, row_of):  # noqa: F811
