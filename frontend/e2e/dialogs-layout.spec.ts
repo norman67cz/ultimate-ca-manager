@@ -1,5 +1,6 @@
 import { test, expect, uid, createCA, issueCert } from './support/fixtures'
 import { PALETTES, usePalette, expectPalette } from './support/themes'
+import type { Locator, Page } from '@playwright/test'
 
 // The product's dialogs drawn as the mockup's modal(): a native dialog, its widths, focus in and back
 type Box = { x: number; y: number; width: number; height: number }
@@ -7,6 +8,81 @@ const box = async (locator): Promise<Box> => {
   const b = await locator.boundingBox()
   expect(b).not.toBeNull()
   return b as Box
+}
+
+
+const CA_FOOT = ':scope > .modal-body > .modal-actions:last-child, :scope > .modal-body > form > .modal-actions:last-child'
+
+// Read the notice identity and paint stack in one browser turn. A held/action notice is not
+// permission to leave controls covered: only a temporary notice may be over the footer.
+async function measureCAFoot(dialog: Locator, expectedCn?: string, selector = CA_FOOT, probeHeld = false, wrongCn?: string) {
+  return dialog.evaluate(async (d, { selector, cn, probeHeld, wrongCn }) => {
+    d.scrollTop = (d.scrollHeight - d.clientHeight) / 2
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const foot = d.querySelector(selector)
+    if (!foot) return { footExists: false, scrolls: false, left: 0, right: 0, overflowX: 0,
+      drawn: false, coveredByToast: false, noticeMatches: false, wrongNoticeMatches: false, wrongCoveredByToast: false, transient: false, footAt: -1, top: 'missing' }
+    const f = foot.getBoundingClientRect()
+    const b = d.getBoundingClientRect()
+    const left = b.left + d.clientLeft, right = left + d.clientWidth
+    const stack = document.elementsFromPoint(left + 4, f.top + f.height / 2)
+    const footAt = stack.findIndex((element) => foot.contains(element))
+    const notice = d.querySelector('#toast.visible[popover]')
+    const isTransient = (candidate: Element | null) => !!candidate && candidate.matches(':popover-open') &&
+      !candidate.classList.contains('failure') && !candidate.querySelector('button')
+    const transient = isTransient(notice)
+    let heldClassTransient: boolean | null = null
+    let actionChildTransient: boolean | null = null
+    if (probeHeld && notice) {
+      // Test-only sensitivity probes in the same browser turn. Restore the real notice
+      // before React or its timer can observe any change; never dismiss the toast.
+      const wasFailure = notice.classList.contains('failure')
+      notice.classList.add('failure')
+      try { heldClassTransient = isTransient(notice) } finally { if (!wasFailure) notice.classList.remove('failure') }
+      const testButton = document.createElement('button')
+      notice.appendChild(testButton)
+      try { actionChildTransient = isTransient(notice) } finally { testButton.remove() }
+    }
+    const noticeMatches = !!notice && (cn === null || !!notice.textContent?.includes(cn))
+    const wrongNoticeMatches = !!notice && !!wrongCn && !!notice.textContent?.includes(wrongCn)
+    const noticeOnlyAbove = !!notice && footAt > 0 &&
+      stack.slice(0, footAt).every((element) => notice.contains(element))
+    const coveredByToast = transient && noticeMatches && noticeOnlyAbove
+    const wrongCoveredByToast = transient && wrongNoticeMatches && noticeOnlyAbove
+    return {
+      footExists: true, scrolls: d.scrollHeight > d.clientHeight + 1,
+      left: f.left - left, right: right - f.right, overflowX: d.scrollWidth - d.clientWidth,
+      drawn: footAt === 0, coveredByToast, noticeMatches, wrongNoticeMatches, wrongCoveredByToast, transient, heldClassTransient, actionChildTransient, footAt,
+      top: footAt === 0 ? 'foot' : notice && notice.contains(stack[0]) ? 'notice' : 'other',
+    }
+  }, { selector, cn: expectedCn ?? null, probeHeld, wrongCn: wrongCn ?? null })
+}
+
+// Browser hit-testing and Playwright's actionability must agree before the form is closed.
+async function assertCAFootReachable(page: Page, dialog: Locator) {
+  const foot = dialog.locator(CA_FOOT)
+  const cancel = foot.locator('button[type=button]')
+  const create = foot.locator('button[type=submit]')
+  // The notice may have arrived after the first layout sample; only natural expiry is allowed.
+  await expect(dialog.locator('#toast.visible')).toHaveCount(0)
+  await dialog.locator('#ca-cn').fill(`${uid('reachable')}.example.com`)
+  await expect(cancel).toBeVisible()
+  await expect(create).toBeEnabled()
+  const direct = await measureCAFoot(dialog)
+  expect(direct.footExists && direct.drawn && !direct.coveredByToast, JSON.stringify(direct)).toBe(true)
+  const pointer = await foot.evaluate((el) => [...el.querySelectorAll('button')].map((button) => {
+    const r = button.getBoundingClientRect()
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    return { type: button.type, reachable: !!hit && button.contains(hit) }
+  }))
+  expect(pointer).toEqual([{ type: 'button', reachable: true }, { type: 'submit', reachable: true }])
+  await cancel.click({ trial: true })
+  await create.click({ trial: true })
+  await cancel.focus()
+  await page.keyboard.press('Tab')
+  await expect(create).toBeFocused()
+  await cancel.click()
+  await expect(dialog).toBeHidden()
 }
 
 test.describe('desktop', () => {
@@ -149,28 +225,9 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
     await page.locator('[data-action=create-ca]').first().click()
     const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
     await expect(dialog).toBeVisible()
-    const FOOT = ':scope > .modal-body > .modal-actions:last-child, :scope > .modal-body > form > .modal-actions:last-child'
-
     // (a), (b), (d): scrolled half way, the foot's edges are the dialog's client edges, and it is drawn there
-    const edges = await dialog.evaluate(async (d, sel) => {
-      d.scrollTop = (d.scrollHeight - d.clientHeight) / 2
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
-      const foot = d.querySelector(sel)!
-      const f = foot.getBoundingClientRect()
-      const b = d.getBoundingClientRect()
-      const left = b.left + d.clientLeft, right = left + d.clientWidth
-      const stack = document.elementsFromPoint(left + 4, f.top + f.height / 2)
-      const footAt = stack.findIndex((element) => foot.contains(element))
-      const toast = d.querySelector('#toast.visible[popover]')
-      // A server notice from another test can occupy the deliberate top popover
-      // layer. The foot must still be the next painted layer, with nothing else over it.
-      const coveredByToast = !!toast && toast.matches(':popover-open') && footAt > 0 &&
-        stack.slice(0, footAt).every((element) => toast.contains(element))
-      return {
-        scrolls: d.scrollHeight > d.clientHeight + 1, left: f.left - left, right: right - f.right,
-        drawn: footAt === 0, coveredByToast, overflowX: d.scrollWidth - d.clientWidth,
-      }
-    }, FOOT)
+    const edges = await measureCAFoot(dialog)
+    expect(edges.footExists).toBe(true)
     expect(edges.scrolls).toBe(true)
     expect(Math.abs(edges.left), JSON.stringify(edges)).toBeLessThanOrEqual(1)
     expect(Math.abs(edges.right), JSON.stringify(edges)).toBeLessThanOrEqual(1)
@@ -196,7 +253,7 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
         const r = el.getBoundingClientRect()
         const top = foot.getBoundingClientRect().top
         return { done: false, under: r.bottom > top + 1, name: `${el.tagName}#${el.id} ${Math.round(r.bottom)}>${Math.round(top)}` }
-      }, FOOT)
+      }, CA_FOOT)
       if (m.done) break
       visited += 1
       if (m.under) hidden.push(m.name!)
@@ -205,13 +262,17 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
     expect(visited).toBeGreaterThan(5)
     expect(hidden).toEqual([])
     await expect(dialog).toHaveCSS('scroll-padding-bottom', /^\d+px$/)
+    // The original direct hit-test and real controls must work after any transient notice.
+    await assertCAFootReachable(page, dialog)
   })
 }
 
-// A server notice is an intentional popover above a modal; it may arrive from another session
-// during a layout measurement. Verify that only this notice can cover the painted footer.
-test('a live certificate notice is the only layer above the mobile CA footer', async ({ page, api }) => {
+// The same unique certificate event is checked before, during and after its natural notice.
+// A different worker's certificate notice cannot satisfy the identity check.
+test('a temporary certificate notice leaves the mobile CA footer reachable', async ({ page, api }) => {
   const ca = await createCA(api)
+  const cn = `${uid('foot-notice')}.example.com`
+  const wrongCn = `${uid('other-notice')}.example.com`
   await page.setViewportSize({ width: 390, height: 844 })
   const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
     .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }))
@@ -220,20 +281,55 @@ test('a live certificate notice is the only layer above the mobile CA footer', a
   await page.locator('[data-action=create-ca]').first().click()
   const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
   await expect(dialog).toBeVisible()
-  await issueCert(api, ca.id)
-  const toast = dialog.locator('#toast.visible')
-  await expect(toast).toContainText('Certificate issued')
-  const layers = await dialog.evaluate((d) => {
-    d.scrollTop = (d.scrollHeight - d.clientHeight) / 2
-    const foot = d.querySelector('.modal-body .modal-actions:last-child')!
-    const f = foot.getBoundingClientRect()
-    const b = d.getBoundingClientRect()
-    const stack = document.elementsFromPoint(b.left + d.clientLeft + 4, f.top + f.height / 2)
-    const notice = d.querySelector('#toast.visible[popover]')
-    return {
-      topIsToast: !!notice && notice.contains(stack[0]) && notice.matches(':popover-open'),
-      footImmediatelyUnder: stack.length > 1 && foot.contains(stack[1]),
-    }
-  })
-  expect(layers).toEqual({ topIsToast: true, footImmediatelyUnder: true })
+  const toast = dialog.locator('#toast')
+  // Start observing the unique notice before causing the server event.
+  const arrived = toast.getByText(cn, { exact: false }).waitFor({ state: 'visible' })
+  await issueCert(api, ca.id, { cn })
+  await arrived
+  const during = await measureCAFoot(dialog, cn, CA_FOOT, true, wrongCn)
+  console.info('G0814_FOOT_DURING', JSON.stringify(during))
+  expect(during.footExists && during.noticeMatches && during.transient, JSON.stringify(during)).toBe(true)
+  expect([during.heldClassTransient, during.actionChildTransient]).toEqual([false, false])
+  expect(during.drawn || during.coveredByToast, JSON.stringify(during)).toBe(true)
+  // A different CN is rejected using the same DOM and paint stack as the positive event.
+  expect([during.wrongNoticeMatches, during.wrongCoveredByToast]).toEqual([false, false])
+  const missing = await measureCAFoot(dialog, cn, ':scope > .g0814-missing-footer')
+  expect(missing.footExists || missing.drawn || missing.coveredByToast).toBe(false)
+
+  // A deliberately foreign, test-owned obstruction is never accepted as a notice.
+  await dialog.evaluate((d, selector) => {
+    const foot = d.querySelector(selector)!
+    const r = foot.getBoundingClientRect()
+    const blocker = document.createElement('div')
+    blocker.id = 'g0814-foreign-layer'
+    blocker.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;z-index:2147483647;pointer-events:auto;background:transparent`
+    d.appendChild(blocker)
+  }, CA_FOOT)
+  try {
+    const foreign = await measureCAFoot(dialog, cn)
+    console.info('G0814_FOOT_FOREIGN', JSON.stringify(foreign))
+    expect(foreign.drawn || foreign.coveredByToast, JSON.stringify(foreign)).toBe(false)
+    // After the app's own timer removes the notice, the test-owned obstruction still
+    // blocks both the direct footer hit and the submit button's pointer centre.
+    await expect(dialog.locator('#toast.visible')).toHaveCount(0)
+    const obstructed = await measureCAFoot(dialog)
+    console.info('G0814_FOOT_OBSTRUCTED', JSON.stringify(obstructed))
+    expect(obstructed.drawn || obstructed.coveredByToast, JSON.stringify(obstructed)).toBe(false)
+    const submitHit = await dialog.evaluate((d, selector) => {
+      const button = d.querySelector(selector)?.querySelector('button[type=submit]')
+      if (!button) return false
+      const r = button.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return !!hit && button.contains(hit)
+    }, CA_FOOT)
+    expect(submitHit).toBe(false)
+  } finally {
+    // Remove only the test-owned obstruction; never alter or dismiss the app's notice.
+    await dialog.evaluate((d) => d.querySelector('#g0814-foreign-layer')?.remove())
+  }
+
+  const after = await measureCAFoot(dialog)
+  console.info('G0814_FOOT_AFTER', JSON.stringify(after))
+  expect(after.footExists && after.drawn && !after.coveredByToast, JSON.stringify(after)).toBe(true)
+  await assertCAFootReachable(page, dialog)
 })
