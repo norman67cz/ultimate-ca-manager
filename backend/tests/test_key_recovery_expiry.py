@@ -262,48 +262,85 @@ def test_the_sort_by_status_places_the_expired_after_the_recovered(auth_client, 
     assert mine == ['pending', 'approved', 'recovered', 'expired', 'expired', 'rejected', 'cancelled']
 
 
-def test_the_list_costs_the_same_queries_whatever_its_length(app, auth_client, row_of):
+def _measured_list_queries(app, auth_client, *, with_unrelated_work=False,
+                           with_request_sql=False, capture=True):
+    """Count only SQL belonging to this particular GET, not another engine user."""
     from concurrent.futures import ThreadPoolExecutor
 
     from flask import has_request_context, request
     from sqlalchemy import text
 
-    def queries(with_unrelated_work=False):
-        seen = []
+    marker = object()
+    seen = []
 
-        def count(_conn, _cursor, statement, *_rest):
-            # This listener is installed on the shared engine. Only SQL executed for
-            # the measured HTTP request belongs in its query count.
-            if has_request_context() and request.path == URL:
-                seen.append(statement)
+    def count(_conn, _cursor, statement, *_rest):
+        if capture and has_request_context() and request.environ.get('ucm.test.query_probe') is marker:
+            seen.append(statement)
 
-        with app.app_context():
-            engine = db.engine
-        event.listen(engine, 'before_cursor_execute', count)
-        try:
-            if with_unrelated_work:
-                def background_query():
-                    with app.app_context():
-                        db.session.execute(text('SELECT 1'))
-                        db.session.remove()
+    def one_more_request_query():
+        if request.environ.get('ucm.test.query_probe') is marker:
+            db.session.execute(text('SELECT 1'))
 
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    pool.submit(background_query).result()
-            response = auth_client.get(URL)
-            assert response.status_code == 200
-            ids = {row['id'] for row in response.get_json()['data']['requests']}
-        finally:
-            event.remove(engine, 'before_cursor_execute', count)
-        return len(seen), ids
+    with app.app_context():
+        engine = db.engine
+    hooks = app.before_request_funcs.setdefault(None, [])
+    event.listen(engine, 'before_cursor_execute', count)
+    if with_request_sql:
+        hooks.append(one_more_request_query)
+    try:
+        if with_unrelated_work:
+            def background_query():
+                with app.app_context():
+                    db.session.execute(text('SELECT 1'))
+                    db.session.remove()
 
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(background_query).result()
+        response = auth_client.get(URL, environ_overrides={'ucm.test.query_probe': marker})
+        assert response.status_code == 200
+        ids = {row['id'] for row in response.get_json()['data']['requests']}
+    finally:
+        if with_request_sql:
+            hooks.remove(one_more_request_query)
+        event.remove(engine, 'before_cursor_execute', count)
+    return len(seen), ids
+
+
+def _assert_measured_rows(count, ids, expected):
+    assert count > 0, 'query listener recorded no SQL'
+    assert expected <= ids, 'the list omitted a stored recovery request'
+
+
+def test_the_list_costs_the_same_queries_whatever_its_length(app, auth_client, row_of):
     made = {row_of(decided_at=utc_now())}
-    before, ids = queries()
-    assert made <= ids
+    before, ids = _measured_list_queries(app, auth_client)
+    _assert_measured_rows(before, ids, made)
     for _ in range(5):
         made.add(row_of(decided_at=utc_now() - 200 * HOUR))
-    after, ids = queries(with_unrelated_work=True)
-    assert made <= ids
+    after, ids = _measured_list_queries(app, auth_client, with_unrelated_work=True)
+    _assert_measured_rows(after, ids, made)
     assert after == before
+
+
+def test_the_query_measurement_detects_blind_capture_missing_rows_and_request_sql(app, auth_client, row_of):
+    made = {row_of(decided_at=utc_now())}
+    before, ids = _measured_list_queries(app, auth_client)
+    _assert_measured_rows(before, ids, made)
+    outside, outside_ids = _measured_list_queries(app, auth_client, with_unrelated_work=True)
+    _assert_measured_rows(outside, outside_ids, made)
+    assert outside == before
+    inside, inside_ids = _measured_list_queries(app, auth_client, with_request_sql=True)
+    _assert_measured_rows(inside, inside_ids, made)
+    assert inside == before + 1
+
+    blind, blind_ids = _measured_list_queries(app, auth_client, capture=False)
+    assert blind == 0
+    with pytest.raises(AssertionError, match='query listener recorded no SQL'):
+        _assert_measured_rows(blind, blind_ids, made)
+    with pytest.raises(AssertionError, match='list omitted'):
+        _assert_measured_rows(before, ids - made, made)
+    with pytest.raises(AssertionError):
+        assert inside == before
 
 
 def test_a_limited_account_lists_the_expired_of_its_cas_only(scoped, row_of):  # noqa: F811
