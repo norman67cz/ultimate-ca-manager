@@ -110,11 +110,26 @@ test.describe('desktop', () => {
   })
 
   test('an empty approvals queue says so in the mockup panel', async ({ page, api }) => {
+    const loaded = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return url.pathname === '/api/v2/approvals' && url.searchParams.get('status') === 'all'
+        && response.request().method() === 'GET'
+    }, { timeout: 30_000 })
     await page.goto('/approvals')
+    const response = await loaded
+    expect(response.ok()).toBe(true)
+    expect(Array.isArray((await response.json()).data)).toBe(true)
     const main = page.getByRole('main')
     const empty = main.getByTestId('work-empty')
-    // A fresh instance holds no pending request; skip when the bench left some
-    test.skip(!(await empty.isVisible()), 'pending requests on this instance')
+    const pending = main.locator('[data-work-group] .work-row').first()
+    await expect(main.locator('.work-view[aria-busy="true"]')).toHaveCount(0)
+    await expect.poll(async () => await empty.isVisible() || await pending.isVisible(),
+      { timeout: 10_000 }).toBe(true)
+    // A loaded instance may contain pending requests left by another test.
+    if (!(await empty.isVisible())) {
+      await expect(pending).toBeVisible()
+      test.skip(true, 'pending requests on this instance')
+    }
     const icon = empty.locator(':scope > svg')
     expect(Math.round((await box(icon)).width)).toBe(28)
     expect(await css(empty.locator('h3'), 'font-weight')).toBe('600')

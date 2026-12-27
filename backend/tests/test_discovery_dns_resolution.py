@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 
+import dns.exception
 import dns.resolver
 import pytest
 
@@ -305,9 +306,11 @@ def test_admin_system_only(app, viewer_client, dispatch):
     assert not dispatch.noted
 
 
-def test_reverse_lookup_outcomes(monkeypatch):
+def test_reverse_lookup_outcomes(monkeypatch, ptr):
     table = {'192.0.2.1': 'one.example.test', '192.0.2.2': 1, '192.0.2.3': 4, '192.0.2.4': 2,
-             '192.0.2.5': 3, '192.0.2.6': '192.0.2.6'}
+             '192.0.2.5': 3, '192.0.2.6': '192.0.2.6', '192.0.2.7': 1}
+    ptr.table['192.0.2.3'] = dns.resolver.NoAnswer
+    ptr.table['192.0.2.7'] = dns.exception.Timeout
 
     def fake(address):
         answer = table[address]
@@ -323,6 +326,10 @@ def test_reverse_lookup_outcomes(monkeypatch):
     assert look('192.0.2.4') == (reverse_dns.UNKNOWN, None)
     assert look('192.0.2.5') == (reverse_dns.UNKNOWN, None)
     assert look('192.0.2.6') == (reverse_dns.ABSENT, None)
+    assert look('192.0.2.7') == (reverse_dns.UNKNOWN, None)
+    assert [address for address, _ in ptr.asked] == [
+        '192.0.2.2', '192.0.2.3', '192.0.2.6', '192.0.2.7',
+    ]
 
     def gai(address):
         raise socket.gaierror(-2, 'Name or service not known')

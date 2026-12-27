@@ -405,3 +405,96 @@ def test_ca_import_of_a_later_certificate_is_announced(app, auth_client, monkeyp
     assert r.status_code == 200, r.data
     assert _state(app, ca_id)['serial_number'] == str(newer.serial_number)
     assert [s for s in sent if s[0] == ca_id] == [(ca_id, {'certificate': 'imported'})], sent
+
+
+@pytest.mark.parametrize('case', ['tag_only', 'unchanged', 'offline', 'certificate_changed', 'deleted'])
+def test_held_certificate_tag_reimport_uses_current_locked_row(app, monkeypatch, case):
+    """The second writer wins before import locks the CA; only a real label change is announced."""
+    from sqlalchemy import delete, update
+    from models import AuditLog, CA, db
+    from services import webhook_service
+    from services.import_service import keep_held_certificate
+
+    ca_id, *_ = _ca(app, f'Held tag race {case} {uuid.uuid4().hex[:6]}')
+    sent = []
+    monkeypatch.setattr(webhook_service, 'emit_ca_updated',
+                        lambda ca_dict, **kw: sent.append((ca_dict['id'], kw['changes'])))
+    with app.app_context():
+        stale = db.session.get(CA, ca_id)
+        immutable = (stale.crt, stale.csr, stale.prv, stale.hsm_key_id, stale.caref)
+        before_audits = AuditLog.query.filter_by(action='ca_updated', resource_id=str(ca_id)).count()
+        # A separate committed database writer acts after the initial read, before lock_ca_row.
+        with db.engine.begin() as writer:
+            if case == 'deleted':
+                writer.execute(delete(CA.__table__).where(CA.__table__.c.id == ca_id))
+            else:
+                values = {'tag': 'Concurrent'}
+                if case == 'offline':
+                    values['offline'] = True
+                if case == 'certificate_changed':
+                    values['crt'] = 'synthetic-competing-certificate'
+                writer.execute(update(CA.__table__).where(CA.__table__.c.id == ca_id).values(**values))
+        rollback = db.session.rollback
+        rollbacks = []
+
+        def observe_rollback():
+            rollbacks.append(True)
+            return rollback()
+
+        monkeypatch.setattr(db.session, 'rollback', observe_rollback)
+        desired = 'Concurrent' if case == 'unchanged' else 'New'
+        data, error = keep_held_certificate(stale, tag=desired)
+        # This assertion precedes any test cleanup; the application must roll back a 409 itself.
+        assert len(rollbacks) == (1 if case in ('certificate_changed', 'deleted') else 0)
+        if case in ('certificate_changed', 'deleted'):
+            assert data is None and error[1] == 409
+        else:
+            assert error is None
+        db.session.remove()
+        row = db.session.get(CA, ca_id)
+        audits = AuditLog.query.filter_by(action='ca_updated', resource_id=str(ca_id)).all()
+        assert len(audits) == before_audits + (1 if case == 'tag_only' else 0)
+        if case == 'deleted':
+            assert row is None
+        else:
+            assert row.tag == ('New' if case == 'tag_only' else 'Concurrent')
+            assert row.offline == (case == 'offline')
+            if case != 'certificate_changed':
+                assert (row.crt, row.csr, row.prv, row.hsm_key_id, row.caref) == immutable
+        if case == 'tag_only':
+            assert 'tag "Concurrent" -> "New"' in audits[-1].details
+            assert sent == [(ca_id, {'tag': 'New'})]
+        else:
+            assert sent == []
+
+
+def test_held_certificate_combined_labels_are_audited_once(app, monkeypatch):
+    from models import AuditLog, CA, db
+    from services import webhook_service
+    from services.import_service import keep_held_certificate
+
+    ca_id, *_ = _ca(app, f'Held combined {uuid.uuid4().hex[:6]}')
+    sent = []
+    monkeypatch.setattr(webhook_service, 'emit_ca_updated',
+                        lambda ca_dict, **kw: sent.append(kw['changes']))
+    with app.app_context():
+        stale = db.session.get(CA, ca_id)
+        immutable = (stale.crt, stale.csr, stale.prv, stale.hsm_key_id, stale.caref)
+        with db.engine.begin() as writer:
+            from sqlalchemy import update
+            writer.execute(update(CA.__table__).where(CA.__table__.c.id == ca_id).values(
+                descr='Concurrent name', description='Concurrent description', tag='Concurrent tag'))
+        data, error = keep_held_certificate(stale, name='Final name', description='Final description', tag='Final tag')
+        assert error is None
+        db.session.remove()
+        row = db.session.get(CA, ca_id)
+        assert (row.descr, row.description, row.tag) == ('Final name', 'Final description', 'Final tag')
+        assert (row.crt, row.csr, row.prv, row.hsm_key_id, row.caref) == immutable
+        audits = AuditLog.query.filter_by(action='ca_updated', resource_id=str(ca_id)).all()
+        assert len(audits) == 1
+        assert all(fragment in audits[0].details for fragment in (
+            'name "Concurrent name" -> "Final name"',
+            'description "Concurrent description" -> "Final description"',
+            'tag "Concurrent tag" -> "Final tag"'))
+        assert sent == [{'name': 'Final name', 'description': 'Final description', 'tag': 'Final tag'}]
+        assert (data['descr'], data['description'], data['tag']) == (row.descr, row.description, row.tag)

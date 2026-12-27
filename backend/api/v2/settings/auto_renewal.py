@@ -10,6 +10,7 @@ can manage it without touching the database directly.
 
 from flask import request
 from auth.unified import require_auth
+from utils.json_body import optional_json_object
 from utils.response import success_response, error_response
 from models import db, SystemConfig
 from utils.db_transaction import safe_commit
@@ -22,7 +23,8 @@ from . import bp, get_config, set_config
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_SOURCES = {'scep', 'acme', 'est', 'manual', 'webui', 'api'}
+# 'approval' is the source of a certificate an approval issued (#510); never selected by default
+ALLOWED_SOURCES = {'scep', 'acme', 'est', 'manual', 'webui', 'api', 'approval'}
 MIN_DAYS = 1
 MAX_DAYS = 365
 
@@ -73,7 +75,9 @@ def get_auto_renewal_settings():
 @require_auth(['write:settings'])
 def update_auto_renewal_settings():
     """Update generic auto-renewal configuration."""
-    data = request.get_json(silent=True) or {}
+    data, refused = optional_json_object()
+    if refused:
+        return refused
 
     # Validate
     if 'days_before_expiry' in data:

@@ -74,8 +74,10 @@ def _rate_limit_lan_exempt():
         return False
 
 
-def run_startup_housekeeping(app):
-    """Files reconciled with the database, a restored HTTPS pair settled, ACME orders reset."""
+def run_startup_housekeeping(app, inventory=True):
+    """Files reconciled with the database, a restored HTTPS pair settled, the certificates strict
+    readers refuse logged (``inventory``: the scheduler process logs them off its path), ACME
+    orders reset."""
     try:
         with app.app_context():
             from services.file_regen_service import reconcile_files
@@ -90,6 +92,14 @@ def run_startup_housekeeping(app):
             settle_restored_https()
     except Exception as e:
         app.logger.warning(f"Restored HTTPS certificate not settled (non-fatal): {e}")
+
+    if inventory:
+        try:
+            with app.app_context():
+                from services.strict_reader_inventory import log_at_startup
+                log_at_startup()
+        except Exception as e:
+            app.logger.warning(f"Certificates strict readers refuse not inventoried (non-fatal): {e}")
 
     # No auto-poll thread survives a restart: its orders go back to pending
     try:
@@ -655,8 +665,8 @@ def create_app(config_name=None):
         except Exception as e:
             app.logger.error(f"FIPS readiness check at startup failed: {type(e).__name__}: {e}")
 
-    # Under gunicorn the scheduler process does this before its loop: the master
-    # leaves the database alone once the workers are forked
+    # Under gunicorn the scheduler process does this before its loop (the strict readers
+    # inventory, in a thread once it runs): the master leaves the database alone once forked
     from services.scheduler_service import supervised
     if not supervised():
         run_startup_housekeeping(app)
@@ -1779,8 +1789,9 @@ def init_database(app):
             cert_builder = cert_builder.issuer_name(issuer)
             cert_builder = cert_builder.public_key(private_key.public_key())
             cert_builder = cert_builder.serial_number(x509.random_serial_number())
-            cert_builder = cert_builder.not_valid_before(utc_now())
-            cert_builder = cert_builder.not_valid_after(utc_now() + timedelta(days=3650))
+            now = utc_now()
+            cert_builder = cert_builder.not_valid_before(now)
+            cert_builder = cert_builder.not_valid_after(now + timedelta(days=3650))
             
             # Add Subject Alternative Names
             san_list = [

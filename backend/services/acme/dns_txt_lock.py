@@ -27,7 +27,7 @@ def _cluster_wide():
 
 
 @contextmanager
-def _advisory_lock(record_name):
+def _advisory_lock(record_name, *, required=False):
     """A session advisory lock on a connection outside the pool, polled up to the wait.
     The session ends with the lock, and the server drops it within a minute if this node vanishes."""
     from sqlalchemy import text
@@ -49,6 +49,8 @@ def _advisory_lock(record_name):
                 break
             time.sleep(0.1)
         if not held:
+            if required:
+                raise LockBusyError("DNS TXT lock unavailable")
             logger.warning("DNS TXT %s still locked by another node after %ss, writing without the lock",
                            record_name, LOCK_WAIT_SECONDS)
         yield
@@ -63,12 +65,12 @@ def _advisory_lock(record_name):
 
 
 @contextmanager
-def txt_record_lock(record_name):
+def txt_record_lock(record_name, *, required=False):
     """Serialise writes to one TXT name across workers, and across nodes in HA;
     past the wait, go on unprotected rather than abandon the challenge."""
     if _cluster_wide():
         # DATA_DIR is per node in HA: only the shared database serialises two nodes
-        with _advisory_lock(record_name):
+        with _advisory_lock(record_name, required=required):
             yield
         return
     digest = hashlib.sha256(record_name.lower().encode()).hexdigest()[:16]
@@ -76,8 +78,11 @@ def txt_record_lock(record_name):
         try:
             stack.enter_context(process_lock(
                 Path(Config.DATA_DIR) / f'.acme_dns_txt-{digest}.lock', timeout=LOCK_WAIT_SECONDS,
-                purpose='publishing a dns-01 TXT record', subject='DNS TXT update'))
+                purpose='publishing a dns-01 TXT record', subject='DNS TXT update',
+                fail_open=not required))
         except LockBusyError:
+            if required:
+                raise
             logger.warning("DNS TXT %s still locked after %ss, writing without the lock",
                            record_name, LOCK_WAIT_SECONDS)
         yield

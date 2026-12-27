@@ -14,6 +14,7 @@ import { useNavigate, useSearchParams } from 'react-router'
 import { Modal } from '../components/atelier/Form'
 import { Zone, Icon, Btn, IconBtn, Pill, RecordList, RecordRow, PageHead, Toolbar, SearchField, ListView, SkeletonPanel, EmptyBlock, NoMatch, LoadError, LoadCause, useClientList, useSortParam } from '../components/atelier'
 import { acmeService, casService, certificatesService, templatesService } from '../services'
+import { failureText } from '../services/connectionTest'
 import { useNotification } from '../contexts'
 import { usePermission, useClipboard } from '../hooks'
 import { useLinkedId } from '../hooks/useLinkedId'
@@ -31,6 +32,7 @@ import DomainsTab from './acme/DomainsTab'
 import LocalDomainsTab from './acme/LocalDomainsTab'
 import LocalOrdersTab from './acme/LocalOrdersTab'
 import EabTab from './acme/EabTab'
+import DevicesTab from './acme/DevicesTab'
 import HistoryTab from './acme/HistoryTab'
 import CreateAccountForm from './acme/CreateAccountForm'
 import RequestCertificateForm from './acme/RequestCertificateForm'
@@ -39,6 +41,7 @@ import { effectiveDnsUpdatePort } from './acme/dnsUpdatePort'
 import DnsProviderForm from './acme/DnsProviderForm'
 import DomainForm from './acme/DomainForm'
 import LocalDomainForm from './acme/LocalDomainForm'
+import ProxySetupWizard from './acme/ProxySetupWizard'
 import { Notice, ViewSwitch } from './protocols/atelierParts'
 import { DockSlot, DockSlotProvider, SlotDock } from './protocols/dockSlot'
 import { ACCOUNT_TONES, accountLabel, accountContact } from './protocols/protocolStates'
@@ -55,7 +58,7 @@ const LATEST_ISSUED = { key: 'created_at', asc: false }
 const HISTORY_SORT_KEYS = ['common_name', 'source', 'valid_to', 'created_at', 'status']
 
 // The views keep the former tab names of /acme?tab=…: the accounts (the mockup's list) open first
-const SERVER_VIEWS = ['accounts', 'localorders', 'localdomains', 'eab', 'config']
+const SERVER_VIEWS = ['accounts', 'localorders', 'localdomains', 'eab', 'devices', 'config']
 const CLIENT_VIEWS = ['letsencrypt', 'letsencryptorders', 'upstream', 'dns', 'domains']
 const ACME_TABS = [...SERVER_VIEWS, ...CLIENT_VIEWS, 'history']
 
@@ -88,6 +91,8 @@ export default function ACMEPage() {
   // Server-paged views: their totals, read with the page and kept up to date by the views themselves
   const [localOrdersTotal, setLocalOrdersTotal] = useState(null)
   const [eabTotal, setEabTotal] = useState(null)
+  const [devicesTotal, setDevicesTotal] = useState(null)
+  const [deviceCreate, setDeviceCreate] = useState(0)
   const [clientSettings, setClientSettings] = useState({})
   const [dnsRestartRequired, setDnsRestartRequired] = useState(false)
   const [caAccounts, setCaAccounts] = useState([])
@@ -145,6 +150,11 @@ export default function ACMEPage() {
   const [upstreamCreate, setUpstreamCreate] = useState(0)
   const [testingConnection, setTestingConnection] = useState(false)
   const [connectionResult, setConnectionResult] = useState(null)
+  // The proxy setup: what it created survives its close (a reopening picks it up), not a reload of the page
+  const [proxyWizardOpen, setProxyWizardOpen] = useState(false)
+  // Closed until a load has read the client settings (the step re-reads them before activating)
+  const [proxyReady, setProxyReady] = useState(false)
+  const [proxyResume, setProxyResume] = useState({})
 
   // History filters
   const [historyFilterStatus, setHistoryFilterStatus] = useState([])
@@ -286,7 +296,7 @@ export default function ACMEPage() {
         fetchPages((page) => acmeService.getClientOrders(undefined, undefined, page), { max: CLIENT_ORDERS_MAX })
           .then(({ rows, total, complete }) => ({ data: rows, partial: complete ? null : { loaded: rows.length, total } }))
           .catch(() => ({ data: [] })),
-        acmeService.getClientSettings().catch(() => ({ data: {} })),
+        acmeService.getClientSettings().catch(() => ({ data: {}, failed: true })),
         acmeService.getDnsProviders().catch(() => ({ data: [] })),
         acmeService.getDnsProviderTypes().catch(() => ({ data: [] })),
         acmeService.getDomains().catch(() => ({ data: [] })),
@@ -294,11 +304,13 @@ export default function ACMEPage() {
         acmeService.getEabRequired().catch(() => ({ data: { eab_required: false } })),
         acmeService.getCaAccounts().catch(() => ({ data: [] })),
       ])
-      // The totals of the two views paged by the server: one row each, only their meta is read
+      // The totals of the three views paged by the server: one row each, only their meta is read
       Promise.resolve().then(() => acmeService.getLocalOrders({ page: 1, per_page: 1 }))
         .then((res) => setLocalOrdersTotal(res?.data?.meta?.total ?? res?.meta?.total ?? null)).catch(() => {})
       Promise.resolve().then(() => acmeService.listEabCredentials(undefined, { page: 1, per_page: 1 }))
         .then((res) => setEabTotal(res?.meta?.total ?? null)).catch(() => {})
+      Promise.resolve().then(() => acmeService.getDevices({ page: 1, per_page: 1 }))
+        .then((res) => setDevicesTotal(res?.data?.meta?.total ?? null)).catch(() => {})
       setAccounts(accountsRes.data || [])
       setAccountsPartial(accountsRes.partial)
       setAcmeSettings(settingsRes.data || settingsRes || {})
@@ -316,8 +328,10 @@ export default function ACMEPage() {
       setDnsProviderTypes(dnsTypesRes.data || [])
       setAcmeDomains(domainsRes.data || [])
       setLocalDomains(localDomainsRes.data || [])
+      setProxyReady(!clientSettingsRes.failed)
       if (history) loadHistoryRef.current()
     } catch (error) {
+      setProxyReady(false)
       setLoadError(error)
       showError(error.message || t('messages.errors.loadFailed.acme'))
     } finally {
@@ -425,10 +439,17 @@ export default function ACMEPage() {
       })
       setConnectionResult(res.data || res)
     } catch (error) {
-      setConnectionResult({ connected: false, error: error.message })
+      setConnectionResult({ connected: false, error: failureText(t, error) })
     } finally {
       setTestingConnection(false)
     }
+  }
+
+  // Every close reads the page again: the steps saved providers, domains, accounts and settings
+  const closeProxyWizard = (tab) => {
+    setProxyWizardOpen(false)
+    if (tab) setActiveTab(tab)
+    loadData()
   }
 
   // =========================================================================
@@ -503,7 +524,7 @@ export default function ACMEPage() {
       showSuccess(t('acme.caAccountCreated'))
       loadData()
     } catch (error) {
-      showError(error.message || t('messages.errors.createFailed.generic'))
+      showError(failureText(t, error) || t('messages.errors.createFailed.generic'))
       throw error
     }
   }
@@ -552,7 +573,7 @@ export default function ACMEPage() {
       showSuccess(res.message || t('acme.caAccountRegistered'))
       loadData()
     } catch (error) {
-      showError(error.message || t('acme.registrationFailed'))
+      showError(failureText(t, error) || t('acme.registrationFailed'))
     }
   }
 
@@ -772,7 +793,7 @@ export default function ACMEPage() {
         showWarning(result.data?.message || result.message || t('common.dnsProviderTestFailed'))
       }
     } catch (error) {
-      showError(error.message || t('common.dnsProviderTestFailed'))
+      showError(failureText(t, error) || t('common.dnsProviderTestFailed'))
     }
   }
   
@@ -883,7 +904,7 @@ export default function ACMEPage() {
       const result = await acmeService.testDomainAccess(domain.domain)
       showSuccess(result.message || t('acme.domainTestSuccess'))
     } catch (error) {
-      showError(error.message || t('acme.domainTestFailed'))
+      showError(failureText(t, error) || t('acme.domainTestFailed'))
     }
   }
 
@@ -963,6 +984,8 @@ export default function ACMEPage() {
   const accountPill = (a) => <Pill label={t(`acme.accountState.${a.status}`, { defaultValue: stateLabel(t, a.status) })} tone={ACCOUNT_TONES[a.status] || 'muted'} />
   const acmePublicBase = publicBaseUrl(acmeSettings.acme_public_base_url, '/acme')
   const directoryUrl = `${acmePublicBase}/directory`
+  // The devices have a directory of their own: their view copies that one
+  const copied = activeTab === 'devices' ? { url: `${acmePublicBase}/device/directory`, label: t('acme.devices.copyDirectory') } : { url: directoryUrl, label: t('acme.copyDirectory') }
 
   const accountsView = (<>
     {accountsPartial && <Notice tone="warn" role="status">{t('acme.accountsListPartial', accountsPartial)}</Notice>}
@@ -1017,6 +1040,10 @@ export default function ACMEPage() {
         onCloseCreateModal={() => setOpenEabCreate(false)} canWrite={canWrite('acme')} canDelete={canDelete('acme')} onTotal={setEabTotal}
         profileNames={Object.keys(savedProfiles)} />
     ),
+    devices: (
+      <DevicesTab cas={cas} profileNames={Object.keys(savedProfiles)} canWrite={canWrite('acme')} canDelete={canDelete('acme')}
+        createSignal={deviceCreate} onTotal={setDevicesTotal} />
+    ),
     config: loading ? <SkeletonPanel label={t('common.loading')} /> : (
       <ConfigTab acmeSettings={acmeSettings} saved={serverSaved} savedProfiles={savedProfiles} cas={cas} templates={templates}
         updateSetting={updateSetting} onSaveConfig={handleSaveConfig} onReset={() => { setAcmeSettings(serverSaved); setRevokeSuperseded(false) }}
@@ -1025,7 +1052,7 @@ export default function ACMEPage() {
     ),
     letsencrypt: loading ? <SkeletonPanel label={t('common.loading')} /> : (
       <LetsEncryptTab clientSettings={clientSettings} caAccounts={caAccounts} canWrite={canWrite('acme')} onSaved={(saved = {}) => { setConnectionResult(null); if ('restartRequired' in saved) setDnsRestartRequired(saved.restartRequired); return loadData() }}
-        restartRequired={dnsRestartRequired}
+        restartRequired={dnsRestartRequired} onSetupProxy={() => setProxyWizardOpen(true)} setupProxyDisabled={!proxyReady}
         onRegisterProxy={handleRegisterProxy} onUnregisterProxy={handleUnregisterProxy}
         onResetProxyAccount={handleResetProxyAccount} onTestConnection={handleTestConnection} testingConnection={testingConnection} connectionResult={connectionResult} />
     ),
@@ -1069,6 +1096,7 @@ export default function ACMEPage() {
     localorders: localOrdersTotal === null ? t('acme.views.localorders') : t('acme.localOrdersCount', { count: localOrdersTotal }),
     localdomains: t('acme.domainsRange', { count: localDomains.length }),
     eab: eabTotal === null ? t('acme.views.eab') : t('acme.eab.totalCount', { count: eabTotal }),
+    devices: devicesTotal === null ? t('acme.views.devices') : t('acme.devices.totalCount', { count: devicesTotal }),
     config: t('protocols.sections', { count: 8 }),
     letsencrypt: t('protocols.sections', { count: 3 }),
     // « 10 sur 10 » only when the list stops short of the server's total
@@ -1079,10 +1107,14 @@ export default function ACMEPage() {
     history: t('acme.historyTotal', { count: historyTotal }),
   }
   const w = canWrite('acme')
+  const proxySetup = (id) => w && CLIENT_VIEWS.includes(activeTab) && (
+    <Btn icon="settings" id={id} onClick={() => setProxyWizardOpen(true)} disabled={!proxyReady || undefined}>{t('acme.proxyWizard.open')}</Btn>
+  )
   const create = {
     accounts: w && <Btn tone="primary" icon="plus" id="acme-new-account" onClick={() => setShowCreateModal(true)}>{t('acme.newAccount')}</Btn>,
     localdomains: w && <Btn tone="primary" icon="plus" onClick={() => { setSelectedLocalDomain(null); setShowLocalDomainModal(true) }}>{t('acme.addDomain')}</Btn>,
     eab: w && <Btn tone="primary" icon="plus" onClick={() => setOpenEabCreate(true)}>{t('acme.eab.new')}</Btn>,
+    devices: w && <Btn tone="primary" icon="plus" id="acme-device-add" onClick={() => setDeviceCreate((n) => n + 1)}>{t('acme.devices.add')}</Btn>,
     letsencrypt: w && <Btn tone="primary" icon="plus" id="acme-request" onClick={() => setShowRequestModal(true)}>{t('acme.requestCertificate')}</Btn>,
     letsencryptorders: w && <Btn tone="primary" icon="plus" onClick={() => setShowRequestModal(true)}>{t('acme.requestCertificate')}</Btn>,
     upstream: w && <Btn tone="primary" icon="plus" onClick={() => setUpstreamCreate((n) => n + 1)}>{t('acme.addUpstreamCa')}</Btn>,
@@ -1091,7 +1123,7 @@ export default function ACMEPage() {
   }[activeTab]
   // A tab counts what its view lists, a bar while it is read
   const counts = { accounts: accounts.length, localdomains: localDomains.length, letsencryptorders: clientOrders.length, upstream: caAccounts.length, dns: dnsProviders.length, domains: acmeDomains.length }
-  const paged = { history: historyLoading ? null : historyTotal, localorders: localOrdersTotal, eab: eabTotal }
+  const paged = { history: historyLoading ? null : historyTotal, localorders: localOrdersTotal, eab: eabTotal, devices: devicesTotal }
   const option = (v) => ({ value: v, label: t(`acme.views.${v}`), count: v in paged ? paged[v] : v in counts ? (loading ? null : counts[v]) : undefined })
 
   return (
@@ -1099,7 +1131,8 @@ export default function ACMEPage() {
       <Zone dock={<DockSlot />}>
         <PageHead title="ACME" total={totals[activeTab]} intent={t('shell.moduleDesc.acme')}
           actions={<>
-            <Btn icon="copy" id="acme-copy-directory" onClick={async () => { if (await copy(directoryUrl)) showSuccess(t('common.copied')) }}>{t('acme.copyDirectory')}</Btn>
+            <Btn icon="copy" id="acme-copy-directory" onClick={async () => { if (await copy(copied.url)) showSuccess(t('common.copied')) }}>{copied.label}</Btn>
+            {proxySetup('acme-proxy-setup') || null}
             {create || null}
           </>} />
         <ViewSwitch id="acme-view" label={t('protocols.view')} value={activeTab} onChange={setActiveTab}
@@ -1112,9 +1145,17 @@ export default function ACMEPage() {
         </ViewSwitch>
         {/* The phone hides the head's secondary buttons: the directory URL stays one tap away under the view */}
         <p className="phone-only">
-          <Btn icon="copy" id="acme-copy-directory-phone" onClick={async () => { if (await copy(directoryUrl)) showSuccess(t('common.copied')) }}>{t('acme.copyDirectory')}</Btn>
+          <Btn icon="copy" id="acme-copy-directory-phone" onClick={async () => { if (await copy(copied.url)) showSuccess(t('common.copied')) }}>{copied.label}</Btn>
+          {proxySetup('acme-proxy-setup-phone') || null}
         </p>
       </Zone>
+      {proxyWizardOpen && (
+        <ProxySetupWizard dnsProviders={dnsProviders} dnsProviderTypes={dnsProviderTypes} acmeDomains={acmeDomains} caAccounts={caAccounts}
+          clientSettings={clientSettings} eabRequired={eabRequired} canDelete={canDelete('acme')}
+          resume={proxyResume} onResume={(patch) => setProxyResume((r) => ({ ...r, ...patch }))}
+          onClose={() => closeProxyWizard()} onOpenEab={() => closeProxyWizard('eab')}
+          onFinish={() => { setProxyResume((r) => ({ ...r, step: 0 })); closeProxyWizard('letsencrypt') }} />
+      )}
       {/* Create Account Modal */}
       <Modal open={showCreateModal} onClose={() => setShowCreateModal(false)} title={t('acme.createAccountTitle')} size="sm" testId="acme-account-dialog">
         <CreateAccountForm onSubmit={handleCreate} onCancel={() => setShowCreateModal(false)} />

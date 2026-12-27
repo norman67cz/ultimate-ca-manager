@@ -202,9 +202,11 @@ export const helpContent = {
           { label: 'Compliance profile', text: 'ANSSI, BSI or EU ACM: rules aligned with a reference text bind what the CA issues (key types, digests, RSA scheme, date horizons, and for EU ACM an HSM-held CA key). Pick one at creation (an intermediate CA is offered its parent profile, otherwise the default set in Settings, About). On an existing CA, the field in the details attaches, changes or removes it: the profile check runs on that CA first, its findings are listed, and you confirm that the rules apply to future issuance only, nothing already issued is re-signed. Needs write:cas, and admin:system to attach or change' },
           { label: 'Issuance pickers', text: 'Hide from issuance, in the CA details, keeps a CA (a root, typically) out of the CA lists of Issue Certificate, Sign CSR, the bulk signing of CSRs and the user mTLS certificates (My Account, Users & Groups) and the TSA signing certificate. A link under those lists, Show hidden CAs, brings it back when needed, and a CA already chosen stays listed. Protocol settings (ACME, EST, SCEP, XCEP/WSTEP), the parent of a new CA and cross-signing still list it. Needs write:cas' },
           { label: 'Name and description', text: 'Edit, beside Display name in the CA details, changes the name UCM shows for the CA everywhere (tree, lists, pickers, protocol settings, audit entries from then on) and a free-text description of up to 1000 characters. The certificate is not touched: its subject keeps its Common Name. The CA import, the certificate import of a CA and the smart import take both too, the CN being the default name, and a re-import keeps the name given since. Both come back from a backup, and each change is audited with the old and new values. Needs write:cas' },
+          { label: "Tag", text: "A free word per CA (a client, a site, production, test; 64 characters at most) that sorts the CAs and the certificates in lists. It grants and removes no right, and never enters a certificate, a CRL or an issuance decision. Set it when creating the CA, with Edit beside Display name, or in Smart Import for the CAs it creates (a CA already here keeps its own). A CA without a tag takes that of its nearest tagged parent, at once when that one changes: the details then read Inherited from a parent CA. Prod and prod are one tag, stored in the spelling another CA already gives it. Once a CA carries one, both views show it and the toolbar filters by tag, or by none; the filter is part of the address. Needs write:cas to change" },
           { label: 'Unique subject', text: 'Enforce, in the CA details, makes the CA refuse a certificate whose subject (RFC 5280 §4.1.2.6) a certificate of another entity already carries under it, valid, expired, revoked or superseded alike: a name once certified stays bound to its entity. The same entity is recognised by the same public key, by a renewal of one of its certificates (renew, automatic renewal, EST simplereenroll, SCEP RenewalReq, WSTEP renewal), by the same ACME account or the same Windows SID. An empty subject, CA certificates and the services UCM certifies for itself are not checked. Issue Certificate and Sign CSR then name the certificate holding the subject and offer Issue to the same entity: the operator attests that the new certificate is for the entity that already carries the subject, the certificate joins that entity (the old and the new one then renew as usual, automatic renewal included) and the audit log records the attestation; protocols get no override. A subject several entities already carry (shared before the option was turned on, or imported) stays shared: nothing tells which entity is meant, so its renewals are refused as they are and its automatic renewal fails; only Issue Certificate and Sign CSR go through, with that confirmation. Turning the option on is allowed with subjects already shared: their count and the first of them are shown. Off by default. Needs write:cas' },
           { label: 'Short certificates', text: 'In the CA details: a certificate of 7 days or less issued by the CA carries no CRL or OCSP pointer (noRevAvail, RFC 9608) unless Keep pointers is on, an exemption for clients that require one. CAs created before 3.7 have it on' },
           { label: 'Unverifiable parent', text: 'A CA whose parent\'s key UCM cannot check (SLH-DSA, GOST) is imported without a parent. Its details name the probable parent (same subject as its issuer, same key identifier when both carry one) and the algorithm; Link to this parent asks for an explicit confirmation, checks everything again and records who confirmed it and when. Chain repair keeps the link, a re-import too while that CA is still the probable parent, and Withdraw the link removes it. A signature that does not verify is never linked. Needs write:cas' },
+          { label: 'Set up a PKI', text: 'Set up a PKI, in the page head and on the empty page (the first-run card of the overview leads there too), builds a first hierarchy in one dialog of four steps: the protocol address every CRL, OCSP and AIA pointer starts with (set there with write:settings and admin:settings), the root, the issuing CA, then a check of what the issuing CA\'s certificate actually carries. The root\'s pointers must be on before the issuing CA is created: its certificate copies them once, when it is signed, and only a new issuing CA can carry a pointer turned on afterwards. Each step saves when Next is pressed; closing keeps what was created and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to the full Create CA form. Needs write:cas and read:settings' },
         ]
       },
       {
@@ -243,7 +245,7 @@ export const helpContent = {
           { label: 'Generate new key', text: 'Create a fresh signing key on the selected HSM provider' },
           { label: 'Use existing key', text: 'Bind the CA to an unused signing key already on the HSM' },
           { label: 'No private key export', text: 'HSM-backed keys never leave the HSM, PKCS#12, JKS and key-only exports are disabled' },
-          { label: 'Prerequisite', text: 'Configure and connect an HSM provider in HSM Management first' },
+          { label: 'Prerequisite', text: 'Configure and connect an HSM provider in HSM Management first. The form lists every provider with its state; one not connected shows why (never tested since its creation or last change, or the message of its last failed test) with Test Connection for whoever holds write:hsm, and the CA cannot be created on it until it connects' },
           { label: 'One authority per key', text: 'The list of existing keys offers only unused keys: an HSM key backs one authority, X.509 or SSH. A key a CA already holds is refused (409) with the name of that CA' },
           { label: 'Permission', text: 'Creating a CA on an HSM key needs read:hsm besides write:cas; the HSM choice is disabled without it' },
         ]
@@ -441,12 +443,13 @@ export const helpContent = {
           { label: 'Files', text: 'Written atomically at the exact configured paths (parent directory must exist): key 0600, certificate/chain 0644' },
           { label: 'Deploy now', text: 'Manual push from the detail view, with the delivery status and last error shown per target' },
           { label: 'Renewal without the key', text: 'An EST, SCEP or WSTEP renewal moves deployments to the new certificate, except one that sends the private key when UCM does not hold the new key: it shows Not following the renewal, appears in the bell and the overview, and offers Reattach to the renewed certificate once UCM holds the key or the deployment stops sending it. Importing the key moves it on its own' },
+          { label: "Assistant", text: "Deploy to a server, in the ⋯ menu of the certificate or beside Attach target in its Deployment section, links it to a server in four steps: the target (existing or new), access (UCM's public key and the command that authorizes it, then a connection test), the files, then the first delivery and whether automatic renewal will renew and redeploy it. Where that global setting is off and would renew this certificate, a box turns it on for every certificate whose key UCM holds" },
         ]
       },
     ],
     tips: [
       'Star ⭐ important certificates to add them to your favorites list',
-      'The tabs above the list filter by state and count each one; the tab is part of the address, so a reload or a shared link keeps it. The search, the sort, the page and the CA, source, template and validation type filters are part of the address too; a bare address shows the whole list, the browser keeping no filter aside. The certificates open in the inspector are part of the address as well (item for the one shown, open when there are several), so a reload reopens each of them',
+      'The tabs above the list filter by state and count each one; the tab is part of the address, so a reload or a shared link keeps it. The search, the sort, the page and the CA, CA tag, source, template and validation type filters are part of the address too; a bare address shows the whole list, the browser keeping no filter aside. The certificates open in the inspector are part of the address as well (item for the one shown, open when there are several), so a reload reopens each of them',
       'A click anywhere on a row opens its certificate in the inspector, except on its checkbox or buttons or at the end of a text selection; from the keyboard the name and the chevron do it. A row keeps one action, Export. The inspector heading has Export and Renew; its ⋯ opens the Certificate actions dialog: copy the common name, view its activity in the audit log, revoke, then duplicate, create a template from it, lint, key upload, rename, favorites, adding the issuing CA to the trust store, and delete. Tick rows to compare two certificates or to export them; while rows are ticked, names and row actions wait. Inspect the authority, in the chain, opens it on the Authorities page. Escape closes the inspector from anywhere on the page',
       'The Expiry column gives hours and minutes below two days, days below 60, then months, then years and months (5 h 12 min, 45 d, 16 mo, 1 y 4 mo, 9 y, Expired), the end with its hour for a short-lived certificate; hover it for the exact date and time. The list shows 12 certificates a page by default (25, 50 or 100 on choice, remembered), with a page number field to go to any page. Columns opens a dialog to choose the columns; the name and the state always show. Each column shows whole while the room allows; short of room the name and the long texts give way together, then the list folds its least needed columns, the description then the qualifiers, and its footer says how many; a folded column stays ticked in Columns. A header that sorts is a button across its cell with a sign of two small triangles, the sorted column reads in bold with an arrow, the order stays in the address, and on a phone a Sort by select and a button showing the direction stand for the headers. The density button switches the rows between 36 and 44 px, on every list of the interface. Under 800 px wide, each certificate is a record with its state and expiry date, and the inspector takes the whole screen; the page scrolls down to its pages. In a narrow inspector the overview keeps two columns, the chain of trust under the validity; More details follows it and, in the dock at the right or a detached window, stays in view at the foot of the panel',
       'Renewing keeps the same record (id, refid, creation date). Renew from the page generates a new key; the automatic renewal keeps the key. A certificate whose key UCM does not hold (SCEP, EST, WSTEP or ACME enrolment, import without the key) is refused (409): renew it through its protocol or sign a new request',
@@ -685,7 +688,7 @@ export const helpContent = {
         icon: Gear,
         items: [
           { label: 'Signing CA', text: 'Select which CA signs SCEP-enrolled certificates. Devices encrypt their request to this CA, so it must hold an RSA key in software: EC, HSM-backed, keyless, offline and revoked CAs are not listed (v2.248)' },
-          { label: 'Auto-Approve', text: 'Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued' },
+          { label: 'Auto-Approve', text: 'Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued. Auto-approval needs a challenge password, or Intune validation on a profile: without one every new enrollment is refused, so it is not saved; a profile or a setting saved so before shows Enrollment refused' },
           { label: 'Serve on plain HTTP', text: 'Off by default. Also answers SCEP on the HTTP protocol port (8080 by default), at http://your-server:8080/scep/pkiclient.exe and the profile URLs, for clients such as sscep that cannot use HTTPS. RFC 8894 §7.10: SCEP messages are already protected, the CMS envelope keeps the challenge password private' },
           { label: 'Challenge Password', text: 'Shared secret that devices use to authenticate enrollment. A renewal (RenewalReq) signed by a certificate that the same endpoint (profile or global) issued is authenticated by that certificate, so its challenge is not checked and rotating the secret does not stop enrolled devices from renewing (RFC 8894 §2.4). Any other certificate still needs the endpoint\'s challenge' },
           { label: 'Device keys (v2.248)', text: 'A device signs its request with an RSA, ECDSA, Ed25519 or ML-DSA key; an ML-DSA signature follows RFC 9882 (SHA-512 digest). Ed448 is refused, and ML-DSA too in FIPS mode when the FIPS module does not approve it' },
@@ -705,6 +708,7 @@ export const helpContent = {
           { label: 'Manual approval', text: 'A request that came through a profile is approved with that profile\'s template (validity, key usages), exactly as auto-approval would issue it' },
           { label: 'Purposes no enrollee may hold', text: 'A template bound to a profile cannot carry OCSP signing, timestamping, any purpose or Smartcard Logon, and a SCEP renewal never carries them over; Smartcard Logon is allowed when the profile validates against Intune, which vouches for the identity' },
           { label: 'RA certificate', text: 'Off by default. When on, the profile has its own registration authority certificate, issued by its CA when the profile is saved: RSA-3072, digitalSignature and keyEncipherment, the Certificate Request Agent EKU, 365 days, replaced with a new key 30 days before its end. GetCACert serves it with the CA chain up to the root, clients encrypt their requests to it and it signs the replies. Windows needs it when the Intune profile names the root CA; Apple devices are not tested with it yet. Renew RA certificate replaces it at once, the previous one still decrypting until it expires; a second renewal revokes the one before it. Its private key is never exported nor used for another role. In high availability, it can be turned on once every node runs 3.7' },
+          { label: 'SCEP setup', text: 'SCEP setup (head of the profiles) connects Microsoft Intune, another MDM or a network device in steps: the Entra app registration for Intune (created, then tested), the profile (its CA, template and challenge password, generated or typed), then the values to report: the URL for each platform (Windows without /pkiclient.exe), the Root Certificate with its SHA-1 thumbprint, the template\'s key usages and validity, the trusted certificates to download as .cer, the Cisco IOS snippet for a device. Each step saves at Next: closing keeps what was saved and the next opening picks it up as long as the page stays open. Values to report, in a profile\'s detail, shows them again' },
         ]
       },
     ],
@@ -739,7 +743,7 @@ export const helpContent = {
         icon: ShieldCheck,
         items: [
           { label: 'mTLS (Mutual TLS)', text: 'Client presents a certificate during TLS handshake, strongest authentication method' },
-          { label: 'HTTP Basic Auth', text: 'Username/password fallback when mTLS is not available. With allow_empty_username set through PATCH /api/v2/est/config, a client may also send an empty username with the password (RFC 7030 §3.2.3, v2.252)' },
+          { label: 'HTTP Basic Auth', text: 'Username/password fallback when mTLS is not available. With allow_empty_username set through PATCH /api/v2/est/config, a client may also send an empty username with the password (RFC 7030 §3.2.3, v2.252). A username is saved only with a password, and without a colon (:); leave the username empty to accept client certificates only. A username saved without a password before shows a notice: Basic stays off until a password is saved' },
           { label: 'Presented certificate', text: 'For /simpleenroll and /serverkeygen over mTLS, a certificate signed by the EST CA must be one it still holds: revoked, superseded or deleted certificates are refused (RFC 7030 §3.3.2). A certificate another CA of this server issued is refused once it or a CA above it is revoked, or once expired (v2.252); one from an authority this server does not hold is left to the TLS layer' },
           { label: 'tls-unique linking', text: 'A CSR with a challengePassword must carry the tls-unique value of its TLS 1.2 connection to UCM (RFC 7030 §3.5); it is refused with 400 when the value differs or cannot be verified (TLS 1.3, a proxy in front). /csrattrs does not ask for one. ignore_challenge_password, set through PATCH /api/v2/est/config, skips the check for a client that puts a password there (v2.252)' },
           { label: 'Compromised keys', text: 'A CSR whose key was revoked as compromised (keyCompromise) is refused with 400 (v2.252)' },
@@ -835,7 +839,7 @@ export const helpContent = {
         items: [
           { label: 'Accounts', text: 'The page opens on the server accounts: chips by state, Contact, Created, State and Orders. An account opens its detail on Account, Orders and Challenges, with Disable the account… (final, RFC 8555 §7.3.6) and Delete' },
           { label: 'Copy the directory URL', text: 'In the page head: the directory URL ACME clients point at' },
-          { label: 'Tabs', text: 'The tabs under the page head reach the views, in three groups set apart: the local ACME server (accounts, orders, domains, EAB credentials, settings), the client (settings, orders, upstream CAs, DNS providers, domains) and the issued certificates. A tab counts what its view lists; the arrow keys move from tab to tab, and the command palette finds each view by its name. The tabs past the room go into More at the end of the row, with their counts; the view shown always stays in the row. The address keeps the view (?tab=)' },
+          { label: 'Tabs', text: 'The tabs under the page head reach the views, in three groups set apart: the local ACME server (accounts, orders, domains, EAB credentials, devices, settings), the client (settings, orders, upstream CAs, DNS providers, domains) and the issued certificates. A tab counts what its view lists; the arrow keys move from tab to tab, and the command palette finds each view by its name. The tabs past the room go into More at the end of the row, with their counts; the view shown always stays in the row. The address keeps the view (?tab=)' },
           { label: 'Client settings', text: 'One form saved in one request, the server bounds checked first (renewal from 1 to 60 days, DNS waits, TLS-ALPN port)' },
         ]
       },
@@ -914,6 +918,7 @@ export const helpContent = {
         title: 'ACME Proxy',
         icon: Globe,
         items: [
+          { label: 'Set up the proxy', text: 'Set up the proxy (any view of the ACME client) does it in four steps: a DNS provider (created, then tested), its zones (each tested, then added), an upstream CA account (existing, or created from a preset: Let\'s Encrypt by default, ZeroSSL, Google Trust Services, HARICA, another CA; tested, created, registered, then put on /acme/proxy/directory or on its own path), then the proxy URL and certbot, acme.sh and Traefik configurations to copy. Each step saves at Next: closing keeps what was saved and the next opening picks it up' },
           { label: 'Upstream CA account', text: 'Select one of the accounts in Certificate Authorities (CA): its directory URL (Let\'s Encrypt, ZeroSSL, any RFC 8555 CA) and EAB credentials are set on that account' },
           { label: 'Account Status', text: 'Shows whether UCM is registered with the upstream CA. Accounts are auto-registered on first proxy request' },
           { label: 'Test Connection', text: 'Verify connectivity to the upstream CA and check if EAB credentials are required' },
@@ -960,6 +965,19 @@ export const helpContent = {
         ]
       },
       {
+        title: 'Devices (Apple attestation)',
+        icon: Fingerprint,
+        content: 'An Apple device obtains a certificate for a key its hardware protects: Apple attests which device holds the key, and UCM issues only to the devices of the list. The service is off until it is turned on in ACME → Devices.',
+        items: [
+          { label: 'Settings', text: 'The issuing CA (never one in CA/Browser Forum mode), the ACME profile that sets the validity and the template, and whether the serial number or UDID goes in the certificate (off by default)' },
+          { label: 'List', text: 'One entry per device: its serial number or UDID exactly as it shows it, case included, and the name and addresses its certificates carry. Add them one by one or import a CSV' },
+          { label: 'Device profile', text: 'The Apple payload uses the device directory URL shown in the tab, with a hardware-bound key and an attestation (HardwareBound and Attest true). The device directory asks for no external account binding and orders nothing but device certificates' },
+          { label: 'What is issued', text: 'The certificate carries the attested key and the names of the entry. Nothing else of the request is taken over; a name it asks for that is not in the entry refuses it' },
+          { label: 'Remove or disable', text: 'New and open orders are refused. Certificates already issued stay valid: the removal lists them and offers to revoke them' },
+          { label: 'Privacy', text: 'Of an attestation, UCM keeps the fingerprint of the key and the format only. The serial number or UDID an order names also stays in the order and its authorization (deleted about 7 days later when nothing was issued, else kept until the order or its account is deleted), in its approval request if any, and in the audit log for the retention of that log (without limit by default), even once the device is removed' },
+        ]
+      },
+      {
         title: 'Custom DNS Resolvers (DNS-01)',
         icon: Globe,
         items: [
@@ -975,7 +993,7 @@ export const helpContent = {
         content: 'HTTP-01 and TLS-ALPN-01 validation works out of the box for RFC1918, loopback, .lan / .local / .corp targets, UCM\'s primary deployment model.',
         items: [
           { label: 'Toggle', text: 'ACME → Local ACME → Allow private and internal addresses (default: on)' },
-          { label: 'Toggle', text: 'Client settings → Allow loopback ACME CA, opt in for a colocated CA on 127.0.0.1 (default: off)' },
+          { label: 'Toggle', text: 'Client settings → Allow loopback ACME CA, opt in for a colocated CA on 127.0.0.1 (default: off); it also governs the connection test, the creation and registration of a CA account, and the directory and proxy upstream URLs of the settings' },
           { label: 'Always blocked', text: 'Cloud metadata IPs (169.254.169.254, fd00:ec2::254, etc.) are blocked unconditionally' },
         ]
       },
@@ -1138,6 +1156,7 @@ export const helpContent = {
         icon: Key,
         items: [
           { label: 'Create Role', text: 'Define a new role with a name and description' },
+          { label: 'Inherits From', text: 'The role chosen at creation gives its permissions too: a custom role, or the built-in Operator, Auditor or Viewer. Those of a built-in role follow UCM versions; the grid shows inherited permissions checked and read-only' },
           { label: 'Permission Matrix', text: 'The Permissions tab of a custom role shows each resource with check boxes under Read, Write and Delete; the box in the All column grants or removes all of them, and Save Changes records the role' },
           { label: 'Coverage', text: 'The Overview tab gives the n/N count of the permissions granted to the role' },
           { label: 'User Count', text: 'The Users column gives the accounts holding each role; the System and Custom chips above the list narrow it' },
@@ -1323,7 +1342,7 @@ export const helpContent = {
           { label: "Cadence", text: "Daily / weekly / monthly, or Off (not recommended), which stops the scheduled backups" },
           { label: "Retention", text: "Backups older than the set number of days (30 by default) are pruned" },
           { label: "Size ceiling", text: "A ceiling in MB for all archives (0 for none): the oldest are removed, each audited, until the total fits. Retention never removes, on a single node, the newest archive that matches its validation record, up to 2 archives with no validation record and the minimum kept, and in HA the minimum kept: the total can stay above the ceiling, which is reported. A manual backup removes nothing. Settings > Backup shows the space used" },
-          { label: "Encryption", text: "Backups are encrypted with the configured backup password" },
+          { label: "Encryption", text: "Backups are encrypted with the configured backup password. Turning the schedule on needs one, and Clear password turns the schedule off with it; a schedule left on without a password makes no archive, and the section says so until one is set" },
           { label: "High availability", text: "In HA the archives are stored in PostgreSQL: every node lists them with the node that wrote them and downloads them, and retention runs on the leader. They are lost with the database: download the ones you keep out of the cluster, and back PostgreSQL up with its own tools" },
           { label: "Key derivation", text: "Automatic (Argon2id when available, PBKDF2 in FIPS mode), PBKDF2-HMAC-SHA256 or Argon2id. Archives written with Argon2id cannot be restored on an instance in FIPS mode" },
         ]
@@ -1382,14 +1401,14 @@ export const helpContent = {
         items: [
           { label: 'General', text: 'Syslog hostname (sent as HOSTNAME in forwarded syslog messages), base URLs, and system-wide defaults' },
           { label: 'Appearance', text: 'Theme family and mode, instance theme, desktop mode' },
-          { label: 'SMTP', text: 'SMTP server, credentials, email template editor, and expiry alert notifications. Supports OAuth2 (XOAUTH2) for Gmail, Outlook.com & Microsoft 365 in addition to legacy password auth' },
+          { label: 'SMTP', text: 'SMTP server, credentials, email template editor, and expiry alert notifications. Supports OAuth2 (XOAUTH2) for Gmail, Outlook.com & Microsoft 365 in addition to legacy password auth. Expiry alerts switched on need at least one recipient; while a stored configuration has none, the section says no e-mail is sent and Check Now says so too' },
           { label: 'Security', text: 'Password policy, session duration, admin access allowlist, mTLS, private key encryption; the inactivity timeout and account lockout are under General' },
           { label: 'SSO', text: 'SAML 2.0, OAuth2/OIDC, and LDAP single sign-on integration' },
           { label: 'Backup', text: 'Manual and scheduled database backups' },
           { label: 'Audit', text: 'Log retention, syslog forwarding, integrity verification' },
           { label: 'Database', text: 'Active backend (SQLite or native PostgreSQL), size, table count, bidirectional migration UI with safety checks' },
           { label: 'PostgreSQL schema (v2.251)', text: 'A PostgreSQL URL whose search_path names a schema other than public is supported: the integrity check counts the tables of that schema, and a migration to it realigns its sequences' },
-          { label: 'HTTPS', text: 'TLS certificate for the UCM web interface. The applied certificate is remembered and re-applied when it is renewed (v2.217); the bound certificate is shown with an unbind button to stop following renewals (v2.218). A protocol renewal whose key UCM does not hold leaves HTTPS on the previous certificate and says so, until the key of the renewed certificate is imported' },
+          { label: 'HTTPS', text: 'TLS certificate for the UCM web interface. The applied certificate is remembered and re-applied when it is renewed (v2.217); the bound certificate is shown with an unbind button to stop following renewals (v2.218). A protocol renewal whose key UCM does not hold leaves HTTPS on the previous certificate and says so, until the key of the renewed certificate is imported. A chosen certificate is checked against the names this interface is reached by (the address in the browser, the Base URL, UCM_FQDN or FQDN): a name its subject alternative name does not cover is named under the selector, and Apply Selected Certificate asks a second confirmation, Apply anyway, that says when HSTS is on that browsers will refuse the connection; nothing is checked behind a reverse proxy' },
           { label: 'Updates', text: 'Check for new versions, view changelog, scheduled daily check with opt-in unattended install (DEB/RPM)' },
           { label: 'Webhooks', text: 'HTTP webhooks for certificate events (issue, revoke, expire): internal LAN URLs allowed; cloud-metadata IPs blocked. Optional outbound auth: Bearer, Basic, API key, or custom header' },
           { label: 'Unique webhook names (v2.251)', text: 'A webhook name already in use is refused (409), on creation and on rename. The upgrade renamed earlier duplicates "name (2)", "name (3)", oldest first' },
@@ -1412,6 +1431,7 @@ export const helpContent = {
           { label: 'Bindings', text: 'Certificates are attached from the certificate detail view; CRLs are attached under CRL & OCSP. Each binding owns its paths, file options and reload command' },
           { label: 'Delivery', text: 'Pushes run asynchronously through a durable queue with retries and backoff; per-delivery status, manual deploy-now and retry, full audit trail' },
           { label: 'Least privilege', text: 'Use a dedicated SSH account on each target: write access to the certificate paths and permission to reload the service, nothing more' },
+          { label: "Assistant", text: "Deploy a certificate opens the same four-step assistant from here; its third step asks for the certificate. What each step saved stays saved if the dialog is closed, and a reopening picks up where it stopped as long as you stay on this tab; once you leave the tab (for another Settings tab too), it starts again at step 1" },
         ]
       },
       {
@@ -1431,7 +1451,7 @@ export const helpContent = {
         content: "UCM's own LDAP connection to Active Directory, independent of any LDAP provider configured under SSO, that one is for logging into UCM, this one is for certificate-related AD lookups.",
         items: [
           { label: 'Purpose', text: 'Resolves a Kerberos machine or user principal to its AD object so UCM can derive a certificate subject/SAN, the same way a real Windows CA would' },
-          { label: 'Connectors', text: 'One per directory (forest or domain), listed with its realm, the domain SID that was read and its health. A connector that Windows enrollment profiles use cannot be deleted, and the refusal lists them' },
+          { label: 'Connectors', text: 'One per directory (forest or domain), listed with its realm, the domain SID that was read and its health. A connector that Windows enrollment profiles use cannot be deleted, and the refusal lists them, each a link to its editor' },
           { label: 'Fields', text: 'Name, domain controllers (one per row, each by its own hostname, tried in order with failover), port, LDAPS with optional CA verification, Base DN, Bind DN and password (both required while the connector is enabled)' },
           { label: 'Disabled connector', text: 'A disabled connector looks nothing up, but its base DN still names the realm of the default profile as a last resort, when no enabled connector, SPN or keytab does' },
           { label: 'Test Connection', text: 'Verify connectivity and credentials before saving; the test also reads the domain SID' },
@@ -1460,13 +1480,15 @@ export const helpContent = {
           { label: "Durations under a day", text: "A profile lasts an hour at least, and a template shorter than an hour is announced by XCEP and issued by WSTEP for an hour: the profile form names each such template, and the audit entry of the issuance or renewal (the approval's, for a request held for approval) gives the template's duration, the hour it was raised to and, when less was issued, the duration applied. A policy's validity cap and the expiry of the issuing CA apply after that, so WSTEP may still issue less than an hour; XCEP does not announce them. Windows treats a certificate with less than an hour left as expired, and autoenrollment renews only within the renewal period, a fifth of the duration: under about 5 hours a certificate is never renewed (enroll it again over the first-enrollment URL or by a script); above, only when an autoenrollment cycle (every 8 hours, and at logon) falls between the start of that period and the last hour. Microsoft recommends a renewal period of more than 8 hours. The 5-hour threshold is deduced from two measurements (one hour never renewed, 6 hours renewed), not measured in between" },
           { label: 'Certificate type', text: 'Without Server Auth, a template with Email Protection or EFS issues an S/MIME certificate, one with Client Auth or Smartcard Logon a client one: a user request CN=jdoe without SAN gets no DNS name from its CN. A request without Key Usage gets the Key Usage the template configures, else the template kind\'s: Digital Signature, Key Encipherment and Non Repudiation for S/MIME or EFS, Digital Signature and Key Encipherment for Smartcard Logon, Digital Signature alone for Client Auth. Any other template, or none, issues a server one' },
           { label: 'Kerberos in Docker', text: 'The Docker images ship the Kerberos backend of pyspnego, so the Kerberos binding works in a container as it does in the DEB and RPM installs, except in FIPS mode: the Kerberos library of the images does its own cryptography, outside the FIPS module, so the binding is refused there. A package install on RHEL in FIPS mode allows it only with the FIPS:AD-SUPPORT crypto subpolicy, which your FIPS auditor must accept: KRB5KDF then runs outside the module, as the FIPS readiness check warns. To renew certificates in FIPS mode, use the Certificate policy (/ADPolicyProvider_CEP_Certificate/service.svc) and enroll the first time over the UsernamePassword binding' },
+          { label: 'Withdraw Windows enrollment', text: 'Once no profile remains (the default one is deleted last, when no valid certificate was issued through it) and a switch, the SPN or a template flag is left: turns off XCEP, WSTEP and Kerberos and clears the SPN in one step, and clears Allow autoenrollment and Build subject from Active Directory on the templates left ticked. The section then says how many templates keep a flag. Turning WSTEP off reloads the TLS listener, which lifts the TLS 1.2 cap. Needs write:xcep, write:wstep and write:kerberos, and write:templates with read:templates to clear template flags (the templates are named to read:templates only)' },
+          { label: "Add a forest", text: "A wizard in five steps (Settings, AD connector, Profile, Keytab, Stations) sets up the Windows enrollment of one Active Directory forest: it turns on the shared switches and sets the service name, tests then creates the AD connector, creates or completes the profile of the realm, and uploads its keytab after a dry run. The domain controller commands (service account, SPN, keytab by ktpass or ktutil) are composed from the service name, the realm and the account typed; the last step describes the GPO and the checks of a station. Closing keeps what each step saved, and a reopening resumes. The button needs write:xcep, read:kerberos and write:kerberos" },
         ]
       },
       {
         title: 'Auto-renewal',
         icon: ArrowClockwise,
         items: [
-          { label: 'Sources', text: 'The scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol' },
+          { label: 'Sources', text: 'The scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol. Certificates issued by an approved request ("approval") are renewed once that source is ticked; the scheduler asks for a new approval only under a policy that governs renewals' },
           { label: 'Awaiting approval', text: 'A certificate whose renewal is queued for approval is left to that decision, as long as it can come before the certificate expires' },
           { label: 'Renewed meanwhile', text: 'A certificate an operator renewed during the batch is not renewed a second time; one deleted during the batch is skipped' },
           { label: 'Short-lived certificates', text: 'Renewal never starts before the last third of a certificate\'s lifetime: a 27-day certificate is renewed with 9 days left, not from the day it is issued' },
@@ -1520,6 +1542,7 @@ export const helpContent = {
         items: [
           { label: 'Password', text: 'Change your current password. Your other sessions are signed out; this one stays' },
           { label: '2FA (TOTP)', text: 'Enable time-based one-time passwords via authenticator app. Enabling it again while it is on is refused: disable it first. Each code works once: after using one, wait for the next to confirm another action' },
+          { label: 'Backup codes', text: 'One-time codes to sign in, unlock or disable 2FA without your authenticator app. Regenerate replaces them all' },
           { label: 'Security Keys', text: 'Register WebAuthn/FIDO2 keys (YubiKey, fingerprint, etc.). Adding one asks for your password first, or your authenticator code for an account without one' },
           { label: 'mTLS', text: 'Manage client certificates for mutual TLS authentication. Adding one asks for your password first, or your authenticator code for an account without one' },
           { label: 'Forced password change (v2.245)', text: 'An account asked for a new password, such as the first administrator whose password UCM generated at first start, can do nothing else until it changes it, API and WebSocket included; the prompt cannot be skipped and its only other button is Logout. That change removes the file holding the generated password. A password provided through INITIAL_ADMIN_PASSWORD or INITIAL_ADMIN_PASSWORD_FILE does not have to be changed, unless INITIAL_ADMIN_PASSWORD_FORCE_CHANGE is set (the Helm chart sets it for the password it generates)' },
@@ -1569,7 +1592,7 @@ export const helpContent = {
         title: 'Import',
         icon: CloudArrowUp,
         items: [
-          { label: 'Smart Import', text: 'Upload any certificate file, UCM auto-detects format (PEM, DER, P12, P7B)' },
+          { label: 'Smart Import', text: 'Upload any certificate file, UCM auto-detects format (PEM, DER, P12, P7B), or a ZIP, TAR or TAR.GZ of such files' },
           { label: 'OPNsense import', text: 'Connect to an OPNsense firewall and import its certificates and CAs, once per run (no ongoing sync)' },
         ]
       },
@@ -1809,7 +1832,7 @@ export const helpContent = {
           { label: 'Identity matching', text: 'A login opens the account bound to the IdP identifier (OIDC sub, SAML persistent NameID, LDAP entryUUID or objectGUID). A username or email only matches an account attached to this provider and not bound yet; a local account, one attached to other providers only, or one bound to another identity, is refused at sign-in. Attach a provider in Users adds a provider to any account, whose other providers keep opening it: its next sign-in through the new one binds the identifier.' },
           { label: 'Default Role', text: 'Given to accounts created at first SSO login when the provider has no role mapping rule, and as the base role of a new account whose matching rule gives only a custom role (viewer when None). None: nobody signs in without a rule. Role changes made later in UCM are preserved.' },
           { label: 'Role Mapping', text: 'Map external groups (Azure AD, Okta, LDAP) → UCM roles (admin / operator / auditor / viewer) or custom roles. With at least one rule, a user no rule matches is refused at every SSO sign-in (OIDC, SAML, LDAP), new account or existing one; a passkey or certificate sign-in is not checked. Used at user creation, and at every login when role sync is enabled. When several groups match, the highest-privilege role wins (admin > operator > auditor > viewer): entry order does not matter (#221). Each group can also name a custom role (chosen from the existing custom roles): it is added to the base role, or used alone. If several matching groups give a custom role, the first one in the list wins. With role sync on, a custom role set by SSO is removed when no group gives one; a custom role assigned by hand in UCM is never touched. System roles cannot be used as the custom role.' },
-          { label: 'Sync role on each login', text: 'OFF (default): SSO never overrides UCM-managed roles. ON: role is re-synced from role_mapping at every login; a matching rule that gives no base role keeps the stored one (default_role is never re-applied). An account with several providers follows the rules of the provider it signed in through last.' },
+          { label: 'Sync role on each login', text: 'OFF (default): SSO never overrides UCM-managed roles. ON: role is re-synced from role_mapping at every login; a matching rule that gives no base role keeps the stored one (default_role is never re-applied). An account with several providers follows the rules of the provider it signed in through last. The last active administrator is never demoted: the sign-in succeeds, the admin role is kept and the audit log records role_change_skipped; create a second administrator for the rule to apply to that account.' },
           { label: 'Enforce 2FA', text: 'Users of this provider must enrol a second factor. LDAP sign-ins ask for an enrolled TOTP code or security key, as local sign-ins do, with or without this option; OIDC and SAML sign-ins only require the enrolment and rely on the identity provider for MFA.' },
           { label: 'Auto-update users', text: 'Updates email and full name on each login. Does NOT touch the role.' },
         ]
@@ -1826,6 +1849,15 @@ export const helpContent = {
           { label: 'Attribute Mapping', text: 'Map LDAP attributes to username, email, full name' },
           { label: 'Unique ID attribute', text: 'Immutable id that recognises the account (entryUUID, objectGUID). An account bound by its DN moves to this id at its next sign-in; changing it from one id attribute to another refuses every bound user until its identity is reset (Reset identity) on each account.' },
           { label: 'Groups', text: 'With memberOf, read from the user\'s own entry; with member or uniqueMember, searched under the Group Search Base when set, else under the parent of the Base DN when the directory holds it, then under the Base DN if that search fails, otherwise under the Base DN; the group filter defaulting to (objectClass=*). Direct membership only, unless the Nested groups and primary group option is on: on Active Directory it adds every group above the user\'s groups, at any depth, searched under the same bases as a member search (with memberOf too), and the primary group (usually RID 513, Domain Users on an English-language domain), whose own name counts only under that base and through the group filter; when rules or required groups exist, on another directory, or when that search fails or passes 1000 groups, the sign-in is refused. Names compare with rules and required groups ignoring case, edge spaces and the length of inner space runs. When rules or required groups exist and the groups cannot be read, the sign-in is refused saying so. Test Mapping reads the groups and decides as the sign-in does.' },
+        ]
+      },
+      {
+        title: 'Setup wizard',
+        icon: ListChecks,
+        items: [
+          { label: 'Configure and Resume setup', text: 'Configure, on a protocol without a provider, opens a wizard in five steps: type and preset, exchange, trial, roles, activation. Each step saves when you click Next: the provider is saved disabled at the exchange step, and closing keeps what was saved. Resume setup, on a disabled provider, reopens the wizard. The full form (Use the full form, or Edit) keeps request signing, several Entra tenants, enforced 2FA and the default provider.' },
+          { label: 'What each trial proves', text: 'OIDC and SAML: a real sign-in at the provider on the saved, disabled provider, the whole round trip, with no account created and no session opened. LDAP: the service account binds, then the directory reads a named user and their groups; that user\'s password is not tried.' },
+          { label: 'Activation', text: 'Activate sets the provider enabled after reading it again. A confirmation is asked when no trial succeeded, when there is no role rule, when an LDAP provider syncs the role at each sign-in, when an OIDC or SAML provider has its role sync or rules set after the trial (until a new trial), and when the trial shows an administrator losing that role: Sync the role at each sign-in can take an administrator\'s role away; the last active administrator keeps theirs, which the trial says.' },
         ]
       },
     ],
@@ -1950,8 +1982,9 @@ export const helpContent = {
         title: 'Approval Workflows',
         icon: Users,
         items: [
-          { label: 'Approval Groups', text: 'Assign a user group responsible for approving requests' },
-          { label: 'Min Approvers', text: 'Number of approvals required before issuance' },
+          { label: 'Approval Groups', text: 'Assign a user group responsible for approving requests; without one, every user holding the approval permission votes. Administrators can always vote' },
+          { label: 'Min Approvers', text: 'Number of approvals required before issuance, from 1 to 10, and never more than the users who can approve; a policy left with fewer shows Cannot be approved' },
+          { label: "Don't require approval for ACME renewals", text: 'ACME orders that renew a certificate near its end are issued at once: same account, names, subject, CA and profile, previous certificate valid and not revoked. A first certificate, or a client renewing earlier, still waits. Not available on a policy that governs renewals' },
           { label: 'Notifications', text: 'E-mail when the policy refuses an operation or holds one for approval; to the listed addresses, else to its approvers. A repeated refusal is reported once per hour' },
         ]
       },
@@ -1990,7 +2023,7 @@ export const helpContent = {
           { label: 'Renewal', text: 'Renewing a certificate, alone or in bulk, is queued too; a renewal that could not be honoured (revoked, key not held by the server) is refused at once' },
           { label: 'Revocation', text: 'Revoking a certificate (alone, in bulk, from the user certificates) or an intermediate CA under a revocation policy is queued; the approval revokes with the reason asked for' },
           { label: 'Scheduler', text: 'Under a renewal policy the scheduler queues the renewal; the approval re-signs the key the server holds, as the scheduler would have' },
-          { label: 'Enrolment protocols', text: 'An ACME finalize, an EST enrolment, re-enrolment or server key generation, a SCEP request (even on an auto-approving profile) or a WSTEP enrolment or renewal under a policy that requires approval is held: the client is told the request is pending and polls; the approval issues the certificate through that protocol, a rejection or expiry is reported to the client as a refusal' },
+          { label: 'Enrolment protocols', text: 'An ACME finalize, an EST enrolment, re-enrolment or server key generation, a SCEP request (even on an auto-approving profile) or a WSTEP enrolment or renewal under a policy that requires approval is held: the client is told the request is pending and polls; the approval issues the certificate through that protocol, a rejection or expiry is reported to the client as a refusal. An ACME renewal near the end of its certificate passes when every such policy has the option Don\'t require approval for ACME renewals' },
           { label: 'Administrators', text: 'Bypass the queue on every path, as on the issue form' },
         ]
       },
@@ -2028,6 +2061,7 @@ export const helpContent = {
           { label: 'Request', text: 'A user requests recovery of a specific certificate\'s archived key, with a reason' },
           { label: 'Approve (four-eyes)', text: 'An administrator reviews and approves; with dual control on (the default), the requester cannot approve their own request' },
           { label: 'Download', text: 'Once approved, the key is released as a password-protected PKCS#12 bundle' },
+          { label: 'Expiry (v3.12)', text: 'An approval stands for the time set in Settings › Security (seven days by default). Past it the request reads Expired and the key is not released, not even to an administrator: open a new request' },
           { label: 'Certificate replaced (v2.251)', text: 'Approval and recovery answer 410 unless the request\'s certificate is still the one it was opened on. A replacing restore cancels the open requests on the certificates it removes' },
         ]
       },
@@ -2036,13 +2070,13 @@ export const helpContent = {
         icon: Key,
         items: [
           { label: 'Archived key', text: 'The certificate\'s private key must be stored in the database, recovery cannot reconstruct a key that was never archived' },
-          { label: 'Dual control', text: 'On by default: request and approval are separate actions by different people. Requests, approvals, rejections and downloads are written to the audit trail, as are a self-approval refused by dual control and a download whose archive could not be built; a call refused for any other reason is not' },
+          { label: 'Dual control', text: 'On by default: request and approval are separate actions by different people. Requests, approvals, rejections and downloads are written to the audit trail, as are a self-approval refused by dual control, a download refused because the approval expired and a download whose archive could not be built; a call refused for any other reason is not' },
         ]
       },
     ],
     tips: [
       'Key Recovery is for keys that were not exported when the certificate was issued; it is not a replacement for restricting key export at issuance time.',
-      'Every request, approval, rejection and download is recorded in the audit trail, as are a self-approval refused by dual control and a download whose archive could not be built; a call refused for any other reason is not.',
+      'Every request, approval, rejection and download is recorded in the audit trail, as are a self-approval refused by dual control, a download refused because the approval expired and a download whose archive could not be built; a call refused for any other reason is not.',
     ],
     warnings: [
       'A certificate whose private key was never archived cannot be recovered: there is nothing to release.',

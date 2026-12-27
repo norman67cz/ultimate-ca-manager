@@ -82,8 +82,10 @@ export function CommandPalette({ open, onOpenChange, can, onOpenHelp, guideHref 
     }
   }
 
-  // Debounced global search
+  // Only the latest query's answer is shown; any change of the field invalidates the one in flight
+  const latest = useRef(0)
   const performSearch = useCallback(async (query) => {
+    const request = ++latest.current
     if (!query || query.length < 2) {
       setSearchResults(null)
       setIsSearching(false)
@@ -93,16 +95,18 @@ export function CommandPalette({ open, onOpenChange, can, onOpenHelp, guideHref 
     setIsSearching(true)
     try {
       const results = await searchService.globalSearch(query, 5)
+      if (request !== latest.current) return
       setSearchResults(results)
     } catch {
-      setSearchResults(null)
+      if (request === latest.current) setSearchResults(null)
     } finally {
-      setIsSearching(false)
+      if (request === latest.current) setIsSearching(false)
     }
   }, [])
 
   // Debounce search input
   useEffect(() => {
+    latest.current++
     if (searchTimeoutRef.current) {
       clearTimeout(searchTimeoutRef.current)
     }
@@ -137,7 +141,8 @@ export function CommandPalette({ open, onOpenChange, can, onOpenHelp, guideHref 
   const lower = search.toLowerCase()
   const filteredCommands = !search ? commands : commands.filter(cmd =>
     t(cmd.labelKey).toLowerCase().includes(lower) ||
-    t(cmd.categoryKey).toLowerCase().includes(lower)
+    t(cmd.categoryKey).toLowerCase().includes(lower) ||
+    (cmd.matchKeys || []).some(k => t(k).toLowerCase().includes(lower))
   )
   // The views of the protocol pages (absent from the mockup): on a search only, matched on « page: view »
   const viewName = (v) => t('commands.viewOf', { page: t(v.pageKey), view: t(v.labelKey) })

@@ -1,11 +1,15 @@
 # Maintaining the ACTIVE24 fork
 
-The upstream base of deployed ACTIVE24 3.8.3 is UCM 3.8 commit
-`42fc09d2180ea469f58fe53efa81df308bc98524`. Fork main at the start of this work is
-`3d2542dd3e2487b967a96d9b8840df33af72743c`. A newer remote main is not the base of
-an already deployed release. Record both explicitly.
+The deployed ACTIVE24 3.10.0 release is based on upstream UCM v3.10.
+UCM v3.12 is the target of the current isolated G08.02 integration candidate.
+Record the deployed fork SHA, its upstream base and the candidate SHA separately.
+A newer remote main does not change the base of an already deployed release.
 
-## Current thin-fork baseline (2026-12-18)
+Historically, ACTIVE24 3.8.3 was based on upstream commit
+`42fc09d2180ea469f58fe53efa81df308bc98524`. Fork main at the start of
+that work was `3d2542dd3e2487b967a96d9b8840df33af72743c`.
+
+## Historical thin-fork checkpoint (2026-12-18)
 
 PR #10 was squash-merged as `9e915cd27d1af9d039af8e4a9dd9ddb229580d9e`.
 Its tree `20fe5c2ba2af5633035f61c939e3c6d154659d07` exactly matches accepted
@@ -14,7 +18,7 @@ successful). This establishes source-tree equivalence; it does not rebind the
 candidate's provenance or release evidence to the squash commit. A future release
 must satisfy the existing SHA-bound gate for its own approved source commit.
 
-The upstream base remains UCM 3.9, commit
+At this checkpoint the upstream base was UCM 3.9, commit
 `2b613b74c01cacf93d8b944d0e2ae1d0a277d653`. The two fork-owned functional
 features are ACTIVE24 DNS-01 and private Local ACME namespaces. Keep the temporary
 WebAuthn compatibility fix, fixed volume identity and isolated Active24 CI/distribution
@@ -80,13 +84,14 @@ upstream `CHANGELOG.md` unchanged to avoid recurring release-header conflicts.
 3. Inventory the complete diff from the recorded upstream base, including build,
    CI and documentation changes. Sort the two functional patches, temporary fixes
    and distribution adapter separately. Use the existing tests for each patch.
-4. On a new local integration branch, assemble logical commits using path-limited
-   diffs from the old upstream base. Check that their combined tree equals the
-   intended fork tree before rebasing. This is a new integration history, never a
-   force rewrite of published main, review branches or release tags.
-5. Rebase that local stack with `git rebase --onto NEW_UPSTREAM OLD_UPSTREAM`.
-   Inspect every conflict. Never resolve application, crypto, authentication or
-   database conflicts by blindly taking one side. Preserve upstream release notes.
+4. Start the isolated local integration branch at the approved fork commit.
+   Merge the peeled upstream release commit with a standard merge commit.
+   Verify that the fork commit is its first parent and the upstream commit its
+   second parent. Keep published main, review branches and release tags intact.
+5. Inspect every conflict and every auto-merged fork/upstream overlap. Resolve
+   conflicts by preserving the agreed upstream and fork behavior, especially in
+   authentication, audit, database and CI paths. Record independently reviewable
+   adaptations in their own commits after the source integration.
 6. Regenerate `.github/workflows/active24-tests.yml` with
    `python3 scripts/ci/generate-active24-workflow.py`, review its diff, then run
    the same command with `--check`. Keep upstream job definitions canonical;
@@ -102,7 +107,24 @@ upstream `CHANGELOG.md` unchanged to avoid recurring release-header conflicts.
    patch inventory, policy revision, workflow run/attempt, archive checksum, OCI
    index/platform/config digests and required results.
 9. Request publication/merge/release approval. No production publication is implied
-   by a successful local rebase or by an application test result.
+   by a successful local merge or by an application test result.
+
+## Local integration of upstream 3.12
+
+The approved local source pair is ACTIVE24 G07.03h (`accdc599a97d983e47f012682316464169a1da2c`) and upstream v3.12 (`658fcdae5f828158a350e37066a440e7a36a476f`). The common base is upstream v3.11 (`ddb8ee630604f292fcb1c186f5c958b0ab1ad29d`). G08.02 uses a standard two-parent merge and keeps follow-up tests, ACTIVE24 transport changes and [upgrade planning](ACTIVE24_UPGRADE_3.12.md) in separate commits. The candidate must complete independent review and full qualification before any remote integration or release. D07.02 remains unapproved.
+
+## Integration of upstream 3.11
+
+The approved source pair for local integration is ACTIVE24 3.10.0
+(`3a47dc49e85f2472654c29fe66e7eb2d548d24a1`) and UCM v3.11
+(`ddb8ee630604f292fcb1c186f5c958b0ab1ad29d`). Upstream v3.10
+(`0f65a102ed5497fa3274155953c129bb1b76411e`) is their merge base.
+The fourth PostgreSQL app shard adds one authoritative Python inventory to
+L3, for a total of 22. Browser E2E retains its 45-minute limit.
+
+Qualify the final integration tree before a remote merge, production tag or
+publication. A future security baseline update requires its own approval and
+does not transfer per-release risk decisions.
 
 ## Current release-script constraints
 

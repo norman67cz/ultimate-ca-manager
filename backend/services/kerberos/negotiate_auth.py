@@ -88,7 +88,7 @@ def _cleanup_expired_contexts():
 
 @functools.lru_cache(maxsize=1)
 def is_library_available():
-    """Whether pyspnego and its GSSAPI backend are importable.
+    """Whether pyspnego and its GSSAPI backend (gssapi with the raw functions it uses, and krb5) are importable.
 
     Checks ``gssapi`` explicitly, not just ``spnego``: the base ``spnego``
     package is importable even without it (it ends up installed anyway as a
@@ -107,7 +107,12 @@ def is_library_available():
     kept out of the default requirement set (see ``requirements.txt``).
     """
     try:
+        # The imports pyspnego's GSSAPI proxy needs (spnego/_gss.py): one missing, such as the
+        # set_cred_option extension of some gssapi builds, leaves every request answered 401
         import gssapi  # noqa: F401
+        import krb5  # noqa: F401
+        from gssapi.raw import ChannelBindings, GSSError, inquire_sec_context_by_oid, set_cred_option  # noqa: F401
+        from gssapi.raw import exceptions as gss_errors  # noqa: F401
         import spnego  # noqa: F401
     except ImportError:
         return False
@@ -236,8 +241,9 @@ def write_stored_keytab():
 def restore_keytab_at_start(app):
     """Startup: the default profile takes a keytab it does not hold yet (a single node's file
     from 2.x, or the one stored before profiles), else the stored keytab is rebuilt from the
-    profile when it differs; then it is written to disk. Never raises."""
-    from models import SharedFile, db
+    profile when it differs; then it is written to disk. With no profile and no stored keytab,
+    a file left on this node (the last profile deleted while it was down) is removed. Never raises."""
+    from models import SharedFile, WindowsEnrollmentProfile, db
     from services import shared_files, windows_profiles
     from services.windows_profiles.legacy import warn_without_realm
     from utils.ha import ha_enabled
@@ -249,6 +255,12 @@ def restore_keytab_at_start(app):
                 data = None
                 if db.session.get(SharedFile, shared_files.KERBEROS_KEYTAB) is not None:
                     data = shared_files.read_file(shared_files.KERBEROS_KEYTAB)
+                elif KEYTAB_PATH.exists() and WindowsEnrollmentProfile.query.first() is None:
+                    # The upgrade from 2.x creates a profile for a keytab it finds: with none left,
+                    # a file is what a deletion could not remove here, never one to serve again
+                    KEYTAB_PATH.unlink()
+                    logger.info("Kerberos keytab file removed: no Windows enrollment profile remains "
+                                "and no keytab is stored")
                 elif KEYTAB_PATH.exists() and ha_enabled():
                     # Two nodes may hold different files: the operator uploads the right one
                     logger.warning("Kerberos keytab found on this node only: upload it again "
@@ -372,9 +384,10 @@ def _new_acceptor(hostname, service):
     return server
 
 
-def _ticket_realm(token):
-    """The realm of the service ticket in a NegTokenInit (or raw Kerberos token), else None.
-    Read from the clear part of the AP-REQ, only to say which realm has no key."""
+def _ticket_key(token):
+    """(realm, key version, service name) of the service ticket in a NegTokenInit (or raw Kerberos
+    token), each None when unread. Read from the clear part of the AP-REQ, only to say which key
+    the keytab lacks."""
     def tlv(data, pos):
         tag, length = data[pos], data[pos + 1]
         pos += 2
@@ -396,32 +409,59 @@ def _ticket_realm(token):
     try:
         tag, body, _ = tlv(token, 0)
         if tag != 0x60:
-            return None
+            return None, None, None
         oid_tag, oid, pos = tlv(body, 0)
         if oid == b'\x2b\x06\x01\x05\x05\x02':   # SPNEGO: NegTokenInit, its mechToken
             _, init, _ = tlv(body, pos)
             _, seq, _ = tlv(init, 0)
             mech_token = fields(seq).get(0xa2)
             if mech_token is None:
-                return None
+                return None, None, None
             _, inner, _ = tlv(mech_token, 0)
-            return _ticket_realm(inner)
+            return _ticket_key(inner)
         if oid_tag != 0x06 or body[pos:pos + 2] != b'\x01\x00':   # Kerberos: AP-REQ only
-            return None
+            return None, None, None
         _, ap_req, _ = tlv(body, pos + 2)
         _, ap_seq, _ = tlv(ap_req, 0)
         _, ticket, _ = tlv(fields(ap_seq)[0xa3], 0)
         _, ticket_seq, _ = tlv(ticket, 0)
-        _, realm, _ = tlv(fields(ticket_seq)[0xa1], 0)
+        ticket_fields = fields(ticket_seq)
+        _, realm, _ = tlv(ticket_fields[0xa1], 0)
         text = realm.decode('ascii')
-        return text if text.isprintable() and 0 < len(text) <= 255 else None
+        if not (text.isprintable() and 0 < len(text) <= 255):
+            return None, None, None
+        # EncryptedData: kvno [1] UInt32 OPTIONAL
+        _, enc_part, _ = tlv(ticket_fields[0xa3], 0)
+        kvno_field = fields(enc_part).get(0xa1)
+        kvno = None
+        if kvno_field is not None:
+            kvno_tag, kvno_bytes, _ = tlv(kvno_field, 0)
+            if kvno_tag == 0x02 and 0 < len(kvno_bytes) <= 5:
+                kvno = int.from_bytes(kvno_bytes, 'big', signed=True)
+        return text, kvno, _sname(ticket_fields.get(0xa2), tlv, fields)
     except (IndexError, KeyError, UnicodeDecodeError):
+        return None, None, None
+
+
+def _sname(field, tlv, fields):
+    """'a/b' of a PrincipalName ([1] SEQUENCE OF KerberosString), None when unread."""
+    try:
+        _, name, _ = tlv(field, 0)
+        _, strings, _ = tlv(fields(name)[0xa1], 0)
+        parts, pos = [], 0
+        while pos < len(strings):
+            _, part, pos = tlv(strings, pos)
+            parts.append(part.decode('utf-8'))
+        text = '/'.join(parts)
+        return text if parts and text.isprintable() and len(text) <= 255 else None
+    except (TypeError, IndexError, KeyError, UnicodeDecodeError):
         return None
 
 
-def _realm_without_key(token):
-    """The ticket's realm when the composed keytab holds no entry of it, else None."""
-    realm = _ticket_realm(token)
+def _missing_key(token):
+    """Why the composed keytab cannot decrypt the ticket (no key of its realm, of its principal,
+    or of its key version), else None."""
+    realm, kvno, sname = _ticket_key(token)
     if realm is None:
         return None
     from services.kerberos.keytab_format import read_entries
@@ -429,7 +469,30 @@ def _realm_without_key(token):
         entries = read_entries(KEYTAB_PATH.read_bytes())
     except OSError:
         entries = None
-    return realm if entries is not None and realm not in {e.realm for e in entries} else None
+    if entries is None:
+        return None
+    of_realm = [e for e in entries if e.realm == realm]
+    if not of_realm:
+        return f"Kerberos: no key for this realm ({realm}) in the keytab"
+    # Only the ticket's own principal counts: another principal's key versions say nothing of it
+    if sname is not None:
+        of_realm = [e for e in of_realm if '/'.join(e.components).casefold() == sname.casefold()]
+        if not of_realm:
+            return f"Kerberos: no key for principal {sname}@{realm} in the keytab"
+    held = sorted({e.kvno for e in of_realm})
+    if kvno is None or kvno in held:
+        return None
+    versions = ', '.join(str(v) for v in held)
+    if kvno > held[-1]:
+        # The account's password was reset after the keytab was made (ktpass again, rotation)
+        return (f"Kerberos: the ticket of {realm} uses key version {kvno}, newer than the keytab ({versions}): "
+                "the keytab is older than the key of the KDC, upload a new one")
+    if kvno < held[0]:
+        # The keytab was renewed while the client still holds a ticket of the previous key
+        return (f"Kerberos: no key of version {kvno} for {realm} in the keytab ({versions}): "
+                "the client holds a ticket of an older key: klist purge on the client, "
+                "or wait for the ticket to expire")
+    return f"Kerberos: no key of version {kvno} for {realm} in the keytab ({versions})"
 
 
 def _accepted_target(server):
@@ -569,10 +632,10 @@ def authenticate_negotiate(auth_header, connection_key):
     try:
         out_token = server.step(token)
     except Exception as e:
-        # A realm the keytab lacks is a client of an unserved forest, not a fault of UCM
-        realm = _realm_without_key(token)
-        if realm is not None:
-            logger.warning("Kerberos: no key for this realm (%s) in the keytab", realm)
+        # A key the keytab lacks (realm of an unserved forest, older key version) is not a fault of UCM
+        missing = _missing_key(token)
+        if missing is not None:
+            logger.warning(missing)
         elif isinstance(e, spnego.exceptions.SpnegoError):
             logger.warning("Kerberos/SPNEGO authentication failed: %s", e)
         else:

@@ -582,6 +582,11 @@
     "twoFactorDescription": "認証アプリのコードを入力してください",
     "totpCode": "認証コード",
     "totpCodeRequired": "6桁の認証コードを入力してください",
+    "backupCode": "バックアップコード",
+    "backupCodeDescription": "保存したバックアップコードのいずれかを入力してください",
+    "backupCodeRequired": "16文字のバックアップコードをすべて入力してください。",
+    "useBackupCode": "バックアップコードを使用",
+    "useTotpCode": "認証アプリを使用",
     "invalidTotpCode": "認証コードが無効です",
     "twoFactorKeyDescription": "セキュリティキーで確認してください",
     "twoFactorUseSecurityKey": "セキュリティキーを使用",
@@ -809,6 +814,7 @@
     "sanEmailInvalid": "無効なメールアドレス: {{value}}",
     "sanUriUseUri": "{{value}} はURIです: スキーマ付きURIタイプを使用 (https://…)",
     "sanUriInvalid": "URIにはスキーマが必要です (例: https://example.com): 入力: {{value}}",
+    "sanUriNotAscii": "URI は ASCII である必要があります。パスをパーセントエンコードし、ホストを A ラベル形式 (xn--) で記述してください (入力: {{value}})",
     "sanUpnInvalid": "無効なUPN: {{value}} (形式: user@domain)",
     "keySizeRsa2048": "2048ビット",
     "keySizeRsa3072": "3072ビット",
@@ -1220,6 +1226,8 @@
     "caption": "証明書。名前を操作するとインスペクターが開きます。",
     "noneInRange": "証明書なし",
     "filterByCa": "認証局で絞り込む",
+    "caTag": "CAタグ",
+    "filterByCaTag": "CAタグで絞り込む",
     "filterBySource": "ソースで絞り込む",
     "filterByTemplate": "テンプレートで絞り込む",
     "presets": {
@@ -1330,7 +1338,6 @@
       "keys": "一致する鍵",
       "keyId": "鍵 ID",
       "reading": "プロバイダーの鍵を読み取っています…",
-      "noProviders": "有効な HSM プロバイダーがありません。",
       "noMatch": "このプロバイダーには CA 証明書の公開鍵と一致する鍵がありません。",
       "heldBy": "使用中: {{holder}}",
       "confirmText": "CA は HSM 鍵 {{label}}（ID {{id}}、{{algorithm}}）で署名します。秘密鍵は HSM 内に残ります。",
@@ -1469,7 +1476,12 @@
       "keyStorageHsm": "HSM",
       "hsmProvider": "HSM プロバイダー",
       "hsmProviderRequired": "HSM プロバイダーを選択してください",
-      "hsmNoProviders": "接続済みの HSM プロバイダーがありません。先に HSM 管理で設定してください。",
+      "hsmNoProviderConfigured": "HSM プロバイダーが設定されていません。<link>HSM管理</link>で追加してください。",
+      "hsmProviderNotTestedOption": "{{name}}（{{type}}）: 未テスト",
+      "hsmProviderTestFailedOption": "{{name}}（{{type}}）: 前回のテストに失敗",
+      "hsmProviderUntested": "このプロバイダーは、作成または最後に変更されてからテストされていません。使用するには接続をテストしてください。",
+      "hsmProviderLastTestFailed": "このプロバイダーの前回の接続テストに失敗しました: {{error}}",
+      "hsmAskAdmin": "HSM管理の権限を持つ管理者に、HSM管理でテストを依頼してください。",
       "hsmKeyMode": "HSM 鍵",
       "hsmKeyModeGenerate": "新しい鍵を生成",
       "hsmKeyModeExisting": "既存の鍵を使用",
@@ -1752,10 +1764,20 @@
       "descriptionHint": "プレーンテキストです。改行は保持されます。空欄にすると説明を削除します。",
       "descriptionCount": "{{length}} / {{max}} 文字",
       "edit": "編集",
-      "dialogTitle": "名前と説明",
-      "saved": "名前と説明を保存しました",
-      "saveFailed": "名前と説明を保存できませんでした",
+      "dialogTitle": "名前、説明、タグ",
+      "saved": "名前、説明、タグを保存しました",
+      "saveFailed": "名前、説明、タグを保存できませんでした",
       "nameRequired": "表示名は空にできません"
+    },
+    "tag": {
+      "label": "タグ",
+      "hint": "一覧でCAを分類します。アクセス権は与えません。タグのない中間CAは親CAのタグを引き継ぎます。",
+      "importHint": "このインポートで作成されるCAに付けます。既存のCAは自身のタグを保持します。",
+      "none": "なし",
+      "inherited": "親CAから継承",
+      "filter": "タグで絞り込む",
+      "all": "すべてのタグ",
+      "untagged": "タグなし"
     },
     "serial": {
       "mark": "非準拠の証明書",
@@ -1874,7 +1896,99 @@
     },
     "validityDaysHelpEnd": "1 日以上で、9999 年 12 月 31 日より前に終了する必要があります。中間 CA が親 CA より長く有効になることはありません。",
     "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280)：この CA は期限切れにならず、失効させた場合のみ無効になります。有効期限なしの証明書を発行できます。",
-    "noExpiryRefused": "有効期限なしにするには、ルート CA、または有効期限のない親 CA が必要です (CA/Browser Forum モード以外)。"
+    "noExpiryRefused": "有効期限なしにするには、ルート CA、または有効期限のない親 CA が必要です (CA/Browser Forum モード以外)。",
+    "pkiWizard": {
+      "open": "PKIをセットアップ",
+      "title": "PKIをセットアップ",
+      "progress": "セットアップの手順",
+      "stepAddress": "アドレス",
+      "stepRoot": "ルート",
+      "stepIssuing": "発行CA",
+      "stepCheck": "確認",
+      "intro0": "証明書に書き込まれるCRL、OCSP、AIAのポインターはこのアドレスで始まります。クライアントは通常のHTTPでここに到達できる必要があります。",
+      "intro1": "ルートが発行CAに署名します。発行CAの証明書にポインターが含まれるよう、署名の前にルートのポインターを有効にします。",
+      "intro2": "発行CAがあなたの証明書に署名します。その証明書は署名時点のルートのポインターを引き継ぎます。",
+      "intro3": "発行CAの証明書に含まれるものと、発行CAが発行する証明書に含まれるもの。",
+      "addressCurrent": "プロトコルアドレス",
+      "addressForms": "証明書に書き込まれる形式:",
+      "caPlaceholder": "CA",
+      "addressEdit": "アドレスを変更",
+      "addressField": "プロトコルアドレス (http://)",
+      "addressHint": "通常のHTTPで、証明書を検証するすべてのクライアントから到達できること。",
+      "addressGlobal": "グローバル設定: すべてのCAに適用されます。発行済みの証明書は旧アドレスを保持するため、旧アドレスも到達可能なままにする必要があります。",
+      "addressMissing": "プロトコルアドレスがありません: これがないとポインターを証明書に書き込めません。",
+      "addressFallbackPort": "その場合、サーバーはブラウザーが到達しているアドレスをHTTPポートで書き込みます。",
+      "addressFallbackLoop": "その場合、サーバーは管理画面のHTTPSアドレスを書き込み、クライアントでループが生じます (TLSを検証するためにTLSが必要)。",
+      "addressAskAdmin": "管理者に次の場所で設定するよう依頼してください:",
+      "addressSettingsLink": "設定 > 一般",
+      "addressRequired": "プロトコルアドレスを入力してください。",
+      "addressStillMissing": "サーバーにはまだプロトコルアドレスがありません: 値を確認して再試行してください。",
+      "check": "アドレスを確認",
+      "checkDns": "DNS",
+      "checkHttp": "HTTP",
+      "checkSkipped": "未確認",
+      "checkNote": "サーバーから確認します: 失敗しても次の手順には進めます。",
+      "rootMode": "使用するルート",
+      "rootExisting": "既存のルートを使用",
+      "rootNew": "ルートを作成",
+      "rootPick": "ルート",
+      "rootChoose": "ルートを選択してください。",
+      "cabfListed": "{{name}}: CA/Browser Forumモード、完全なフォームのみ",
+      "cabfHint": "CA/Browser Forumモードのルートの発行CAは完全なフォームで作成します。",
+      "fullFormRoot": "HSM上のルート、外部CAが署名するCA、詳細設定: 完全なフォーム。",
+      "fullFormIssuing": "HSM上の発行CAまたは詳細設定: 完全なフォーム。",
+      "openFullForm": "完全なフォームを開く",
+      "requireHsm": "コンプライアンスプロファイルはCA鍵をHSMに置くことを求めています: このCAは完全なフォームで作成してください。",
+      "policyBlocks": "ポリシーで許可される鍵タイプ、署名ハッシュ、署名方式がありません: このCAは完全なフォームで作成してください。",
+      "importCa": "CAをインポート",
+      "pointers": "ルートのポインター",
+      "pointersIssuing": "発行する証明書のポインター",
+      "pointerCdp": "失効リスト (CRL)",
+      "pointerOcsp": "OCSP",
+      "pointerAia": "AIA (CAの発行者)",
+      "crlServer": "作成時にサーバーが有効化",
+      "unchecked": "チェックを外すと、このポインターは発行CAの証明書に含まれず、新しい発行CAでしか含めることができません。",
+      "willTurnOn": "{{name}} で次のポインターが有効になります ({{pointers}}): 今後発行する証明書に含まれます。",
+      "rootElsewhere": "{{name}} は別のアドレス ({{url}}) でポインターを公開しています。発行CAはステップ1のアドレスではなく、こちらを引き継ぎます。アシスタントはこれを変更しません。CRLとOCSPのページでルートのURLを変更してから戻ってください。",
+      "rootElsewhereLink": "ルートのURLを編集",
+      "created": "作成済み: {{name}}、{{key}}、{{date}} まで有効。",
+      "issuingMode": "使用する発行CA",
+      "issuingExisting": "既存の発行CAを使用",
+      "issuingNew": "発行CAを作成",
+      "issuingPick": "発行CA",
+      "issuingChoose": "発行CAを選択してください。",
+      "boundByRoot": "ルートの有効期限 ({{date}}) までに制限されます。",
+      "rootLost": "ルートは {{pointers}} を公開しなくなりました: 「ルート」の手順に戻ってください。",
+      "backToRoot": "「ルート」の手順に戻る",
+      "nameRequired": "名前を入力してください。",
+      "nameTooLong": "名前は最大64文字です。",
+      "countryInvalid": "国は大文字2文字 (FR、DE…) で入力するか、空欄にしてください。",
+      "sameAsRoot": "名前、組織、国がルートと同じです: 発行CAに別の名前を付けてください。そうしないと証明書が自己発行になります (RFC 5280)。",
+      "crlFailed": "{{name}} の最初のCRLを生成できませんでした: {{message}}",
+      "inCert": "発行CAの証明書内",
+      "forIssued": "発行する証明書用",
+      "state": {
+        "present": "あり",
+        "missing": "なし",
+        "notRequested": "未要求",
+        "https": "HTTPS"
+      },
+      "missingWhy": "この発行CAはルートがこのポインターを公開する前に作成されました。含めるには新しい発行CAが必要です。",
+      "httpsWhy": "https:// のアドレス: クライアントはTLSを検証するためにTLSが必要になります。",
+      "noneActive": "なし。",
+      "crl": "CRL",
+      "crlLine": "{{name}}: {{status}}、次回更新 {{next}}",
+      "crlPublished": "公開済み",
+      "crlNone": "未生成",
+      "crlNoPermission": "CRLは配布ポイントへの最初の要求時に生成されます。",
+      "crlPage": "CRLとOCSPのページ",
+      "nextSteps": "次へ",
+      "issueCert": "証明書を発行",
+      "enableProtocol": "プロトコルを有効化",
+      "rootOffline": "ルートをオフラインにする",
+      "rootOfflineWhy": "オフラインにする前に: CRLの有効期間を長くして再生成し、ルート用の委任OCSPレスポンダーを発行してください (CRLとOCSPのページ)。これがないと、発行CAの証明書に対してOCSPが応答しなくなります。",
+      "delegatedLink": "ルートの委任レスポンダー"
+    }
   },
   "csrs": {
     "uploadCSR": "CSRをアップロード",
@@ -1931,6 +2045,7 @@
     "sanEmailInvalid": "無効なメールアドレス: {{value}}",
     "sanUriUseUri": "{{value}} はURIです: スキーマ付きURIタイプを使用 (https://…)",
     "sanUriInvalid": "URIにはスキーマが必要です (例: https://example.com): 入力: {{value}}",
+    "sanUriNotAscii": "URI は ASCII である必要があります。パスをパーセントエンコードし、ホストを A ラベル形式 (xn--) で記述してください (入力: {{value}})",
     "sanUpnInvalid": "無効なUPN: {{value}} (形式: user@domain)",
     "certTypeForSign": "証明書タイプ",
     "generateFailed": "CSRの生成に失敗しました",
@@ -2853,6 +2968,90 @@
       "limitsSaved": "制限とクォータを保存しました",
       "limitsSaveFailed": "制限とクォータの保存に失敗しました"
     },
+    "devices": {
+      "add": "デバイスを追加",
+      "addTitle": "デバイスを許可",
+      "editTitle": "デバイスを編集",
+      "added": "デバイスを追加しました",
+      "updated": "デバイスを更新しました",
+      "saveFailed": "変更を保存できませんでした",
+      "loadFailed": "デバイスを読み込めませんでした",
+      "search": "名前または番号を検索",
+      "caption": "証明書を取得できるデバイス。名前を選択すると詳細が開きます。",
+      "empty": "許可されたデバイスはありません",
+      "emptyDesc": "証明書を取得できる Apple デバイスのシリアル番号または UDID を追加するか、CSV ファイルから読み込みます。",
+      "totalCount_one": "{{count}} 台",
+      "totalCount_other": "{{count}} 台",
+      "identifier": "シリアル番号または UDID",
+      "identifierHint": "デバイスに表示されるとおり、大文字と小文字も含めて入力します。後から変更できません。",
+      "name": "名前",
+      "nameHint": "このデバイスの証明書の共通名 (CN)。デバイスの要求内容には左右されません",
+      "nameTooLong": "名前が {{max}} バイトを超えています。アクセント付き文字は 2 バイト、その他の文字は最大 4 バイトとして数えます。",
+      "sanDns": "DNS 名 (SAN)",
+      "sanEmail": "メールアドレス (SAN)",
+      "sanHint": "任意、1 行に 1 つ。証明書にはこれらの名前だけが入ります。",
+      "authorized": "許可",
+      "disabled": "無効",
+      "authorizedLabel": "証明書を取得できる",
+      "authorizedDesc": "オフにすると、新規および進行中の注文は拒否されます。保有する証明書は有効なままです。",
+      "enabledDone": "{{name}} は証明書を取得できます",
+      "disabledDone": "{{name}} を無効にしました。証明書は有効なままです",
+      "lastIssued": "最終発行",
+      "validCertificates": "有効な証明書",
+      "validUntil": "{{date}} まで",
+      "noValidCertificate": "このデバイスには有効な証明書がありません。",
+      "settings": "デバイス構成証明の設定",
+      "settingsSaved": "デバイスの設定を保存しました",
+      "enable": "Apple デバイスを構成証明で登録する",
+      "enableDesc": "一覧にあるデバイスは、Apple の構成証明でどのデバイスかが証明されると、ハードウェアで保護された鍵の証明書を取得します。",
+      "profile": "ACME プロファイル",
+      "profileHint": "デバイス証明書の有効期間とテンプレートを決めます。テンプレートはクライアント認証を許可している必要があります。",
+      "profileNone": "なし (90 日、クライアント認証)",
+      "identifierInSan": "シリアル番号または UDID を証明書に含める",
+      "identifierInSanDesc": "永続的な識別子 (SAN) として含めます。デバイスがサインインするすべてのサーバーから読み取れるようになります。",
+      "directory": "デバイス用ディレクトリ URL",
+      "copyDirectory": "デバイス用ディレクトリ URL をコピー",
+      "directoryDesc": "デバイスのプロファイル専用です。外部アカウントバインディングは不要で、デバイス証明書だけを注文できます。",
+      "directoryHttp": "Apple デバイスには https のアドレスが必要です。ACME の公開 URL を設定してください。",
+      "payload": {
+        "title": "Apple プロファイルの値",
+        "sub": "MDM の ACME 証明書ペイロード",
+        "clientIdentifier": "デバイスのシリアル番号または UDID (一覧と同じもの)",
+        "keySize": "256 または 384",
+        "subject": "Apple では必須です。UCM は無視し、一覧の名前を使います",
+        "san": "指定しない",
+        "trust": "デバイスはこのアドレスに到達でき、UCM の TLS 証明書を信頼している必要があります。ルート CA を同じプロファイルに入れてください。"
+      },
+      "warning": {
+        "acme_disabled": "ACME サーバーが無効です。有効にするまでデバイスは登録できません。",
+        "older_nodes": "{{version}} より古いノードが動作している間、デバイスは登録できません。{{nodes}} を更新してください。",
+        "ca_post_quantum": "この CA は {{algorithm}} で署名します。プロファイルを配布する前に、デバイスが証明書を受け入れるか確認してください。",
+        "approval_policy": "ポリシー「{{policy}}」はこの CA またはテンプレートに承認を求めます。対象となるデバイスの注文は承認者を待ちます。"
+      },
+      "import": "CSV を読み込む",
+      "importTitle": "デバイスを読み込む",
+      "importFile": "CSV ファイル",
+      "importHint": "1 行目は列名です。identifier と name、必要に応じて san_email と san_dns (複数の名前は空白区切り)。すでに一覧にあるデバイスは変更されません。",
+      "importPick": "先にファイルを選択してください",
+      "importFailed": "ファイルを読み込めませんでした",
+      "imported_one": "{{count}} 台を読み込みました",
+      "imported_other": "{{count}} 台を読み込みました",
+      "importSkipped_one": "{{count}} 行をスキップしました",
+      "importSkipped_other": "{{count}} 行をスキップしました",
+      "importLine": "{{line}} 行目: {{error}}",
+      "remove": "デバイスを削除",
+      "removeTitle": "このデバイスを削除しますか？",
+      "removeText": "{{name}} は新しい証明書を取得できなくなり、進行中の注文は拒否されます。",
+      "removeValid_one": "有効な証明書を {{count}} 枚保有しています。削除しても失効しません:",
+      "removeValid_other": "有効な証明書を {{count}} 枚保有しています。削除しても失効しません:",
+      "revokeToo": "これらの証明書も失効させる",
+      "removed": "{{name}} を削除しました",
+      "removedRevoked_one": "{{name}} を削除し、証明書 {{count}} 枚を失効させました",
+      "removedRevoked_other": "{{name}} を削除し、証明書 {{count}} 枚を失効させました",
+      "removedNotRevoked_one": "{{name}} を削除しましたが、証明書 {{count}} 枚は失効していません。証明書と承認要求を確認してください",
+      "removedNotRevoked_other": "{{name}} を削除しましたが、証明書 {{count}} 枚は失効していません。証明書と承認要求を確認してください",
+      "removeFailed": "デバイスを削除できませんでした"
+    },
     "termsOfServiceTitlePlaceholder": "利用規約（空白で非表示）",
     "termsOfServiceBodyPlaceholder": "ここに規約を入力...\n\n対応：**太字**, *斜体*, [リンク](url), - リスト\n\n段落には空行を使用。",
     "termsOfServiceHelper": "マークダウン風フォーマットのプレーンテキスト。段落には空行を使用。",
@@ -3063,6 +3262,7 @@
       "localorders": "オーダー",
       "localdomains": "ドメイン",
       "eab": "EAB認証情報",
+      "devices": "デバイス",
       "config": "サーバー設定",
       "letsencrypt": "クライアント設定",
       "client": "ACMEクライアント",
@@ -3119,7 +3319,77 @@
     "changeDnsProvider": "DNSプロバイダーを変更",
     "changeDnsProviderConfirm": "選択したオーダーを別のDNSプロバイダーに移します。次回の更新から使用されます。",
     "chooseDnsProvider": "DNSプロバイダーを選択",
-    "orderDnsProviderUpdated": "DNSプロバイダーを更新しました"
+    "orderDnsProviderUpdated": "DNSプロバイダーを更新しました",
+    "proxyWizard": {
+      "open": "プロキシを設定",
+      "title": "ACME プロキシの設定",
+      "unsetHint": "プロキシを提供する上位アカウントはまだありません。DNS プロバイダー、そのドメイン、公開 CA のアカウントを 1 つのダイアログで設定できます。",
+      "progress": "設定の手順",
+      "stepDns": "DNS プロバイダー",
+      "stepDomains": "ドメイン",
+      "stepAccount": "上位 CA のアカウント",
+      "stepClients": "クライアント",
+      "intro0": "UCM はこのプロバイダーを通じてクライアントの _acme-challenge TXT レコードを書き込みます。",
+      "intro1": "クライアントが証明書を要求する名前のゾーンです。",
+      "intro2": "UCM が公開 CA に持ち、クライアントの注文に使うアカウントです。",
+      "intro3": "このディレクトリと、以下のいずれかの設定をクライアントに渡してください。",
+      "testFailedZones": "テストに失敗しました:",
+      "zoneMessage": "{{zone}}: {{message}}",
+      "dnsMode": "DNS プロバイダー",
+      "dnsExisting": "既存のプロバイダーを使用",
+      "dnsNew": "プロバイダーを追加",
+      "dnsProvider": "プロバイダー",
+      "dnsChoose": "DNS プロバイダーを選択してください。",
+      "dnsTypeRequired": "プロバイダーの種類を選択してください。",
+      "dnsManualUnusable": "{{name}}: 手動のため TXT レコードを書き込みません",
+      "zonesLinked": "{{name}} がすでに担当しているゾーン",
+      "zonesNone": "まだありません。",
+      "zonesAdd": "追加するゾーン",
+      "zonesHint": "1 行に 1 つ、またはカンマ区切りで入力します (例: example.com)。",
+      "zonesRequired": "ゾーンを 1 つ以上追加してください。",
+      "zoneElsewhere": "{{zone}} はすでに {{name}} が担当しています。プロキシはこのゾーンに {{name}} を使います。",
+      "wildcard": "ワイルドカード証明書を許可",
+      "singleTxt": "{{name}} は名前ごとに TXT 値を 1 つしか保持しません。ドメインとそのワイルドカードは同じ注文に含められないため、順番に要求してください。",
+      "accountMode": "上位アカウント",
+      "accountExisting": "既存のアカウントを使用",
+      "accountNew": "アカウントを作成",
+      "account": "アカウント",
+      "accountChoose": "アカウントを選択してください。",
+      "preset": "認証局",
+      "presetOther": "その他の CA",
+      "haricaToken": "HARICA トークンまたはディレクトリ URL",
+      "haricaHint": "HARICA CertManager の ACME アカウントのトークン、またはそこからコピーしたディレクトリ URL 全体です。接続テストはトークンを確認しません。誤ったトークンは登録時に拒否されます。",
+      "haricaTokenRequired": "HARICA トークンまたはディレクトリ URL を入力してください。",
+      "directoryUrl": "ディレクトリ URL",
+      "urlRequired": "CA の https:// ディレクトリ URL を入力してください。",
+      "email": "連絡先メールアドレス",
+      "emailHint": "CA はアカウントに関してこのアドレスに連絡します。公開ドメインが必要です。",
+      "emailInvalid": "有効なメールアドレスを入力してください。",
+      "emailPrivate": "メールのドメインは公開ドメインである必要があります (.local、.lan、.internal は不可)。",
+      "label": "ラベル",
+      "labelRequired": "ラベルを入力してください。",
+      "eabKid": "EAB キー ID",
+      "eabHmac": "EAB HMAC キー",
+      "eabHint": "CA から提供される External Account Binding の認証情報です。",
+      "gtsEabHint": "Google Trust Services のキーは 1 回限りで有効期間は 7 日です。再試行には新しいキーが必要な場合があります。",
+      "eabFieldsRequired": "この CA は External Account Binding を必要とします。キー ID と HMAC キーを入力してください。",
+      "tosLink": "{{ca}} の利用規約",
+      "tosAccept": "{{ca}} の利用規約に同意します",
+      "tosRequired": "CA の利用規約に同意してください。",
+      "tosNone": "{{ca}} は利用規約を公開していません。同意する項目はありません。",
+      "caUnreachable": "CA が応答しませんでした: {{message}}",
+      "defaultPathFallback": "このアカウントが /acme/proxy/directory を提供します。別のアカウント (既定のアカウント、以前の設定、ステージング) 経由でこの URL を使っていたクライアントは、このアカウントを通るようになります。",
+      "ownPath": "{{name}} がすでに /acme/proxy/directory を提供しています。このアカウントには専用のパスが割り当てられ、既定のパスは変わりません。",
+      "slugExhausted": "このラベルで使える空きプロキシパスが見つかりませんでした。ラベルを変更してください。",
+      "settingsReadFailed": "プロキシ設定を再読み込みできませんでした: {{message}}。何も有効化されていません。もう一度お試しください。",
+      "abandoned": "{{url}} 用に作成したアカウント {{label}} は使われていません。",
+      "abandonedDeleteConfirm": "アカウント {{label}} を削除しますか?",
+      "proxyUrl": "プロキシのディレクトリ URL",
+      "trustUcm": "クライアントは UCM の HTTPS 証明書を信頼している必要があります。",
+      "eabUcm": "UCM の ACME サーバーは EAB を必要とします。これらの設定の <EAB_KID> と <EAB_HMAC> は UCM の EAB ビューの認証情報であり、上位 CA のものではありません。",
+      "eabUcmLink": "EAB ビューを開く",
+      "clients": "クライアントの設定"
+    }
   },
   "scep": {
     "title": "SCEPプロトコル",
@@ -3300,7 +3570,124 @@
     "raPreviousUntil": "{{date}} まで復号に使用",
     "raNotIssued": "使用できる RA 証明書がありません。次の要求時、または「RA 証明書を更新」で新しい証明書が発行されます。",
     "raRenew": "RA 証明書を更新",
-    "raRenewed": "RA 証明書を更新しました"
+    "raRenewed": "RA 証明書を更新しました",
+    "wizard": {
+      "open": "SCEP アシスタント",
+      "title": "SCEP の設定",
+      "progress": "設定の手順",
+      "valuesAction": "転記する値",
+      "draftPending": "先に構成ビューの変更を保存するか元に戻してください: SCEP アシスタントは閉じるときにページを読み直します。",
+      "step_client": "クライアント",
+      "step_app": "Entra アプリ登録",
+      "step_profile": "プロファイル",
+      "step_values": "転記する値",
+      "intro_client": "この SCEP エンドポイントに証明書を要求するのは誰ですか? この手順では何も保存されません。",
+      "intro_app": "UCM はこのアプリ登録を通じて、Intune の各チャレンジパスワードを Microsoft に確認します。次へで保存し、続けてテストします。",
+      "intro_profile": "SCEP プロファイル: URLセグメント、署名する CA、証明書の形を決めるテンプレート。次へで保存します。",
+      "intro_values_intune": "これらの値を Intune の SCEP 証明書プロファイルに転記してください。プラットフォームごとに 1 つのプロファイルです。",
+      "intro_values_other": "これらの値を MDM またはデバイスに転記してください。",
+      "typeLegend": "クライアント",
+      "type_intune": "Microsoft Intune",
+      "type_mdm": "他の MDM (共有チャレンジパスワード)",
+      "type_device": "ネットワーク機器または SCEP クライアント",
+      "platforms": "プラットフォーム",
+      "platform_windows": "Windows",
+      "platform_ios": "iOS/iPadOS",
+      "platformsRequired": "少なくとも 1 つのプラットフォームを選択してください。",
+      "sameProfileBoth": "RA 証明書を使う場合を除き、1 つの UCM プロファイルで両方のプラットフォームに対応します。",
+      "challengeLifetime": "チャレンジパスワードの有効期間は最長 30 日 (720 時間) です: 再生成して再配布する必要があります。",
+      "fips": "FIPS モードでは、UCM は RSA PKCS#1 v1.5 の鍵転送と SHA-1 署名を拒否します: RSAES-OAEP と SHA-2 に対応しないクライアントは失敗します。",
+      "scepOff": "SCEP サーバーは無効です: どのプロファイルも応答しません。",
+      "enableScep": "SCEP サーバーを有効にする (グローバル設定)",
+      "scepEnabled": "SCEP サーバーは有効です (グローバル設定)。",
+      "configReadFailed": "SCEP の設定を読み直せませんでした。何も変更されていません: {{message}}",
+      "loadFailed": "SCEP の設定、プロファイル、またはアプリ登録を読み込めませんでした: {{message}}",
+      "retry": "再試行",
+      "appHelp": "Microsoft Entra ID では、アプリ登録に 2 つのアプリケーション権限 (Intune scep_challenge_provider と Microsoft Graph Application.Read.All) と管理者の同意が必要です。",
+      "appHelpLink": "Intune ガイドの手順 2",
+      "appMode": "アプリ登録",
+      "appExisting": "既存のアプリ登録を使う",
+      "appNew": "アプリ登録を作成する",
+      "appLastTest": "前回のテスト: {{date}}、{{result}}",
+      "appFieldsRequired": "名前、テナント ID、クライアント ID、クライアント シークレットは必須です。",
+      "appChoose": "アプリ登録を選択してください。",
+      "appTwin": "このテナントとクライアント ID のアプリ登録はすでにあります: {{name}} を使用し、何も作成していません。",
+      "abandoned": "ここで作成したアプリ登録 {{name}} はもう使われていません。",
+      "abandonedDeleteConfirm": "アプリ登録 {{name}} を削除しますか? どのプロファイルも使っていません。",
+      "nameIntune": "Intune",
+      "nameIntuneWindows": "Intune Windows",
+      "nameIntuneIos": "Intune iOS",
+      "nameMdm": "MDM",
+      "nameDevice": "ネットワーク機器",
+      "nameRequired": "プロファイルに名前を付けてください。",
+      "slugInvalid": "URLセグメントは 1 から 64 文字の小文字、数字、ハイフンで、先頭と末尾にハイフンは使えません。",
+      "caRequired": "CA を選択してください。",
+      "noCa": "ここには SCEP に使える CA がありません: UCM がソフトウェアで鍵を保持する RSA の CA が必要です。",
+      "noCaLink": "CA を開く",
+      "templateChoose": "テンプレートを選択",
+      "templateRequired": "テンプレートを選択してください: Intune 用の値はその鍵用途と有効期間を使います。",
+      "noTemplates": "読めるテンプレートがありません: プロファイルは CA の既定値で発行します。",
+      "rootCertLegend": "Intune で Root Certificate として指定する証明書",
+      "rootCertIssuing": "発行 CA {{name}} (推奨)",
+      "rootCertRoot": "ルート CA {{name}}: UCM がこのプロファイル用の RA 証明書を発行します",
+      "rootCertRootHidden": "ルート CA (ここでは表示されません。CA のページを参照): UCM がこのプロファイル用の RA 証明書を発行します",
+      "rootCertRootOutside": "ルート CA (UCM 外): UCM がこのプロファイル用の RA 証明書を発行します",
+      "raCabf": "利用できません: {{name}} は CA/Browser Forum モードで、RA 証明書を発行しません。",
+      "raRefused": "プロファイルは作成されませんでした。RA 証明書なしで作成できます。",
+      "raRefusedKept": "プロファイルは変更されませんでした。RA 証明書なしのままにできます。",
+      "raWithout": "RA 証明書なし",
+      "rootOutside": "UCM 外のルート CA",
+      "caHidden": "ここでは表示されない CA: CA のページを参照",
+      "challengeGenerate": "チャレンジパスワードを生成する",
+      "challengeOwn": "自分で入力する",
+      "challengeOwnLabel": "使用するチャレンジパスワード",
+      "challengeRequired": "チャレンジパスワードを入力してください。",
+      "challengeKeep": "保存済みのものを使うには空のままにします。",
+      "autoApprove": "手動承認なしで発行する",
+      "autoApproveAny": "チャレンジパスワードを提示したすべての要求が、要求した名前で証明書を受け取ります。",
+      "manualQueue": "各要求は要求ビューでオペレーターを待ちます。",
+      "validityNow": "チャレンジパスワードは作成から {{hours}} 時間で期限切れになります (グローバル設定: すべてのプロファイルと CA のチャレンジパスワード)。",
+      "validityChange": "チャレンジパスワードの有効期間 (時間、グローバル設定)",
+      "validityApplies": "任意、{{min}} から {{max}} の間。新しい期間は使用中のチャレンジパスワードにすぐ適用されます。",
+      "validityLower": "{{hours}} 時間より古い使用中のチャレンジパスワードは、すべてのプロファイルと CA ですぐに受け付けられなくなります。",
+      "validityMoved": "保存されている期間がその間に変更されました。現在は {{hours}} 時間です。下の警告を読んでから、もう一度「次へ」を押してください。",
+      "validityRange": "期間は {{min}} から {{max}} までの整数の時間です。",
+      "publicBase": "デバイス向けの UCM の公開アドレス",
+      "publicBaseHint": "保存されません。デバイスはこのアドレスに HTTPS で到達できる必要があります (ガイド、手順 4)。",
+      "windowsUrl": "/pkiclient.exe なし: Windows クライアントが付け加えます。",
+      "rootCertIsRoot": "ルート CA: プロファイルの RA 証明書がチェーンを補います。",
+      "rootCertIsIssuing": "発行 CA、つまりデバイスの証明書に署名する CA です。",
+      "sha1": "SHA-1 拇印",
+      "sha256": "SHA-256 拇印",
+      "seeCasPage": "CA のページを参照",
+      "days": "{{days}} 日",
+      "validityNote": "この値は UCM には届きません: テンプレートが決めます。",
+      "trustedTitle": "先に作成する信頼済み証明書 (同じグループに割り当て)",
+      "store": "ストア: {{store}}",
+      "role_root": "ルート CA",
+      "role_intermediate": "中間 CA",
+      "role_issuing": "発行 CA",
+      "download": "ダウンロード (.cer)",
+      "downloadCa": "{{name}} をダウンロード (.cer)",
+      "httpUrl": "HTTP アドレス",
+      "httpSeeSettings": "HTTP アドレス: 設定 > 全般 を参照。",
+      "challengeEnds": "{{date}} に期限切れ。",
+      "caToDeclare": "宣言する CA",
+      "keyUsage": "鍵用途",
+      "eku": "拡張鍵用途",
+      "validity": "有効期間",
+      "keySize": "鍵",
+      "keySizeRsa": "RSA、2048 ビット以上",
+      "plainHttpOff": "HTTPS を使えないクライアントには、平文 HTTP で提供される SCEP が必要です (構成ビュー、グローバル設定)。",
+      "plainHttpLink": "構成を開く",
+      "regenerateConfirm": "このプロファイルのチャレンジパスワードを再生成しますか? 現在のものはすぐに使えなくなります: それで構成したデバイスには新しいものが必要です。",
+      "editProfile": "プロファイルを編集",
+      "profileGone": "このプロファイルはもう存在しません。"
+    },
+    "enrollmentRefused": "登録を拒否しました",
+    "enrollmentRefusedNotice": "チャレンジパスワードなしで自動承認が有効になっているため、新しい登録はすべて拒否されます。チャレンジを設定するか、自動承認を無効にしてください。",
+    "autoApproveNeedsChallenge": "自動承認にはチャレンジパスワードが必要です。設定するか、自動承認を無効にしてリクエストを手動承認待ちにしてください。",
+    "autoApproveNeedsCaChallenge": "自動承認には CA {{name}} のチャレンジが必要です。先にチャレンジで生成してください。"
   },
   "crlOcsp": {
     "crl": "証明書失効リスト",
@@ -3542,7 +3929,74 @@
     "kindColumn": "種類",
     "connectionColumn": "接続",
     "deliveryColumn": "送信内容",
-    "lastSuccessColumn": "最終成功"
+    "lastSuccessColumn": "最終成功",
+    "wizard": {
+      "title": "サーバーへ証明書をデプロイ",
+      "progress": "デプロイの手順",
+      "open": "サーバーへデプロイ",
+      "openSettings": "証明書をデプロイ",
+      "stepTarget": "ターゲット",
+      "stepAccess": "アクセス",
+      "stepFiles": "ファイル",
+      "stepSend": "配信と更新",
+      "intro0": "証明書を受け取るサーバーを選択するか、新規に作成してください。",
+      "intro1": "この公開鍵を {{host}} の「{{username}}」アカウントに承認し、テストを実行してください。",
+      "intro1Http": "「次へ」を押すと API への接続をテストします。",
+      "intro2": "サーバー上でファイルを受け取る場所を指定してください。「次へ」でデプロイを保存し、最初の配信をキューに追加します。",
+      "intro3": "最初の配信は UCM のキューから送信されます。以下は、この証明書に対して自動更新が行う内容です。",
+      "loadFailed": "デプロイのデータを読み取れませんでした。",
+      "mode": "ターゲット",
+      "modeExisting": "既存のターゲットを使用",
+      "modeNew": "ターゲットを作成",
+      "targetDisabled": "無効",
+      "targetBound": "関連付け済み: 選択して引き継ぐ",
+      "targetRequired": "ターゲットを選択してください。",
+      "publicKey": "UCM の公開鍵",
+      "authorizeCommand": "サーバー上で「{{username}}」として実行するコマンド",
+      "authorizeCommandLabel": "authorized_keys コマンド",
+      "testScopeSsh": "テストでは接続と SFTP を確認します。リロードコマンドは実行せず、フォルダーも確認しません。",
+      "testScopeHttp": "テストは URL に HEAD リクエストを送信します。確認できるのはアドレスと TLS の信頼であり、ボディテンプレートではありません。",
+      "testOkSsh": "接続と SFTP は正常です。ホストキーのフィンガープリントを記録しました: {{fingerprint}}。",
+      "compareFingerprint": "サーバー側のものと照合してください。",
+      "testOkHttp": "API に到達できます (HTTP {{status}})。",
+      "authHint": "公開鍵が「{{username}}」にまだ承認されていない可能性があります。",
+      "hostKeyReset": "ホストキーは、設定 › デプロイ のターゲット「{{name}}」のフォームでリセットします。",
+      "noCertificate": "証明書が選択されていません",
+      "chooseCertificate": "選択",
+      "certificateRequired": "デプロイする証明書を選択してください。",
+      "bindingExists": "この証明書はすでにこのターゲットにデプロイされています。変更はこのデプロイに反映されます。",
+      "bindingRaced": "このデプロイは別の場所で作成されたばかりです。変更はそのデプロイに反映されます。項目を確認して「次へ」を押してください。",
+      "bindingDisabled": "このデプロイは無効です: 保存してもターゲットには何も送信されません。",
+      "foldersHint": "各パスのフォルダーは、サーバー上にあらかじめ存在している必要があります。",
+      "firstDelivery": "最初の配信",
+      "renewal": "更新",
+      "waiting": "最初の配信を待機中: UCM は 30 秒ごとにキューを処理します。",
+      "stalled": "まだ待機中: スケジューラーが実行されていないようです。",
+      "delivered": "{{date}} にデプロイしました",
+      "httpStatus": "API の応答: HTTP {{status}}",
+      "reloadExit": "リロード: 終了コード {{code}}",
+      "pinnedAtDelivery": "最初の配信時に記録したホストキーのフィンガープリント: {{fingerprint}}。サーバー側のものと照合してください。",
+      "deliveryFailed": "配信に失敗しました: {{message}}",
+      "noMoreRetry": "これ以上の自動再試行はありません。",
+      "noDelivery": "このデプロイの配信はまだありません。",
+      "noneQueued": "配信はキューに追加されませんでした: ターゲットまたはこのデプロイが無効です。",
+      "coverage": {
+        "acme_client": "この証明書は、設定されたオーダーに従って UCM の ACME クライアントが更新します。更新のたびに再デプロイされます。",
+        "windows": "この証明書は Windows 登録を通じて更新されます。",
+        "no_key": "UCM はこの証明書の秘密鍵を保持していないため、プロトコル経由または手動で更新されます。デバイスがこの証明書を提示して更新する場合、デプロイは新しい証明書に引き継がれます。新規リクエストは別の証明書を作成するため、再度関連付ける必要があります。",
+        "source_excluded": "自動更新は、この証明書のソース「{{source}}」を対象としていません。",
+        "source_excluded_disabled": "自動更新は無効で、この証明書のソース「{{source}}」も対象外です。",
+        "too_short": "この証明書の有効期間は {{hours}} 時間未満です。自動更新ではなく、プロトコル経由で更新されます。",
+        "no_expiry": "この証明書には有効期限がありません。",
+        "covered": "自動更新は {{date}} 以降に実行されます (12 時間ごとに 1 回実行)。成功すると、証明書は {{target}} に再デプロイされます。",
+        "coveredDue": "自動更新は次回の実行時に処理します (12 時間ごとに 1 回実行)。成功すると、証明書は {{target}} に再デプロイされます。",
+        "disabled": "自動更新は無効です。この証明書は、{{date}} の有効期限までに更新も再デプロイもされません。",
+        "unknown": "自動更新の状態を読み取れません: {{message}}。"
+      },
+      "renewalSettings": "設定 › 自動更新",
+      "enableRenewal": "自動更新を有効にする",
+      "enableRenewalHint": "グローバル設定です。UCM が秘密鍵を保持しているすべての証明書に適用され、この証明書だけではありません。すでに更新期間に入っているものは、次回の実行で更新されます。"
+    }
   },
   "crlDeploy": {
     "title": "CRL デプロイ",
@@ -4209,7 +4663,6 @@
     "backupPasswordNotSet": "パスワードが設定されていません",
     "backupPasswordKeepHelper": "現在のパスワードを維持するには空欄のままにします",
     "clearBackupPassword": "パスワードを消去",
-    "clearBackupPasswordConfirm": "自動バックアップのパスワードを消去しますか？新しいパスワードを設定するまで、スケジュールされたバックアップは失敗します。",
     "backupPasswordCleared": "バックアップパスワードを消去しました",
     "autoBackupsDesc": "毎日の暗号化バックアップを /opt/ucm/data/backups に保存",
     "automaticBackups": "自動バックアップ",
@@ -4287,6 +4740,8 @@
     "keyRecoveryDualControl": "デュアルコントロール（四つ目の原則）",
     "keyRecoveryDualControlDesc": "各秘密鍵リカバリー要求に対して、2人目の管理者による承認を必須にします（承認者は要求者と異なる必要があります）。",
     "keyRecoveryDualControlLocked": "この設定は環境変数 KEY_RECOVERY_DUAL_CONTROL で制御されており、ここでは変更できません。",
+    "keyRecoveryApprovalHours": "承認の有効期間（時間）",
+    "keyRecoveryApprovalHoursDesc": "この時間を過ぎると、未回復の鍵には新しいリクエストが必要です。1～720時間、以降の承認に適用されます。",
     "adminAllowlistTitle": "管理アクセス許可リスト",
     "adminAllowlistDesc": "これらのIPアドレスとネットワークのみが、Webインターフェースと管理APIにアクセスできます。PKIプロトコル（ACME、SCEP、EST、OCSP、CRL、AIA、TSA、WSTEP/XCEP）とヘルスチェックは、どこからでも引き続きアクセスできます。空のままにすると、すべてのアドレスを許可します。",
     "adminAllowlistYourIp": "サーバーから見たあなたのアドレス",
@@ -4763,6 +5218,7 @@
     "autoRenewalSource_scep": "SCEP",
     "autoRenewalSource_acme": "ACME",
     "autoRenewalSource_est": "EST",
+    "autoRenewalSource_approval": "承認済みリクエスト",
     "autoRenewalNotifications": "通知",
     "autoRenewalNotifyOnRenewal": "更新成功時にメール通知",
     "autoRenewalNotifyOnFailure": "更新失敗時にメール通知",
@@ -5106,7 +5562,9 @@
       "required": "値を入力してください。",
       "host": "ホスト名が正しくありません（例: smtp.example.com または 192.0.2.25）。",
       "email": "アドレスが正しくありません（例: pki@example.com）。",
-      "url": "URLが正しくありません。完全なアドレスを入力してください（例: https://pki.example.com）。"
+      "url": "URLが正しくありません。完全なアドレスを入力してください（例: https://pki.example.com）。",
+      "backupPasswordRequired": "定期バックアップを有効にするには、バックアップパスワードを設定してください。",
+      "expiryRecipientsRequired": "宛先を1件以上追加するか、アラートを無効にしてください。"
     },
     "history": {
       "general": "一般設定を変更",
@@ -5141,7 +5599,18 @@
       "family": "テーマ",
       "mode": "モード",
       "following": "インスタンスのテーマ（{{theme}}）"
-    }
+    },
+    "backupScheduleActive": "定期バックアップが有効です。無効にするか、消去せずに新しいパスワードを設定してください。",
+    "backupScheduleNoPassword": "定期バックアップは有効ですがパスワードが未設定です。設定するまでバックアップは行われません。",
+    "clearBackupPasswordScheduleOff": "バックアップパスワードを消去しますか？新しいパスワードを設定するまで、定期バックアップは無効になります。",
+    "expiryAlertsNoRecipient": "有効期限アラートは有効ですが宛先がありません。E-mail は送信されません。",
+    "expiryCheckNoRecipient": "E-mail は送信されませんでした。有効期限アラートに宛先がありません。",
+    "httpsNameMismatchTitle": "証明書がこのサーバーの名前と一致しません",
+    "httpsNameMismatchBody": "証明書は {{names}} を対象としていますが、このインターフェースは {{hosts}} でアクセスされています。ブラウザーに証明書エラーが表示されます。",
+    "httpsNameMismatchNoSan": "証明書にサブジェクト代替名がありません。ブラウザーはどのアドレスでも拒否します。",
+    "httpsNameMismatchHsts": "HSTS が有効です。ブラウザーは接続を拒否し、続行する選択肢は表示されません。",
+    "httpsNameMismatchApply": "それでも適用",
+    "httpsNameNotCovered": "この証明書は {{hosts}} を対象としていません。"
   },
   "account": {
     "profile": "プロフィール",
@@ -5163,11 +5632,12 @@
     "good": "良い",
     "strong": "強い",
     "authenticatorApp": "認証アプリ (TOTP)",
-    "enterCodeToDisable": "無効にするには2FAコードを入力してください：",
+    "enterCodeToDisable": "無効にするには認証アプリのコードまたはバックアップコードを入力してください：",
     "disableTwoFactor": "2要素認証を無効にする",
     "enableTwoFactor": "2要素認証を有効にする",
     "scanQRCode": "1. 認証アプリでこのQRコードをスキャンしてください：",
     "qrCodeAlt": "認証アプリのシークレットのQRコード",
+    "totpSecret": "または、このキーをアプリに入力してください：",
     "enterDigitCode": "2. 6桁のコードを入力してください：",
     "backupCodes": "バックアップコード - これらを保存してください！",
     "verifyAndEnable": "確認して有効にする",
@@ -5277,6 +5747,13 @@
     "twoFaEnabled": "二要素認証が有効になりました",
     "backupCodesHint": "これらのバックアップコードを安全な場所に保管してください。認証アプリにアクセスできなくなった場合、各コードは一度だけ使用できます。",
     "backupCodesSaved": "バックアップコードを保存しました",
+    "backupCodesTitle": "バックアップコード",
+    "backupCodesRowHint": "認証アプリなしでサインインするための使い捨てコードです。",
+    "backupCodesLeft": "残りのコード: {{count}}",
+    "regenerateCodes": "再生成",
+    "regenerateCodesTitle": "バックアップコードの再生成",
+    "regenerateCodesPrompt": "認証アプリのコードを入力してください。現在のバックアップコードは使えなくなります。",
+    "backupCodesRegenerated": "新しいバックアップコードを作成しました。",
     "intent": "プロフィール、サインインのセキュリティ、APIキー。",
     "tocLabel": "アカウントのセクション",
     "apiKeysIntent": "アカウントの代わりにAPIを呼び出すキー。",
@@ -5313,7 +5790,7 @@
     "roleDescription": "このロールの簡単な説明",
     "roleNamePlaceholder": "例: 証明書マネージャー",
     "inheritNone": "なし (スタンドアロンロール)",
-    "inheritHint": "別のロールから権限を継承する",
+    "inheritHint": "別のロールから権限を継承します。組み込みロールも選択でき、その権限は UCM のバージョンに従います",
     "inherited": "{{name}} から継承",
     "inheritedCas": "継承: {{cas}}",
     "helpSystemRoles": "組み込みロール（管理者、オペレーター、監査者、閲覧者）は変更できません。",
@@ -5735,6 +6212,7 @@
     "signInTestGroupSource": "読み取り元",
     "signInTestRole": "付与されるロール",
     "signInTestRoleChange": "（{{from}} から {{to}} に変更）",
+    "signInTestRoleKept": "（維持: 最後のアクティブな管理者、ルールでは {{role}}）",
     "signInTestAccount": "アカウント",
     "signInTestAccountOpen": "既存のアカウント {{username}} を開きます",
     "signInTestAccountCreate": "アカウント {{username}} を作成します",
@@ -5758,7 +6236,97 @@
     "signInTestCompleteBack": "SSO プロバイダーに戻る",
     "signInTestLaunching": "ID プロバイダーを開いています…",
     "signInTestCompleteClose": "このウィンドウは自動で閉じませんでした：閉じてプロバイダー画面に戻ってください。",
-    "signInTestCancel": "キャンセル"
+    "signInTestCancel": "キャンセル",
+    "wizard": {
+      "title": "ID プロバイダーを接続",
+      "progress": "設定の手順",
+      "resume": "設定を再開",
+      "stepType": "種類",
+      "stepExchange": "値の交換",
+      "stepTrial": "試行",
+      "stepRoles": "ロール",
+      "stepActivate": "有効化",
+      "intro0": "プロトコルと、一覧にあればプロバイダーを選んでください。この手順では何も保存されません。",
+      "intro1_oauth2": "プロバイダーに UCM を登録し、プロバイダーの値をここに写してください。「次へ」でプロバイダーを無効のまま保存し、認可アドレスが応答するかを確認します。",
+      "intro1_saml": "ID プロバイダーに UCM を登録し、その値をここに写してください。「次へ」でプロバイダーを無効のまま保存し、証明書が読めるかを確認します。",
+      "intro1_ldap": "「次へ」でプロバイダーを無効のまま保存し、サービスアカウントがバインドでき、ベースが読めるかを確認します。",
+      "intro2_sso": "UCM に入るべきアカウントでプロバイダーにサインインしてください。試行は保存済みで無効のプロバイダーに対して行われ、アカウントを作成せず、セッションも開きません。",
+      "intro2_ldap": "ディレクトリのユーザーを指定してください。UCM はサービスアカウントでバインドし、そのユーザーとグループを読み取ります。何も作成されません。",
+      "intro3": "ルールは、プロバイダーが送るグループに UCM のロールを割り当てます。「次へ」で既定のロールとともに保存します。",
+      "intro4": "プロバイダーが誰を通すかを確認してから有効にしてください。有効にするとサインインページに表示されます。",
+      "typeLegend": "プロトコル",
+      "type_oauth2": "OpenID Connect",
+      "type_saml": "SAML 2.0",
+      "type_ldap": "LDAP / Active Directory",
+      "typeTaken": "設定済みです。「編集」または「設定を再開」を使ってください。",
+      "typeLocked": "プロバイダーを保存すると種類は変更できません。",
+      "preset_oauth2": "プロバイダー",
+      "preset_saml": "ID プロバイダーの値",
+      "preset_ldap": "ディレクトリ",
+      "presetOther": "その他 (Keycloak、Authentik…)",
+      "samlMetadata": "メタデータ URL から",
+      "samlManual": "手入力",
+      "ldapOther": "その他",
+      "fullForm": "完全なフォームを使う",
+      "fullFormHint": "リクエストの署名、複数の Entra テナント、二要素認証の強制、既定のプロバイダーはそちらで設定します。",
+      "nameRequired": "プロバイダーに名前を付けてください。",
+      "tenantId": "ディレクトリ (テナント) ID",
+      "tenantHint": "Entra ディレクトリの GUID です。common と organizations は完全なフォームで設定します。",
+      "tenantNotGuid": "ディレクトリ ID はドメイン名ではなく GUID です。",
+      "tenantRequired": "ディレクトリ (テナント) ID を入力してください。URL にまだ {tenant} が残っています。",
+      "declare": "プロバイダーに登録する値",
+      "copy": "プロバイダーから写す値",
+      "ldapNothing": "ディレクトリに登録するものはありません。読み取り専用のサービスアカウントで十分です。",
+      "groupSearch": "グループ検索",
+      "foundDisabled": "この種類のプロバイダー {{name}} がその間に保存されました。その値をここに読み込みました。確認してから「次へ」で保存してください。",
+      "foundEnabled": "{{name}} は設定済みで有効です。「編集」を使ってください。",
+      "passed_oauth2": "テスト成功: 認可アドレスが応答します。",
+      "passed_saml": "テスト成功: 証明書を読み取れます。",
+      "passed_ldap": "テスト成功: サービスアカウントがバインドでき、ベースを読み取れます。",
+      "mappedRetry": "{{name}} はグループとして読み取られ、保存されました。もう一度試行してください。",
+      "trialUser": "試すユーザー",
+      "trialRun": "試す",
+      "skipTrial": "試行に成功せずに続ける",
+      "trialNeeded_sso": "先に試行してください。プロバイダーが ID を返す必要があります。",
+      "trialNeeded_ldap": "先にディレクトリのユーザーを試してください。",
+      "trialProtocol": "プロバイダーは ID を返す前に拒否しました。値の交換の手順を修正して、もう一度試行してください。",
+      "trialNotFound": "ディレクトリにこのユーザーはいません。別の名前を試すか、値の交換の手順でユーザー検索を確認してください。",
+      "groupsReceived": "受信したグループ",
+      "addRule": "ルールを追加",
+      "addRuleFor": "{{group}} のルールを追加",
+      "groupCut": "これらのグループは 64 文字で切り詰められています。ルールには完全な名前を入力してください。",
+      "groupsMore": "ほかに {{number}} 個のグループは表示されていません。",
+      "noGroupsUntested": "グループはありません。成功した試行がありません。",
+      "noGroups_oauth2": "プロバイダーはグループのクレームを送っていません。送るように設定するか、ルールを手で入力してください。",
+      "noGroups_saml": "グループとして読み取られた属性はありません。",
+      "noGroups_samlCandidates": "グループとして読み取られた属性はありません。受信: {{names}}。試行の手順でそのいずれかをグループとして読み取れます。",
+      "noGroups_ldap": "ディレクトリはこのユーザーのグループを返しませんでした。グループ検索を確認してください。",
+      "toTrial": "試行に戻る",
+      "toExchange": "値の交換に戻る",
+      "defaultRoleNone": "なし: どのルールにも一致しない人は拒否",
+      "autoCreate": "初回サインイン時にアカウントを作成",
+      "syncRole": "サインインのたびにロールを同期",
+      "syncWarning": "一致するルールにより、管理者が次回サインイン時にロールを失うことがあります。最後のアクティブな管理者はロールを保持します。2 人目の管理者を作成してください。",
+      "summaryProof": "試行",
+      "summaryRules": "ロールのルール",
+      "summarySync": "サインインごとのロール同期",
+      "proofNone": "成功した試行なし",
+      "proofLdap": "ディレクトリは {{username}} とそのグループを読み取りました",
+      "proofAccepted": "プロバイダーは {{username}} を返し、受け入れられました",
+      "proofAccount": "プロバイダーは {{username}} を返し、アカウントの段階で拒否されました",
+      "retryTrial": "これらのロールでもう一度試行してください (推奨)。各アカウントが受け取るロールが表示されます。",
+      "demote": "アカウント {{username}} は次回サインイン時に {{from}} から {{role}} に変わります。",
+      "keptLastAdmin": "アカウント {{username}} は最後のアクティブな管理者のため、管理者ロールを保持します。2 人目の管理者が存在するまで、{{role}} を付与するルールはこのアカウントに適用されません。",
+      "confirmUntested": "成功した試行がありません。サインインが機能することを示すものはありません。",
+      "confirmLdapSync": "試行では、既存アカウントのロールが次回サインイン時に変わるかどうかは分かりません。",
+      "confirmAnyone": "{{name}} が認証したアカウントはすべて {{role}} として入ります。",
+      "confirmNoRules": "ロールのルールがありません。誰が入るかは既定のロールだけで決まります。",
+      "confirm": "上記を読んだうえでプロバイダーを有効にします。",
+      "activate": "有効にする",
+      "activated": "{{name}} を有効にしました。サインインページに表示されます。",
+      "alreadyEnabled": "{{name}} はすでに有効でした。サインインページに表示されます。",
+      "keptDisabled": "閉じてもプロバイダーは無効のままです。各手順で保存した内容は保持されます。"
+    }
   },
   "notifications": {
     "certificateIssued": "証明書が発行されました：{{name}}",
@@ -6065,7 +6633,7 @@
     "privateKeysMatched_one": "{{count}} 個の秘密鍵が一致しました",
     "privateKeysMatched_other": "{{count}} 個の秘密鍵が一致しました",
     "importMore": "さらにインポート",
-    "allFormats": "全形式対応: PEM, DER, CRT, CER, KEY, CSR, P12/PFX, P7B",
+    "allFormats": "全形式対応: PEM, DER, CRT, CER, KEY, CSR, P12/PFX, P7B, ZIP, TAR, TAR.GZ",
     "dropFileHere": "ここにファイルをドロップするか、",
     "filePassword": "このファイルの復号パスワード",
     "useGlobalPassword": "すべてのファイルに同じパスワードを使用",
@@ -6087,7 +6655,9 @@
     "unverifiableParentUnnamed": "{{ca}} は親CAなし: 署名はここでは検証できません（{{algorithm}}）、親CAの候補はあなたの権限範囲外です",
     "filePasswordFor": "{{name}} のパスワード",
     "readFailed": "{{name}} を読み込めませんでした",
-    "notRecognized": "{{name}} は PEM テキストでも DER または PKCS#12 ファイルでもないため、追加されませんでした"
+    "notRecognized": "{{name}} は PEM テキストでも DER または PKCS#12 ファイルでもないため、追加されませんでした",
+    "notAnArchive": "{{name}} は ZIP、TAR、TAR.GZ アーカイブではないため、追加されませんでした",
+    "archivePasswordHint": "中にある暗号化された秘密鍵と PKCS#12 ファイルを開きます。アーカイブ自体が暗号化されている場合は、先に展開してください。"
   },
   "webhooks": {
     "eventLabels": {
@@ -6586,6 +7156,8 @@
         "csrId": "保存済みCSR",
         "validity": "有効期間",
         "extraSan": "追加された代替名",
+        "posedNames": "UCM が設定する名前",
+        "posedNamesOnly": "下の CSR から使われるのは公開鍵だけです。証明書にはデバイス一覧にある上記の名前が入り、CSR が要求する内容は一切反映されません。",
         "days_one": "{{count}}日",
         "days_other": "{{count}}日",
         "decision": "判断",
@@ -6948,11 +7520,26 @@
     "policyNamePlaceholder": "例：本番用TLSポリシー",
     "priority": "優先度",
     "requireApproval": "発行前に承認を要求",
+    "acmeRenewalWithoutApproval": "ACME の更新には承認を要求しない",
+    "acmeRenewalWithoutApprovalHelp": "アカウント、名前、サブジェクト、CA、プロファイルが同じで、以前の証明書がまだ有効かつ未失効で、有効期間の最後の 3 分の 1、または UCM が通知する更新期間（ARI）に入っている場合。",
+    "acmeRenewalAlwaysHeld": "このポリシーは更新も対象とするため、更新は常に承認待ちになります。",
+    "acmeRenewals": "ACME の更新",
+    "acmeRenewalsPass": "期限が近ければ承認なし",
+    "acmeRenewalsHeld": "承認待ちに保留",
     "rules": "ルール",
     "saveFailed": "ポリシーの保存に失敗しました",
     "scope": "スコープ",
     "searchPlaceholder": "ポリシーを検索...",
-    "selectGroup": "グループを選択...",
+    "anyApprover": "承認権限を持つ全員（グループなし）",
+    "approvalGroupHelp": "グループを指定しない場合、承認権限を持つすべてのユーザーが投票します。管理者は常に投票できます。",
+    "minApproversRange": "1から10までの整数を入力してください。",
+    "eligibleApprovers": "承認できるユーザー",
+    "cannotBeApproved": "承認できません",
+    "approverMayBeRequester_one": "承認できるユーザーは {{count}} 人だけです。承認者が自分のリクエストを承認することはできないため、そのユーザーが行ったリクエストは {{count}} 件の承認を得られません。",
+    "approverMayBeRequester_other": "承認できるユーザーは {{count}} 人だけです。承認者が自分のリクエストを承認することはできないため、そのうちの1人が行ったリクエストは {{count}} 件の承認を得られません。",
+    "notEnoughApprovers_one": "このポリシーには {{min}} 件の承認が必要ですが、リクエストを承認できるユーザーは {{count}} 人だけです。承認者を追加するか、人数を減らしてください。",
+    "notEnoughApprovers_other": "このポリシーには {{min}} 件の承認が必要ですが、リクエストを承認できるユーザーは {{count}} 人だけです。承認者を追加するか、人数を減らしてください。",
+    "approvalGroupNotFound": "この承認グループは存在しません。別のグループを選択してください。",
     "unit_one": "{{count}} 件のポリシー",
     "unit_other": "{{count}} 件のポリシー",
     "range_one": "{{count}} 件中 {{shown}} 件のポリシー",
@@ -7389,7 +7976,11 @@
       "list": "エンドポイント"
     },
     "emptyTitle": "ESTエンドポイントが設定されていません",
-    "emptyText": "ESTはクライアント証明書を使ってHTTPS経由でデバイスを登録します。発行CAが必要です。"
+    "emptyText": "ESTはクライアント証明書を使ってHTTPS経由でデバイスを登録します。発行CAが必要です。",
+    "passwordRequired": "パスワードを入力するか、ユーザー名を消去してください。",
+    "usernameColon": "ユーザー名にコロン（:）は使用できません。",
+    "usernameHint": "空欄の場合、クライアント証明書のみを受け付けます。",
+    "basicWithoutPassword": "ユーザー名がパスワードなしで保存されます。パスワード認証は無効です。"
   },
   "discovery": {
     "adHocScan": "アドホックスキャン",
@@ -7891,6 +8482,185 @@
       "connectorDomain": "realm が AD コネクターのドメインと一致",
       "templates": "自動登録を許可するテンプレートが 1 つ以上ある（現在 {{count}} 件）",
       "enabled": "プロファイルが有効"
+    },
+    "forestWizard": {
+      "open": "フォレストを追加",
+      "pendingChanges": "先に共有設定の保留中の変更を保存するか破棄してください。",
+      "title": "Active Directory フォレストを追加",
+      "progress": "フォレスト設定の手順",
+      "stepSettings": "設定",
+      "stepConnector": "AD コネクタ",
+      "stepProfile": "プロファイル",
+      "stepKeytab": "Keytab",
+      "stepStations": "端末",
+      "intro0": "これらの設定はグローバルです。すべてのフォレストに適用され、サービス名はすべてのフォレストで共有されます。",
+      "intro1": "AD コネクタはこのフォレストの要求のためにディレクトリを読み取ります。そのレルムがプロファイルのレルムになります。",
+      "intro2": "レルムのプロファイル: 署名する CA と提供するテンプレート。",
+      "intro3": "Keytab はサービスアカウントの鍵を保持します。下のコマンドでフォレスト側で作成し、ここにアップロードします。",
+      "intro4": "端末に必要なもの: ポリシーのアドレス、GPO、端末を確認するコマンド。この手順では何も保存されません。",
+      "services": "サービス",
+      "alreadyOn": "有効",
+      "wstepTls": "WSTEP を有効にすると HTTPS ポート全体で TLS が 1.2 に制限され、リスナーが再読み込みされます。",
+      "wstepUnreadable": "あなたの権限では WSTEP の状態を読み取れません。ウィザードはそのままにします。",
+      "wstepPermission": "WSTEP は無効で、有効にするには write:wstep 権限が必要です。",
+      "libraryMissing": "Kerberos ライブラリがありません。インストールされるまで keytab をアップロードできません。",
+      "checkAgain": "再確認",
+      "serviceHost": "サービスのホスト名",
+      "hostHint": "端末が UCM に到達する DNS 名。すべてのフォレスト用に保存される SPN: {{spn}}",
+      "hostShared": "既存のフォレストで共有されています。変更すると、それらの鍵が無効になります。",
+      "hostSharedLink": "共有設定で変更",
+      "spnNotHttp": "保存されている SPN {{spn}} は HTTP サービスではありません。HTTPS のアドレスに対して端末は HTTP/<ホスト> を要求します。ウィザードはそのサービスを維持します。",
+      "hostHttps": "端末はこの名前で HTTPS により UCM に到達する必要があります。",
+      "hostAlias": "端末が DNS エイリアス (CNAME) で UCM に到達する場合、Windows はエイリアスの指す名前のチケットを要求します。SPN はその名前を持ち、HTTPS 証明書はエイリアスを含む必要があります。最も簡単なのは各フォレストの DNS の A レコードです。",
+      "hostNotComputer": "サービス名をドメインのコンピューター名にしてはいけません。setspn はこれを検出せず、そのコンピューターの Web サービスが Kerberos を失います。",
+      "hostTrust": "端末は UCM の HTTPS 証明書を信頼し、その証明書はこの名前を含む必要があります。",
+      "hostProblem": {
+        "required": "端末が使うホスト名を入力してください。",
+        "scheme": "ホスト名にスキーム (https://) は含めません。",
+        "spaces": "ホスト名に空白は含めません。",
+        "path": "ホスト名にパスは含めません。",
+        "port": "ホスト名にポートは含めません。",
+        "noDot": "ドメインを含む完全な DNS 名を入力してください (ucm.example.com)。",
+        "ip": "IP アドレスは Kerberos サービス名を持てません。DNS 名を入力してください。",
+        "label": "有効な DNS 名ではありません。"
+      },
+      "connectorMode": "コネクタ",
+      "connectorExisting": "既存のコネクタを使う",
+      "connectorNew": "コネクタを追加",
+      "connectorNoRead": "あなたの権限では AD コネクタを読み取れません。",
+      "connectorAdminOnly": "コネクタは管理者が Active Directory タブで作成します。",
+      "connectorNone": "選択できるコネクタがありません。",
+      "connectorHealth": "状態: {{state}}。最終テスト: {{result}}。",
+      "healthUnknown": "不明",
+      "realmFromConnector": "コネクタのレルム。プロファイルはこれを使います。",
+      "ldapsCertificate": "LDAPS にはドメインコントローラーの証明書が必要です。CA のないフォレストにはありません。先に発行し、その CA を CA バンドル欄に貼り付けてください。",
+      "defaultGetsConnector": "サーバーはこのコネクタを、コネクタのない既定プロファイル {{name}} に割り当てます。",
+      "defaultRealmDiffers": "そのレルム {{realm}} は別のものです。このプロファイルはコネクタのドメインと異なるレルムとして表示されます。",
+      "defaultTakesRealm": "レルム {{realm}} を受け取り、このフォレストのプロファイルになります。次の手順で引き継ぎます。",
+      "connectorChoose": "コネクタを選択してください。",
+      "connectorNameRequired": "コネクタに名前を付けてください。",
+      "connectorServersRequired": "ドメインコントローラーを少なくとも 1 つ追加してください。",
+      "connectorBaseDn": "ベース DN には DC= の要素が必要です (DC=corp,DC=example)。",
+      "connectorBindRequired": "有効なコネクタにはバインド DN とそのパスワードが必要です。",
+      "connectorNoRealm": "このコネクタのレルムを読み取れません。ベース DN に DC= の要素がありません。",
+      "connectorPartial": "一部のドメインコントローラーだけが応答しました。",
+      "savedTestFailed": "コネクタは保存されましたが、テストに失敗しました: {{message}}",
+      "connectorFixLink": "Active Directory タブで修正",
+      "templatesNone": "チェックなし: CA のテンプレートが提供されます。",
+      "templatesUnreadable": "権限によりテンプレートを読み取れないため、ここでは選択できません。",
+      "autoenroll": "自動登録",
+      "noAutoenroll": "自動登録が有効な有効テンプレートがありません。GPO による自動登録は何も要求しません。",
+      "templatesLink": "テンプレートを開く",
+      "machineTemplate": "コンピューター証明書にはマシン種別のテンプレートが必要です。",
+      "profileResumed": "プロファイル {{name}} はすでにこのレルムを提供しています。ウィザードはこれを補完します。",
+      "profileElsewhere": "有効期間、ポリシー CA、固定フィールド、共有アカウントはプロファイルエディターで設定します。",
+      "profileNameRequired": "プロファイルに名前を付けてください。",
+      "profileCaRequired": "発行 CA を選択してください。",
+      "tool": "ツール",
+      "tool_ktpass": "新しいアカウント (ktpass、コントローラー上)",
+      "tool_ktutil": "既存のアカウント (ktutil、Linux 上)",
+      "account": "サービスアカウント (sAMAccountName)",
+      "accountHint": "このフォレストでサービス名を持つアカウント。",
+      "accountProblem": {
+        "required": "アカウント名を入力してください。",
+        "length": "20 文字以内です。",
+        "chars": "英字、数字、ドット、アンダースコア、ハイフンのみです。",
+        "dot": "名前はドットで終われません。",
+        "dash": "名前はハイフンで始められません。"
+      },
+      "kvno": "アカウントの kvno",
+      "kvnoHint": "msDS-KeyVersionNumber。最初のコマンドで読み取ります。",
+      "kvnoProblem": "1 以上の整数です。",
+      "salt": "読み取ったソルト",
+      "saltHint": "ソルトのコマンドが表示する引用符の間のテキスト。",
+      "saltProblem": "英字、数字、. - _ / @ のみで、引用符は含めません。",
+      "where": {
+        "dc": "フォレストのドメインコントローラーで、ドメイン管理者として PowerShell を実行します。",
+        "linux": "レルムに到達できる MIT Kerberos 入りの Linux ホストで実行します。"
+      },
+      "blockLabel": {
+        "account": "新しいサービス アカウント",
+        "setspn": "アカウントの SPN",
+        "ktpass": "ktpass による keytab",
+        "check": "アカウントの確認",
+        "salt": "ソルトの読み取り",
+        "addent": "ktutil addent",
+        "wkt": "ktutil wkt",
+        "quit": "ktutil quit",
+        "klist": "サービス チケット",
+        "gpupdate": "ポリシーの更新",
+        "pulse": "自動登録の開始",
+        "getCertificate": "直接要求"
+      },
+      "ktpass": {
+        "accountNote": "専用アカウントを作成します。最初のパスワードは作成にのみ使われ、ktpass が誰も知る必要のないランダムなものに置き換えます。",
+        "passwordRefused": "パスワードが拒否されると、アカウントは無効の状態で作成されます。コマンドを再実行する前に削除してください (Remove-ADUser {{account}})。",
+        "setspnNote": "アカウントにサービス名を登録します。重複した SPN があると止まります。",
+        "ktpassNote": "アカウントにランダムなパスワードを設定し、UPN をサービス名に書き換え (後で失敗しても)、keytab を書き出します。この方法では 1 つのアカウントが 1 つのサービスだけを持ちます。成功は Key created. と表示されます (失敗でも終了コードが 0 になることがあります)。",
+        "secretOutput": "ktpass は鍵を平文で表示します。その出力をどこにもコピーしないでください。",
+        "lastFile": "ktpass を実行するたびに鍵が変わります。最後に作成したファイルをアップロードしてください。",
+        "checkNote": "SPN を確認し、次にアカウントの kvno、暗号化の種類 (AES256 は 16)、UPN を確認します。アカウントはパスワードを保つ必要があります。変わると鍵が変わり Kerberos が失敗します。"
+      },
+      "ktutil": {
+        "setspnNote": "既存のアカウントにサービス名を登録し、その kvno、暗号化の種類 (AES256 の 16 が必須)、UPN を読み取ります。",
+        "saltNote": "kinit はソルトを表示した後、意図的に失敗します。ソルトは最後のパスワード変更時のアカウントの UPN に従います。組み立てず、読み取ってください。",
+        "ktutilNote": "ktutil ではプロンプトごとに 1 行入力します。addent はアカウントのパスワードを尋ねます。",
+        "waiting": "ktutil のコマンドを得るには kvno と読み取ったソルトを入力してください。"
+      },
+      "spnMissing": "SPN が保存されていません。最初の手順でサービスのホスト名を設定してください。",
+      "realmUnexpected": "想定外のレルム {{realm}}: コマンドは作成されません。keytab のアップロードは可能です。",
+      "spnUnexpected": "保存された SPN {{spn}} は想定外です: コマンドは作成されません。",
+      "keytabReplace": "keytab を置き換える (任意)",
+      "keytabNoAes": "AES256 の鍵 (enctype 18) がないエントリがあります。端末は AES を要求します。",
+      "keytabRequired": "コマンドで作成した keytab ファイルを選択してください。",
+      "keytabUploaded": "keytab をアップロードしました。",
+      "keytabDelete": "keytab ファイルを、作成したコントローラーまたはホストから削除してください。アカウントのパスワードと同じ価値があります。",
+      "kerberosServed": "{{realm}} に Kerberos が提供されています。",
+      "readiness": "チェックリスト",
+      "ready": {
+        "xcep": "XCEP 有効",
+        "wstep": "WSTEP 有効",
+        "kerberos": "Kerberos 有効",
+        "library": "Kerberos ライブラリあり",
+        "spn": "SPN 設定済み",
+        "realmKey": "レルムの鍵を提供中",
+        "connector": "コネクタが有効で到達可能",
+        "templates": "自動登録テンプレートを提供",
+        "enabled": "プロファイル有効",
+        "served": "プロファイルに Kerberos を提供中"
+      },
+      "todo": "未完了",
+      "policyUrl": "端末から見えるアドレス",
+      "policyUrlHint": "SPN のホスト上の Kerberos ポリシーのアドレス。端末がプロキシを経由する場合は変更してください。保存はされません。",
+      "gpo": "グループ ポリシー",
+      "gpoWhere": "{{gpmc}} で、フォレストのコンピューターにリンクされた GPO を {{computer}} の下で編集します (ユーザー証明書は {{user}} の下)。",
+      "gpoPolicy": "{{enrollPolicy}}: {{model}} を {{enabled}} にし、上のアドレスを {{auth}} 認証で追加してから {{validate}} を実行し、{{autoFlag}} をチェックします。フォレストに独自のエンタープライズ CA がある場合は {{adPolicy}} を残してください。残さないとその CA への自動登録が止まります。",
+      "gpoAuto": "{{autoEnroll}}: {{model}} を {{enabled}} にし、{{renew}} と {{update}} をチェックします。これがないと Windows は何も要求しません。UCM には要求が一つも届かず、どちらの側にもエラーは出ません。",
+      "gpoRoots": "発行 CA のルートと UCM の HTTPS 証明書のルートを {{roots}} に配置します。",
+      "stationCheck": "端末を確認",
+      "station": {
+        "klist": "ドメインのメンバーで、管理者として PowerShell を実行: サービス名のチケット (AES256)。",
+        "gpupdate": "GPO をすぐに適用します。",
+        "pulse": "自動登録をすぐに開始します。",
+        "getCertificate": "GPO を使わない直接の要求。最初に提供される自動登録テンプレートを使います。"
+      },
+      "stationErrors": "端末で 0x803d0005: 鍵が一致しません (古い keytab、別のレルム、SPN なし)。UCM は監査に何も記録しません。0x803d0013: サーバーが要求を拒否しました。理由は監査ログにあります。自動登録では、イベント ビューアー > Windows ログ > アプリケーション を開き、ソース CertificateServicesClient-AutoEnrollment (イベント 6) と CertificateServicesClient-CertEnroll (イベント 13 と 82) を見てください。UCM による拒否はそこに 0x80090022 (NTE_SILENT_CONTEXT) として表示されます。",
+      "auditLink": "監査ログで拒否を見る"
+    },
+    "withdraw": {
+      "title": "Windows 登録を撤去",
+      "description": "登録プロファイルは残っていません。撤去すると XCEP、WSTEP、Kerberos がオフになり、サービスプリンシパル名が消去されます。",
+      "effects": "XCEP、WSTEP、Kerberos がオフになり、サービスプリンシパル名が消去されます。WSTEP をオフにするとリスナーの TLS 1.2 上限が解除され、リスナーが再読み込みされます。",
+      "action": "Windows 登録を撤去",
+      "confirm": "撤去",
+      "templatesIntro": "次のテンプレートにはまだ Windows 登録のフラグがあります。チェックしたテンプレートは両方のフラグを失います。フラグを残すテンプレートはチェックを外してください。",
+      "templatesNeedWrite": "テンプレートのフラグを消去するにはテンプレートへの書き込み権限が必要です。すべてのテンプレートがフラグを保持します。",
+      "noTemplates": "Windows 登録のフラグを持つテンプレートはありません。",
+      "losesCnPattern": "共通名パターンが削除されます",
+      "templatesLeft_one": "{{count}} 件のテンプレートにまだ Windows 登録のフラグがあります (自動登録を許可、または Active Directory からサブジェクトを構築)。",
+      "templatesLeft_other": "{{count}} 件のテンプレートにまだ Windows 登録のフラグがあります (自動登録を許可、または Active Directory からサブジェクトを構築)。",
+      "done": "Windows 登録を撤去しました",
+      "failed": "Windows 登録は撤去されませんでした"
     }
   },
   "adConnector": {
@@ -8497,7 +9267,8 @@
       "approved": "承認済み",
       "rejected": "却下",
       "recovered": "リカバリ済み",
-      "cancelled": "キャンセル"
+      "cancelled": "キャンセル",
+      "expired": "期限切れ"
     },
     "work": {
       "intent": "要求された秘密鍵を管理者が承認し、一度だけ回復します。",
@@ -8525,6 +9296,9 @@
       "certificate": "証明書",
       "recoveredBy": "回復した担当者",
       "recoveredOn": "回復日時",
+      "expiresDue": "{{due}}に期限切れ",
+      "expiredOn": "承認は {{date}} に期限切れ",
+      "validUntil": "承認の有効期限",
       "dialog": {
         "approveOne": "回復を承認",
         "approveMany": "回復を承認",
@@ -8542,7 +9316,8 @@
         "requested": "回復をリクエスト",
         "approved": "リクエストを承認",
         "rejected": "リクエストを却下",
-        "recovered": "鍵を回復"
+        "recovered": "鍵を回復",
+        "expired": "承認が期限切れ、鍵は未回復"
       },
       "toast": {
         "approvedOne": "リクエスト #{{id}} を承認しました",
@@ -9175,6 +9950,7 @@
       "smtp": "メール",
       "webhooks": "Webhook",
       "auto_renewal": "自動更新",
+      "strict_readers": "厳格な X.509 リーダー",
       "witness": {
         "smtp": {
           "not_configured": "未設定",
@@ -9192,6 +9968,11 @@
         "auto_renewal": {
           "enabled": "有効",
           "disabled": "無効"
+        },
+        "strict_readers": {
+          "ok": "拒否される保存済み証明書はありません",
+          "found_one": "更新または再発行が必要な保存済み証明書: {{count}} 件",
+          "found_other": "更新または再発行が必要な保存済み証明書: {{count}} 件"
         },
         "unavailable": "状態を取得できません"
       },
@@ -9633,7 +10414,35 @@
     "pageActions": "{{name}} のその他の操作",
     "pageActionsTitle": "ページの操作",
     "tableView": "表表示",
-    "chartView": "グラフ表示"
+    "chartView": "グラフ表示",
+    "stepDone": "完了",
+    "wizard": {
+      "close": "閉じる",
+      "previous": "前へ",
+      "next": "次へ",
+      "finish": "完了",
+      "keptNote": "各手順で保存した内容は、閉じても保存されたままです。",
+      "testFailed": "テストに失敗しました: {{message}}",
+      "fix": "修正",
+      "continueAnyway": "このまま続行"
+    }
+  },
+  "connectionTest": {
+    "reasons": {
+      "unreachable": "サーバーに接続できませんでした。",
+      "timeout": "サーバーが時間内に応答しませんでした。",
+      "tls": "TLS 接続に失敗しました（証明書またはプロトコル）。",
+      "auth": "認証情報が拒否されました。",
+      "secret_unreadable": "保存されたシークレットをこのノードで読み取れません。",
+      "record_create_failed": "プロバイダーがテストレコードの作成を拒否しました。",
+      "record_delete_failed": "テストレコードは作成されましたが、削除できませんでした。",
+      "loopback_blocked": "このアドレスはこのマシン上（ループバック）です。ここでホストされている CA を使用するには、ACME クライアント設定で「ループバック ACME CA を許可」を有効にしてください。",
+      "forbidden_target": "このアドレスはクラウドメタデータのエンドポイントであり、使用できません。",
+      "not_https": "ディレクトリ URL は https:// で始まる必要があります。",
+      "unresolvable": "サーバー名を解決できません。",
+      "failed": "テストに失敗しました。"
+    },
+    "answer": "応答: {{message}}"
   },
   "protocols": {
     "copyValue": "{{name}} をコピー",
@@ -9689,6 +10498,7 @@
       "aia_not_http": "caIssuers URL {{url}} は http ではありません",
       "authority_key_identifier": "authorityKeyIdentifier は keyIdentifier (発行 CA の SKI) のみを含みます",
       "bound_acme": "ACME はこの CA から発行します。このモードが拒否する名前は newOrder で拒否されます",
+      "bound_acme_devices": "ACME デバイス証明書はこの CA から発行されます。このモードは TLS サーバー証明書のみを発行するため、拒否されます",
       "bound_acme_profile": "ACME プロファイル {{name}} は {{days}} 日間で発行します",
       "bound_acme_profile_capped": "ACME プロファイル {{name}} は {{days}} 日間で発行します。このモードでは {{capped}} 日に制限されます (現在の上限は {{limit}} 日)",
       "bound_est": "EST はこの CA から発行します。/serverkeygen は拒否されます (鍵が CA のものになるため)",
@@ -9793,6 +10603,513 @@
       "root_validity_too_long": "ルート CA 証明書の有効期間は最大 25 年 (9132 日) です。この証明書は {{days}} 日です",
       "validity_too_long": "この種類の証明書の有効期間は最大 {{limit}} 日です。この証明書は {{days}} 日です",
       "validity_too_short": "この種類の証明書の有効期間は {{limit}} 日以上必要です。この証明書は {{days}} 日です"
+    }
+  },
+  "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "API キー"
+      },
+      "api_secret": {
+        "label": "API シークレット"
+      },
+      "api_base_url": {
+        "label": "API ベース URL（詳細設定）"
+      }
+    },
+    "custom_command": {
+      "create_command": {
+        "label": "TXT レコード作成コマンド",
+        "help": "/etc/ucm/dns-hooks 内のフックの名前に続けて引数を指定します（例: ucm-dns.sh --zone example.com）。レコードは環境変数 $RECORD_NAME / $RECORD_VALUE で渡されます。"
+      },
+      "delete_command": {
+        "label": "TXT レコード削除コマンド（任意）",
+        "help": "同じディレクトリのフックで、環境変数も同じです。空の場合はクリーンアップを行いません。"
+      },
+      "timeout_seconds": {
+        "label": "コマンドのタイムアウト（秒）"
+      },
+      "working_directory": {
+        "label": "作業ディレクトリ（任意）"
+      }
+    },
+    "ovh": {
+      "application_key": {
+        "label": "Application Key"
+      },
+      "application_secret": {
+        "label": "Application Secret"
+      },
+      "consumer_key": {
+        "label": "Consumer Key"
+      },
+      "endpoint": {
+        "label": "Endpoint"
+      }
+    },
+    "hetzner": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "console.hetzner.cloud > Project > Security > API Tokens"
+      }
+    },
+    "gandi": {
+      "api_key": {
+        "label": "API キー / PAT",
+        "help": "account.gandi.net のパーソナルアクセストークン"
+      }
+    },
+    "infomaniak": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "manager.infomaniak.com/v3/ng/accounts/token で取得します"
+      }
+    },
+    "scaleway": {
+      "api_token": {
+        "label": "API シークレットキー",
+        "help": "console.scaleway.com > IAM > API Keys > Secret Key"
+      }
+    },
+    "ionos": {
+      "public_prefix": {
+        "label": "パブリックプレフィックス",
+        "help": "IONOS API のパブリックプレフィックス（例: abc123）"
+      },
+      "api_key": {
+        "label": "API シークレット",
+        "help": "IONOS API シークレットキー"
+      }
+    },
+    "netcup": {
+      "customer_number": {
+        "label": "顧客番号",
+        "help": "Netcup の顧客番号"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "customercontrolpanel.de > Stammdaten > API"
+      },
+      "api_password": {
+        "label": "API パスワード",
+        "help": "API パスワード（ログインパスワードではありません）"
+      }
+    },
+    "inwx": {
+      "username": {
+        "label": "ユーザー名",
+        "help": "INWX のユーザー名"
+      },
+      "password": {
+        "label": "パスワード",
+        "help": "INWX のパスワード"
+      },
+      "shared_secret": {
+        "label": "2FA 共有シークレット",
+        "help": "2FA 用の TOTP 共有シークレット（任意）"
+      },
+      "sandbox": {
+        "label": "サンドボックスを使用",
+        "help": "テスト用にサンドボックス環境を使用します"
+      }
+    },
+    "bookmyname": {
+      "username": {
+        "label": "ハンドル",
+        "help": "BookMyName のハンドル（例: HANDLE-FREE）"
+      },
+      "password": {
+        "label": "パスワード",
+        "help": "ハンドルのパスワードまたはドメインの Authinfo"
+      }
+    },
+    "cloudflare": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "推奨。dash.cloudflare.com/profile/api-tokens で作成します"
+      },
+      "api_key": {
+        "label": "グローバル API キー（レガシー）",
+        "help": "API トークンを使用しない場合のみ使用します"
+      },
+      "email": {
+        "label": "E-mail（レガシー）",
+        "help": "グローバル API キーと併せて必要です"
+      }
+    },
+    "digitalocean": {
+      "api_token": {
+        "label": "パーソナルアクセストークン",
+        "help": "cloud.digitalocean.com/account/api/tokens で取得します"
+      }
+    },
+    "route53": {
+      "aws_access_key_id": {
+        "label": "アクセスキー ID",
+        "help": "AWS IAM アクセスキー ID"
+      },
+      "aws_secret_access_key": {
+        "label": "シークレットアクセスキー",
+        "help": "AWS IAM シークレットアクセスキー"
+      },
+      "aws_region": {
+        "label": "リージョン",
+        "help": "AWS リージョン（デフォルト: us-east-1）"
+      }
+    },
+    "gcloud": {
+      "project_id": {
+        "label": "プロジェクト ID",
+        "help": "Google Cloud のプロジェクト ID"
+      },
+      "service_account_json": {
+        "label": "サービスアカウント JSON",
+        "help": "サービスアカウントの JSON キーファイルの内容をすべて貼り付けてください"
+      }
+    },
+    "azure": {
+      "tenant_id": {
+        "label": "テナント ID",
+        "help": "Azure Portal > Azure Active Directory > 概要 にある Azure AD のテナント ID（ディレクトリ ID）"
+      },
+      "client_id": {
+        "label": "クライアント ID",
+        "help": "Azure Portal > アプリの登録 にあるアプリケーション（クライアント）ID"
+      },
+      "client_secret": {
+        "label": "クライアントシークレット",
+        "help": "アプリの登録 > 証明書とシークレット にあるクライアントシークレット"
+      },
+      "subscription_id": {
+        "label": "サブスクリプション ID",
+        "help": "Azure Portal > サブスクリプション にある Azure サブスクリプション ID"
+      },
+      "resource_group": {
+        "label": "リソースグループ",
+        "help": "DNS ゾーンを含むリソースグループ"
+      }
+    },
+    "linode": {
+      "api_token": {
+        "label": "パーソナルアクセストークン",
+        "help": "cloud.linode.com > Account > API Tokens (requires domains:read_write)"
+      }
+    },
+    "vultr": {
+      "api_key": {
+        "label": "API キー",
+        "help": "my.vultr.com > Account > API"
+      }
+    },
+    "godaddy": {
+      "api_key": {
+        "label": "API キー",
+        "help": "developer.godaddy.com > API Keys"
+      },
+      "api_secret": {
+        "label": "API シークレット",
+        "help": "GoDaddy API シークレット"
+      }
+    },
+    "namecheap": {
+      "api_user": {
+        "label": "API ユーザー",
+        "help": "Namecheap のユーザー名"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "namecheap.com > Profile > Tools > API Access"
+      },
+      "client_ip": {
+        "label": "クライアント IP",
+        "help": "許可リストに登録済みの IP アドレス"
+      },
+      "sandbox": {
+        "label": "サンドボックスを使用",
+        "help": "テスト用にサンドボックス環境を使用します"
+      }
+    },
+    "desec": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "desec.io > Account > Token Management"
+      }
+    },
+    "tencentcloud": {
+      "secret_id": {
+        "label": "SecretId",
+        "help": "Tencent Cloud API の SecretId"
+      },
+      "secret_key": {
+        "label": "SecretKey",
+        "help": "Tencent Cloud API の SecretKey"
+      }
+    },
+    "duckdns": {
+      "token": {
+        "label": "トークン",
+        "help": "DuckDNS のトークン（ログイン後に duckdns.org に表示されます）"
+      }
+    },
+    "freedns": {
+      "username": {
+        "label": "ユーザー名 / E-mail",
+        "help": "FreeDNS (afraid.org) のユーザー名または E-mail"
+      },
+      "password": {
+        "label": "パスワード",
+        "help": "FreeDNS (afraid.org) のパスワード"
+      }
+    },
+    "dynu": {
+      "api_key": {
+        "label": "API キー",
+        "help": "Dynu コントロールパネル > API 認証情報"
+      }
+    },
+    "dnsimple": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "dnsimple.com > Account > Access Tokens"
+      },
+      "account_id": {
+        "label": "アカウント ID",
+        "help": "URL または API で確認できる数値のアカウント ID"
+      }
+    },
+    "dnsmadeeasy": {
+      "api_key": {
+        "label": "API キー",
+        "help": "dnsmadeeasy.com > Config > Account Info"
+      },
+      "secret_key": {
+        "label": "シークレットキー",
+        "help": "HMAC シークレットキー"
+      }
+    },
+    "easydns": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "cp.easydns.com > User > API Keys"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "EasyDNS の API キー"
+      }
+    },
+    "dreamhost": {
+      "api_key": {
+        "label": "API キー",
+        "help": "panel.dreamhost.com > Web Panel API"
+      }
+    },
+    "cloudns": {
+      "auth_id": {
+        "label": "認証 ID",
+        "help": "ClouDNS API ユーザーの auth-id"
+      },
+      "auth_password": {
+        "label": "認証パスワード",
+        "help": "ClouDNS API の auth-password"
+      },
+      "sub_auth_id": {
+        "label": "サブ認証 ID",
+        "help": "任意: auth-id の代わりに sub-auth-id を使用します"
+      }
+    },
+    "domeneshop": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "domeneshop.no > My Pages > API"
+      },
+      "api_secret": {
+        "label": "API シークレット",
+        "help": "Domeneshop の API シークレット"
+      }
+    },
+    "porkbun": {
+      "api_key": {
+        "label": "API キー",
+        "help": "porkbun.com > Account > API Access"
+      },
+      "secret_api_key": {
+        "label": "シークレット API キー",
+        "help": "Porkbun のシークレット API キー"
+      }
+    },
+    "vercel": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "vercel.com > Settings > Tokens"
+      },
+      "team_id": {
+        "label": "チーム ID",
+        "help": "チームが所有するドメインの場合のみ: 設定に表示されるチーム ID（team_...）"
+      }
+    },
+    "bunny": {
+      "api_key": {
+        "label": "API キー",
+        "help": "bunny.net > Account Settings > API Key"
+      }
+    },
+    "alwaysdata": {
+      "api_key": {
+        "label": "API キー",
+        "help": "admin.alwaysdata.com > Profile > API Keys"
+      },
+      "account": {
+        "label": "アカウント名",
+        "help": "別のアカウントのトークンを使う場合のみ: そのアカウント名"
+      }
+    },
+    "corenetworks": {
+      "username": {
+        "label": "ユーザー名",
+        "help": "Core-Networks アカウントのユーザー名"
+      },
+      "password": {
+        "label": "パスワード",
+        "help": "Core-Networks アカウントのパスワード"
+      }
+    },
+    "checkdomain": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "checkdomain.de > API アクセス"
+      }
+    },
+    "netlify": {
+      "api_token": {
+        "label": "パーソナルアクセストークン",
+        "help": "app.netlify.com > User Settings > Applications > Personal access tokens"
+      }
+    },
+    "ns1": {
+      "api_key": {
+        "label": "API キー",
+        "help": "my.nsone.net > Account Settings > API Keys"
+      }
+    },
+    "constellix": {
+      "api_key": {
+        "label": "API キー"
+      },
+      "secret_key": {
+        "label": "シークレットキー",
+        "help": "Constellix ポータル > ユーザー管理 > API"
+      }
+    },
+    "rackspace": {
+      "username": {
+        "label": "ユーザー名"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "アカウント設定 > Rackspace API キー"
+      }
+    },
+    "powerdns": {
+      "server_url": {
+        "label": "サーバー URL",
+        "help": "例: http://pdns.example.com:8081"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "pdns.conf で設定: api-key=your-key"
+      }
+    },
+    "hostinger": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "hPanel > Account > API Token"
+      }
+    },
+    "hover": {
+      "username": {
+        "label": "ユーザー名 / E-mail"
+      },
+      "password": {
+        "label": "パスワード"
+      }
+    },
+    "namecom": {
+      "username": {
+        "label": "ユーザー名"
+      },
+      "api_token": {
+        "label": "API トークン",
+        "help": "name.com > アカウント > API トークン"
+      }
+    },
+    "epik": {
+      "api_key": {
+        "label": "API キー",
+        "help": "Epik > アカウント > API キー"
+      }
+    },
+    "hurricane": {
+      "password": {
+        "label": "DDNS キー",
+        "help": "dns.he.net > ゾーンの編集 > TXT レコードで DDNS を有効にする > 生成されたキーをコピー"
+      }
+    },
+    "mythicbeasts": {
+      "api_key": {
+        "label": "API キー"
+      },
+      "api_secret": {
+        "label": "API シークレット",
+        "help": "mythic-beasts.com > API Keys"
+      }
+    },
+    "rcodezero": {
+      "api_token": {
+        "label": "API トークン",
+        "help": "my.rcodezero.at > API トークン: ゾーンの読み取りと書き込みが可能なトークン（ACME 権限のみに限定されたものは不可）"
+      }
+    },
+    "rfc2136": {
+      "server": {
+        "label": "DNS サーバー",
+        "help": "権威 DNS サーバーの IP またはホスト名"
+      },
+      "port": {
+        "label": "ポート"
+      },
+      "zone": {
+        "label": "ゾーン",
+        "help": "DNS ゾーン（空の場合は自動検出）"
+      },
+      "tsig_key_name": {
+        "label": "TSIG キー名",
+        "help": "例: acme-update.example.com"
+      },
+      "tsig_key_secret": {
+        "label": "TSIG キーシークレット",
+        "help": "Base64 エンコードされた TSIG シークレット"
+      },
+      "tsig_algorithm": {
+        "label": "TSIG アルゴリズム"
+      }
+    },
+    "plesk": {
+      "server_url": {
+        "label": "Plesk サーバー URL",
+        "help": "Plesk パネルの URL（例: https://plesk.example.com:8443）"
+      },
+      "api_key": {
+        "label": "API キー",
+        "help": "ホスト対象の DNS ゾーンを管理する権限を持つ Plesk シークレットキー"
+      },
+      "verify_ssl": {
+        "label": "TLS 証明書を検証",
+        "help": "Plesk サーバーが信頼されていない自己署名証明書を使用している場合のみ無効にしてください"
+      },
+      "propagation_delay_seconds": {
+        "label": "DNS 伝播待機時間（秒）",
+        "help": "TXT レコード作成後、ACME 検証を開始するまでこの時間待機します"
+      }
     }
   }
 }

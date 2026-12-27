@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 from models import db, SystemConfig, Certificate, DnsProvider, AcmeClientOrder
 from services.acme.dns_providers import create_provider, get_provider_class, saved_credentials
+from services.acme.dns_providers.active24 import Active24DnsProvider
 from services.acme.dns_selfcheck import acme_allow_loopback_upstream
 from services.acme.jwk_thumbprint import jwk_thumbprint
 from services.acme import outbound
@@ -42,7 +43,7 @@ from utils.ca_profile import default_digest_for_key_type
 from utils.signing_hash import HASH_BY_NAME, signing_hash_for
 from utils.san_parse import strip_wildcard
 from services.acme.dns_txt_lock import txt_record_lock
-from services.acme.single_txt_value import apex_and_wildcard_refusal, keep_for_another_order, txt_lock_name
+from services.acme.single_txt_value import apex_and_wildcard_refusal, holds_one_value, keep_for_another_order, txt_lock_name
 from services.acme.order_lease import LEASE_LOST
 from services.acme import compromised_keys
 from utils.kept_keys import KEY_KEPT, key_kept
@@ -51,6 +52,24 @@ if TYPE_CHECKING:
     from models.acme_client_account import AcmeClientAccount
 
 logger = logging.getLogger(__name__)
+
+# Only exact, whole replies emitted by our ACTIVE24 provider are eligible for a
+# stable cleanup category. Unknown text, including API validation details, is
+# never copied into the client result, its log, or the order audit.
+_ACTIVE24_CLEANUP_REFUSALS = {
+    'ACTIVE24 DNS TXT value is still present after DELETE HTTP 404': 'TXT_STILL_PRESENT',
+    'ACTIVE24 DNS zone changed during cleanup': 'ZONE_CHANGED',
+    'No ACTIVE24 DNS zone is available for this domain': 'ZONE_UNAVAILABLE',
+    'Incomplete response from ACTIVE24 API (HTTP 206)': 'INCOMPLETE_LISTING',
+    'ACTIVE24 API timeout': 'API_TIMEOUT',
+    'ACTIVE24 API is unavailable': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 500)': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 502)': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 503)': 'API_UNAVAILABLE',
+    'ACTIVE24 API error (HTTP 504)': 'API_UNAVAILABLE',
+    'Invalid ACTIVE24 credentials': 'AUTH_FAILED',
+    'ACTIVE24 API rate limit reached': 'RATE_LIMITED',
+}
 
 AUTHZ_INVALID_USER_MSG = (
     'Authorization is invalid for this order. Delete it and request a new certificate.'
@@ -551,6 +570,7 @@ class AcmeClientService:
         resp = ssrf_protection.safe_request_get(
             self.directory_url,
             allow_loopback=acme_allow_loopback_upstream(),
+            keep_https=True,
             timeout=self._http_timeout(),
             verify=self.verify_ssl,
             headers={'User-Agent': self.session.headers.get('User-Agent', outbound.USER_AGENT)},
@@ -804,6 +824,7 @@ class AcmeClientService:
         resp = ssrf_protection.safe_request_post(
             url,
             allow_loopback=acme_allow_loopback_upstream(),
+            keep_https=True,
             json=jws,
             headers={
                 "Content-Type": "application/jose+json",
@@ -959,6 +980,7 @@ class AcmeClientService:
         response = ssrf_protection.safe_request_get(
             renewal_url,
             allow_loopback=acme_allow_loopback_upstream(),
+            keep_https=True,
             timeout=self._http_timeout(),
             verify=self.verify_ssl,
             headers=dict(self.session.headers),
@@ -2060,35 +2082,101 @@ class AcmeClientService:
         if order.challenge_type != 'dns-01' or not order.dns_provider_id:
             return True, "No cleanup needed"
         
-        dns_provider_model = db.session.get(DnsProvider, order.dns_provider_id)
+        try:
+            dns_provider_model = db.session.get(DnsProvider, order.dns_provider_id)
+        except Exception:
+            logger.warning("DNS cleanup could not look up the configured provider")
+            return False, "DNS provider lookup failed"
         if not dns_provider_model or dns_provider_model.provider_type == 'manual':
             return True, "Manual cleanup required"
-        
+
         try:
             credentials = saved_credentials(dns_provider_model)
+        except Exception as exc:
+            from utils.encryption import SecretUnreadable
+            if isinstance(exc, SecretUnreadable):
+                logger.warning("DNS provider %s credentials cannot be decrypted", dns_provider_model.id)
+                return False, f"DNS provider {dns_provider_model.id} credentials cannot be decrypted"
+            logger.warning("DNS cleanup could not load provider credentials")
+            return False, "DNS provider credentials could not be loaded"
+        try:
             provider = create_provider(dns_provider_model.provider_type, credentials)
-            
+        except Exception:
+            logger.warning("DNS cleanup could not initialize the provider")
+            return False, "DNS provider initialization failed"
+
+        try:
             challenges = order.challenges_dict
+            failed = []
+            attempted = set()
+            processed = kept = skipped = 0
+
+            def summary(failed_count):
+                # A successful provider reply can also confirm that the record is
+                # already absent; it does not prove that a DELETE took place.
+                return (f"DNS cleanup summary: {processed} processed, "
+                        f"{kept} left for another order, {skipped} without TXT value, "
+                        f"{failed_count} failed")
             for domain, challenge in challenges.items():
                 value = challenge.get('dns_txt_value')
                 if not value:
                     # Deleting by name alone would take other orders' values with it
                     logger.warning("DNS cleanup skipped for %s: no TXT value recorded", challenge['dns_txt_name'])
+                    skipped += 1
                     continue
-                with txt_record_lock(txt_lock_name(provider, challenge['dns_txt_name'])):
-                    if keep_for_another_order(provider, challenge['dns_txt_name'], getattr(order, 'id', None)):
-                        continue
-                    result = provider.delete_txt_record(
-                        domain=strip_wildcard(domain),
-                        record_name=challenge['dns_txt_name'],
-                        record_value=value,
-                    )
+                name = challenge['dns_txt_name']
+                lock_name = txt_lock_name(provider, name)
+                target = (lock_name,) if holds_one_value(provider) else (lock_name.lower().rstrip('.'), value)
+                if target in attempted:
+                    continue
+                try:
+                    with txt_record_lock(lock_name, required=True):
+                        if keep_for_another_order(provider, name, getattr(order, 'id', None)):
+                            attempted.add(target)
+                            kept += 1
+                            continue
+                        # Do not repeat an ambiguous deletion through an alias.
+                        attempted.add(target)
+                        try:
+                            result = provider.delete_txt_record(
+                                domain=strip_wildcard(domain), record_name=name, record_value=value)
+                        except Exception as exc:
+                            logger.warning("DNS cleanup of %s raised %s", name, type(exc).__name__)
+                            failed.append("DNS cleanup failed for " + name)
+                            continue
+                except Exception as exc:
+                    logger.warning("DNS cleanup stopped: TXT lock or order sharing check raised %s",
+                                   type(exc).__name__)
+                    reasons = [*failed, "DNS cleanup stopped: TXT lock or order sharing check failed"]
+                    if len(challenges) > 1:
+                        reasons.append(summary(len(failed) + 1))
+                    return False, "; ".join(reasons)
                 if isinstance(result, tuple) and not result[0]:
-                    logger.warning("DNS cleanup of %s failed: %s", challenge['dns_txt_name'], result[1])
-                    return False, result[1]
+                    refusal = "DNS cleanup refused for " + name
+                    if (dns_provider_model.provider_type == 'active24'
+                            and isinstance(provider, Active24DnsProvider)
+                            and len(result) > 1 and isinstance(result[1], str)):
+                        code = _ACTIVE24_CLEANUP_REFUSALS.get(result[1])
+                        if code:
+                            refusal += ': ACTIVE24 ' + code
+                    logger.warning("%s", refusal)
+                    failed.append(refusal)
+                elif not isinstance(result, tuple) or not result[0]:
+                    failed.append("DNS cleanup returned an invalid result for " + name)
+                else:
+                    processed += 1
+
+            if failed:
+                reasons = [*failed]
+                if len(challenges) > 1:
+                    reasons.append(summary(len(failed)))
+                return False, "; ".join(reasons)
             
+            if kept or skipped:
+                return True, (f"DNS cleanup completed: {processed} processed, "
+                              f"{kept} left for another order, {skipped} without TXT value")
             return True, "DNS records cleaned up"
             
-        except Exception as e:
-            logger.warning(f"DNS cleanup error: {e}")
-            return False, str(e)
+        except Exception:
+            logger.warning("DNS cleanup failed unexpectedly")
+            return False, "DNS cleanup failed unexpectedly"

@@ -181,7 +181,7 @@ describe('the ACME views', () => {
     at('/acme')
     const list = await screen.findByRole('tablist', { name: 'protocols.view' })
     expect(within(list).getAllByRole('tab').map((b) => b.id.replace('acme-view-tab-', ''))).toEqual([
-      'accounts', 'localorders', 'localdomains', 'eab', 'config', 'letsencrypt', 'letsencryptorders', 'upstream', 'dns', 'domains', 'history',
+      'accounts', 'localorders', 'localdomains', 'eab', 'devices', 'config', 'letsencrypt', 'letsencryptorders', 'upstream', 'dns', 'domains', 'history',
     ])
     await waitFor(() => expect(within(list).getByRole('tab', { name: /^acme\.views\.accounts/ })).toHaveTextContent('acme.views.accounts2'))
     expect(within(list).getByRole('tab', { name: /^acme\.views\.dns/ })).toHaveAccessibleDescription('acme.groups.client')
@@ -193,9 +193,11 @@ describe('the ACME views', () => {
   it('counts the views the server pages too, in their tab and in the head (orders, EAB credentials)', async () => {
     acmeService.getLocalOrders = vi.fn().mockResolvedValue({ data: { items: [], meta: { page: 1, per_page: 1, total: 22 } } })
     acmeService.listEabCredentials = vi.fn().mockResolvedValue({ data: [], meta: { total: 25 } })
+    acmeService.getDevices = vi.fn().mockResolvedValue({ data: { items: [], meta: { total: 7 } } })
     at('/acme?tab=eab')
     const list = await screen.findByRole('tablist', { name: 'protocols.view' })
     await waitFor(() => expect(within(list).getByRole('tab', { name: /^acme\.views\.localorders/ })).toHaveTextContent('acme.views.localorders22'))
+    await waitFor(() => expect(within(list).getByRole('tab', { name: /^acme\.views\.devices/ })).toHaveTextContent('acme.views.devices7'))
     expect(within(list).getByRole('tab', { name: /^acme\.views\.eab/ })).toHaveTextContent('acme.views.eab25')
     // The head says how many, never the view's name again
     expect(document.querySelector('.page-head')).toHaveTextContent('acme.eab.totalCount')
@@ -278,12 +280,13 @@ describe('a DNS provider test', () => {
     fireEvent.click(buttons[buttons.length - 1])
   }
 
-  it('shows a failed test answered 400 as an error with the server\'s message', async () => {
+  // This file's `t` returns the key alone: the server's message goes in the `answer` parameter
+  it('shows a failed test answered 400 as an error, its reason in words', async () => {
     apiClient.post.mockRejectedValueOnce(Object.assign(new Error('Invalid API token'), {
       status: 400, data: { type: 'urn:ucm:problem:connection-test-failed', details: { reason: 'auth' } },
     }))
     await testProvider()
-    await waitFor(() => expect(notificationSpies.showError).toHaveBeenCalledWith('Invalid API token'))
+    await waitFor(() => expect(notificationSpies.showError).toHaveBeenCalledWith('connectionTest.reasons.auth connectionTest.answer'))
     expect(apiClient.post).toHaveBeenCalledWith('/dns-providers/3/test')
     expect(notificationSpies.showSuccess).not.toHaveBeenCalled()
   })
@@ -291,7 +294,7 @@ describe('a DNS provider test', () => {
   it('shows a 200 that says success: false (an older node) as an error, never a pass', async () => {
     apiClient.post.mockResolvedValueOnce({ data: { success: false, message: 'Invalid API token' } })
     await testProvider()
-    await waitFor(() => expect(notificationSpies.showError).toHaveBeenCalledWith('Invalid API token'))
+    await waitFor(() => expect(notificationSpies.showError).toHaveBeenCalledWith('connectionTest.reasons.failed connectionTest.answer'))
     expect(notificationSpies.showSuccess).not.toHaveBeenCalled()
     expect(notificationSpies.showWarning).not.toHaveBeenCalled()
   })

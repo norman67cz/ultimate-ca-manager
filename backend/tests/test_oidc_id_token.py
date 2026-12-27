@@ -191,9 +191,9 @@ def test_bad_signature_forces_one_jwks_refresh_then_rejects(monkeypatch):
     {'aud': ['ucm-client', 'other-client']},
     {'aud': ['ucm-client', 'other-client'], 'azp': 'other-client'},
     {'azp': 'other-client'},
-    {'exp': int(time.time()) - 120},
-    {'iat': int(time.time()) + 3600},
-    {'nbf': int(time.time()) + 3600},
+    {'exp': lambda now: now - 120},
+    {'iat': lambda now: now + 3600},
+    {'nbf': lambda now: now + 3600},
     {'exp': float('nan')},
     {'nonce': 'wrong-nonce'},
 ])
@@ -205,9 +205,12 @@ def test_invalid_claims_are_rejected(monkeypatch, claim_updates):
         lambda *_args, **_kwargs: _Response({'keys': [_rsa_jwk(key)]}),
     )
 
+    now = int(time.time())
+    updates = {name: value(now) if callable(value) else value
+               for name, value in claim_updates.items()}
     with pytest.raises(OIDCValidationError):
         verify_id_token(
-            _token(key, _claims(**claim_updates)),
+            _token(key, _claims(**updates)),
             _provider(),
             'session-nonce',
             verify=True,

@@ -100,6 +100,8 @@ UCM auto-generates a self-signed certificate on first run.
 2. Select certificate from your CA
 3. Click **Apply Selected Certificate**
 
+Once a certificate is chosen, UCM compares the names of its subject alternative name with the names this interface is reached by: the address in the browser, the Base URL, `UCM_FQDN` (Docker) and `FQDN` (DEB and RPM packages). When one is not covered, a notice under the selector names it and **Apply Selected Certificate** asks a second confirmation, **Apply anyway**, which says when HSTS is on that browsers will refuse the connection with no option to continue. The check warns and never refuses (a certificate served behind a reverse proxy is not checked: the browser sees the proxy's certificate); the audit entry of the apply lists the names not covered. The apply offered after a certificate import makes the same check.
+
 The TLS listener reloads at once, without stopping the service (HA: a rolling restart): the gunicorn master replaces its workers, which load the new files. A renewal of the applied certificate does the same. The page shows *Renewed, not served yet* while the listener still presents another certificate than the one on disk; the service log says why a reload failed.
 
 **Or via files:**
@@ -243,6 +245,8 @@ Saved mTLS settings apply without a manual restart: the TLS listener reloads (in
 
 Configure SSO under **Settings → SSO**. UCM supports three SSO providers:
 
+*Setup wizard.* **Configure** on a protocol without a provider opens a wizard in five steps, in the safe order: the type and a preset (Microsoft Entra ID, Google, GitHub or another OpenID Connect provider; SAML by metadata URL or by hand; Active Directory, OpenLDAP or another directory); the values to declare at the provider and to copy from it, saved as a disabled provider, then checked by *Test connection*; a trial on that saved, disabled provider; role rules taken from the groups the trial received, with the default role and account creation; then the activation. The OIDC and SAML trial is *Test sign-in* below, the whole round trip with the IdP; the LDAP trial binds the service account, then reads a named user and their groups as *Test Mapping* does, without trying that user's password. For Entra, the wizard asks for the directory (tenant) ID as a GUID; `common`, `organizations` and several tenants are set in the full form. Each step saves when you click Next, closing keeps what was saved, and **Resume setup** on a disabled provider reopens the wizard where it stood, or at its exchange step once the page was reloaded. The activation asks for a confirmation when no trial succeeded, when no role rule exists, when an LDAP provider syncs the role at each login, when an OIDC or SAML provider has its role sync or rules set after the trial (until a new trial), and when the trial shows an administrator losing that role at their next sign-in: *Sync role on each login* can take an administrator's role away, but never from the last active administrator, as the trial then says. Options the wizard does not carry (request signing, several Entra tenants, enforced 2FA, the default provider) stay in the full form, reached by *Use the full form* at the first step or by **Edit**.
+
 **LDAP / Active Directory:**
 - Server URL, bind DN, search base, user/group filters
 - Group-to-role mapping (map AD groups to UCM roles)
@@ -286,7 +290,7 @@ Configure SSO under **Settings → SSO**. UCM supports three SSO providers:
 - *Sign authentication requests* signs each AuthnRequest with the key of the SP certificate (the HTTPS certificate or one held by UCM, RSA only); register that certificate at the IdP from the SP metadata first.
 - *NameID format* is asked of the IdP in each request and published in the metadata; *persistent* gives UCM a stable identifier, a transient NameID is never used to recognise the account.
 
-**Role mapping resolution:** when a user belongs to several groups that each match a mapping entry, the highest-privilege role wins (`admin` > `operator` > `auditor` > `viewer`); the order of the entries does not matter. This lets you map a broad access group to a low role and grant higher privileges through narrower groups. With at least one entry, a user no entry matches is refused at sign-in; without entries, new accounts get the provider's default role. On later logins the stored role is kept unless *Sync role on each login* is enabled. An account attached to several providers follows the rules of the provider of each sign-in, so its role is the one the provider of its last sign-in gave.
+**Role mapping resolution:** when a user belongs to several groups that each match a mapping entry, the highest-privilege role wins (`admin` > `operator` > `auditor` > `viewer`); the order of the entries does not matter. This lets you map a broad access group to a low role and grant higher privileges through narrower groups. With at least one entry, a user no entry matches is refused at sign-in; without entries, new accounts get the provider's default role. On later logins the stored role is kept unless *Sync role on each login* is enabled. The sync never demotes the last active administrator: the sign-in succeeds, the admin role is kept, and each such sign-in writes a warning to the server log and a `role_change_skipped` entry to the audit log (provider, mapped role, reason `last_active_admin`). An administrator removed from the admin group at the IdP therefore stays an administrator of UCM while they are the only one: create a second administrator, and the rule applies at their next sign-in. Active does not mean able to sign in: an administrator whose password is lost, or whose provider was deleted, still counts, and this guard does not cover that case. An account attached to several providers follows the rules of the provider of each sign-in, so its role is the one the provider of its last sign-in gave.
 
 **Diagnosing a refused sign-in:** a sign-in refused because no role mapping rule matches (`sso_unmapped` on the login page) or because the provider has neither rules nor a default role (`sso_no_default_role`) is recorded in the audit log as a `login_failure` (quick filter *Failed Logins*), and the server log has the same text as a warning. The entry gives:
 
@@ -373,6 +377,8 @@ The backup runs in the background, in the scheduler process. A backup done withi
 
 Settings > Backup shows the space the archives counted by retention take (the `ucm_backup_*.ucmbkp` files of the backup directory, or in HA every archive of the database) and sets a size ceiling for all of them, in MiB (0, the default, for none). Retention removes the oldest archives until the total fits and audits each removal by name. It never removes the archives it protects: on a single node, the newest archive that matches its validation record, up to 2 archives with no validation record, and the `backup_min_keep` newest archives not found altered (2 by default); in HA, the `backup_min_keep` newest archives. The total can therefore stay above the ceiling, and the screen, the log and the retention response say so. A manual backup removes nothing: its response carries a `warning` when the total is then above the ceiling, and the next retention applies it. Other archive files of the directory (an archive copied there by hand, a `.json.enc` archive) are neither counted nor removed by retention, and the screen gives their number. The ceiling travels in a backup archive with the other settings and comes back with a restore.
 
+Scheduled backups need a backup password: turning them on without one stored is refused, and **Clear** next to the password also turns them off. A schedule left on without a password by an earlier version makes no archive; the Backup section says so until a password is set.
+
 Backups, retention and restores take the same lock, so an archive never holds half of a restore: a manual backup started meanwhile waits up to 15 seconds, then answers 409; the scheduled one runs at the next minute.
 
 **Via command line (SQLite):**
@@ -410,7 +416,7 @@ A restore **replaces** the instance with the archive: for every section the arch
 - An archive written by an older version is repaired as the migrations repaired the source: legacy EAB keys, dead and `ldap_*` settings, SAML providers, group permissions, duplicated ACME renewal orders.
 - ACME client orders: a merge keeps the order here when it is further along, was renewed or is being finalized since the archive was taken; a replacement restores the archived one and names the certificate it gives up.
 - Revocations: a merge never lowers a revocation made here, final or a suspension, of a certificate or a CA, with or without its revocation record; an archive that revokes it for good replaces a suspension, and between two revocations of the same weight the earlier date stays.
-- Other revocations: a merge also keeps what was revoked or ended here after the archive was taken, whatever the archive says: SSH certificates (so the KRL still lists them), SSH hosts (renewals stay ended), cross-certificates, API keys, authentication certificates, deactivated ACME accounts, EAB credentials (revoked or consumed: a credential used here stays bound to its account) and DNS UPDATE keys. An archive can still revoke them; a credential used here and revoked in the archive comes back revoked and still bound. Key recovery requests recovered, rejected or cancelled here keep that state: a recovered key is not handed out again. Approval requests approved, rejected, expired or cancelled here, and SCEP requests approved or rejected here, keep that state too, with the certificate an approval issued: a merge never makes them pending again, so they are never approved a second time. An ACME account keeps the key it has here: a key changed after the archive was taken (RFC 8555 §7.3.5) is never replaced by the archived one. Only final states are kept: a state that can be switched back here, such as a disabled user account or WebAuthn key, follows the archive. A merge keeps no trace of a deletion either: a row deleted here (a revoked API key, a used EAB credential) comes back from the archive as it was there.
+- Other revocations: a merge also keeps what was revoked or ended here after the archive was taken, whatever the archive says: SSH certificates (so the KRL still lists them), SSH hosts (renewals stay ended), cross-certificates, API keys, authentication certificates, deactivated ACME accounts, EAB credentials (revoked or consumed: a credential used here stays bound to its account) and DNS UPDATE keys. An archive can still revoke them; a credential used here and revoked in the archive comes back revoked and still bound. Key recovery requests recovered, rejected or cancelled here keep that state: a recovered key is not handed out again; an approval keeps the earlier of its two deadlines, here and in the archive, and one expired here stays expired. Approval requests approved, rejected, expired or cancelled here, and SCEP requests approved or rejected here, keep that state too, with the certificate an approval issued: a merge never makes them pending again, so they are never approved a second time. An ACME account keeps the key it has here: a key changed after the archive was taken (RFC 8555 §7.3.5) is never replaced by the archived one. Only final states are kept: a state that can be switched back here, such as a disabled user account or WebAuthn key, follows the archive. A merge keeps no trace of a deletion either: a row deleted here (a revoked API key, a used EAB credential) comes back from the archive as it was there.
 - Every session is revoked and a restart is requested: no session begun before the restore is accepted after it, the restoring operator's included, on every node and whatever the session store (files, database or Redis). A restore is refused (409) while a backend migration, another restore or a backup is running.
 - In HA mode the other nodes refuse writes for the whole restore and restart in turn after it: see [HA.md](HA.md#restoring-a-backup).
 
@@ -1004,6 +1010,145 @@ View ACME accounts and orders in the ACME page, or via API:
 curl -k -b cookies.txt https://localhost:8443/api/v2/acme/accounts
 ```
 
+### ACME renewals without approval
+
+A policy that requires approval and governs issuance holds every order of the ACME server, renewals included: an
+ACME client that renews by itself then waits for an approver at each renewal, and its certificate expires when nobody
+answers. **Don't require approval for ACME renewals**, under **Require approval before issuance** in the policy form
+(`acme_renewal_without_approval` in the API), lets a renewal through. It is off by default and on existing policies.
+
+An order is a renewal when the newest certificate UCM's ACME server issued to the same ACME account, for the same
+names, under the same issuing CA and the same ACME profile (with the same template), meets all of these:
+
+- its account is active, and the certificate is neither revoked nor on hold;
+- it is still valid, and in the last third of its lifetime or in the renewal window UCM announces for it (ARI,
+  RFC 9773), whichever starts first: from about 32 days before the end of a 90-day certificate, 100 days before the
+  end of a 300-day one;
+- neither its order nor the new one asks for dates (`notBefore`, `notAfter`): a client that chooses the dates of its
+  certificates chooses when they end, so each of these orders waits for approval;
+- the CSR asks for the same subject as the CSR of the previous order (O, OU, C and the others, in the same order). The
+  common name (CN) is not compared: it can only be one of the names of the order. The key may change;
+- the CSR asks for no more than that previous CSR: no added key usage or extended key usage (what UCM grants by default
+  counts when a CSR asks for none; a template that sets them decides alone), the same TLS features (Must-Staple), no
+  added `ocspNoCheck`. Asking for less passes;
+- it has not exempted another order yet: one certificate lets one renewal through.
+
+Anything else waits for approval as before: a first certificate, a changed list of names, **a client that renews
+before that window**, a renewal after the certificate expired, or a case UCM cannot verify: a certificate of the same
+names that may have been the newest was deleted, or an issued order of these names was deleted (its account's next
+renewal of them then waits). With certificates of a few days, deleting the old ones can hold every renewal for about two
+weeks. The `replaces` field of an order grants nothing more. Set the client's renewal lead time
+within the window, or let it follow ARI.
+
+The application log says why such an order waits: search for `not exempt from approval as a renewal`. The line names the
+order, the previous certificate when there is one and, for a renewal that comes too early, the date from which it is
+exempt.
+
+**Traefik** does not read the lifetime of the certificate to choose when to renew: it assumes 90 days, and renews
+30 days before the end. For certificates of another lifetime, set `certificatesDuration` (in hours) on the resolver, for
+example `certificatesDuration: 720` for 30 days: it then renews 10 days before the end, within the window. Left
+at its default, Traefik renews a 30-day certificate at every daily check, and each order placed before the window waits for approval.
+
+Every matching policy that holds issuance must have the option: one without it still holds the order. A policy that
+also governs renewals always holds it, and the form then disables the option. The rules (validity, key types, names)
+apply as to any order. Turning the option on does not release the requests already waiting: decide them in
+**Approvals**. Each certificate issued this way is audited as `acme.order.approval_waived`, with the policy, the previous
+certificate and the new one; an order let through and then refused leaves no such entry.
+
+The option concerns UCM's own ACME server only. EST, SCEP and WSTEP requests are held as before, and the orders of the
+ACME proxy, issued by the upstream CA, are not subject to approval. Orders of attested devices (see below) never benefit
+from it: each of their certificates waits for approval, renewals included.
+
+Backups do not carry the orders of the ACME server. On a server rebuilt from a backup, the first renewal of each
+certificate waits for approval, whatever the option.
+
+### ACME device attestation (Apple devices)
+
+**ACME > Devices** issues certificates to Apple devices that prove, by an attestation of Apple, which device holds the
+key (`device-attest-01`, [draft-ietf-acme-device-attest](https://datatracker.ietf.org/doc/draft-ietf-acme-device-attest/)).
+The standard is still an IETF draft. The feature is off by default and covers the `apple` attestation format only.
+
+**Setting it up**
+
+1. Choose the issuing CA. A CA in CA/Browser Forum mode is refused: it issues TLS server certificates only. If the CA
+   later becomes unable to sign, device orders are refused; no other CA takes over.
+2. Choose an ACME profile when 90 days and client authentication do not suit. The template of the profile must grant
+   client authentication. The default ACME profile, chosen for servers, does not apply to devices.
+3. Add the devices, one by one or from a CSV file whose first line is `identifier,name` (then `san_email` and
+   `san_dns` if needed, several names separated by spaces; 1 MB and 5000 devices at most). The identifier is the serial
+   number or the UDID, compared character for character: keep its exact case. The name becomes the common name (CN) of
+   the certificates: 64 bytes at most in UTF-8, where an accented letter takes two.
+4. Turn the service on, and put the ACME certificate payload (`com.apple.security.acme`) in the MDM profile:
+
+| Key | Value |
+|-----|-------|
+| `DirectoryURL` | the device directory shown in the tab, `https://<host>/acme/device/directory` (https is required) |
+| `ClientIdentifier` | the serial number or UDID of the device, as in the list |
+| `KeyType` | `ECSECPrimeRandom` |
+| `KeySize` | `256` or `384` |
+| `HardwareBound` | `true` |
+| `Attest` | `true` |
+| `Subject` | required by Apple, ignored by UCM |
+| `SubjectAltName` | leave out |
+
+The device must reach that address and trust the TLS certificate of UCM: put its root CA in the same profile. If the ACME
+server is reached through another name, set the public URL of ACME.
+
+**Several nodes (HA)**. An older node does not know that a device account orders device certificates only. The service
+is therefore turned on once every running node is on 3.12 or later: until then the change is refused and the nodes to
+update are named. If an older node runs while the service is on (after a restore, or a node brought back), the device
+directory answers 503 and takes neither account, order nor attestation until that node is updated or stopped. Do not
+run an older node beside device accounts that exist already: it would treat them as ordinary ones.
+
+**What is checked**
+
+- The attestation chains to the Apple Enterprise Attestation Root CA, embedded in UCM, answers the challenge of this very
+  order, and names the serial number or UDID the order asks for.
+- The device is on the list and enabled, once its attestation is verified and again when the certificate is issued. An
+  unlisted device learns it only after its attestation: the list cannot be probed from outside. The refusal and the
+  number are in the audit log.
+- The key of the certificate is the attested key. Of the request, nothing but that key reaches the certificate; a name
+  it asks for that is neither the identifier of the device nor a name of its entry refuses it.
+
+A device whose attestation holds neither serial number nor UDID, which Apple omits under User Enrollment, cannot be
+identified and is refused.
+
+**What the device directory is for.** Apple's payload cannot send an external account binding, so this directory asks for
+none, even when the ordinary one requires it. An account created there orders device certificates only: no DNS name, no IP
+address, no pre-authorization, no use of the ACME proxy. An account created by the ordinary directory never orders a
+device certificate.
+
+Anyone who reaches the directory may register an account, so what an account may leave behind is bounded: the rate limit
+of the ACME server applies per address (addresses of the local network pass it by default, `RATE_LIMIT_TRUST_LAN`), and
+an account holds 10 open orders at most (`rateLimited` beyond). A purge runs every 6 hours: it deletes the orders that
+issued nothing once they expire, 7 days after they were placed, then the device accounts older than a day that are left
+without any order.
+
+**Afterwards**
+
+- Removing or disabling a device refuses its new orders and the ones still open. The certificates already issued stay
+  valid; the removal lists them and offers to revoke them.
+- A device may hold several certificates at once: **Revoke old certificate after renewal** does not apply to them.
+- Approval policies and policy rules apply, judged on the names UCM sets. If the entry changes between a request for
+  approval and the approval, the order is refused and the device orders again.
+- A backup carries the list and the settings. A restore puts back the devices as the archive holds them, a device disabled
+  or removed since included: check the list after restoring an older archive.
+
+**What is kept of an attestation.** The draft (section 7.3) asks servers to say how they handle attestation data. UCM
+reads the serial number, the UDID, the freshness code and the public key, only to authorize the order. It keeps the
+SHA-256 fingerprint of the attested key and the format with the order, neither stores nor logs the rest (the operating
+system version of the security processor, for example), and shares none of it.
+
+The serial number or UDID an order names is personal data of its own, kept with or without a certificate:
+
+- in the order and its authorization: until the purge that follows the expiry of the order (7 days) when nothing was
+  issued; for as long as the order or its account is not deleted when it issued a certificate;
+- in the approval request, when a policy held the order;
+- in the audit log, for the retention set for that log: without limit by default.
+
+Removing the device from the list erases none of them. The serial number or UDID stays out of the certificate unless **Put the serial number or UDID in
+the certificate** is ticked: every server the device signs in to could read it.
+
 ### ACME client: HTTP-01 challenges
 
 UCM serves the HTTP-01 file of its own pending orders at
@@ -1067,6 +1212,15 @@ curl -k -X PATCH -H "Authorization: Bearer $UCM_API_KEY" -H "Content-Type: appli
   -d '{"preferred_chain":"ISRG Root X1"}' \
   https://localhost:8443/api/v2/acme/client/accounts/<id>
 ```
+
+### ACME proxy: setup dialog
+
+**ACME → Set up the proxy** (any view of the ACME client, `write:acme`) sets up the proxy in four steps. Each step saves when you press **Next**, with the same API calls as the other ACME views, so closing the dialog keeps what was saved and opening it again picks it up.
+
+1. **DNS provider**: an existing provider, or a new one (created, then tested). The manual provider writes no TXT record and is not offered. On a failed test, **Fix** keeps the step and **Continue anyway** moves on.
+2. **Domains**: each new zone is tested with that provider, then added. A zone already served by another provider is kept and the proxy uses that provider for it. DuckDNS, Hurricane Electric and FreeDNS hold one TXT value per name: wildcards are off by default for them.
+3. **Upstream CA account**: an existing account, or a new one from a preset (Let's Encrypt production by default, Let's Encrypt staging, ZeroSSL, Google Trust Services, HARICA, another CA). The account is tested, created, registered with the CA (its terms of service, when the CA publishes them, must be accepted), then put on the proxy: on `/acme/proxy/directory` when no account holds that path, else on its own path `/acme/proxy/<slug>/directory`.
+4. **Clients**: the proxy directory URL and ready-to-copy configurations for certbot, acme.sh and Traefik. When the ACME server of UCM requires EAB, they carry `<EAB_KID>` and `<EAB_HMAC>`, to replace with credentials of the **EAB** view.
 
 ### ACME proxy: DNS UPDATE listener (RFC 2136)
 
@@ -1161,6 +1315,8 @@ The audit log entry gives the cause in the field `reason` of its details:
 
 ### SCEP Administration
 
+**SCEP setup**, at the head of the SCEP profiles, connects Microsoft Intune (Windows, iOS/iPadOS), another MDM or a network device in one dialog: the Entra app registration for Intune, created then tested, the profile with its CA, template and challenge (generated by default, 30 days at most under the global challenge validity), then the values to report on the other side: the URL for each platform, the Root Certificate and its SHA-1 thumbprint, the template's key usages and validity, the trusted certificates as DER `.cer` and, for a device, a Cisco IOS snippet. Enabling SCEP and changing the challenge validity are global settings, offered there and saved only on a click. **Values to report**, in a profile's detail, shows the sheet of any profile.
+
 A renewal is a RenewalReq, or a PKCSReq signed by a valid certificate issued through the same SCEP endpoint: both are checked as renewals (subject and SANs kept, signer not revoked, expired, superseded or of a Windows enrollment profile) and replace the old certificate, a PKCSReq still needs the endpoint's challenge, expired or not, and Intune-bound profiles treat a PKCSReq as a new enrollment. Each certificate issued or renewed without manual approval is audited (`certificate.issued`, `certificate.renewed`) with the profile and whether the request was encrypted to the RA or to the CA; a renewal of a certificate stored here, refused once the request is authenticated (renewal checks, policy, names, issuance), is audited (`certificate.renewed`, failed) with the reason, as on WSTEP.
 
 View pending SCEP requests in the SCEP page, or via API:
@@ -1205,7 +1361,7 @@ dnf install -y krb5-devel gcc python3-devel
 pip install pyspnego[kerberos]
 ```
 
-For a DEB/RPM install, run `pip install` inside `/opt/ucm/venv` (e.g. `/opt/ucm/venv/bin/pip install pyspnego[kerberos]`) as the `ucm` user; a package upgrade reinstalls it, and also installs it in place of a `requests-kerberos` or `pykerberos` (from `pywinrm[kerberos]`) added by hand to a 2.x venv. The Docker images ship it.
+For a DEB/RPM install, run `pip install` inside `/opt/ucm/venv`, which belongs to root (e.g. `sudo /opt/ucm/venv/bin/pip install pyspnego[kerberos]`); a package upgrade reinstalls it, and also installs it in place of a `requests-kerberos` or `pykerberos` (from `pywinrm[kerberos]`) added by hand to a 2.x venv. The Docker images ship it.
 
 ```bash
 systemctl restart ucm
@@ -1213,7 +1369,7 @@ systemctl restart ucm
 
 In FIPS mode the binding follows the rule of the Microsoft CA connections below: the service key decrypts each client ticket in the Kerberos library, so both Kerberos endpoints (XCEP and WSTEP) answer `503` and the policy stops offering the binding unless UCM accepts that library: on RHEL only with the `FIPS:AD-SUPPORT` crypto subpolicy (Red Hat asks you to consult your FIPS auditor before enabling it), and a recent krb5 there computes its HMACs in a private OpenSSL context outside the module, so the choice rests on what your auditor accepts. With the Docker images, whose library does its own cryptography, renew certificates through the Certificate policy (`/ADPolicyProvider_CEP_Certificate/service.svc`, mutual TLS against the profile's CA) and enroll the first time over the UsernamePassword binding; the profiles show the reason, and the FIPS readiness check lists the profiles the binding serves (enabled, with a realm and a key for it, in their own keytab or the served file) under `kerberos.acceptor_outside_fips`.
 
-Once installed, `gssapi`/`spnego` are importable and the warning clears without any further configuration. The same extra serves the Kerberos authentication of a Microsoft CA connection (certsrv and the WinRM admin channel); `requests-kerberos` and `pykerberos` are no longer used.
+Once installed, `gssapi`, `krb5` and `spnego` are importable (the check requires all three: `gssapi` alone is not enough) and the warning clears without any further configuration. The same extra serves the Kerberos authentication of a Microsoft CA connection (certsrv and the WinRM admin channel); `requests-kerberos` and `pykerberos` are no longer used.
 
 ### Microsoft CA connections: Kerberos
 
@@ -1225,7 +1381,7 @@ A connection with the **Kerberos** method signs in to the CA web enrollment (`/c
 
 ### Windows enrollment profiles: one per realm
 
-A **profile** is the enrollment setup of one Active Directory realm: its issuing CA and policy CA, the templates it offers, its AD connector, its keytab and its required AD group. One profile per realm (each AD domain is a realm): N realms need N profiles. One profile is the **default**: it cannot be deleted (disable it instead), and the UsernamePassword binding is served by it alone. The shared UsernamePassword accounts (`xcep_username`, `xcep_password`, `wstep_username`, `wstep_password`) therefore belong to the default profile: the API refuses them on any other profile (400) and the editor shows them for the default one only. A new installation has no default profile until one is designated. While no profile is the default, the profile editor offers **Default profile**, on a new profile or a saved one, and shows the shared accounts as soon as it is checked; the API takes `"is_default": true` in the same case, on `POST /api/v2/windows-profiles` or `PUT`/`PATCH /api/v2/windows-profiles/{id}`. Once a profile is the default, the box is no longer offered and the API refuses another designation with 409 naming the default profile; of two designations made at the same moment, one wins and the other gets that 409. The default is neither withdrawn nor moved to another profile this way (`"is_default": false` on it is refused with 409). The import of a keytab held by a 2.x installation at its first start also makes one, and an installation upgraded from 2.x already has one.
+A **profile** is the enrollment setup of one Active Directory realm: its issuing CA and policy CA, the templates it offers, its AD connector, its keytab and its required AD group. One profile per realm (each AD domain is a realm): N realms need N profiles. One profile is the **default**: it cannot be deleted while another profile remains (disable it instead), and the UsernamePassword binding is served by it alone. The last profile, default or not, is deleted like any other (see [withdrawing Windows enrollment](#withdrawing-windows-enrollment)). The shared UsernamePassword accounts (`xcep_username`, `xcep_password`, `wstep_username`, `wstep_password`) therefore belong to the default profile: the API refuses them on any other profile (400) and the editor shows them for the default one only. A new installation has no default profile until one is designated. While no profile is the default, the profile editor offers **Default profile**, on a new profile or a saved one, and shows the shared accounts as soon as it is checked; the API takes `"is_default": true` in the same case, on `POST /api/v2/windows-profiles` or `PUT`/`PATCH /api/v2/windows-profiles/{id}`. Once a profile is the default, the box is no longer offered and the API refuses another designation with 409 naming the default profile; of two designations made at the same moment, one wins and the other gets that 409. The default is neither withdrawn nor moved to another profile this way (`"is_default": false` on it is refused with 409). The import of a keytab held by a 2.x installation at its first start also makes one, and an installation upgraded from 2.x already has one.
 
 - **Routing.** A Kerberos request is served by the profile whose realm is the realm of the authenticated principal, compared exactly and case-sensitively, as a KDC does (RFC 4120). Realms are stored in capitals (`CORP.EXAMPLE`); two profiles cannot hold the same realm. There is no fallback: the default profile never serves the realm of another profile. The Certificate bindings, policy discovery (`/ADPolicyProvider_CEP_Certificate/service.svc`) and renewal, are served by the profile recorded on the presented certificate (see the renewal section below).
 - **One keytab per profile, one file for the acceptor.** Upload each profile's keytab in its editor (or `POST /api/v2/windows-profiles/{id}/keytab`). UCM composes the entries of every profile's keytab into the single file the Kerberos acceptor reads, and rewrites it whenever a keytab is uploaded or a profile that held one is deleted; there is no file to merge by hand. Every entry must be `HTTP/<SPN host>@<realm of the profile>`; the editor lists the entries of the selected file by realm before it is stored, and the server refuses a file with an entry outside the profile's realm (400). Set the realm of each profile yourself: Kerberos is refused for a profile without one, and the realm that a profile left empty takes by itself (that of its enabled connector, else of the SPN, else the single realm of its keytab) is only a convenience for an upgraded installation.
@@ -1233,6 +1389,8 @@ A **profile** is the enrollment setup of one Active Directory realm: its issuing
 - **Disabled profiles keep their keys.** A disabled profile's keys stay in the composed file, so that its machines authenticate and are refused by realm, and audited, instead of failing with a bare 401.
 
 #### Setting up a forest, step by step
+
+**Settings → Windows Autoenrollment → Add a forest** runs these steps in one wizard of five steps (shared settings, AD connector, profile, keytab, stations): it composes the domain controller commands from the service name, the realm and the service account typed, uploads the keytab after a dry run, and describes the GPO and the checks of a station. The steps below do the same by hand.
 
 Before the steps:
 
@@ -1242,11 +1400,11 @@ Before the steps:
 
 1. **Install the Kerberos library** (above) once per UCM, then enable Kerberos and set the SPN in the shared settings. Windows clients must reach UCM by the host name of that SPN.
 2. **Create the AD connector** (**Settings → Active Directory → Add connector**): servers, bind account and a base DN that names the domain with DC components (`DC=corp,DC=example`). The realm of the forest comes from it. **Test** the connector: the domain SID is read then.
-3. **Create the service account and register the SPN** in the forest: `setspn -S HTTP/ucm.example.com CORP\svc-ucm`, then export a keytab for `HTTP/ucm.example.com@CORP.EXAMPLE` (`ktpass`, or `ktutil` when the account must not be modified). Check it with `kinit` and `kvno -k` on a Linux host. The keytab of each forest holds only that forest's key.
+3. **Create the service account and register the SPN** in the forest, on a domain controller in PowerShell as a domain administrator: `New-ADUser -Name svc-ucm -SamAccountName svc-ucm -AccountPassword (Read-Host -AsSecureString -Prompt 'Password') -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true -KerberosEncryptionType AES256`, then `setspn -S HTTP/ucm.example.com svc-ucm`, then `ktpass /out ucm-CORP.EXAMPLE.keytab /princ HTTP/ucm.example.com@CORP.EXAMPLE /mapuser svc-ucm@CORP.EXAMPLE +rndPass /crypto AES256-SHA1 /ptype KRB5_NT_PRINCIPAL`. ktpass gives the account a random password and rewrites its UPN to the service name, so the account serves this one service; it prints the key in clear, so keep its output private, and each run changes the key (upload the last file). For an account that must not be modified, use `ktutil` with the salt read from the KDC (the wizard gives the commands). The keytab of each forest holds only that forest's key.
 4. **Add the profile** (**Settings → Windows Autoenrollment → Add profile**): name, realm in capitals, the connector of step 2, the issuing CA, the templates to offer, and optionally the AD group the requester must belong to, which replaces the one the template requires. Membership counts at any depth and includes the requester's primary group (`primaryGroupID`, which Active Directory leaves out of `memberOf`): Domain Users for a user account, Domain Computers for a computer account, or a group that contains it.
 5. **Upload the keytab** of step 3 in the profile. The checklist of the editor turns green once the realm, issuing CA, keytab, connector and templates are set; the list flags a profile whose keytab is missing, whose connector fails, or whose realm differs from the domain of its connector.
 6. **Repeat** steps 2 to 5 for each forest. No trust between the forests is needed, and a profile only serves its own realm. In a forest, only the domain whose account holds the SPN is served, and clients of the forest's other domains are refused (see below). Domains linked by trusts and child domains of a forest have not been tested.
-7. **Check** from a domain-joined client of each forest: `Get-Certificate -Url <Kerberos policy URL> -Template <template>`, or wait for the GPO. Automatic enrollment needs the Windows autoenrollment policy enabled on the client (group policy **Certificate Services Client - Auto-Enrollment**): with the policy server registered but that policy off, Windows reads the policy and requests nothing, with no error on either side. A GPO that sets the enrollment policy servers and names UCM alone replaces the list of the clients: the Active Directory enrollment policy (`ldap:`) is no longer used while it applies, and autoenrollment from the AD CS CA of the forest stops. To keep both, list the entry **Active Directory Enrollment Policy** in the GPO next to UCM.
+7. **Check** from a domain-joined client of each forest: `Get-Certificate -Url <Kerberos policy URL> -Template <template>`, or wait for the GPO. Automatic enrollment needs the Windows autoenrollment policy enabled on the client (group policy **Certificate Services Client - Auto-Enrollment**) and the box **Enable for automatic enrollment and renewal** checked on the UCM entry of the enrollment policy servers: with the policy server registered but that policy or that box off, Windows asks for nothing: no request reaches UCM, and no error on either side. A GPO that sets the enrollment policy servers and names UCM alone replaces the list of the clients: the Active Directory enrollment policy (`ldap:`) is no longer used while it applies, and autoenrollment from the AD CS CA of the forest stops. To keep both, list the entry **Active Directory Enrollment Policy** in the GPO next to UCM.
 8. **Requests built by a script.** The autoenrollment request, signed with SHA-1 inside its CMC envelope, is served; a PKCS#10 sent alone and signed with SHA-1 (the default of `certreq -new` with a CSP) is refused (`CSR signed with an unsupported hash algorithm (sha1); use SHA-256 or stronger`). Put `HashAlgorithm = sha256` in the `certreq` INF file.
 
 The CA that Kerberos clients see is the policy CA of the profile that serves them; the policy and enrollment URLs are the same for every profile. The policy identifier and the template identifiers that clients cache belong to the profile: they are set when the profile is created and never change, so changing its policy CA or issuing CA does not change them, and a request naming a template identifier announced before the change is issued by the new CA. Windows keeps the policy it read for up to 8 hours (`nextUpdateHours`): until it reads it again, `certreq` still shows the former CA, while the new CA issues. Two profiles never share a policy identifier, even on the same CA. The default profile of an installation upgraded from 2.254 keeps the identifiers 2.254 served (derived from its XCEP CA, or from its WSTEP CA when XCEP had none), and a backup carries them with the profile.
@@ -1256,6 +1414,9 @@ The CA that Kerberos clients see is the policy CA of the profile that serves the
 | Case | What the client gets | Where the reason is |
 | --- | --- | --- |
 | No keytab of any profile holds a key for that realm (no profile, or its profile has no keytab and no other keytab carries its realm) | A 401 Negotiate challenge: the client's authentication fails and nothing reaches the profile logic | The service log only (`no key for this realm`), **no audit entry**. For a profile that exists, `kerberos_refusal` in `GET /api/v2/windows-profiles/{id}` says `no key for realm ...` |
+| The keytab holds keys of that realm, but not the key version of the ticket (the account's password was reset after the keytab was made, by a second `ktpass` for instance) | A 401 Negotiate challenge; Windows shows `0x803d0005` | The service log only (`uses key version N, newer than the keytab (M): the keytab is older than the key of the KDC`), no audit entry: upload a new keytab |
+| The keytab holds keys of that realm, but none for the service principal the ticket names (the client asked for an alias or another name whose SPN sits on another account) | A 401 Negotiate challenge | The service log only (`no key for principal HTTP/...@REALM in the keytab`), no audit entry: register the SPN on the account of the keytab, or add that account's keytab |
+| The ticket uses a key version older than any in the keytab (the client still holds a ticket from before the keytab was replaced) | A 401 Negotiate challenge | The service log only (`the client holds a ticket of an older key`), no audit entry: run `klist purge` on the client, or wait for its ticket to expire |
 | The client realm differs from the realm of the key that accepted the ticket | A 401 Negotiate challenge | The service log only (`client realm ... does not match the realm ... of the key that accepted it`), no audit entry |
 | A key of that realm is served but no profile has the realm (a keytab that carries several realms, or a keyed profile whose realm is not set), the profile is disabled (its keys stay in the composed keytab), or the principal names no realm | HTTP 400 with the SOAP fault `The requester's realm is not served` | The audit entry `windows_enrollment.refused` |
 | The profile has no realm (the default profile after an upgrade that could not name one) | Kerberos is not advertised in the policy and is refused | The profile screen, `kerberos_refusal` in `GET /api/v2/windows-profiles/{id}` |
@@ -1269,7 +1430,7 @@ Windows shows its own error for a SOAP fault (for example `WS_E_ENDPOINT_FAULT_R
 Every certificate issued over WSTEP (Kerberos, UsernamePassword, Certificate binding, deferred approval) records the profile that issued it. A `wstep` certificate recording none, issued before profiles existed, belongs to the default profile.
 
 - **Certificate binding.** The renewal is served by the profile recorded on the presented certificate, under that profile's issuing CA, whatever the state of the default profile. It is refused when that profile was deleted or is disabled, when the certificate was not issued through Windows enrollment, or when it comes neither from the profile's issuing CA nor from a former CA the profile lists (see **Change of the issuing CA** below). Each refusal of a certificate stored here is audited (`certificate.renewed`, failed) with the profile and the reason; the renewed certificate records the same profile.
-- **Policy discovery by certificate.** `/ADPolicyProvider_CEP_Certificate/service.svc` gives the policy to a client that authenticates with its TLS client certificate, under the rules of the Certificate binding: the certificate is stored here, was issued through Windows enrollment under an enabled profile, is not revoked, expired or superseded, and comes from the profile's issuing CA or a former CA it lists. The client reads the templates of that profile, announced for key-based renewal: this URL renews only. The renewal keeps the subject and SAN of the certificate, signs the request with its key, and Windows archives the old certificate. A refusal of a certificate stored here is audited (`windows_enrollment.refused`); a client without a certificate is only logged. When the issuing CA of the profile is revoked, itself or up its chain, this URL, the Kerberos URL and the UsernamePassword URL answer `503` naming that CA instead of the policy, and audit the refusal. In the GPO (**Certificate Services Client - Certificate Enrollment Policy**), add this URL with the authentication type **X.509 Certificate** and priority 1, next to the URL of first enrollment (Username/Password or Kerberos) with a higher number such as 10: Windows tries the lowest number first. This URL serves the policy of the profile recorded on the certificate, the Kerberos URL that of the requester's realm and the UsernamePassword URL that of the default profile only, so outside the default profile this URL and the UsernamePassword URL give two policy identifiers. It needs what the TLS renewal needs (next point): mTLS on, or a reverse proxy that requests the client certificate on this path and forwards it (`SSL_CLIENT_CERT` with `SSL_CLIENT_VERIFY=SUCCESS`) from a trusted proxy address; without either, every client is refused, and the settings tab warns while mTLS is off. In HA it needs no address affinity. For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the same policy ID on this URL's entry and on the entry of first enrollment, so both must serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (`NTE_SILENT_CONTEXT`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy, Windows reads the policy and requests nothing; `certreq -machine -q -enroll -cert <thumbprint> renew` renews in either case.
+- **Policy discovery by certificate.** `/ADPolicyProvider_CEP_Certificate/service.svc` gives the policy to a client that authenticates with its TLS client certificate, under the rules of the Certificate binding: the certificate is stored here, was issued through Windows enrollment under an enabled profile, is not revoked, expired or superseded, and comes from the profile's issuing CA or a former CA it lists. The client reads the templates of that profile, announced for key-based renewal: this URL renews only. The renewal keeps the subject and SAN of the certificate, signs the request with its key, and Windows archives the old certificate. A refusal of a certificate stored here is audited (`windows_enrollment.refused`); a client without a certificate is only logged. When the issuing CA of the profile is revoked, itself or up its chain, this URL, the Kerberos URL and the UsernamePassword URL answer `503` naming that CA instead of the policy, and audit the refusal. In the GPO (**Certificate Services Client - Certificate Enrollment Policy**), add this URL with the authentication type **X.509 Certificate** and priority 1, next to the URL of first enrollment (Username/Password or Kerberos) with a higher number such as 10: Windows tries the lowest number first. This URL serves the policy of the profile recorded on the certificate, the Kerberos URL that of the requester's realm and the UsernamePassword URL that of the default profile only, so outside the default profile this URL and the UsernamePassword URL give two policy identifiers. It needs what the TLS renewal needs (next point): mTLS on, or a reverse proxy that requests the client certificate on this path and forwards it (`SSL_CLIENT_CERT` with `SSL_CLIENT_VERIFY=SUCCESS`) from a trusted proxy address; without either, every client is refused, and the settings tab warns while mTLS is off. In HA it needs no address affinity. For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the box **Enable for automatic enrollment and renewal** checked on this URL's entry and on the entry of first enrollment; the same policy ID on this URL's entry and on the entry of first enrollment, so both must serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (`NTE_SILENT_CONTEXT`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy or that box, Windows asks for nothing: no request reaches UCM, and no error shows on either side; `certreq -machine -q -enroll -cert <thumbprint> renew` renews in either case.
 - **Durations under a day.** Windows enrollment issues an hour at least: a profile is not shorter than an hour, and a template shorter than that is announced by XCEP and issued by WSTEP for an hour. The profile form, and the answers of the profile routes in `meta.notices`, name each offered template raised this way; the audit entry of the issuance or renewal (the approval's, for a request held for approval) gives the template's duration, the hour it was raised to and, when less was issued, the duration applied. A policy's validity cap and the expiry of the issuing CA apply after the floor, so WSTEP may still issue less than an hour. XCEP announces neither: a policy can depend on the names of a request, and XCEP answers before any request is made; the CA's expiry shortens only the certificate issued, XCEP announcing the template's period as AD CS does. Windows treats a certificate with less than an hour left as expired, and autoenrollment renews it over the Certificate URL only within the renewal period, a fifth of its duration. Under about 5 hours that period never opens before the last hour, so autoenrollment never renews such a certificate: enroll it again over the first-enrollment URL (Username/Password or Kerberos) or by a script. Above, autoenrollment renews only if one of its cycles (every 8 hours, and at logon) falls between the start of the renewal period and the last hour; Microsoft recommends a renewal period of more than 8 hours. The 5-hour threshold is deduced from two measurements, a one-hour certificate never renewed and a six-hour one renewed, not measured between them.
 - **What is checked again.** Only the SID of the certificate, by the connector of its profile: an enabled connector of the SID's domain (or of a domain not read yet) must still find the account; a profile without enabled connector, or whose connector is of another domain, keeps the SID as it is. Group membership is not checked again: a computer or user removed from the group keeps renewing until its certificate is revoked, so revoke it when you remove it.
 - **TLS client certificate.** The listener trusts the mTLS CA (**Settings → mTLS**) and, for Windows renewal and policy discovery only, the former CAs the profiles list (below). Renewal and policy discovery with the TLS client certificate therefore work only for a certificate issued under the mTLS CA (the CA or a CA under it) and for a certificate of a listed former CA; it is refused otherwise, for renewal with `Certificate renewal over TLS is served only for a certificate issued under the mTLS trusted CA, or by a former CA its profile lists; renew over the Kerberos binding` and for policy discovery with `Policy discovery over TLS is served only for a certificate issued under the mTLS trusted CA, or by a former CA its profile lists`, as is mTLS authentication on EST for such a certificate. The other profiles renew over Kerberos (or behind a proxy that terminates TLS and forwards the verified certificate). A certificate that the listener does not trust is refused during the TLS handshake, before UCM sees a request: nothing is audited by UCM. To tell in advance, compare the issuing CA of the certificate (its Windows profile is shown in the certificate detail) with the mTLS CA.
@@ -1313,6 +1474,25 @@ When a save of an AD connector (**Settings → Active Directory**) changes the d
 Nothing is refused at the moment of serving: a profile whose realm differs from the domain of its connector (for example after the connector was disabled and the realm came from the SPN) keeps serving. The profile list and the editor flag it (`connector_domain_mismatch`), and the setup checklist of the editor warns.
 
 ---
+
+### Withdrawing Windows enrollment
+
+To remove Windows enrollment entirely:
+
+1. **Delete the profiles** (**Settings → Windows Autoenrollment**). A profile through which valid certificates were issued (not revoked and not expired; a certificate on hold counts as valid) is refused: revoke them first, or wait until they expire. The default profile goes last, once it is the only one. A deleted profile's keytab leaves the served file; with the last profile gone, the file is removed from every node; a node that was stopped meanwhile, or could not remove it, removes it at its next start once no profile is left.
+2. **Delete the AD connectors** (**Settings → Active Directory**). A connector that a profile still uses, even a disabled one, is refused; the refusal lists those profiles, each a link to its editor.
+3. **Withdraw Windows enrollment**, offered under the profiles once none remains and a switch, the SPN or a template flag is left (a template flag alone, only to an account that may clear it). The templates are named to an account holding `read:templates`; another sees their number. In one transaction it turns off XCEP, WSTEP and Kerberos and clears the SPN; it lists the templates that still carry **Allow autoenrollment** or **Build subject from Active Directory**, all ticked: the ticked ones lose both flags, an unticked one keeps them (a template is shared, and its flag may be wanted). A ticked user template whose common name pattern needs **Build subject from Active Directory** loses that pattern too, so it can still be saved; the dialog marks it and the audit entry names the pattern. The section then says how many templates still carry a flag: while XCEP and WSTEP are off they do nothing, but a template still flagged is offered for autoenrollment again as soon as Windows enrollment is turned back on. Turning WSTEP off reloads the TLS listener, which lifts the TLS 1.2 cap that WSTEP puts on the HTTPS port (in HA, a rolling restart). Each effect is one audit entry (`windows_enrollment_withdraw`). The action needs `write:xcep`, `write:wstep` and `write:kerberos`, and `write:templates` to clear a template's flags.
+
+The AD connector health probe stays in the scheduler's task list; while no connector exists, each wake is skipped (`not configured or disabled`).
+
+The Kerberos library stays installed. On a DEB or RPM install, a package upgrade reinstalls `pyspnego[kerberos]` in `/opt/ucm/venv` whenever `gssapi` is there (or `requests-kerberos` or `pykerberos`, from a 2.x venv). To remove it, which also ends Kerberos authentication to a Microsoft CA connection, uninstall the packages of the extra from the venv, which belongs to root, then restart the service:
+
+```bash
+sudo /opt/ucm/venv/bin/pip uninstall -y gssapi krb5
+sudo systemctl restart ucm
+```
+
+`pyspnego` itself stays: the WinRM client depends on it. The system packages installed to build the extra (`libkrb5-dev`, `build-essential` and `python3-dev` on Debian or Ubuntu; `krb5-devel`, `gcc` and `python3-devel` on RHEL) can be removed with the system package manager if nothing else needs them. `/etc/krb5.conf` belongs to the operating system and is left alone. The Docker images ship the extra.
 
 ## User Administration
 

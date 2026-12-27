@@ -50,7 +50,7 @@ Scénáře bez konkrétního důkazu níže zůstávají NOT TESTED; lokální t
 | Oblast | Kontrola | Výchozí stav |
 |---|---|---|
 | Registry absence | Skutečná runner verze Buildx + GHCR: existující tag odmítnut, chybějící tag potvrzen; 401/403, obecná 404 a nedostupnost blokují. Ověřit připravený staging balíček. | NOT TESTED |
-| Python parity | L3: 21 inventářů, přesné verze proti kandidátu; chybějící shard/úplná Kerberos sada, drift verzí, cizí run/attempt/SHA a změněný hash blokují release. L1 inventáře nevyžaduje. | NOT TESTED |
+| Python parity | L3: 22 inventářů, přesné verze proti kandidátu; chybějící shard/úplná Kerberos sada, drift verzí, cizí run/attempt/SHA a změněný hash blokují release. L1 inventáře nevyžaduje. | NOT TESTED |
 | Owner policy | Kontrola přesného SHA a CI diffu, sole-writer předpokladu, rulesetů a schválení environmentu dle [postupu](ACTIVE24_CI.md). | NOT TESTED |
 | GHCR ACL | Nepovolený workflow token nemá write; environment credential není dostupný před schválením. Testovací cíl a oprávnění musí být schváleny před negativním pokusem. | NOT TESTED |
 | Containerd store | Níže uvedený preflight na build i publish runneru a průchod skutečného OCI archivu celou cestou bez rebuild. | NOT TESTED |

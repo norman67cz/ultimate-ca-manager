@@ -431,7 +431,7 @@ jobs:
     - scope
     timeout-minutes: 60
   test-backend-postgres-app:
-    name: Backend Tests (PostgreSQL app ${{ matrix.shard }}/3)
+    name: Backend Tests (PostgreSQL app ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     if: needs.scope.outputs.level == 'L3'
     strategy:
@@ -441,6 +441,7 @@ jobs:
         - 1
         - 2
         - 3
+        - 4
     services:
       postgres:
         image: postgres:16
@@ -498,7 +499,7 @@ jobs:
         UCM_TEST_APP_PG_URL: postgresql://ucm_migtest:ucm_migtest_ci@localhost:5432/ucm_migtest
       run: 'cd backend
 
-        files=$(../scripts/ci/shard-tests.sh ${{ matrix.shard }} 3 ../scripts/ci/pg-app-tests.txt)
+        files=$(../scripts/ci/shard-tests.sh ${{ matrix.shard }} 4 ../scripts/ci/pg-app-tests.txt)
 
         [ -n "$files" ]
 
@@ -1064,10 +1065,11 @@ jobs:
           "test-backend-faults-6": {"job": "test-backend-faults", "profile": "base"}, "test-backend-postgres-0": {"job": "test-backend-postgres",
           "profile": "base"}, "test-backend-postgres-1": {"job": "test-backend-postgres", "profile": "base"}, "test-backend-postgres-app-0":
           {"job": "test-backend-postgres-app", "profile": "base"}, "test-backend-postgres-app-1": {"job": "test-backend-postgres-app",
-          "profile": "base"}, "test-backend-postgres-app-2": {"job": "test-backend-postgres-app", "profile": "base"}, "test-backend-sequential-0":
-          {"job": "test-backend-sequential", "profile": "base"}, "test-e2e-0": {"job": "test-e2e", "profile": "base"}, "test-ha-bench-0":
-          {"job": "test-ha-bench", "profile": "base"}, "test-ha-bench-1": {"job": "test-ha-bench", "profile": "base"}, "test-ha-bench-2":
-          {"job": "test-ha-bench", "profile": "base"}, "test-ha-bench-3": {"job": "test-ha-bench", "profile": "base"}, "test-optional-backends-0":
+          "profile": "base"}, "test-backend-postgres-app-2": {"job": "test-backend-postgres-app", "profile": "base"}, "test-backend-postgres-app-3":
+          {"job": "test-backend-postgres-app", "profile": "base"}, "test-backend-sequential-0": {"job": "test-backend-sequential",
+          "profile": "base"}, "test-e2e-0": {"job": "test-e2e", "profile": "base"}, "test-ha-bench-0": {"job": "test-ha-bench",
+          "profile": "base"}, "test-ha-bench-1": {"job": "test-ha-bench", "profile": "base"}, "test-ha-bench-2": {"job": "test-ha-bench",
+          "profile": "base"}, "test-ha-bench-3": {"job": "test-ha-bench", "profile": "base"}, "test-optional-backends-0":
           {"job": "test-optional-backends", "profile": "full"}}'
       run: 'printf ''%s'' "$RESULTS" > "$RUNNER_TEMP/results.json"
 

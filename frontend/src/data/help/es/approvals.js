@@ -22,7 +22,7 @@ export default {
           { label: 'Renovación', text: 'Renovar un certificado, solo o en masa, también se pone en cola; una renovación que no puede atenderse (revocada, clave no custodiada por el servidor) se rechaza de inmediato' },
           { label: 'Revocación', text: 'Revocar un certificado (solo, en masa, desde los certificados de usuario) o una CA intermedia bajo una política de revocación se pone en cola; la aprobación revoca con el motivo solicitado' },
           { label: 'Planificador', text: 'Bajo una política de renovación, el planificador pone la renovación en cola; la aprobación vuelve a firmar la clave que el servidor custodia, como lo habría hecho el planificador' },
-          { label: 'Protocolos de inscripción', text: 'Una finalización ACME, una inscripción EST, una reinscripción o la generación de clave en el servidor, una solicitud SCEP (incluso en un perfil de aprobación automática) o una inscripción o renovación WSTEP bajo una política que exige aprobación queda retenida: se informa al cliente de que la solicitud está pendiente y consulta periódicamente; la aprobación emite el certificado a través de ese protocolo, y un rechazo o una expiración se comunican al cliente como una denegación' },
+          { label: 'Protocolos de inscripción', text: 'Una finalización ACME, una inscripción EST, una reinscripción o la generación de clave en el servidor, una solicitud SCEP (incluso en un perfil de aprobación automática) o una inscripción o renovación WSTEP bajo una política que exige aprobación queda retenida: se informa al cliente de que la solicitud está pendiente y consulta periódicamente; la aprobación emite el certificado a través de ese protocolo, y un rechazo o una expiración se comunican al cliente como una denegación. Una renovación ACME próxima al vencimiento de su certificado pasa cuando todas esas políticas tienen la opción No requerir aprobación para las renovaciones ACME' },
           { label: 'Administradores', text: 'Saltan la cola en todas las vías, como en el formulario de emisión' },
         ]
       },
@@ -76,6 +76,10 @@ Además del formulario de emisión, una política que exige aprobación también
 - El **planificador de renovaciones**, bajo una política de renovación: pone la renovación en cola una vez, y la aprobación la realiza como lo habría hecho el planificador
 
 Los administradores saltan la cola en todas las vías.
+
+## Quién decide
+
+Un administrador siempre puede votar. Si no, vota un usuario que tenga write:approvals, en todas las CA o en la CA de la solicitud; cuando la política nombra un grupo de aprobación, solo votan sus miembros. Nadie aprueba su propia solicitud. Una política que menos usuarios pueden aprobar de lo que exige se rechaza al guardarla; una ya guardada en ese estado muestra **No se puede aprobar** en la página Políticas.
 
 ## Solicitudes cerradas automáticamente
 - Una solicitud en cola cuyo objetivo un administrador **firmó o renovó directamente** entretanto se cierra como aprobada por esa acción y se vincula al certificado

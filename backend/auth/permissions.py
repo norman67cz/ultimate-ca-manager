@@ -134,7 +134,7 @@ INLINE_CHECKED_PERMISSIONS = frozenset({
     'admin:key_recovery', 'admin:settings', 'admin:system', 'read:acme', 'read:apikeys', 'read:audit',
     'read:cas', 'read:certificates', 'read:deploy', 'read:hsm', 'read:private_keys', 'read:scep', 'read:settings',
     'read:system', 'read:templates', 'read:truststore', 'read:users', 'read:kerberos', 'read:wstep', 'write:approvals', 'write:cas',
-    'write:apikeys', 'write:certificates', 'write:kerberos', 'write:wstep', 'write:xcep',
+    'write:apikeys', 'write:certificates', 'write:kerberos', 'write:templates', 'write:wstep', 'write:xcep',
 })
 
 # Kept for administrators, beyond `*`, wildcards and every `admin:*` action.
@@ -204,9 +204,12 @@ CA_SCOPABLE_PERMISSIONS = frozenset({
 ROLE_SCOPABLE_PERMISSIONS = sorted(CA_SCOPABLE_PERMISSIONS & set(CUSTOM_ROLE_GRANTABLE_PERMISSIONS))
 GROUP_SCOPABLE_PERMISSIONS = sorted(CA_SCOPABLE_PERMISSIONS & set(GROUP_GRANTABLE_PERMISSIONS))
 
-# Written in every backup. An archive below 1 predates the ssh_cas scopes and
-# is restored through with_ssh_ca_scopes, as migration 116 did to the database.
-PERMISSIONS_REVISION = 1
+# Written in every backup. An archive below SSH_CA_SCOPES_REVISION is restored through
+# with_ssh_ca_scopes, as migration 116 did; one below BUILTIN_PARENT_REVISION has its roles
+# taken out from under the built-in ones, as step 206 did (#516).
+SSH_CA_SCOPES_REVISION = 1
+BUILTIN_PARENT_REVISION = 2
+PERMISSIONS_REVISION = 2
 
 _SSH_CA_SCOPES = {f'{action}:ssh': f'{action}:ssh_cas' for action in ('read', 'write', 'delete')}
 
@@ -248,9 +251,40 @@ def custom_role_chain(role):
     return chain
 
 
+# The built-in roles a custom role may inherit from (#516): never a path to administrator
+INHERITABLE_BUILTIN_ROLES = ('operator', 'auditor', 'viewer')
+
+
+def builtin_of(role):
+    """The built-in role a system row stands for; None for a custom role or an unknown system row."""
+    from models.rbac import SYSTEM_ROLE_USERS
+    return SYSTEM_ROLE_USERS.get(role.name) if getattr(role, 'is_system', False) else None
+
+
+class RoleLink(NamedTuple):
+    id: int
+    permissions: list
+    scoped: object
+
+
+def _role_links(role) -> list:
+    """What ``role`` then each of its ancestors gives, before the grantable filter.
+
+    A built-in parent gives what ROLE_PERMISSIONS says today, never its stored row, and ends the
+    chain; the row counts only for an account it is assigned to directly (#516)."""
+    links = []
+    for link in custom_role_chain(role):
+        builtin = builtin_of(link) if links else None
+        if builtin:
+            links.append(RoleLink(link.id, ROLE_PERMISSIONS[builtin] if builtin in INHERITABLE_BUILTIN_ROLES else [], []))
+            break
+        links.append(RoleLink(link.id, link.permissions, getattr(link, 'scoped_permissions', None)))
+    return links
+
+
 def custom_role_permissions(role) -> list:
     """Grantable permissions of ``role`` and the roles it inherits from."""
-    return _links_permissions(custom_role_chain(role))
+    return _links_permissions(_role_links(role))
 
 
 def _links_permissions(links) -> list:
@@ -364,13 +398,16 @@ def _scoped_list(value, allowed) -> list:
 
 
 def _scope_rows(model, holder_column, holder_ids):
-    """{holder id: CA ids} of the scope rows of existing CAs: an orphan row names no CA."""
+    """{holder id: CA ids} of the scope rows of existing CAs: an orphan row names no CA.
+    ``holder_ids`` None reads the rows of every holder."""
     from models import CA, db
-    if not holder_ids:
+    if holder_ids is not None and not holder_ids:
         return {}
-    rows = (db.session.query(getattr(model, holder_column), model.ca_id)
-            .join(CA, CA.id == model.ca_id)
-            .filter(getattr(model, holder_column).in_(holder_ids)).all())
+    query = (db.session.query(getattr(model, holder_column), model.ca_id)
+             .join(CA, CA.id == model.ca_id))
+    if holder_ids is not None:
+        query = query.filter(getattr(model, holder_column).in_(holder_ids))
+    rows = query.all()
     found = {}
     for holder_id, ca_id in rows:
         found.setdefault(holder_id, set()).add(ca_id)
@@ -379,27 +416,28 @@ def _scope_rows(model, holder_column, holder_ids):
 
 def inherited_role_grants(role, ca_ids_by=None):
     """(permissions, {permission: sorted CA ids}) the links above ``role`` give, as get_access reads
-    them: a stored built-in row grants its rows. ``ca_ids_by``: {role id: CA ids} a list already read."""
+    them, a built-in parent included. ``ca_ids_by``: {role id: CA ids} a list already read."""
     from models.ca_scope import CustomRoleCAScope
     from auth.unified import with_implied
-    links = custom_role_chain(role)[1:]
+    links = _role_links(role)[1:]
     # write:cas above holds read:cas on every CA, so a read:cas limited up the chain is no limit (#504)
     perms = with_implied(_links_permissions(links))
     cas = ca_ids_by if ca_ids_by is not None else _scope_rows(CustomRoleCAScope, 'role_id', [link.id for link in links])
     scoped = {}
     for link in links:
-        for perm in _scoped_list(link.scoped_permissions, ROLE_SCOPABLE_PERMISSIONS):
+        for perm in _scoped_list(link.scoped, ROLE_SCOPABLE_PERMISSIONS):
             # Granted on every CA by another link: not a limited permission
             if perm not in perms and cas.get(link.id):
                 scoped.setdefault(perm, set()).update(cas[link.id])
     return perms, {perm: sorted(ids) for perm, ids in sorted(scoped.items())}
 
 
-def get_scoped_grants(user, group_rows=_UNREAD) -> dict:
+def get_scoped_grants(user, group_rows=_UNREAD, scopes=None) -> dict:
     """{permission: CA ids} each link of the custom role and each group gives on its own CAs.
 
     Union over the sources; never raises (an unreadable table grants nothing limited).
-    ``group_rows`` is what _group_rows(user) returned, when the caller already read it."""
+    ``group_rows`` is what _group_rows(user) returned, when the caller already read it;
+    ``scopes`` the (role CA ids, group CA ids) of AccessPrefetch."""
     if user is None or getattr(user, 'id', None) is None:
         return {}
     scoped = {}
@@ -413,14 +451,16 @@ def get_scoped_grants(user, group_rows=_UNREAD) -> dict:
         from models.ca_scope import CustomRoleCAScope, GroupCAScope
         from models.rbac import CustomRole
         role_id = getattr(user, 'custom_role_id', None)
-        chain = custom_role_chain(db.session.get(CustomRole, role_id)) if role_id else []
-        cas = _scope_rows(CustomRoleCAScope, 'role_id', [link.id for link in chain])
+        chain = _role_links(db.session.get(CustomRole, role_id)) if role_id else []
+        cas = scopes[0] if scopes is not None else _scope_rows(
+            CustomRoleCAScope, 'role_id', [link.id for link in chain])
         for link in chain:
-            add(_scoped_list(link.scoped_permissions, ROLE_SCOPABLE_PERMISSIONS), cas.get(link.id))
+            add(_scoped_list(link.scoped, ROLE_SCOPABLE_PERMISSIONS), cas.get(link.id))
         groups = _group_rows(user) if group_rows is _UNREAD else group_rows
         if groups is None:  # unreadable, already logged
             return {}
-        cas = _scope_rows(GroupCAScope, 'group_id', [group_id for group_id, _, _ in groups])
+        cas = scopes[1] if scopes is not None else _scope_rows(
+            GroupCAScope, 'group_id', [group_id for group_id, _, _ in groups])
         for group_id, _, perms in groups:
             add(_scoped_list(perms, GROUP_SCOPABLE_PERMISSIONS), cas.get(group_id))
     except Exception as e:  # noqa: BLE001  # authorisation must not 500 on this
@@ -429,16 +469,45 @@ def get_scoped_grants(user, group_rows=_UNREAD) -> dict:
     return scoped
 
 
-def get_access(user) -> Access:
-    """get_effective_permissions on every CA, beside the permissions held on some CAs only."""
+class AccessPrefetch(NamedTuple):
+    """The group rows of every account and the CA scopes of every role and group, read once;
+    ``roles`` holds every custom role so the session's weak identity map serves their reads."""
+    group_rows: dict
+    role_cas: dict
+    group_cas: dict
+    roles: list
+
+
+def access_prefetch() -> AccessPrefetch:
+    """What get_access reads per account, read for all of them in four queries (a list of accounts)."""
+    from models.ca_scope import CustomRoleCAScope, GroupCAScope
+    from models.group import Group, GroupMember
+    from models.rbac import CustomRole
+    rows = {}
+    for user_id, group_id, perms, scoped in (Group.query
+                                             .join(GroupMember, GroupMember.group_id == Group.id)
+                                             .with_entities(GroupMember.user_id, Group.id, Group.permissions,
+                                                            Group.scoped_permissions).all()):
+        rows.setdefault(user_id, []).append((group_id, perms, scoped))
+    return AccessPrefetch(rows, _scope_rows(CustomRoleCAScope, 'role_id', None),
+                          _scope_rows(GroupCAScope, 'group_id', None), CustomRole.query.all())
+
+
+def get_access(user, prefetched: AccessPrefetch = None) -> Access:
+    """get_effective_permissions on every CA, beside the permissions held on some CAs only.
+    *prefetched*: an access_prefetch() already read, for a list of accounts."""
     if '*' in get_role_permissions(getattr(user, 'role', None)):
         return Access(list(get_role_permissions(user.role)), {})
     # One read of the group memberships serves both the global and the limited permissions
-    groups = _group_rows(user)
+    if prefetched is not None:
+        groups = prefetched.group_rows.get(user.id, [])
+        scopes = (prefetched.role_cas, prefetched.group_cas)
+    else:
+        groups, scopes = _group_rows(user), None
     perms = get_effective_permissions(user, groups)
     if '*' in perms:
         return Access(perms, {})
-    scoped = {p: frozenset(ids) for p, ids in get_scoped_grants(user, groups).items() if p not in perms}
+    scoped = {p: frozenset(ids) for p, ids in get_scoped_grants(user, groups, scopes).items() if p not in perms}
     return Access(perms, scoped)
 
 

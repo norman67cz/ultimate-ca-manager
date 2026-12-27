@@ -86,6 +86,10 @@ All API responses follow this structure:
 
 An error carries `details` too when the route gives any.
 
+### Request bodies
+
+Except for file uploads, a body is a JSON object sent with `Content-Type: application/json`. An action whose body is optional may be called without one; a body it cannot read, or that is not an object, answers `400` (`415` on some routes for another content type) and nothing is done.
+
 ### Sorting
 
 The lists whose section below names a `sort_by` key sort with `sort_by` (a key the list names) and `sort_order` (`asc` or `desc`; an empty value takes the list's default). Text is compared without regard to ASCII letter case, byte by byte otherwise, the same on SQLite and PostgreSQL; rows with no value in the sorted column come last in both directions; ties are broken by `id` in the same direction, so two pages never share a row. A key or direction the list does not know answers `400`, with the keys it accepts in `details.allowed_sort_by`:
@@ -98,7 +102,7 @@ The other paged lists keep a fixed order and ignore `sort_by`: `/api/v2/cas`, `/
 
 ### Connection tests
 
-Every route that tests a connection answers `200` only when the test passed, with `data.success` `true` and `data.message` beside the route's own fields. A test that ran and failed answers `400` as a problem of type `urn:ucm:problem:connection-test-failed` (title `Connection test failed`), with `data.success` `false`, `data.message` (the same text as `message`) and `details.reason`: `unreachable`, `timeout`, `tls`, `auth`, `host_key_mismatch`, `not_configured`, `secret_unreadable` or `failed`. The list may grow: read an unknown reason as `failed`. A body refused before any attempt (a missing field, an e-mail address or database URL scheme no test could use, a URL that resolves to loopback or cloud metadata) stays a plain `400` (`about:blank`); a host the DNS does not resolve is a failed test with `details.reason` `unreachable`; `403`, `404` and the FIPS refusal are unchanged, and a `500` is a fault of UCM, never a verdict.
+Every route that tests a connection answers `200` only when the test passed, with `data.success` `true` and `data.message` beside the route's own fields. A test that ran and failed answers `400` as a problem of type `urn:ucm:problem:connection-test-failed` (title `Connection test failed`), with `data.success` `false`, `data.message` (the same text as `message`) and `details.reason`: `unreachable`, `timeout`, `tls`, `auth`, `host_key_mismatch`, `not_configured`, `secret_unreadable`, `record_create_failed`, `record_delete_failed`, `loopback_blocked`, `forbidden_target` or `failed`. The list may grow: read an unknown reason as `failed`. A body refused before any attempt (a missing field, an e-mail address or database URL scheme no test could use, a URL that resolves to loopback or cloud metadata) stays a plain `400` (`about:blank`), some with their own `details.reason` (the [upstream ACME directory](#upstream-acme-directory-urls) refusals); a host the DNS does not resolve is a failed test with `details.reason` `unreachable`; `403`, `404` and the FIPS refusal are unchanged, and a `500` is a fault of UCM, never a verdict.
 
 ```json
 {
@@ -193,7 +197,7 @@ POST /api/v2/auth/login/2fa/webauthn/options
 POST /api/v2/auth/login/2fa/webauthn/verify
 { "response": { ... } }  // from navigator.credentials.get()
 ```
-Failures with either factor count toward the same 2FA lockout.
+A recovery code is matched whatever its case, spaces or dashes. Failures with either factor count toward the same 2FA lockout.
 
 A user can also make a key the second factor of password logins without enforcement:
 ```http
@@ -386,7 +390,7 @@ A new `email` on an account with a local password needs `current_password` (`403
 ### Two-Factor Authentication (2FA/TOTP)
 
 ```http
-# Enable 2FA - returns QR code
+# Enable 2FA - returns the QR code (qr_code) and the secret it holds (secret)
 POST /api/v2/account/2fa/enable
 
 # Confirm 2FA with TOTP code
@@ -404,12 +408,14 @@ Content-Type: application/json
 {
   "code": "123456"
 }
+# or, without the authenticator: { "backup_code": "1A2B-3C4D-5E6F-7A8B" }
 
-# Get recovery codes
+# How many recovery codes are left (`count`); the codes themselves are never returned again
 GET /api/v2/account/2fa/recovery-codes
 
 # Regenerate recovery codes
 POST /api/v2/account/2fa/recovery-codes/regenerate
+{ "code": "123456" }   // authenticator code only; answers the new backup_codes, shown once
 ```
 
 A code checked by `2fa/disable` or `2fa/recovery-codes/regenerate` counts against the same `max_login_attempts` as the second step of a login for that account; past it, both answer 429 until `lockout_duration` has passed, and a code accepted resets the count. `2fa/confirm` answers 409 once TOTP is enabled.
@@ -614,9 +620,12 @@ GET /api/v2/account/activity?limit=50
 GET /api/v2/cas
 GET /api/v2/cas?page=1&per_page=20
 GET /api/v2/cas?for=write:certificates
+GET /api/v2/cas?ca_tag=Production
 ```
 
 Permission `read:cas`, held on every CA or on some (see [CA scope](#what-a-limited-account-gets)), and included on every CA in `write:cas`: the list holds the CAs the caller reads. With `for=<permission>` no permission is required: the list holds the CAs on which the caller holds that permission and only them (the CAs it may issue from with `for=write:certificates`, none when it holds it nowhere), and the caller acts on each with that permission even without `read:cas`; a CA it does not read through `read:cas` carries only `id`, `refid`, `descr`, `name`, `common_name`, `caref`, `parent_id`, `is_root`, `type`, `status`, `revoked`, `revoked_in_chain`, `on_hold`, `on_hold_in_chain`, `pending`, `offline`, `has_private_key`, `uses_hsm`, `issuance_hidden`, `valid_from`, `valid_to`, `issued`, `expires` and `expiry`. A `for` value that is not a permission a role may limit to CAs (`meta.scopable` of `GET /api/v2/rbac/permissions`) answers `400`: `read:audit`, `write:cas` and a wildcard (`read:*`) included. Each CA's certificate count is that of the certificates the caller reads: 0 for a CA outside its `read:certificates` scope.
+
+`ca_tag`, repeatable, keeps the CAs whose effective tag is one of the values, whatever the case; an empty value (`ca_tag=`) keeps those without a tag, and a tag no CA carries gives an empty list. It narrows the list above, never widens it: with `for=`, a CA the caller does not read through `read:cas` is left out of every `ca_tag` filter, the empty one included, so the filter does not tell its tag. Each CA read carries `tag` (its own, or `null`), `effective_tag` (its own, else that of its nearest tagged ancestor, else `null`) and `tag_inherited` (`true` when an ancestor gives it; which one is not told). A tag sorts CAs in lists: no permission, certificate, CRL or issuance decision reads it (#499).
 
 **Response:**
 ```json
@@ -726,7 +735,7 @@ resolving). Returned as `url_slug` (null when not opted in).
 }
 ```
 
-`parentCAId` is required for `type: intermediate`: without it the request answers `400` instead of creating a self-signed root. A `root` or `external` (CSR) CA takes none.
+`parentCAId` is required for `type: intermediate`: without it the request answers `400` instead of creating a self-signed root. A `root` or `external` (CSR) CA takes none. `tag` is optional, under the rules of [Update CA](#update-ca).
 
 ### Get CA Details
 ```http
@@ -749,7 +758,8 @@ Content-Type: application/json
 
 {
   "name": "Updated Name",
-  "description": "Issues the VPN gateways"
+  "description": "Issues the VPN gateways",
+  "tag": "Production"
 }
 ```
 
@@ -759,6 +769,11 @@ characters, line feed and tab kept; `""` or `null` clears it, and the CA object 
 `description` (`""` when there is none). Neither touches the certificate, whose subject keeps
 its Common Name. A refused field leaves the CA as it was, and the `ca_updated` audit entry names
 the old and the new value of each.
+
+`tag` is the CA's own tag, at most 64 characters: trimmed, inner spaces reduced to one, no control
+character; `""` or `null` removes it, and the CA then reads its nearest tagged ancestor's as
+`effective_tag`. A tag another CA already carries under another case is stored in that spelling.
+It follows the same audit and refusal rules.
 
 `issuanceHidden` (`true` or `false`, nothing else) keeps the CA out of the CA lists of the manual
 issuance forms (Issue Certificate, Sign CSR, bulk CSR signing, user mTLS certificates, TSA signing
@@ -1260,6 +1275,7 @@ GET /api/v2/certificates?search=example.com
 | `status` | string | Filter, repeatable: `valid`, `expiring`, `expired`, `revoked`, `orphan`, `archived`; `valid` and `expiring` leave out a certificate under a revoked CA (`chain_revoked=true` selects it) |
 | `chain_revoked` | boolean | `true`: neither revoked nor expired, issued by a CA held in UCM that is revoked or sits under a revoked CA, or whose chain loops; see [Certificate under a revoked CA](#certificate-under-a-revoked-ca) |
 | `ca_id` | integer | Filter by issuing CA |
+| `ca_tag` | string | Filter, repeatable: the effective tag of the issuing CA (its own, else its nearest tagged ancestor's), whatever the case; empty (`ca_tag=`) for none, certificates without a CA known here included; an unknown tag gives an empty list. Only the CAs the caller reads through `read:cas` answer: a certificate under another CA is left out, whatever the value, the empty one included |
 | `validation_type` | string | Filter, repeatable: `dv`, `ov`, `iv`, `ev` (the CA/Browser Forum validation type each item carries in `validation_type`) or `none`; another value answers `400` |
 | `search` | string | Contained in the subject, issuer, display name (`descr`), comment or serial number, or a whole serial in hex |
 | `sort_by` | string | `subject` (default; the CN, else the description), `subject_cn`, `descr`, `comment`, `issuer`, `valid_to`, `valid_from`, `created_at`, `serial_number`, `key_algo`, `source` (none reads `manual`), `revoked`, `status` (revoked, expired, expiring, valid), `compliance_grade`; see [Sorting](#sorting) |
@@ -1574,7 +1590,7 @@ POST /api/v2/certificates/import
 Content-Type: multipart/form-data
 ```
 
-Form fields: `file` (PEM, DER, PKCS#12 or PKCS#7) or `pem_content` (pasted PEM, which may hold the key), with optional `password` (PKCS#12), `name`, `ca_id`, `import_key` (default `true`) and `update_existing` (default `true`). A JSON body is not read: it answers `400` (`No file or PEM content provided`).
+Form fields: `file` (PEM, DER, PKCS#12 or PKCS#7) or `pem_content` (pasted PEM, which may hold the key), with optional `password` (PKCS#12), `name`, `ca_id`, `import_key` (default `true`) and `update_existing` (default `true`); a CA certificate also takes `description` and `tag`, as `POST /api/v2/cas/import` does. A JSON body is not read: it answers `400` (`No file or PEM content provided`).
 
 ### Deploy Bindings Left Behind by a Renewal
 ```http
@@ -2369,7 +2385,7 @@ Permission `write:acme`. Body `acme_account_id` optional. Clears the upstream re
 ```http
 POST /api/v2/acme/client/proxy/test-connection
 ```
-Permission `write:acme`. Body `acme_account_id` or `url` optional (otherwise the proxy account's directory). The URL must be HTTPS and not target loopback or cloud metadata (`400`). Returns `connected`, `ca_name`, `directory_url`, `terms_of_service`, `website`, `eab_required` and `endpoints`; a directory that cannot be fetched is a failed [connection test](#connection-tests) (`400`).
+Permission `write:acme`. Body `acme_account_id` or `url` optional (otherwise the proxy account's directory). The URL passes the [upstream ACME directory](#upstream-acme-directory-urls) check (`400`, `details.field` names the body field the URL came from, `url`, `acme_account_id` or `proxy_acme_account_id`, and is absent when the URL came from the settings); a host the DNS does not resolve is a failed test with `details.reason` `unreachable`, and a redirect to a refused address one with `loopback_blocked` or `forbidden_target`. Returns `connected`, `ca_name`, `directory_url`, `terms_of_service`, `website`, `eab_required` and `endpoints`; a directory that cannot be fetched is a failed [connection test](#connection-tests) (`400`).
 
 ### ACME Server Accounts
 `{account_id}` is the numeric id or the RFC 8555 account id. Unknown accounts answer `404`.
@@ -2399,6 +2415,31 @@ POST /api/v2/acme/orders/purge
 GET /api/v2/acme/history?source=all
 ```
 `DELETE` (`delete:acme`) removes one local order with its authorizations and challenges (`404` when unknown). `purge` (`delete:acme`) runs the expired-order purge now and returns the counts of orders, authorizations and challenges removed. `history` (`read:acme`) lists certificates issued through ACME, local and external CAs; `source` filters. `history` filters on `status` (`valid` or `revoked`), `ca` (an issuer name listed in `meta.cas`) and `search`, sorts by `sort_by` (`common_name`, `valid_to`, `source`, `status`, `created_at`; `status` puts valid before revoked) and `sort_order` (rows with no value come last in both directions), and pages with `page` and `per_page` (default 50, 100 at most); `meta` carries `total` and `cas`.
+
+### Attested Devices
+Devices allowed to obtain a certificate by ACME device attestation (`device-attest-01`, an IETF draft). See the
+[administration guide](ADMIN_GUIDE.md#acme-device-attestation-apple-devices).
+
+```http
+GET /api/v2/acme/devices?search=C02&enabled=true&page=1&per_page=50
+POST /api/v2/acme/devices
+GET /api/v2/acme/devices/{device_id}
+PATCH /api/v2/acme/devices/{device_id}
+DELETE /api/v2/acme/devices/{device_id}
+POST /api/v2/acme/devices/import
+GET /api/v2/acme/devices/settings
+PATCH /api/v2/acme/devices/settings
+```
+Reads need `read:acme`, writes and the import `write:acme`, `DELETE` `delete:acme`.
+
+- The list answers `items` and `meta` (`page`, `per_page`, `total`); `search` looks in the identifier and the name, `enabled` takes `true` or `false`, `sort_by` one of `created_at` (default, newest first), `name`, `identifier`, `enabled`, `last_issued_at`. Each item carries `last_certificate_id`.
+- `POST` body: `identifier` (serial number or UDID, 255 bytes at most, no slash, its case kept) and `name` (the CN of the certificates, 64 bytes at most in UTF-8: an accented letter takes two) required; `san_dns` and `san_email` (lists, 20 names each at most) and `enabled` (a boolean, default `true`) optional. `409` when the identifier is already listed; `400` with `details.field` for a refused value.
+- `PATCH` takes the same fields except `identifier`, which never changes (`400`).
+- Reading one device adds `valid_certificates` (`id`, `serial_number`, `subject`, `valid_from`, `valid_to`). `DELETE` answers the same list: those certificates stay valid, `POST /api/v2/certificates/bulk/revoke` revokes them.
+- `import` takes a CSV in the multipart field `file` (UTF-8, first line `identifier,name` with `san_email` and `san_dns` if needed, 1 MB and 5000 devices at most). It answers `imported`, `skipped` and `errors` (`{line, error}`, the first 100); a device already listed is skipped, never changed.
+- `settings`: `enabled`, `issuing_ca_id` (id or refid), `profile` (the name of an ACME profile, empty for 90 days of client authentication) and `identifier_in_san` (default `false`). The answer adds `directory_url`, `problem` (why nothing can be issued now, or `null`) and `warnings` (`code`: `acme_disabled`, `ca_post_quantum`, `approval_policy`, `older_nodes`). `409` when the service is turned on while a running node of the cluster is older than 3.12 (`details.nodes`). `400` when the service is turned on, or the CA or profile changed, with a CA that cannot issue these certificates or a profile that does not grant client authentication.
+
+The ACME side is `GET /acme/device/directory` and `POST /acme/device/new-account`, which answer `503` while the service is off, or while a running node of the cluster is older than 3.12; every other resource is the one of the ACME server. `PATCH /api/v2/acme/settings` answers `409` when `profiles` drops the profile the devices use.
 
 ### External Account Binding
 ```http
@@ -2436,10 +2477,13 @@ Response:
     "enabled": true,
     "ca_id": 2,
     "auto_approve": false,
+    "auto_approve_blocked": false,
+    "no_challenge_allowed": false,
     "challenge_validity": 24
   }
 }
 ```
+`auto_approve_blocked` is true when auto-approval is on and the configured CA has no challenge: every new enrollment on the default endpoint is then refused. `no_challenge_allowed` is true when `UCM_SCEP_ALLOW_NO_CHALLENGE` lets auto-approval run without a challenge.
 
 ### Update Configuration
 ```http
@@ -2453,6 +2497,7 @@ Content-Type: application/json
   "challenge_validity": 24
 }
 ```
+Turning `auto_approve` on, or changing `ca_id` while it is on, toward a CA that has no challenge answers `400` with `details.reason` `scep_challenge_required`, `details.field` `auto_approve` and `details.ca_id`, and changes nothing: generate the CA's challenge first. A setting already saved so is kept while the request changes neither. An expired challenge is not checked here.
 
 ### Get Statistics
 ```http
@@ -2523,6 +2568,7 @@ POST /api/v2/scep/profiles/{profile_id}/ra/rotate
 - The private key of an RA certificate (source `scep_ra`) never leaves UCM and serves no other role. These answer `403`: `POST /api/v2/certificates/{id}/export` with a key format or `include_key`, the user certificate export with its key, a key recovery request and recovery, a deploy binding (created or updated) with a key path or on an HTTP target whose template names `key_pem`, `POST /api/v2/system/https/apply`, `acme_public_tls_cert_id` in `PATCH /api/v2/settings/general`, `saml_sp_cert_source` in `POST` and `PUT /api/v2/sso/providers`, `POST /api/v2/mtls/assign`, the PKCS#12 download of `/api/v2/mtls/certificates/{id}/download`, `POST /api/v2/acme/client/request` with `key_source` `reuse` and that `source_certificate_id`, and `POST /api/v2/csrs` with that `related_to`. A SAML provider saved with it before signs with the HTTPS certificate, and an ACME client order stored with it fails at finalize. It is no candidate in `/api/v2/sso/saml/certificates`, `/api/v2/mtls/available-certificates`, `/api/v2/cas/{id}/eligible-ocsp-responders` and `/api/v2/tsa/signer-candidates`. `POST /api/v2/certificates/{id}/renew` answers `409` for it (and for the EST key generator certificate): `ra/rotate` replaces it. `POST /api/v2/certificates/import` with `update_existing` on the subject and issuer of an RA certificate answers `409`: its profile rotates it.
 - On a profile with `ra_enabled`, `GetCACert` answers `application/x-x509-ca-ra-cert` with the RA certificate, the profile's CA and its parents up to the root, whatever `scep_getcacert_chain` says. A request may be encrypted for the current RA, the previous one while it is valid and not revoked, or the CA (accepted with a warning in the log); the CertRep is signed by the one it was encrypted for, and a failure found before decryption by the current RA. `GetNextCACert` stays signed by the CA. With no RA certificate valid and none issuable, `GetCACert` and `PKIOperation` answer `503`. A profile without RA answers as before. On every SCEP endpoint, the global one and a profile with its RA turned off included, a request encrypted for an RA certificate of the CA that this endpoint does not serve (revoked, expired or replaced, of a profile with its RA turned off, of another profile, or sent to the global endpoint) fails with `badMessageCheck` and is never tried with the CA key.
 - `challenge/regenerate` returns a fresh `challenge` once.
+- Auto-approval needs a challenge: a `POST`, or an update that changes `auto_approve`, `intune_enabled` or `challenge_password` (a blank value clears it), leaving `auto_approve` on with no challenge and Intune off answers `400` with `details.reason` `scep_challenge_required` and `details.field` `challenge_password`, unless `UCM_SCEP_ALLOW_NO_CHALLENGE` is set. Each profile carries `enrollment_blocked`, `no_challenge` for a profile already in that state (its new enrollments are refused), null otherwise.
 - A profile issues for its template's duration, to the second when the template has `validity_seconds`, else 365 days; its notBefore is 15 minutes back, like every UCM certificate.
 - `400` carries the reason for an invalid field; `409` an Intune configuration conflict.
 
@@ -2556,6 +2602,7 @@ GET /api/v2/est/stats
 - Reads need `read:est`, `PATCH` needs `write:est`.
 - `GET` returns `enabled`, `ca_refid`, `ca_id`, `ca_name`, `username`, `password_set`, `validity_days`, `validity_seconds` (the duration issued; `validity_days` is its ceiling in days), `response_include_chain`, `csrattrs_legacy_encoding`, `allow_empty_username`, `ignore_challenge_password` and `labels` (RFC 7030 section 3.2.2 CA labels, each with `ca_refid` and `ca_name`).
 - `PATCH` changes any of `enabled`, `ca_id` or `ca_refid` (`ca_id` wins when both are sent; `404` for an unknown CA, `400` when it cannot sign), `username`, `password` (stored hashed), `validity_days` (an integer), `validity_seconds` (at least 60, ending before 9999-12-31T23:59:59Z, which must agree with `validity_days` sent beside it, else `400`; `null` keeps the days alone; `validity_days` alone equal to the stored one keeps the seconds), and `labels` (an object of at most 50 labels, each a CA refid or `{ca_refid}`). `csrattrs_legacy_encoding`, `allow_empty_username` and `ignore_challenge_password` must be JSON booleans (`400` otherwise).
+- HTTP Basic needs a password: a request that changes `username`, `password` or `allow_empty_username` and leaves a username, or the empty username allowed, with no password saved or sent answers `400` with `details.reason` `est_password_required` and `details.field` `password`, and changes nothing. A new `username` containing a colon answers `400` with `details.reason` `est_username_invalid` (RFC 7617 section 2). `username` is stored without its surrounding spaces; an empty one turns Basic off and keeps the saved password unused. A configuration already saved with a username and no password is kept while the request leaves these fields as they are.
 - `stats` returns `total`, `successful` and `failed` enrollments counted from the audit log.
 
 ---
@@ -2593,6 +2640,8 @@ DELETE /api/v2/windows-profiles/{id}
 POST /api/v2/windows-profiles/{id}/keytab
 GET /api/v2/windows-profiles/settings
 PATCH /api/v2/windows-profiles/settings
+GET /api/v2/windows-profiles/withdrawal
+POST /api/v2/windows-profiles/withdrawal
 ```
 
 - `q` matches the name or the realm; `ca` a refid of the issuing, policy or a former renewal CA; `state` one of `complete`, `keytab_missing`, `connector_failing` (the connector's last probe says down) and `disabled`, else 400. Each profile carries its `state`, its connector's name, health and realm, and its `template_ids`; the detail (`GET /{id}`) adds `keytab_entries` (principal, realm, kvno, enctype). `per_page` is capped at 200; `meta` carries `total`, `page`, `per_page`, `total_pages`. `sort_by`: `name` (default, ascending), `realm`, `created_at`, `status` (connector failing, keytab missing, complete, disabled); see [Sorting](#sorting).
@@ -2601,8 +2650,9 @@ PATCH /api/v2/windows-profiles/settings
 - Writable fields: `name`, `realm` (upper-cased; refused when another profile holds it or the keytab does not name it; `null` clears it, an empty or blank string is a 400), `enabled` and `is_default` (JSON booleans, else 400; `is_default` is accepted at creation only, for the first default profile), `connector_id` (an integer or `null`) (its base DN domain must equal the realm), `issuing_ca_refid` (a string; must be able to sign), `policy_ca_refid` (a string; no EdDSA key), `validity_days`, `validity_seconds` (at least 3600, ending before 9999-12-31T23:59:59Z: a profile is not shorter than an hour; it must agree with `validity_days` sent beside it, `null` keeps the days alone, `validity_days` alone equal to the stored one keeps the seconds), `xcep_username`, `xcep_password`, `wstep_username`, `wstep_password`, `allowed_ad_group`, `pinned_subject_fields`, `template_ids` (the templates offered; empty: those of the CA), `renewal_ca_refids` (see below).
 - `renewal_cas` lists the former issuing CAs whose certificates still renew under the profile (`refid`, `name`, `null` for a deleted CA). A change of `issuing_ca_refid` adds the outgoing CA, and a CA becoming the issuing one again leaves the list. `renewal_ca_refids` (a list of refids) may only remove entries: a refid not on the list, other than the outgoing CA of the same request, is a 400. The outgoing CA of a change of `issuing_ca_refid` is added after the list sent is applied, even when that list leaves it out (audited as listed); a later request removes it. A `PUT`, `PATCH` or `DELETE` that changes the former CAs the TLS listener trusts (mTLS on, not revoked, not under the mTLS CA) reloads the TLS listener, or queues a rolling restart in HA; its answer carries `needs_restart` and `restart_message`. It needs `admin:system` beside `write:xcep`, the permission of `PUT /api/v2/mtls/settings`: without it the request is a 403 whose message names that permission, and nothing is saved.
 - `pinned_subject_fields` takes an object, or its JSON text, with the keys `O`, `OU`, `C` (two letters, upper-cased), `ST` and `L` only; an empty object, an empty string or `null` stores none, anything else is a 400. It is returned as JSON text.
-- There is at most one default profile; it cannot be deleted (disable it) and `is_default` cannot be changed on an existing profile.
-- A profile through which valid certificates were issued cannot be deleted (409 with the count); disable it instead.
+- There is at most one default profile; it cannot be deleted while another profile remains (409; disable it) and `is_default` cannot be changed on an existing profile. The last profile, default or not, is deleted like any other.
+- A profile through which valid certificates were issued (not revoked and not expired; a certificate on hold counts as valid) cannot be deleted (409 with the count); disable it, or revoke them first.
+- `withdrawal` withdraws Windows enrollment once no profile remains. `GET` (`read:xcep`) answers `profiles` (the number left), `settings_left` (true while a switch is on or the SPN is set), `templates` (`id`, `name`, `autoenroll_enabled`, `ad_derived_subject`, `loses_cn_pattern`, by name; only with `read:templates`) and `templates_flagged` (their number). `POST` (`write:xcep`, `write:wstep` and `write:kerberos`; `write:templates` too when `template_ids` is not empty) takes `{"template_ids": [..]}` (integers; absent or empty: no template is touched): it turns off `xcep_enabled`, `wstep_enabled` and `kerberos_enabled`, clears `kerberos_spn`, and clears both flags of the templates named, in one transaction; a template whose `subject_cn_pattern` the editor would then refuse (`loses_cn_pattern`) loses it too. It is refused with 409 while a profile remains, and with 404 naming an unknown template id, nothing written. Each effect is an audit entry `windows_enrollment_withdraw`. Its answer carries `templates_flagged`, the templates still flagged, and `cn_patterns_cleared`, the names of the templates that lost their pattern; when WSTEP was on, the TLS listener reloads as for the switch, and the answer carries `listener_reload`.
 - `POST /{id}/keytab` takes a multipart `file` (a keytab GSSAPI loads, 256 KiB at most; every entry must be `HTTP/<SPN host>@<realm of the profile>`, else 400) and replaces the profile's keytab; with the form field `dry_run=1` it stores nothing and lists the entries by realm, `foreign_entries` being those the server would refuse. It needs `write:xcep` and `write:kerberos`, the scope of the retired `POST /api/v2/kerberos/keytab`.
 - `settings` holds what every profile shares: `xcep_enabled`, `wstep_enabled` (needs `read:wstep` / `write:wstep`; changing it reloads the TLS listener, which reads the TLS cap as it loads, and the answer carries `listener_reload`), `kerberos_enabled`, `kerberos_spn` (`read:kerberos` / `write:kerberos`), the state of the served keytab, and the `default_profile` with its realm.
 - The single-row routes `/api/v2/xcep/config`, `/api/v2/wstep/config`, `/api/v2/kerberos/config`, `/api/v2/kerberos/keytab` and `/api/v2/ad-connector` (with `/test` and `/test-saved`) are gone since 3.0; the connectors are under `/api/v2/ad-connectors`. A refused connector deletion (409) lists the profiles that use it in `details.profiles` (50 names at most, by name) and their number in `details.total`.
@@ -2872,13 +2922,15 @@ Content-Type: application/json
 
 { "reason": "Server rebuilt after a disk failure" }
 ```
-Opens a request (`201`). `reason` is required and at most 2000 characters; `400` when missing or when the certificate has no archived private key; `404` for an unknown certificate.
+Opens a request (`201`). `reason` is required, a string of at most 2000 characters; `400` when missing or when the certificate has no archived private key; `404` for an unknown certificate.
 
 ```http
 GET /api/v2/key-recovery?status=pending
 GET /api/v2/key-recovery/{id}
 ```
-The list returns `requests` and `dual_control`, whether the approver must differ from the requester; it pages with `page` and `per_page` (default 500, 500 at most), `meta` carries `total`, and it sorts by `sort_by`: `id` (default, newest first), `requested_at`, `status` (pending, approved, recovered, rejected, cancelled), `cert_cn`, `requested_by` (see [Sorting](#sorting)). `GET /{id}` reads one request whatever its age. A request carries `requested_by` and `decided_by`, the account names, and `requested_by_id` and `decided_by_id`, their account ids (`null` on a request opened before 3.1, and once that account is deleted; a restore points them at the account of the same username, or leaves them `null`).
+The list returns `requests` and `dual_control`, whether the approver must differ from the requester; it pages with `page` and `per_page` (default 500, 500 at most), `meta` carries `total`, and it sorts by `sort_by`: `id` (default, newest first), `requested_at`, `status` (pending, approved, recovered, expired, rejected, cancelled), `cert_cn`, `requested_by` (see [Sorting](#sorting)). `GET /{id}` reads one request whatever its age. A request carries `requested_by` and `decided_by`, the account names, and `requested_by_id` and `decided_by_id`, their account ids (`null` on a request opened before 3.1, and once that account is deleted; a restore points them at the account of the same username, or leaves them `null`).
+
+An approval stands until `expires_at`: the approval date plus `key_recovery_approval_hours` ([Settings](#settings), 1 to 720 hours, default 168), or plus 168 hours for one given before 3.12. Past it, `status` reads `expired`; a change of the setting moves no deadline already set. `?status=approved` leaves the expired requests out and `?status=expired` lists them. `expires_at` is `null` on a request never approved, and stays on a recovered one. A pending request does not expire.
 
 ```http
 POST /api/v2/key-recovery/{id}/approve
@@ -2887,7 +2939,7 @@ Content-Type: application/json
 
 { "note": "Ticket 1234" }
 ```
-`admin:key_recovery`. `note` is optional; a longer note is cut to its first 2000 characters. `409` when the request is no longer pending. `approve` answers `403` when dual control is on and the caller is the requester (the same account id, or the same name), and `410` when the certificate no longer exists.
+`admin:key_recovery`. `note` is optional; a longer note is cut to its first 2000 characters, one that is not a string, or a body that is not a JSON object, answers `400` and decides nothing. `409` when the request is no longer pending, an expired approval included: open a new request on the certificate. `approve` answers `403` when dual control is on and the caller is the requester (the same account id, or the same name), and `410` when the certificate no longer exists.
 
 ```http
 POST /api/v2/key-recovery/{id}/recover
@@ -2895,7 +2947,7 @@ Content-Type: application/json
 
 { "password": "at-least-8-chars", "legacy": false }
 ```
-Returns the key and certificate as a PKCS#12 download, once, after approval. `password` is required (`400` when it does not meet the export password rules); `legacy` selects the 3DES/SHA-1 profile. These are the only options, in a JSON object body, read as described under Export Certificate (where the options go). `409` when the request is not approved, a concurrent download included: the first one claims the request and the others get `409`; a download that fails before the bundle is returned leaves it approved. `403` unless the caller is the requester's account (by id: a later account with the same name is not) or holds `admin:key_recovery`, `410` when the certificate or key is gone.
+Returns the key and certificate as a PKCS#12 download, once, after approval. `password` is required (`400` when it does not meet the export password rules); `legacy` selects the 3DES/SHA-1 profile. These are the only options, in a JSON object body, read as described under Export Certificate (where the options go). `409` when the request is not approved, a concurrent download included: the first one claims the request and the others get `409`; a download that fails before the bundle is returned leaves it approved, with the same deadline. An expired approval answers `409` to everyone, administrators included, and the refusal is audited (`key_recovery.recover_denied`, reason `approval_expired`). `403` unless the caller is the requester's account (by id: a later account with the same name is not) or holds `admin:key_recovery`, `410` when the certificate or key is gone.
 
 ---
 
@@ -3131,7 +3183,7 @@ POST /api/v2/users/bulk/delete
 GET /api/v2/users/password-policy
 POST /api/v2/users/password-strength
 ```
-- `toggle-active` is the same route as `PATCH /api/v2/users/{user_id}/toggle`. `403` for your own account, `409` when it would deactivate the last active admin. These routes need `write:users` and an admin caller (`403` otherwise); `404` for an unknown user.
+- `toggle-active` is the same route as `PATCH /api/v2/users/{user_id}/toggle`. `403` for your own account, `409` when it would deactivate the last active admin. Demoting, deactivating and deleting an administrator, and the SSO role sync, decide under one lock on the set of administrators (a PostgreSQL advisory lock, on every HA node; the write lock on SQLite): two administrators acting on each other at once never leave none, one of the two is refused (`409`, or a `failed` entry of `bulk/delete`). These routes need `write:users` and an admin caller (`403` otherwise); `404` for an unknown user.
 - `unlock` clears a lockout and answers `Account is not locked` when there was none.
 - `reset-2fa` clears the user's second factor, the break-glass for a locked-out user.
 - `sso-identities` lists the providers that open the account (`read:users`): `id`, `provider_id`, `provider_name`, `provider_type`, `external_id` (the stable identity, `null` until the first sign-in binds it), `orphan_of` (the IdP key a deleted provider left, `provider_id` then `null`), `state` (`bound`, `pending` or `orphan`), `created_at`, `bound_at` and `created_by` (the administrator who attached it), `expected_tenant` (for a provider with accepted tenants, the only tenant whose sign-in may bind a pending attachment by username or e-mail; `null` for none) and `provider_tenants` (the tenants its provider accepts, `[]` for none). The user objects carry the same list as `sso_identities`, and `auth_source` is `local` (no row) or `sso`.
@@ -3187,7 +3239,7 @@ POST /api/v2/rbac/roles
 GET /api/v2/rbac/effective-permissions/{user_id}
 GET /api/v2/groups/available-permissions
 ```
-Permission `admin:users` for the first two, `read:groups` for the third. `POST` creates a custom role: `name` (required, letters, digits, spaces, hyphens and underscores, not a built-in name: `409`; unique: `409`), `description`, `permissions` (a list drawn from `GET /api/v2/rbac/permissions`) and `inherits_from`. `effective-permissions` returns exactly what authorization applies to a user. `available-permissions` returns the sorted list of permissions a group may grant.
+Permission `admin:users` for the first two, `read:groups` for the third. `POST` creates a custom role: `name` (required, letters, digits, spaces, hyphens and underscores, not a built-in name: `409`; unique: `409`), `description`, `permissions` (a list drawn from `GET /api/v2/rbac/permissions`) and `inherits_from`, the id of the parent role: a custom role, or the built-in Operator, Auditor or Viewer row of `GET /api/v2/rbac/roles` (Administrator, No access and any other built-in row: `400`). `PUT` applies the same rule, and accepts the parent a role already has. `effective-permissions` returns exactly what authorization applies to a user. `available-permissions` returns the sorted list of permissions a group may grant.
 
 The built-in roles are `admin`, `operator`, `auditor`, `viewer` and `none`. `none` grants no permission: the account holds what its custom role and groups give, nothing more. It is accepted wherever a built-in role is chosen (account creation and update, CSV import, SSO role mapping and `default_role`) and its name is reserved.
 
@@ -3196,7 +3248,7 @@ The built-in roles are `admin`, `operator`, `auditor`, `viewer` and `none`. `non
 - `scoped_permissions`: permissions granted on the CAs of `ca_ids` only. Allowed: `meta.scopable` of `GET /api/v2/rbac/permissions` for a role (`read:certificates`, `write:certificates`, `delete:certificates`, `read:private_keys`, `read:csrs`, `write:csrs`, `delete:csrs`, `read:cas`, `read:approvals`, `write:approvals`, `read:key_recovery`, `write:key_recovery`), `meta.scopable` of `GET /api/v2/groups/available-permissions` for a group (the same, less `delete:certificates` and `read:private_keys`). Another permission answers `400` `Permission cannot be limited to CAs: <name>`; one also in `permissions`, sent in the same request or already stored, answers `400` `Permission both global and limited to CAs: <name>`, except a stored `read:cas` beside `write:cas` (below). `write:cas` includes `read:cas` on every CA, so a `read:cas` limited beside a `write:cas` of the role or group is stored in `permissions` instead, `ca_ids` unchanged: on creation and on every update, a partial one included (sending only `permissions` with `write:cas`, or only `scoped_permissions` with `read:cas` to one already holding `write:cas`); the answer and the `GET` show the stored lists.
 - `ca_ids`: the ids of the CAs, a flat list (a CA does not cover its sub-CAs). An unknown id answers `400` `CA not found: <id>`. A deleted CA leaves every list, with an audit entry on each role and group concerned; a list left empty grants nothing.
 
-A custom role also returns, read only, what its parent chain grants (the stored row of a built-in parent, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. With `write:cas` up the chain, `read:cas` is in `inherited_permissions` and never in `inherited_scopes`; `all_permissions` also lists `read:cas` beside `write:cas`. Both are empty without a parent and for a built-in role.
+A custom role also returns, read only, what its parent chain grants (for a built-in parent, what that role grants in the running version, as authorization reads it): `inherited_permissions`, the permissions granted on every CA, and `inherited_scopes`, `{"read:csrs": [3]}`, those the parents limit to some CAs, less any granted on every CA. With `write:cas` up the chain, `read:cas` is in `inherited_permissions` and never in `inherited_scopes`; `all_permissions` also lists `read:cas` beside `write:cas`. Both are empty without a parent and for a built-in role.
 
 The permissions of every source are united: a permission granted on every CA by the built-in role, a link of the custom role or a group is global; otherwise it covers the union of the CAs of the sources that limit it. `GET /api/v2/rbac/effective-permissions/{user_id}` lists the global ones in `data` and the limited ones in `meta.ca_scopes`, `{"read:certificates": [3, 5]}` (empty for an administrator); `write:cas` adds `read:cas` to `data`, and the session and `/auth/verify` list it the same way. A route that does not apply the CA scope refuses a permission held on some CAs only with `403`: certificate discovery, the Microsoft CA connections, the OPNsense import, the smart import (`/api/v2/import/analyze`, `/execute`) and the TSA signer certificate, whose certificates have no CA of UCM or span every CA. The guide is [Access Control](RBAC.md).
 
@@ -3271,7 +3323,7 @@ A database failure returns 500, never an empty `activity` list.
 GET /api/v2/dashboard/system-status
 ```
 
-Any authenticated caller; an API key needs `read:dashboard`. Each service is a `{status, message}` pair, `status` being `online`, `warning` or `offline`: `database`, `acme`, `scep`, `est`, `ocsp`, `crl`, `tsa` and `core` for every caller, `key_encryption` only for a caller holding `admin:system`, and `smtp`, `webhooks` and `auto_renewal` only for a caller holding `read:settings` (the gate and the rules of the same witnesses on `/dashboard/health`; one that cannot be read is `{"status": "warning", "message": "Status unavailable"}`). The CAs counted by `ocsp` and `crl` are those of the caller's `read:cas` scope (`ocsp` reads `Enabled` when OCSP runs only on CAs it does not read); the ACME account count and the SCEP profile count show only to holders of `read:acme` and `read:scep`.
+Any authenticated caller; an API key needs `read:dashboard`. Each service is a `{status, message}` pair, `status` being `online`, `warning` or `offline`: `database`, `acme`, `scep`, `est`, `ocsp`, `crl`, `tsa` and `core` for every caller, `key_encryption` only for a caller holding `admin:system`, and `smtp`, `webhooks`, `auto_renewal` and `strict_readers` only for a caller holding `read:settings` (the gate and the rules of the same witnesses on `/dashboard/health`; one that cannot be read is `{"status": "warning", "message": "Status unavailable"}`). The CAs counted by `ocsp` and `crl` are those of the caller's `read:cas` scope (`ocsp` reads `Enabled` when OCSP runs only on CAs it does not read); the ACME account count and the SCEP profile count show only to holders of `read:acme` and `read:scep`.
 
 **Response:**
 ```json
@@ -3345,7 +3397,7 @@ Certificates counted are issued, not revoked, not archived and not expired. A ce
 
 `href_hint` carries the object in the query (`request`, `order`, `ca`) and the tab (`tab`) the page reads; `contracts/queue_links.json` lists them. `GET /api/v2/key-recovery/{id}` (`read:key_recovery`) reads one recovery request like the two reads above.
 
-`health` gives per protocol (`acme`, `scep`, `est`, `tsa`, `scheduler`) the `basis` it is measured on and, for `acme`, `scep` and `est`, one `{date, ok, failed}` entry per UTC day (`days` 1 to 30) in `periods`; `periods` is null for `tsa` and `scheduler`. `tsa` is present while the TSA is enabled, with the `state`, `alert` and `severity` of the table below. `scheduler` carries `by_status` and `stale`, which the latest `last_status` does not replace. `smtp`, `webhooks` and `auto_renewal` are present only for a caller holding `read:settings`, with a `state` and no series: `smtp` is `not_configured`, `disabled`, `incomplete` (port or From address missing) or `ready`; `webhooks` is `not_configured`, `none_active` or `active` (`count`); `auto_renewal` is `enabled` or `disabled`; a witness whose read fails is `unavailable`, with `alert` true. `alert` is true for `disabled` and `incomplete` mail and for `none_active`, never for a setting that is simply not configured. `compliance` counts the live certificates by key algorithm and weakness; each counter, and each key algorithm, carries `filter_available` and a `filter_hint`: query parameters that the certificate list applies as given and that reproduce the count exactly (see below). `population` names the set counted, the one `GET /api/v2/certificates/compliance` scores: `{"definition": "active", "criteria": ["issued", "not_revoked", "not_archived", "not_expired"], "filter_hint": {"live": "true"}, "count": 211}`. `compliant` counts its certificates under none of the five counters. `score` is `{average, grade, distribution}`: the average compliance score (0 to 100, rounded), its grade (null on an empty set) and the number of certificates per grade `A+` to `F`, the figures of `/certificates/compliance`.
+`health` gives per protocol (`acme`, `scep`, `est`, `tsa`, `scheduler`) the `basis` it is measured on and, for `acme`, `scep` and `est`, one `{date, ok, failed}` entry per UTC day (`days` 1 to 30) in `periods`; `periods` is null for `tsa` and `scheduler`. `tsa` is present while the TSA is enabled, with the `state`, `alert` and `severity` of the table below. `scheduler` carries `by_status` and `stale`, which the latest `last_status` does not replace. `smtp`, `webhooks` and `auto_renewal` are present only for a caller holding `read:settings`, with a `state` and no series: `smtp` is `not_configured`, `disabled`, `incomplete` (port or From address missing) or `ready`; `webhooks` is `not_configured`, `none_active` or `active` (`count`); `auto_renewal` is `enabled` or `disabled`; `strict_readers` (also `read:settings`) is `ok`, or `found` with `alert` true, `count` the stored CAs (of the caller's `read:cas` scope) and certificates (of its `read:certificates` scope) strict X.509 readers refuse and `items` the first 50 of them, CAs first, as `{type, id, refid, name, defects}` (`type` `ca` or `certificate`, `defects` such as `subject emailAddress (IA5String)` or `empty subjectAltName`); a witness whose read fails is `unavailable`, with `alert` true. `alert` is true for `disabled` and `incomplete` mail and for `none_active`, never for a setting that is simply not configured. `compliance` counts the live certificates by key algorithm and weakness; each counter, and each key algorithm, carries `filter_available` and a `filter_hint`: query parameters that the certificate list applies as given and that reproduce the count exactly (see below). `population` names the set counted, the one `GET /api/v2/certificates/compliance` scores: `{"definition": "active", "criteria": ["issued", "not_revoked", "not_archived", "not_expired"], "filter_hint": {"live": "true"}, "count": 211}`. `compliant` counts its certificates under none of the five counters. `score` is `{average, grade, distribution}`: the average compliance score (0 to 100, rounded), its grade (null on an empty set) and the number of certificates per grade `A+` to `F`, the figures of `/certificates/compliance`.
 
 `issuance` gives per CA and per day (`days` 1 to 90) `issued` (by `created_at`) and `renewed` (in place, by `renewed_at`: the last renewal of each certificate in the window, so a certificate renewed several times counts once), and the issuances per source. `flow` counts issuances and in-place renewals together per UTC day and source group: `groups` maps `acme` (`acme`, `acme_client`, `letsencrypt`), `scep`, `est`, `wstep` and `import` to their sources, `manual` taking every other source, unset included; `periods` holds `{date, acme, scep, est, wstep, import, manual, total}` per day, `by_group` and `total` the window, and `previous` (`from`, `to`, `by_group`, `total`) the `days` days before it, where a certificate renewed in both periods counts in the later one only.
 
@@ -3619,7 +3671,9 @@ Content-Type: application/json
 }
 ```
 
-Some keys need `admin:settings`: `enforce_2fa`, `session_timeout`, `session_max_lifetime`, `max_login_attempts`, `lockout_duration`, `metrics_token`, `key_recovery_dual_control`, the password policy (`min_password_length`, `max_password_length`, `password_require_uppercase`, `password_require_lowercase`, `password_require_numbers`, `password_require_special`), `hsts_enabled`, `hsts_include_subdomains`, `hsts_max_age`, the public addresses (`base_url`, `protocol_base_url`, `acme_public_vhost`, `acme_public_port`, `acme_public_tls_cert_id`), the whole backup schedule (`auto_backup_enabled`, `backup_frequency`, `backup_retention_days`, `backup_max_total_mb`, `backup_password`, `backup_kdf`, `clear_backup_password`), OCSP responder renewal (`ocsp_responder_auto_renew`, `ocsp_responder_renew_days`), the CRL housekeeping (`crl_auto_delete_expired_revoked`, `crl_auto_purge_stale_serials`), `audit_retention_days`, `admin_allowed_networks` and `compliance_profile_default`. Without it they are dropped, and the response lists them in `data.ignored_keys` (empty when nothing was dropped); a body made only of such keys is refused with 403. `base_url` changes only in a signed-in session: an API key that sends a value other than the stored one gets 403 naming it, whatever its scopes.
+Some keys need `admin:settings`: `enforce_2fa`, `session_timeout`, `session_max_lifetime`, `max_login_attempts`, `lockout_duration`, `metrics_token`, `key_recovery_dual_control`, `key_recovery_approval_hours`, the password policy (`min_password_length`, `max_password_length`, `password_require_uppercase`, `password_require_lowercase`, `password_require_numbers`, `password_require_special`), `hsts_enabled`, `hsts_include_subdomains`, `hsts_max_age`, the public addresses (`base_url`, `protocol_base_url`, `acme_public_vhost`, `acme_public_port`, `acme_public_tls_cert_id`), the whole backup schedule (`auto_backup_enabled`, `backup_frequency`, `backup_retention_days`, `backup_max_total_mb`, `backup_password`, `backup_kdf`, `clear_backup_password`), OCSP responder renewal (`ocsp_responder_auto_renew`, `ocsp_responder_renew_days`), the CRL housekeeping (`crl_auto_delete_expired_revoked`, `crl_auto_purge_stale_serials`), `audit_retention_days`, `admin_allowed_networks` and `compliance_profile_default`. Without it they are dropped, and the response lists them in `data.ignored_keys` (empty when nothing was dropped); a body made only of such keys is refused with 403. `base_url` changes only in a signed-in session: an API key that sends a value other than the stored one gets 403 naming it, whatever its scopes.
+
+Scheduled backups never run without a backup password: turning `auto_backup_enabled` on with no password stored or sent in the same body answers `400` with `details.reason` `backup_password_required` (`details.field` `backup_password`), and `clear_backup_password` while the schedule stays on answers `400` with `details.reason` `backup_schedule_active`; send `auto_backup_enabled: false` with it. A schedule already stored on without a password does not block a save that leaves both unchanged.
 
 ### Instance Theme
 ```http
@@ -3703,6 +3757,8 @@ Content-Type: application/json
   "max_total_mb": 0,              # size ceiling of all archives in MiB, 0 = none (400 when negative, above 1048576 or not a whole number)
   "kdf": "pbkdf2"                 # auto (default), pbkdf2 or argon2id; argon2id refused in FIPS mode
 }
+# enabled: true over a schedule that was off, with no backup password stored (this route takes none):
+#   400, details.reason backup_password_required; set the password through PATCH /api/v2/settings/general
 
 # Create backup ("kdf": "pbkdf2" writes an archive a FIPS-mode instance can restore)
 # Removes nothing for the ceiling: "warning" is set when the archives are then above it, null otherwise
@@ -3746,7 +3802,7 @@ GET /api/v2/settings/auto-renewal
 PATCH /api/v2/settings/auto-renewal
 POST /api/v2/settings/auto-renewal/run
 ```
-`GET` (`read:settings`) and `PATCH` (`write:settings`) use `enabled`, `days_before_expiry` (an integer), `renewal_sources` (a list; default `manual`, `scep`, `acme`, `est`), `notify_on_renewal`, `notify_on_failure` (both default true) and `notify_emails` (a list of valid addresses); `400` for a wrongly typed value. `run` (`admin:settings`) triggers a renewal pass now and returns its counts `renewed`, `failed` and `skipped`, and in `waiting` the certificates left for later by reason (`not_yet_due`, `no_private_key`, `source_excluded`, `too_short`). The pass runs every 12 hours and renews a certificate in the last third of its lifetime, so it renews only certificates of 36 hours or more (`min_lifetime_seconds` in `GET`, 129600); a shorter one renews through its protocol (ACME, EST, SCEP, Windows) and is counted as `too_short`.
+`GET` (`read:settings`) and `PATCH` (`write:settings`) use `enabled`, `days_before_expiry` (an integer), `renewal_sources` (a list among `manual`, `scep`, `acme`, `est`, `webui`, `api` and `approval`, other values dropped; default `manual`, `scep`, `acme`, `est`), `notify_on_renewal`, `notify_on_failure` (both default true) and `notify_emails` (a list of valid addresses); `400` for a wrongly typed value. `run` (`admin:settings`) triggers a renewal pass now and returns its counts `renewed`, `failed` and `skipped`, and in `waiting` the certificates left for later by reason (`not_yet_due`, `no_private_key`, `source_excluded`, `too_short`). The pass runs every 12 hours and renews a certificate in the last third of its lifetime, so it renews only certificates of 36 hours or more (`min_lifetime_seconds` in `GET`, 129600); a shorter one renews through its protocol (ACME, EST, SCEP, Windows) and is counted as `too_short`.
 
 ### Notifications
 ```http
@@ -3754,7 +3810,7 @@ GET /api/v2/settings/notifications
 PATCH /api/v2/settings/notifications
 GET /api/v2/settings/notifications/logs?type=cert_expiring&page=1&per_page=50
 ```
-All need `read:settings` (`write:settings` for `PATCH`). `GET` returns `configs`, each with `id`, `notification_type`, `enabled`, `recipients`, `threshold_days`, `alert_days` (expiry notifications only), `cooldown_hours` and `description`. `PATCH` identifies a config by `id` (`404` when unknown) or by `notification_type` (created when it does not exist; `400` when neither is sent) and changes `enabled`, `recipients`, `threshold_days` (an integer) and `cooldown_hours` (an integer from 0 to 8760). `logs` returns `logs` (`notification_type`, `recipient`, `subject`, `sent_at`, `status`, `error_message`, `retry_count`) and `pagination`.
+All need `read:settings` (`write:settings` for `PATCH`). `GET` returns `configs`, each with `id`, `notification_type`, `enabled`, `recipients`, `threshold_days`, `alert_days` (expiry notifications only), `cooldown_hours` and `description`. `PATCH` identifies a config by `id` (`404` when unknown) or by `notification_type` (created when it does not exist; `400` when neither is sent) and changes `enabled`, `recipients`, `threshold_days` (an integer) and `cooldown_hours` (an integer from 0 to 8760). On `cert_expiring` it keeps the rule of `PUT /api/v2/system/alerts/expiry`: a change of `enabled` or of the addresses that leaves the alerts on without a recipient answers `400`, `details.reason` `recipients_required`. `logs` returns `logs` (`notification_type`, `recipient`, `subject`, `sent_at`, `status`, `error_message`, `retry_count`) and `pagination`.
 
 ### Email Templates and SMTP OAuth
 ```http
@@ -4028,6 +4084,9 @@ Content-Type: application/json
   "validity_days": 365
 }
 
+# Whether a managed certificate covers the names this interface is reached by (admin:system, read only)
+GET /api/v2/system/https/name-check?cert_id=42
+
 # Apply a managed certificate (with its private key) to HTTPS
 POST /api/v2/system/https/apply
 Content-Type: application/json
@@ -4036,6 +4095,8 @@ Content-Type: application/json
   "cert_id": 42
 }
 ```
+
+`name-check` answers `names` (the `dNSName` and `iPAddress` entries of the certificate's subject alternative name; the CN is never read), `references` (each `host`, its `source`: `request` for the host of the request, `base_url`, or `fqdn` for `UCM_FQDN` and `FQDN`, each unless it is `localhost`, `ucm.local` or `ucm.example.com`, and `covered`), `covered` (every reference covered), `hsts` (an HSTS header is sent) and `skipped`. Matching follows RFC 9525: no case, no final dot, internationalized names in A-labels, a wildcard only as the whole left-most label for exactly one label, and an address only against an equal `iPAddress` entry. Behind a trusted proxy (`UCM_BEHIND_PROXY` or `UCM_TRUSTED_PROXY_HOPS`) the browser sees the proxy's certificate: `skipped` is `behind_proxy`, `references` is empty and `covered` is `null`. `400` without `cert_id` or for a certificate not issued, `404` for an unknown one. `apply` never refuses a certificate for its names: its answer carries the same object as `name_check`, and the audit entry lists the hosts not covered.
 
 ### Backup Operations
 ```http
@@ -4365,6 +4426,8 @@ Content-Type: application/json
 POST /api/v2/system/alerts/expiry/check
 ```
 
+A `PUT` that changes `enabled` or the addresses and leaves the alerts on without a recipient (blank addresses count for nothing) answers `400` with `details.reason` `recipients_required` (`details.field` `recipients`) and changes nothing; a `PUT` that sends them back unchanged passes on a row already stored that way, so the whole object read by `GET` can be sent back with a new threshold. Without a stored row, `GET` answers `enabled: false` and a `PUT` that creates the row starts from off. While the alerts are on without a recipient, the check (manual or scheduled) sends nothing and its `cert_expiring` result carries `skipped: "no_recipients"`.
+
 ### Updates
 ```http
 # Check for updates (within the installed major version; the highest final release of the
@@ -4675,7 +4738,7 @@ cross_mode: auto                  # Optional: auto | attach | replace | refuse (
 }
 ```
 
-A CA certificate takes `name` and `description` under the rules of `POST /api/v2/cas/import`: a blank
+A CA certificate takes `name`, `description` and `tag` under the rules of `POST /api/v2/cas/import`: a blank
 `name` means the CN, an invalid one answers `400`, a re-import keeps the stored name unless `name` is
 sent, and the `ca_updated` audit entry names the old and the new value of each label that changes.
 
@@ -4695,6 +4758,7 @@ Content-Type: multipart/form-data
 file: <CA certificate file>       # Required
 name: "My Root CA"                # Optional: display name (default: the CN)
 description: "Partner root"       # Optional: free text, at most 1000 characters
+tag: "Production"                 # Optional: sorts CAs in lists, at most 64 characters; a re-import without it keeps the stored one
 password: "pkcs12password"        # Optional: for PKCS12 files
 import_key: true                  # Optional: import private key (default: true)
 
@@ -5043,6 +5107,10 @@ With `"include_pem": true` each `certificate` object of `data.objects` also carr
 
 `content` is one string: PEM text, or a DER value in base64 without a header line; any other JSON type is refused with 400. Instead of `content`, both routes take `parts`, one entry per file read one after the other: `[{"name": "root.pem", "content": "…"}, {"name": null, "content": "…"}]` (1 to 1000 parts, each `content` a non-empty string, a name of at most 255 characters or `null`, 5 MB in all); a request with both `content` and `parts` is refused with 400. Text around a PEM block is ignored, as OpenSSL ignores it. `X509 CERTIFICATE` and `X.509 CERTIFICATE` are read as `CERTIFICATE` under the backwards-compatibility exception of RFC 7468 section 5.1, with a warning per block (`"root.pem, block 1 (X509 CERTIFICATE) read as CERTIFICATE for backwards compatibility"`), `TRUSTED CERTIFICATE` as its certificate alone (UCM keeps no per-usage trust settings: settings that reject a use or do not decode give a warning naming the block and its subject, the others one warning for the whole request, and the alias is never repeated), a certificate block whose `END` label is not its `BEGIN` label is an error, and a key encrypted under `Proc-Type`/`DEK-Info` headers is opened with the password. A PKCS#12 sent without a password is reported as `the PKCS#12 needs its password`. A block or a file that gives no object is an entry of `validation.errors`, `"root.pem, block 2 (CERTIFICATE) could not be read"` or, without a name, `"Block 2 (CERTIFICATE) could not be read"`, followed by the reason when one is known. A certificate that is not DER (RFC 5280 section 4.1) names its defect: `"…could not be read: not DER: the attributes of a multi-valued RDN in its issuer are not in DER order (X.690 11.6); the tool that made it must be fixed or the certificate regenerated"`, or `"not DER: <kind> at <field>"` for another rule DER adds to BER (`invalid length at subjectPublicKeyInfo`), `"not DER: <kind>"` when no field is named (`extra data`); the certificate, CA and trust store imports and the certificate installation of an external CA (`POST /api/v2/cas/<id>/certificate`) refuse it with 400 and `"The certificate cannot be imported: not DER: …"`. A `CERTIFICATE` block that holds another structure, an element missing or of another type, reads `"not a certificate: <kind> at <field>"` or `"not a certificate: <kind>"` (`not a certificate: unexpected tag at tbsCertificate` for a key); the certificate, CA, trust store and external CA routes refuse such a block with 400 and `"The certificate cannot be imported: not a certificate: …"`; DER outside such a block that is another object (a CRL, a public key) keeps the general reason. A constructed string (X.690 10.2) reads `"not DER: constructed string at <field>"`. A block of a type the import does not read (`PUBLIC KEY`, `EC PARAMETERS`) is one of `validation.warnings`. The execution lists both among its `warnings`.
 
+A part may carry an archive instead of a `content` (both together are refused with 400): `[{"name": "backup.zip", "archive": "<base64>"}, {"name": "root.pem", "content": "…"}]`. ZIP (stored or deflated entries), TAR and TAR.GZ are read, told apart by their content and not by their name, in memory. Each file named `.pem`, `.crt`, `.cer`, `.key`, `.csr`, `.p7b`, `.p7c`, `.der`, `.p12` or `.pfx` becomes a part of its own named `backup.zip/folder/file.pem` (control characters replaced, `..` and leading `/` dropped, cut in its middle past 255 characters), then read as any other part. `__MACOSX`, `.DS_Store`, `Thumbs.db`, `._*` and folders are ignored; another file, a link or a device (a document that is a ZIP, such as a `.docx` or a `.jar`, included) is one of `validation.warnings` (100 named per archive, the others counted; the same for the errors), and a file of those extensions that holds none of the formats read is one of `validation.errors`.
+
+Refused with 400 and the reason, nothing being imported: an archive that is not valid base64, damaged, truncated, of another format (RAR, 7z, bzip2, xz), with oversized headers (more than 8 KB for one TAR extension header, more than 100 digits in a row in a PAX header, 2 KB for the global headers of a TAR, 4 KB for the extra field of a ZIP entry) or with nothing to import, in which case the message names the first files that could not be read; an entry that is encrypted (the import passwords are not tried on it), that uses another compression method, or that is itself an archive under the extension of one (`.zip`, `.tar`, `.tgz`, `.gz`, `.7z`, `.rar`, `.bz2`, `.xz`) or of a file the import reads. Refused with 413, on the bytes actually unpacked: more than 5 MB of files read, the other parts included (a binary file counts as its base64, another one for no less than its size on disk), more than 5 MB of archives as sent, more than 20 MB for the unpacked TAR.GZ archives, files left out included, more than 5000 entries, folders and ignored files included, more than 2000 gzip members, or more than 1000 files read.
+
 ### Execute Import
 ```http
 POST /api/v2/import/execute
@@ -5060,7 +5128,8 @@ Content-Type: application/json
 `objects` list to import (all of them when absent; a position outside the list is refused).
 `ca_labels` names and describes the CAs imported: `{"<position>": {"name": "…", "description":
 "…"}}`, the same rules as `PATCH /api/v2/cas/{ca_id}`; a CA it leaves out is named by its CN, and
-an invalid entry imports nothing.
+an invalid entry imports nothing. `ca_tag` is the tag given to every CA the import creates, under
+the same rules; a CA already held, or completed by the import, keeps its own.
 `write:cas` is required only when a CA certificate is among the objects imported.
 
 Both routes also take `file_passwords`, an object or a list of passwords (one per uploaded file,
@@ -5178,6 +5247,20 @@ Content-Type: application/json
 
 { "dns_update_port": 8053 }
 ```
+
+### Upstream ACME directory URLs
+
+The directory URL of an upstream ACME CA is checked the same way by `POST /api/v2/acme/client/accounts`, `POST /api/v2/acme/client/accounts/{account_id}/register`, `POST /api/v2/acme/client/proxy/test-connection` and the `directory_url` and `proxy_upstream_url` fields of `PATCH /api/v2/acme/client/settings`. A refusal is a `400` with `details.reason` and `details.field`:
+
+| `details.reason` | When |
+|------------------|------|
+| `not_https` | The URL does not start with `https://` (RFC 8555 section 6.1) |
+| `loopback_blocked` | The host is or resolves to a loopback or unspecified address while `allow_loopback_upstream` is `false` (the default) |
+| `forbidden_target` | The host is or resolves to a cloud metadata endpoint, refused whatever `allow_loopback_upstream` says |
+| `unresolvable` | The DNS does not resolve the host (the connection test answers a failed test with `unreachable` instead) |
+| `invalid` | The URL has no host, holds a control character, or has a backslash or white space in its authority |
+
+`allow_loopback_upstream` (`PATCH /api/v2/acme/client/settings`, boolean) is read after the rest of the same request is applied: one `PATCH` that turns it on and sets a loopback URL is accepted.
 
 ### List Orders
 ```http
@@ -5378,7 +5461,7 @@ Content-Type: application/json
   "eab_hmac_key": "..."
 }
 ```
-`GET` needs `read:acme`; `POST` needs `write:acme` and answers `201`. Required: `directory_url` (HTTPS, 500 characters at most), `label` (100 at most, unique: `409`) and `email` (254 at most). `account_key_algorithm` defaults to `ES256`; `account_key_pem` imports an existing key (64 KB at most, `413` above).
+`GET` needs `read:acme`; `POST` needs `write:acme` and answers `201`. Required: `directory_url` (500 characters at most, passing the [upstream ACME directory](#upstream-acme-directory-urls) check), `label` (100 at most, unique: `409`) and `email` (254 at most). `account_key_algorithm` defaults to `ES256`; `account_key_pem` imports an existing key (64 KB at most, `413` above).
 
 ```http
 GET /api/v2/acme/client/accounts/{account_id}
@@ -5388,7 +5471,7 @@ POST /api/v2/acme/client/accounts/{account_id}/deactivate
 POST /api/v2/acme/client/accounts/{account_id}/default
 POST /api/v2/acme/client/accounts/{account_id}/register
 ```
-`PATCH` (`write:acme`) updates `label`, `email`, `account_key_algorithm`, `eab_kid`, `eab_hmac_key` and `is_default`. `is_default: true` makes the account the default; `is_default: false` on the default account answers `400` (make another account the default instead). `account_key_algorithm` answers `400` when it differs from the algorithm of the key the account already holds, and is applied only while the account has no key. `DELETE` (`delete:acme`) answers `409` while issued orders still renew through the account. `deactivate` (`delete:acme`) deactivates the account at the CA (RFC 8555 section 7.3.6), then removes it; `502` when the CA refuses. `default` (`write:acme`) makes it the account used when a request names none. `register` (`write:acme`) registers or re-registers it with its CA; optional `email`, `400` without a valid contact.
+`PATCH` (`write:acme`) updates `label`, `email`, `account_key_algorithm`, `eab_kid`, `eab_hmac_key` and `is_default`. `is_default: true` makes the account the default; `is_default: false` on the default account answers `400` (make another account the default instead). `account_key_algorithm` answers `400` when it differs from the algorithm of the key the account already holds, and is applied only while the account has no key. `DELETE` (`delete:acme`) answers `409` while issued orders still renew through the account. `deactivate` (`delete:acme`) deactivates the account at the CA (RFC 8555 section 7.3.6), then removes it; `502` when the CA refuses. `default` (`write:acme`) makes it the account used when a request names none. `register` (`write:acme`) registers or re-registers it with its CA; optional `email`, `400` without a valid contact, and `400` when its `directory_url` fails the [upstream ACME directory](#upstream-acme-directory-urls) check.
 
 ### ACME Client Preflight
 ```http
@@ -5459,7 +5542,7 @@ Content-Type: application/json
 }
 ```
 
-Creates and deletes a TXT record. Follows the [connection test](#connection-tests) contract: a record the provider refuses fails the test.
+Creates and deletes a TXT record. Follows the [connection test](#connection-tests) contract: a record the provider refuses to create fails the test with `details.reason` `record_create_failed`, one it refuses to delete with `record_delete_failed`; both carry the provider's own answer in `details.provider_message`.
 
 ### Local Domains
 Maps a domain to the local CA that signs for it when UCM answers ACME requests itself.
@@ -5531,6 +5614,8 @@ The mapping is checked when the provider is created or updated: an unknown base 
 
 With `sync_role_on_login` on, each login also updates the custom role, and removes it when no matching group names one, but only if it came from the mapping (`custom_role_source` is `"sso"`). A custom role assigned by hand is never replaced nor removed. System roles cannot be used as the custom role of a mapping. Changes are recorded in the audit log as `role_change`.
 
+The sync never demotes the last active administrator (role `admin`, account active, no other such account): the login succeeds with the admin role kept, a mapped custom role is still applied, and each such login records `role_change_skipped` in the audit log with the provider, the mapped role and the reason `last_active_admin`. The guard lifts by itself once another active administrator exists: create a second administrator so that a rule demoting an administrator applies. An active administrator who cannot sign in (lost password, deleted provider) still counts: the guard does not cover that case.
+
 ### Update SSO Provider (admin)
 ```http
 PUT /api/v2/sso/providers/{provider_id}
@@ -5562,7 +5647,7 @@ POST /api/v2/sso/providers/{provider_id}/test-sign-in
 GET /api/v2/sso/sign-in-tests/{test_id}
 ```
 - `test-sign-in` (`write:sso`, no body) starts a sign-in test of the saved OIDC or SAML provider, enabled or not, and returns `id`, `url` (the IdP address to open in the browser) and `expires_at` (10 minutes); it sets a cookie that ties the test to this browser. The IdP returns to the login callback (`/api/v2/sso/callback/oauth2` or the ACS URL), which recognises the test by its server-side transaction, runs the login's checks and its account decision, opens no session and changes no account, and redirects to `/sso-test-complete?result=done` (`used`, `expired` or `other_browser` when the return is refused). At the expiry the report and the secrets of the test are erased, but its transaction is kept for 24 hours, so a late return still redirects to `result=expired` (`used` once it returned) and is audited as a failed `sso_sign_in_test`, never as a login. `400` for an LDAP provider or one without an authorization URL and client ID or a SAML SSO URL; `404` for an unknown provider; `503` with `Retry-After` during a cluster maintenance.
-- `sign-in-tests/{test_id}` (`write:sso`) returns `state` (`pending`, `running` or `done`), `provider_id`, `protocol`, `expires_at` and, once done, `report`: `verdict` (`accepted` or `refused`), `stage` (`protocol` for a refusal of the IdP's answer, `account` for one of the account decision), `code` (the login page's error code), `reason`, `identity` (`username`, `email`, `fullname`, `external_id`), `groups` (at most 20 values of 64 characters, `groups_more` counts the rest), `group_source`, `candidates` (at most 20 names of received claims or attributes that may carry groups, when none was read), `diagnosis` and `detail` (the audit text of a refusal), `account` (`outcome`: `open`, `create`, `disabled` or `refused`, with `username`, and for `open` whether it `binds_identity`), `role`, `custom_role`, `role_change`, `not_verified` (compatibility mode), `provider_enabled` and `other_enabled_providers` (`id` and `name` of every other enabled provider of the same type, by `id`: empty, since the database holds one provider per type). No token, assertion, authorization code or PKCE verifier is part of it. `404` for a test another account started, an unknown one, or one whose 10 minutes after the return have passed.
+- `sign-in-tests/{test_id}` (`write:sso`) returns `state` (`pending`, `running` or `done`), `provider_id`, `protocol`, `expires_at` and, once done, `report`: `verdict` (`accepted` or `refused`), `stage` (`protocol` for a refusal of the IdP's answer, `account` for one of the account decision), `code` (the login page's error code), `reason`, `identity` (`username`, `email`, `fullname`, `external_id`), `groups` (at most 20 values of 64 characters, `groups_more` counts the rest), `group_source`, `candidates` (at most 20 names of received claims or attributes that may carry groups, when none was read), `diagnosis` and `detail` (the audit text of a refusal), `account` (`outcome`: `open`, `create`, `disabled` or `refused`, with `username`, and for `open` whether it `binds_identity`), `role`, `custom_role`, `role_change`, `role_change_skipped` (`last_active_admin` when the sync would demote the last active administrator, with the rule's role in `mapped_role`; `role` stays `admin` and `role_change` `null`), `not_verified` (compatibility mode), `provider_enabled` and `other_enabled_providers` (`id` and `name` of every other enabled provider of the same type, by `id`: empty, since the database holds one provider per type). No token, assertion, authorization code or PKCE verifier is part of it. `404` for a test another account started, an unknown one, or one whose 10 minutes after the return have passed.
 
 ### List SSO Sessions (admin)
 ```http
@@ -5940,6 +6025,8 @@ or `{type: "https"}`, and `reason` `successor_without_key`. It also reaches the 
 GET /api/v2/policies
 ```
 
+A policy that requires approval carries `eligible_approvers`: how many users can vote on its requests (see [Create Policy](#create-policy)). Below `min_approvers`, none of its requests can be approved.
+
 ### Get Policy
 ```http
 GET /api/v2/policies/{policy_id}
@@ -5959,6 +6046,7 @@ Content-Type: application/json
   "requires_approval": true,
   "approval_group_id": 1,
   "min_approvers": 2,
+  "acme_renewal_without_approval": false,
   "notify_on_violation": true,
   "is_active": true,
   "priority": 10,
@@ -5981,6 +6069,20 @@ With `notify_on_violation`, a refusal by the policy's rules or a request held fo
 
 When a policy requires approval, `POST /certificates/{id}/revoke`, `POST /certificates/bulk/revoke` (under `pending_approval`), `POST /user-certificates/{id}/revoke` and `POST /cas/{id}/revoke` (held by the policies of the parent CA and of the CA itself) answer `approval_required: true` with the `approval_id` and the `request_type` (`revocation` or `ca_revocation`) instead of revoking; the approval revokes with the stored reason and invalidity date. ACME `revokeCert` answers `403 unauthorized` for such a certificate (it revokes the certificate presented and never its related one), and removing an mTLS enrolment `409` until its certificate is revoked (administrators bypass). A pending request whose requester performs the action directly, or approves a duplicate, is closed as `cancelled`.
 
+`acme_renewal_without_approval` (boolean, `false` by default) lets the ACME orders that renew a certificate near its end pass a policy that holds issuance for approval, under the conditions of [ACME renewals without approval](ADMIN_GUIDE.md#acme-renewals-without-approval). It has no effect on a policy without `requires_approval`, without `issuance` among its `operations`, or with `renewal` among them.
+
+The approval fields are checked (`400`, `details.reason` and `details.field`):
+
+| `details.reason` | Refused value |
+|---|---|
+| `requires_approval_invalid` | `requires_approval` that is not `true` or `false` |
+| `acme_renewal_without_approval_invalid` | `acme_renewal_without_approval` that is not `true` or `false` |
+| `min_approvers_invalid` | `min_approvers` that is not a whole number from 1 to 10 |
+| `approval_group_not_found` | `approval_group_id` that names no group (`null` is no group) |
+| `not_enough_approvers` | an active policy requiring approval whose `min_approvers` is above the users who can approve its requests; `details.eligible` and `details.min_approvers` give both numbers |
+
+The users who can approve are the active administrators, and the active holders of `write:approvals` on every CA or, for a policy that names a CA, on that CA; when `approval_group_id` names a group, only its members among the latter. Without a group, every such holder votes. Nobody approves their own request: when the users who can approve are exactly `min_approvers`, the policy is saved and the answer's `warnings` holds `approver_may_be_requester`, since a request made by one of them cannot gather enough votes. The answers of create, update and toggle carry `warnings` (empty when there is none).
+
 ### Update Policy
 ```http
 PUT /api/v2/policies/{policy_id}
@@ -5991,6 +6093,8 @@ Content-Type: application/json
 
 A field left out of the body keeps its value. `rules`, when sent, replaces the policy's rules as a whole: a rule key left out of it is removed.
 
+The approval fields are checked as on creation, except that a value sent back as stored is not refused, and `not_enough_approvers` applies only when the body changes `requires_approval`, `min_approvers`, `approval_group_id`, `is_active` or `ca_id`: a policy already stored in a state that cannot be approved keeps saving its other fields.
+
 ### Delete Policy
 ```http
 DELETE /api/v2/policies/{policy_id}
@@ -6000,6 +6104,8 @@ DELETE /api/v2/policies/{policy_id}
 ```http
 POST /api/v2/policies/{policy_id}/toggle
 ```
+
+Turning on a policy that requires approval answers `400` `not_enough_approvers` when fewer users can approve than `min_approvers`; turning a policy off is never refused.
 
 ### List Approval Requests
 ```http
@@ -6013,6 +6119,8 @@ GET /api/v2/approvals/{request_id}
 ```
 
 Each request, listed or read, carries `decision_rights`: for `approve` and `reject`, `null` when the signed-in user may take that decision, else the reason the server would refuse it, the first that applies: `no_permission` (the user holds `write:approvals` on no CA), `not_in_scope` (the user holds `write:approvals` on some CAs, not on the request's), `not_in_group` (the policy names an approver group the user is not in; an administrator passes), `already_voted`, or `own_request` (approve only: a requester may still reject, to withdraw, their own request).
+
+`request_summary.posed_names` lists every name of the certificate when UCM sets them itself, for an order of [ACME device attestation](#attested-devices) (`CN=...`, `DNS:...`, `email:...`, and `permanent-identifier` when the serial number or UDID goes in the SAN): the CSR then gives its public key alone. It is empty for any other request, whose names are those of the request.
 
 ### Approve Request
 ```http
@@ -6376,7 +6484,7 @@ These endpoints are not part of the `/api/v2` management API. Clients such as AC
 
 | Protocol | Paths | Guide |
 |----------|-------|-------|
-| ACME (RFC 8555) | `/acme/directory`, `/acme/new-nonce`, `/acme/new-account`, `/acme/new-order`, `/acme/new-authz`, `/acme/order/{id}`, `/acme/order/{id}/finalize`, `/acme/authz/{id}`, `/acme/challenge/{id}`, `/acme/cert/{id}`, `/acme/cert/{id}/alt/{variant}`, `/acme/acct/{id}`, `/acme/acct/{id}/orders`, `/acme/key-change`, `/acme/revoke-cert`, `/acme/renewalInfo/{certid}`, `/acme/terms`, `/acme/health` | [User guide](USER_GUIDE.md#acme), [admin guide](ADMIN_GUIDE.md#acme-administration) |
+| ACME (RFC 8555) | `/acme/directory`, `/acme/new-nonce`, `/acme/new-account`, `/acme/new-order`, `/acme/new-authz`, `/acme/order/{id}`, `/acme/order/{id}/finalize`, `/acme/authz/{id}`, `/acme/challenge/{id}`, `/acme/cert/{id}`, `/acme/cert/{id}/alt/{variant}`, `/acme/acct/{id}`, `/acme/acct/{id}/orders`, `/acme/key-change`, `/acme/revoke-cert`, `/acme/renewalInfo/{certid}`, `/acme/terms`, `/acme/health`, and `/acme/device/directory`, `/acme/device/new-account` for [attested devices](#attested-devices) | [User guide](USER_GUIDE.md#acme), [admin guide](ADMIN_GUIDE.md#acme-administration) |
 | ACME proxy | `/acme/proxy/` and `/acme/proxy/{slug}/` followed by `directory`, `new-nonce`, `new-account`, `new-order`, `order/{id}`, `order/{id}/finalize`, `authz/{id}`, `challenge/{id}`, `cert/{id}`, `acct/{id}`, `acct/{id}/orders`, `key-change`, `revoke-cert`, `renewal-info/{certid}`; the proxy has no terms, health or new-authz route | [Admin guide](ADMIN_GUIDE.md#acme-administration), [proxy clients](integrations/acme-proxy-clients.md) |
 | ACME HTTP-01 | `/.well-known/acme-challenge/{token}` | [Admin guide](ADMIN_GUIDE.md#acme-client-http-01-challenges) |
 | SCEP | `/scep/pkiclient.exe`, `/scep/{profile_slug}/pkiclient.exe`, `/cgi-bin/pkiclient.exe` | [User guide](USER_GUIDE.md#scep), [admin guide](ADMIN_GUIDE.md#scep-administration), [Intune](integrations/intune-scep.md) |

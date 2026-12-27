@@ -9,7 +9,7 @@ export default {
         items: [
           { label: 'Cuentas', text: 'La página se abre en las cuentas del servidor: indicadores por estado, Contacto, Creada, Estado y Pedidos. Una cuenta abre su detalle en Cuenta, Pedidos y Desafíos, con Deshabilitar la cuenta… (definitivo, RFC 8555 §7.3.6) y Eliminar' },
           { label: 'Copiar la URL del directorio', text: 'En la cabecera de la página: la URL del directorio a la que apuntan los clientes ACME' },
-          { label: 'Pestañas', text: 'Las pestañas bajo la cabecera de la página dan acceso a las vistas, en tres grupos separados: el servidor ACME local (cuentas, pedidos, dominios, credenciales EAB, ajustes), el cliente (ajustes, pedidos, CA de origen, proveedores DNS, dominios) y los certificados emitidos. Una pestaña cuenta lo que lista su vista; las teclas de flecha pasan de una pestaña a otra, y la paleta de comandos encuentra cada vista por su nombre. Las pestañas que no caben pasan a Más, al final de la fila, con sus recuentos; la vista mostrada siempre permanece en la fila. La dirección conserva la vista (?tab=)' },
+          { label: 'Pestañas', text: 'Las pestañas bajo la cabecera de la página dan acceso a las vistas, en tres grupos separados: el servidor ACME local (cuentas, pedidos, dominios, credenciales EAB, dispositivos, ajustes), el cliente (ajustes, pedidos, CA de origen, proveedores DNS, dominios) y los certificados emitidos. Una pestaña cuenta lo que lista su vista; las teclas de flecha pasan de una pestaña a otra, y la paleta de comandos encuentra cada vista por su nombre. Las pestañas que no caben pasan a Más, al final de la fila, con sus recuentos; la vista mostrada siempre permanece en la fila. La dirección conserva la vista (?tab=)' },
           { label: 'Ajustes del cliente', text: 'Un formulario guardado en una sola solicitud, con los límites comprobados primero por el servidor (renovación de 1 a 60 días, esperas DNS, puerto TLS-ALPN)' },
         ]
       },
@@ -85,6 +85,7 @@ export default {
       {
         title: 'Proxy ACME',
         items: [
+          { label: 'Configurar el proxy', text: 'Configurar el proxy (en cualquier vista del cliente ACME) lo hace en cuatro pasos: un proveedor DNS (creado y luego probado), sus zonas (cada una probada y luego añadida), una cuenta de CA de origen (existente, o creada desde un preajuste: Let\'s Encrypt por defecto, ZeroSSL, Google Trust Services, HARICA, otra CA; probada, creada, registrada y luego puesta en /acme/proxy/directory o en su propia ruta), y por último la URL del proxy y las configuraciones de certbot, acme.sh y Traefik para copiar. Cada paso guarda al pulsar Siguiente: cerrar conserva lo guardado y la siguiente apertura lo retoma' },
           { label: 'Cuenta de CA de origen', text: 'Seleccione una de las cuentas de Autoridades de certificación (CA): su URL de directorio (Let\'s Encrypt, ZeroSSL, cualquier CA RFC 8555) y las credenciales EAB se definen en esa cuenta' },
           { label: 'Estado de cuenta', text: 'Muestra si UCM está registrado con la CA upstream. Las cuentas se registran automáticamente en la primera solicitud proxy' },
           { label: 'Probar conexión', text: 'Verifique la conectividad con la CA upstream y compruebe si se requieren credenciales EAB' },
@@ -130,6 +131,18 @@ export default {
         ]
       },
       {
+        title: 'Dispositivos (atestación de Apple)',
+        content: 'Un dispositivo Apple obtiene un certificado para una clave protegida por su hardware: Apple atestigua qué dispositivo posee la clave, y UCM solo emite para los dispositivos de la lista. El servicio está desactivado hasta que se activa en ACME → Dispositivos.',
+        items: [
+          { label: 'Ajustes', text: 'La CA emisora (nunca una en modo CA/Browser Forum), el perfil ACME que fija la validez y la plantilla, y si el número de serie o el UDID va en el certificado (no por defecto)' },
+          { label: 'Lista', text: 'Una entrada por dispositivo: su número de serie o UDID exactamente como lo muestra, con sus mayúsculas y minúsculas, y el nombre y las direcciones que llevan sus certificados. Añádalos uno a uno o importe un CSV' },
+          { label: 'Perfil del dispositivo', text: 'La carga útil de Apple usa la URL del directorio de dispositivos que muestra la pestaña, con una clave ligada al hardware y una atestación (HardwareBound y Attest en true). Ese directorio no pide vinculación de cuenta externa y solo pide certificados de dispositivo' },
+          { label: 'Qué se emite', text: 'El certificado lleva la clave atestiguada y los nombres de la entrada. No se toma nada más de la solicitud; un nombre solicitado que no esté en la entrada hace que se rechace' },
+          { label: 'Quitar o desactivar', text: 'Se rechazan los pedidos nuevos y abiertos. Los certificados ya emitidos siguen siendo válidos: al quitar el dispositivo se listan y se ofrece revocarlos' },
+          { label: 'Privacidad', text: 'De una atestación, UCM solo conserva la huella de la clave y el formato. El número de serie o el UDID pedido queda también en el pedido y su autorización (eliminados unos 7 días después si no se emitió nada; si no, conservados hasta que se elimine el pedido o su cuenta), en su solicitud de aprobación si la hay, y en el registro de auditoría durante la retención de ese registro (sin límite por defecto), incluso una vez quitado el dispositivo' },
+        ]
+      },
+      {
         title: 'Resolutores DNS personalizados (DNS-01)',
         items: [
           { label: 'Modo', text: 'ACME → Let\'s Encrypt → Resolvers DNS-01: Automático (los indicados, autoritativos, públicos, luego el del sistema), Solo el resolver del sistema o Solo los resolvers indicados. Los modos restringidos nunca consultan resolutores públicos, para redes que los bloquean' },
@@ -143,7 +156,7 @@ export default {
         content: 'La validación HTTP-01 y TLS-ALPN-01 funciona de forma nativa para destinos RFC1918, loopback, .lan / .local / .corp, el modelo de despliegue principal de UCM.',
         items: [
           { label: 'Conmutador', text: 'ACME → ACME Local → Permitir direcciones privadas e internas (predeterminado: activado)' },
-          { label: 'Conmutador', text: 'Ajustes del cliente → Permitir CA ACME en loopback, para una CA coubicada en 127.0.0.1 (predeterminado: desactivado)' },
+          { label: 'Conmutador', text: 'Ajustes del cliente → Permitir CA ACME en loopback, para una CA alojada en 127.0.0.1 (predeterminado: desactivado); también rige la prueba de conexión, la creación y el registro de una cuenta de CA, y las URL de directorio y de origen del proxy de los ajustes' },
           { label: 'Siempre bloqueado', text: 'Las IP de metadatos cloud (169.254.169.254, fd00:ec2::254, etc.) se bloquean incondicionalmente' },
         ]
       },
@@ -336,6 +349,13 @@ El proxy ACME permite a los clientes internos solicitar certificados de una CA p
 - Gestión centralizada de desafíos DNS-01 a través de los proveedores DNS configurados en UCM
 - Auditoría y seguimiento de todas las emisiones de certificados públicos
 
+### Diálogo de configuración
+**Configurar el proxy**, en cualquier vista del cliente ACME, configura el proxy en cuatro pasos; cada uno guarda al pulsar **Siguiente**, así que cerrar conserva lo guardado:
+1. **Proveedor DNS**: un proveedor existente, o uno nuevo, creado y luego probado
+2. **Dominios**: cada zona nueva se prueba con ese proveedor y luego se añade
+3. **Cuenta de la CA de origen**: una cuenta existente, o una nueva desde un preajuste (Let's Encrypt, ZeroSSL, Google Trust Services, HARICA u otra CA), probada, registrada en la CA y puesta en el proxy
+4. **Clientes**: la URL del directorio del proxy y configuraciones para copiar de certbot, acme.sh y Traefik
+
 ### Configuración
 1. Abra **ACME**, vista **Ajustes del cliente**
 2. Desplácese hasta la sección **Proxy ACME**
@@ -493,6 +513,18 @@ Cada credencial puede restringirse a los **dominios para los que puede solicitar
 Las restricciones se aplican en new-order y new-authz, tanto en el servidor ACME integrado como en el proxy. Solo tienen sentido cuando **EAB es obligatorio**: de lo contrario, los clientes pueden simplemente registrarse sin credencial.
 
 Cada credencial también puede limitarse a **tipos de validación** (DV, OV, IV, EV, o *Sin tipo* para un certificado sin política del CA/Browser Forum), leídos de la plantilla vinculada al perfil ACME, si no del modo CA/Browser Forum de la CA, si no de la política propia de la CA con su CPS cuando es un OID reservado, y a **perfiles ACME**. Los **límites de emisión** cuentan los certificados emitidos para las cuentas vinculadas a la credencial en una ventana deslizante, de 1 segundo a 10 años, para todos los tipos o uno (por ejemplo 10 DV cada 10 minutos y 5 OV cada 5 horas); se aplican todos los límites. Un tipo o perfil excluido rechaza new-order con \`unauthorized\`; un límite alcanzado rechaza new-order y finalize con \`rateLimited\` y un Retry-After que indica cuándo podrá prosperar el pedido. La lista muestra cada límite con su uso (\`3 / 10 en 10 minutos\`). Estos límites solo se aplican al servidor ACME integrado.
+
+### Dispositivos (atestación de Apple)
+**ACME → Dispositivos** permite que los dispositivos Apple de la lista obtengan un certificado para una clave protegida por su hardware (borrador IETF *device-attest-01*). Desactivado por defecto.
+
+1. Elija la CA emisora, y un perfil ACME si 90 días de autenticación de cliente no convienen, y active el servicio
+2. Añada los dispositivos: número de serie o UDID exactamente como lo muestra el dispositivo, con sus mayúsculas y minúsculas, y el nombre que llevan sus certificados
+3. Ponga la URL del directorio de dispositivos en la carga útil de certificado ACME de su MDM, con los valores de **Valores del perfil de Apple** (**Configuración**), y la CA raíz del certificado TLS de UCM en el mismo perfil
+
+- Un dispositivo inscrito por User Enrollment, cuya atestación no contiene ni número de serie ni UDID, no puede identificarse y se rechaza
+- Un dispositivo ausente de la lista solo lo sabe cuando su atestación se ha verificado; el rechazo y su número quedan en el registro de auditoría
+- Dos certificados de un mismo dispositivo conviven: ninguno revoca al otro
+- Quitar o desactivar un dispositivo rechaza sus pedidos nuevos y abiertos y no revoca nada por sí mismo
 
 ### Cuentas
 Visualice las cuentas de clientes ACME registradas:

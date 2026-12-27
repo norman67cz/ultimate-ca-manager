@@ -53,6 +53,11 @@ const ROOT = {
 }
 
 describe('duplicateCA', () => {
+  it('carries the tag of the source itself, not the one it inherits (#499)', () => {
+    expect(duplicateCA({ ...INTERMEDIATE, tag: 'Client A', effective_tag: 'Client A' }).initialData.tag).toBe('Client A')
+    expect(duplicateCA({ ...INTERMEDIATE, tag: null, effective_tag: 'Client A', tag_inherited: true }).initialData.tag).toBe('')
+  })
+
   it('leaves the common name empty and copies the rest of the subject', () => {
     const { initialData, notes } = duplicateCA(INTERMEDIATE)
     expect(initialData.subject).toEqual({ cn: '', organization: 'Example', organizational_unit: 'PKI', country: 'FR', state: 'Ile-de-France', locality: 'Paris' })
@@ -320,6 +325,13 @@ describe('resolving the parent and the HSM provider once the lists are loaded', 
     expect(resolveDuplicateHsm(hsm, [{ id: 4, enabled: true }])).toEqual({ providerId: '4', algorithm: 'EC-P256' })
     expect(resolveDuplicateHsm(hsm, [{ id: 5, enabled: true }]))
       .toEqual({ providerId: null, note: { key: 'cas.duplicate.notes.hsmProvider', params: { name: 'Token' } } })
+  })
+
+  it('a provider listed but not connected is kept: the form shows its state, never a silent local key', () => {
+    const hsm = { provider_id: 4, provider_name: 'Token', algorithm: 'EC-P256' }
+    for (const status of ['unknown', 'error']) {
+      expect(resolveDuplicateHsm(hsm, [{ id: 4, enabled: false, status }])).toEqual({ providerId: '4', algorithm: 'EC-P256' })
+    }
   })
 })
 

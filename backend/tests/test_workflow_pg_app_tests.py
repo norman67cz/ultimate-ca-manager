@@ -57,7 +57,7 @@ def test_the_shards_together_are_every_test_file_once(n):
 def test_the_pg_shards_together_are_the_listed_files_once():
     listed = sorted({f'tests/{f.name}' for p in _step_patterns()
                      for f in (ROOT / 'backend').glob(p)})
-    dealt = [f for k in (1, 2, 3) for f in _shard(k, 3, str(LIST))]
+    dealt = [f for part in _job_shards('test-backend-postgres-app') for f in part]
     assert listed and sorted(dealt) == listed
 
 
@@ -318,3 +318,91 @@ def test_the_regenerated_weights_keep_the_deselected_ha_files(tmp_path):
     (backend / 'tests' / 'ha' / 'test_plain.py').write_text('pytestmark = pytest.mark.ha\n')
     (backend / 'tests' / 'ha' / 'test_unit.py').write_text('def test_x(): pass\n')
     assert module.deselected_files(backend) == {'tests/ha/test_marked.py': 0.0, 'tests/ha/test_plain.py': 0.0}
+
+
+APT_INSTALL = ROOT / 'scripts' / 'ci' / 'apt-install.sh'
+
+
+def test_apt_install_keeps_only_distribution_sources(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'ubuntu.sources').write_text('Types: deb\nURIs: mirror+file:///etc/apt/apt-mirrors.txt\n')
+    (src / 'old.list').write_text('deb http://archive.ubuntu.com/ubuntu noble main\n')
+    (src / 'microsoft-prod.list').write_text('deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n')
+    # Sources use_mirror rewrote to a fallback mirror are distribution sources too
+    (src / 'princeton.list').write_text('deb https://mirror.math.princeton.edu/pub/ubuntu/ noble main\n')
+    (src / 'halifax.list').write_text('deb https://ftp.halifax.rwth-aachen.de/ubuntu/ noble main\n')
+    out = tmp_path / 'parts'
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; distro_sourceparts {src} {out}; echo "$SOURCEPARTS"'],
+                         check=True, capture_output=True, text=True)
+    assert sorted(p.name for p in out.iterdir()) == ['halifax.list', 'old.list', 'princeton.list', 'ubuntu.sources']
+    assert run.stdout.strip() == str(out)
+
+
+def test_apt_install_keeps_every_source_when_none_is_recognised(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'vendor.list').write_text('deb https://packages.example.test/apt stable main\n')
+    out = tmp_path / 'parts'
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; distro_sourceparts {src} {out}; echo "$SOURCEPARTS"'],
+                         check=True, capture_output=True, text=True)
+    lines = run.stdout.strip().splitlines()
+    assert lines[0].startswith('::warning::')
+    assert lines[-1] == str(src)
+
+
+def test_apt_install_installs_from_the_sources_it_updated(tmp_path):
+    src = tmp_path / 'sources.list.d'
+    src.mkdir()
+    (src / 'old.list').write_text('deb http://archive.ubuntu.com/ubuntu noble main\n')
+    env = {'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp_path), 'UCM_APT_SOURCEPARTS': str(src)}
+    run = subprocess.run(['bash', '-c', f'source {APT_INSTALL}; APT=echo; install some-package'],
+                         check=True, capture_output=True, text=True, env=env)
+    update, install = run.stdout.strip().splitlines()
+    assert 'update' in update and 'install -y some-package' in install
+    assert all('Dir::Etc::sourceparts=' in line for line in (update, install))
+
+
+def test_local_pg_app_selection_matches_both_workflows(tmp_path):
+    import shutil
+
+    stub = tmp_path / 'python'
+    stub.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@"\n')
+    stub.chmod(0o700)
+    env = {**os.environ, 'PYTHON': str(stub), 'UCM_TEST_APP_PG_URL': 'selection-only'}
+    runner = ROOT / 'scripts/ci/validate-active24.sh'
+    expected = []
+    actual = []
+    for job_file in ('tests.yml', 'active24-tests.yml'):
+        job = load(job_file)['jobs']['test-backend-postgres-app']
+        shards = job['strategy']['matrix']['shard']
+        assert shards == [1, 2, 3, 4]
+        command, = (line.strip() for step in job['steps']
+                    for line in step.get('run', '').splitlines() if 'shard-tests.sh' in line)
+        assert 'matrix.shard }} '+str(len(shards))+' ' in command
+        expected.append([_shard(n, len(shards), str(LIST)) for n in shards])
+    for n in range(1, 6):
+        result = subprocess.run([runner, 'pg-app', str(n)], env=env, text=True, capture_output=True)
+        if n == 5:
+            assert result.returncode == 2 and not result.stdout
+        else:
+            assert result.returncode == 0, result.stderr
+            args = result.stdout.splitlines()
+            assert args[:4] == ['-m', 'pytest', '--tb=short', '--durations=30']
+            actual.append(args[4:])
+    assert actual == expected[0] == expected[1]
+    listed = {path for pattern in _step_patterns()
+              for path in (str(p.relative_to(ROOT / 'backend')) for p in (ROOT / 'backend').glob(pattern))}
+    flattened = [path for shard in actual for path in shard]
+    assert len(flattened) == len(set(flattened)) and set(flattened) == listed
+
+    scripts = tmp_path / 'scripts/ci'
+    scripts.mkdir(parents=True)
+    full = scripts / 'full.sh'
+    shutil.copyfile(runner, full)
+    wrapper = scripts / 'validate-active24.sh'
+    wrapper.write_text('#!/bin/sh\nprintf \'%s %s\\n\' "$1" "$2"\n')
+    wrapper.chmod(0o700)
+    calls = subprocess.check_output(['bash', str(full), 'full'], text=True).splitlines()
+    assert [line for line in calls if line.startswith('pg-app ')] == [
+        f'pg-app {n}' for n in range(1, 5)]

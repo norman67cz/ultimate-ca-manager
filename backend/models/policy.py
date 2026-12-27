@@ -58,6 +58,8 @@ class CertificatePolicy(db.Model):
     requires_approval = db.Column(db.Boolean, default=False)
     approval_group_id = db.Column(db.Integer, db.ForeignKey('groups.id'), nullable=True)
     min_approvers = db.Column(db.Integer, default=1)
+    # An ACME order renewing a certificate near its end is not held (#514): services/acme/renewal_exemption.py
+    acme_renewal_without_approval = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     
     # Notifications
     notify_on_violation = db.Column(db.Boolean, default=True)
@@ -104,8 +106,9 @@ class CertificatePolicy(db.Model):
     def applies_to(self, operation):
         return operation in self.get_operations()
     
-    def to_dict(self):
-        return {
+    def to_dict(self, pool=None):
+        """*pool*: an ``approver_pool()`` already read, for a list."""
+        data = {
             'id': self.id,
             'name': self.name,
             'description': self.description,
@@ -119,6 +122,7 @@ class CertificatePolicy(db.Model):
             'approval_group_id': self.approval_group_id,
             'approval_group_name': self.approval_group.name if self.approval_group else None,
             'min_approvers': self.min_approvers,
+            'acme_renewal_without_approval': bool(self.acme_renewal_without_approval),
             'notify_on_violation': self.notify_on_violation,
             'notification_emails': json.loads(self.notification_emails) if self.notification_emails else [],
             'is_active': self.is_active,
@@ -126,6 +130,11 @@ class CertificatePolicy(db.Model):
             'created_at': utc_isoformat(self.created_at),
             'created_by': self.created_by,
         }
+        if self.requires_approval:
+            # Below min_approvers, no request of this policy can ever be approved
+            from services.policy_notifications import eligible_approvers
+            data['eligible_approvers'] = eligible_approvers(self.ca_id, self.approval_group_id, pool)
+        return data
 
 
 class ApprovalRequest(db.Model):
@@ -260,6 +269,8 @@ class ApprovalRequest(db.Model):
                     'identity': rd.get('identity'),
                     'operation': rd.get('operation'),
                     'csr': rd.get('csr'),
+                    # Attested device: every name of the certificate; the CSR gives its key alone (#515)
+                    'posed_names': rd['posed_names'] if isinstance(rd.get('posed_names'), list) else [],
                 }
                 if self.requester is None and rd.get('requested_by'):
                     result['requester_username'] = rd['requested_by']

@@ -26,6 +26,7 @@ import { expiryCheckOutcome } from './settings/expiryCheck'
 import { addCtLogUrl, removeCtLogUrl } from './settings/ctLogUrls'
 import AppearanceSettings from './settings/AppearanceSettings'
 import SsoProviderForm from './settings/SsoProviderForm'
+import SsoSetupWizard from './settings/sso/SsoSetupWizard'
 import WebhookForm from './settings/WebhookForm'
 import MscaConnectionForm from './settings/MscaConnectionForm'
 import MscaCaControlModal from '../components/MscaCaControlModal'
@@ -47,6 +48,7 @@ import AuditSection from './settings/AuditSection'
 import DatabaseSection from './settings/DatabaseSection'
 import { afterDatabaseReset } from './settings/databaseReset'
 import HttpsSection from './settings/HttpsSection'
+import { confirmNameCheck, fetchNameCheck } from './settings/httpsNameCheck'
 import UpdatesSection from './settings/UpdatesSection'
 import DeploySection from './settings/DeploySection'
 import SchedulerSection from './settings/SchedulerSection'
@@ -69,7 +71,7 @@ import { SettingsLayout, SettingsToc, SettingsJump, SettingsFrame, SettingsSaveB
 import { useSaveBarFocus } from '../hooks/useSaveBarFocus'
 import { DockSlot, DockSlotProvider } from './protocols/dockSlot'
 import SettingsHistory from './settings/SettingsHistory'
-import { fieldProblems, fieldSection } from './settings/fieldChecks'
+import { fieldProblems, fieldSection, hasRecipient, refusalMessage } from './settings/fieldChecks'
 import { changedLabels } from './settings/fieldLabels'
 
 // Sections: label, sentence of the frame, icon; `permission` hides one from other roles
@@ -239,6 +241,15 @@ export default function SettingsPage() {
   const [dbStats, setDbStats] = useState(null)
   const [httpsInfo, setHttpsInfo] = useState(null)
   const [selectedHttpsCert, setSelectedHttpsCert] = useState(null)
+  // The name check of the chosen certificate, read as soon as one is chosen
+  const [httpsNameCheck, setHttpsNameCheck] = useState(null)
+  useEffect(() => {
+    setHttpsNameCheck(null)
+    if (!selectedHttpsCert?.id) return undefined
+    let live = true
+    fetchNameCheck(selectedHttpsCert.id).then((check) => { if (live) setHttpsNameCheck(check) })
+    return () => { live = false }
+  }, [selectedHttpsCert?.id])
   const [showCertPicker, setShowCertPicker] = useState(false)
   const [cas, setCas] = useState([])
   const [isDocker, setIsDocker] = useState(false)  
@@ -379,6 +390,10 @@ export default function SettingsPage() {
   const [editingSsoType, setEditingSsoType] = useState(null) // for creating new: 'ldap' | 'oauth2' | 'saml'
   const [ssoTesting, setSsoTesting] = useState(false)
   const [ssoConfirmDelete, setSsoConfirmDelete] = useState(null)
+  // The setup wizard, and where it stood when closed: { type, providerId, step, report, untested… }
+  const [ssoWizardOpen, setSsoWizardOpen] = useState(false)
+  const [ssoResume, setSsoResume] = useState({})
+  const [ssoListRead, setSsoListRead] = useState(false)
 
   // Webhook states
   const [webhooks, setWebhooks] = useState([])
@@ -585,8 +600,9 @@ export default function SettingsPage() {
       if (!quiet) showSuccess(t('common.saved'))
       return { ok: true }
     } catch (e) {
-      if (!quiet) showError(e.message || t('common.saveFailed'))
-      return { ok: false, message: e.message || t('common.saveFailed') }
+      const message = refusalMessage(e, t, t('common.saveFailed'))
+      if (!quiet) showError(message)
+      return { ok: false, message }
     } finally {
       setSaving(false)
     }
@@ -597,6 +613,7 @@ export default function SettingsPage() {
       const res = await settingsService.checkExpiryAlerts()
       const outcome = expiryCheckOutcome(res.data || res)
       if (outcome.skipped) showInfo(t('settings.expiryCheckSkipped'))
+      else if (outcome.noRecipient) showWarning(t('settings.expiryCheckNoRecipient'))
       else showSuccess(t('settings.expiryCheckResult', { count: outcome.count }))
     } catch (e) {
       showError(e.message || t('common.error'))
@@ -618,10 +635,14 @@ export default function SettingsPage() {
     } catch (error) { reportSilentFailure('loadBackupSchedule', error) }
   }
 
+  // Only the latest request's answer is applied: a slower earlier search must not replace it
+  const latestBackups = useRef(0)
   const loadBackups = async (query = backupQuery, { withSchedule = true } = {}) => {
+    const request = ++latestBackups.current
     if (withSchedule) loadBackupSchedule()
     try {
       const res = await systemService.listBackups(query)
+      if (request !== latestBackups.current) return
       const data = res.data || res
       // New shape {items, meta}; tolerate the old flat array for safety.
       if (Array.isArray(data)) {
@@ -632,7 +653,7 @@ export default function SettingsPage() {
         setBackupMeta(data.meta || { total: 0, pages: 1, page: 1 })
       }
       setSelectedBackups([])
-    } catch (error) { reportSilentFailure('loadBackups', error) }
+    } catch (error) { if (request === latestBackups.current) reportSilentFailure('loadBackups', error) }
   }
 
   const updateBackupQuery = (patch) => {
@@ -704,7 +725,7 @@ export default function SettingsPage() {
   }
 
   const handleClearBackupPassword = async () => {
-    const confirmed = await showConfirm(t('settings.clearBackupPasswordConfirm'), {
+    const confirmed = await showConfirm(t('settings.clearBackupPasswordScheduleOff'), {
       title: t('settings.clearBackupPassword'),
       confirmText: t('settings.clearBackupPassword'),
       variant: 'danger',
@@ -712,7 +733,8 @@ export default function SettingsPage() {
     if (!confirmed) return
     setSaving(true)
     try {
-      await settingsService.updateBulk({ clear_backup_password: true })
+      // The schedule never stays on without a password: both go in one request
+      await settingsService.updateBulk({ clear_backup_password: true, auto_backup_enabled: false })
       showSuccess(t('settings.backupPasswordCleared'))
       await loadSettings({ keepPending: true })
     } catch (error) {
@@ -748,7 +770,12 @@ export default function SettingsPage() {
     try {
       const response = await ssoService.getProviders()
       setSsoProviders(response.data || [])
-    } catch (error) { reportSilentFailure('loadSsoProviders', error) } finally {
+      setSsoListRead(true)
+    } catch (error) {
+      // An unread list shows no provider: the wizard waits for a good read rather than create a second one
+      setSsoListRead(false)
+      reportSilentFailure('loadSsoProviders', error)
+    } finally {
       setSsoLoading(false)
     }
   }
@@ -757,6 +784,27 @@ export default function SettingsPage() {
     setEditingSsoProvider(null)
     setEditingSsoType(providerType)
     setShowSsoModal(true)
+  }
+
+  // Reprendre keeps where the wizard stood for this provider, else starts at the exchange step
+  const handleSsoWizard = (type, provider = null) => {
+    setSsoResume((r) => {
+      if (provider) return Number(r.providerId) === Number(provider.id) ? r : { type, providerId: provider.id, step: 1 }
+      return r.type === type && r.providerId == null ? r : { type, step: 0 }
+    })
+    setSsoWizardOpen(true)
+  }
+
+  const closeSsoWizard = () => {
+    setSsoWizardOpen(false)
+    loadSsoProviders()
+  }
+
+  // The full form for what the wizard does not carry: the provider it saved, else a new one of the type
+  const ssoFullForm = (type, provider) => {
+    closeSsoWizard()
+    if (provider) handleSsoEdit(provider)
+    else handleSsoCreate(type)
   }
 
   const handleSsoEdit = (provider) => {
@@ -1342,6 +1390,13 @@ export default function SettingsPage() {
     }
   }
 
+  // The deployment assistant turned the setting on: merged into the loaded copy and the draft, so a
+  // later save of this section never writes back false, and a draft in progress is kept
+  const handleArEnabledElsewhere = () => {
+    setSavedAr((saved) => ({ ...saved, enabled: true }))
+    setArSettings((draft) => ({ ...draft, enabled: true }))
+  }
+
   const handleArSave = async ({ quiet = false } = {}) => {
     setArSaving(true)
     try {
@@ -1443,8 +1498,9 @@ export default function SettingsPage() {
       }
       return { ok: true }
     } catch (error) {
-      if (!quiet) showError(error.message || t('messages.errors.updateFailed.settings'))
-      return { ok: false, message: error.message || t('messages.errors.updateFailed.settings') }
+      const message = refusalMessage(error, t, t('messages.errors.updateFailed.settings'))
+      if (!quiet) showError(message)
+      return { ok: false, message }
     } finally {
       setSaving(false)
     }
@@ -1841,6 +1897,7 @@ export default function SettingsPage() {
       confirmText: t('settings.applyAndRestart')
     })
     if (!confirmed) return
+    if (!await confirmNameCheck(selectedHttpsCert.id, { t, showConfirm })) return
     
     try {
       const response = await systemService.applyHttpsCert({
@@ -1891,7 +1948,14 @@ export default function SettingsPage() {
   const updateSettingFrom = (sectionId) => (key, value) => {
     keyOrigin.current[key] = sectionId
     clearFieldError(key)
+    // The password check depends on the schedule switch: changing it settles the mark too
+    if (key === 'auto_backup_enabled') clearFieldError('backup_password')
     updateSetting(key, value)
+  }
+  // Any change to the expiry alerts settles the mark on their recipients
+  const setExpiryDraft = (next) => {
+    clearFieldError('expiry.recipients')
+    setExpiryAlerts(next)
   }
 
   // Parts of the save bar: one per route of today's API, each with its draft and its section
@@ -1967,8 +2031,9 @@ export default function SettingsPage() {
     const syslogChanged = changedKeys(syslogConfig, savedSyslog, Object.keys({ ...savedSyslog, ...syslogConfig }))
     const arChanged = changedKeys(arSettings, savedAr, Object.keys({ ...savedAr, ...arSettings }))
     // A changed syslog part checks its server and port together: turning it on needs both
-    const problems = fieldProblems({ settings, syslog: syslogConfig, ar: arSettings }, [
-      ...bulkChanged, ...emailChanged,
+    const expiryChanged = changedKeys(expiryAlerts, savedExpiryAlerts, Object.keys({ ...savedExpiryAlerts, ...expiryAlerts }))
+    const problems = fieldProblems({ settings, syslog: syslogConfig, ar: arSettings, expiry: expiryAlerts }, [
+      ...bulkChanged, ...emailChanged, ...expiryChanged.map((k) => `expiry.${k}`),
       ...(syslogChanged.length ? ['syslog.host', 'syslog.port'] : []),
       ...arChanged.map((k) => `ar.${k}`),
     ])
@@ -2101,7 +2166,8 @@ export default function SettingsPage() {
             handleSmtpOAuthAuthorize={handleSmtpOAuthAuthorize}
             handleSmtpOAuthRevoke={handleSmtpOAuthRevoke}
             expiryAlerts={expiryAlerts}
-            setExpiryAlerts={setExpiryAlerts}
+            expiryWithoutRecipient={Boolean(savedExpiryAlerts.enabled) && !hasRecipient(savedExpiryAlerts)}
+            setExpiryAlerts={setExpiryDraft}
             saveExpiryAlerts={saveExpiryAlerts}
             triggerExpiryCheck={triggerExpiryCheck}
             showTemplateEditor={showTemplateEditor}
@@ -2144,8 +2210,9 @@ export default function SettingsPage() {
           <SsoSection
             ssoProviders={ssoProviders}
             ssoLoading={ssoLoading}
+            ssoReady={ssoListRead && !ssoLoading}
             ssoTesting={ssoTesting}
-            handleSsoCreate={handleSsoCreate}
+            handleSsoWizard={handleSsoWizard}
             handleSsoEdit={handleSsoEdit}
             handleSsoToggle={handleSsoToggle}
             handleSsoTest={handleSsoTest}
@@ -2157,6 +2224,7 @@ export default function SettingsPage() {
         return (
           <BackupSection
             settings={settings}
+            scheduleWithoutPassword={Boolean(savedSettings.auto_backup_enabled) && !savedSettings.backup_password_set}
             fieldErrors={fieldErrors}
             updateSetting={updateSettingFrom('backup')}
             handleSave={handleSave}
@@ -2216,6 +2284,7 @@ export default function SettingsPage() {
           <HttpsSection
             httpsInfo={httpsInfo}
             selectedHttpsCert={selectedHttpsCert}
+            httpsNameCheck={httpsNameCheck}
             setSelectedHttpsCert={setSelectedHttpsCert}
             setShowCertPicker={setShowCertPicker}
             handleApplyUcmCert={handleApplyUcmCert}
@@ -2265,7 +2334,7 @@ export default function SettingsPage() {
           />
         )
       case 'deploy':
-        return <DeploySection />
+        return <DeploySection onAutoRenewalChanged={handleArEnabledElsewhere} />
       case 'autoRenewal':
         return (
           <AutoRenewalSection
@@ -2429,6 +2498,11 @@ export default function SettingsPage() {
         />
       </AtlModal>
 
+      {ssoWizardOpen && (
+        <SsoSetupWizard type={ssoResume.type} providers={ssoProviders} resume={ssoResume}
+          onResume={(patch) => setSsoResume((r) => ({ ...r, ...patch }))} onClose={closeSsoWizard} onFullForm={ssoFullForm} />
+      )}
+
       {/* SSO Delete Confirmation */}
       <AtlConfirmModal
         open={!!ssoConfirmDelete}
@@ -2542,7 +2616,7 @@ export default function SettingsPage() {
               title: t('settings.applyCertificate'),
               confirmText: t('settings.applyAndRestart')
             })
-            if (apply) {
+            if (apply && await confirmNameCheck(imported.id, { t, showConfirm })) {
               try {
                 const response = await systemService.applyHttpsCert({ cert_id: imported.id })
                 afterHttpsChange(response.data, 'messages.success.https.applied',

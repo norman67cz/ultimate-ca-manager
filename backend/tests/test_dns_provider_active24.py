@@ -82,6 +82,51 @@ def test_create_and_exact_cleanup(provider, monkeypatch):
     assert provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "missing") == (True, "TXT record is already absent")
 
 
+@pytest.mark.parametrize(("reply", "error"), [
+    (Response(500, {}), "ACTIVE24 API error (HTTP 500)"),
+    (requests.Timeout(), "ACTIVE24 API timeout"),
+    (requests.ConnectionError(), "ACTIVE24 API is unavailable"),
+    (Response(200, ValueError()), "Invalid response from ACTIVE24 API"),
+    (Response(200, {}), "Invalid response from ACTIVE24 API"),
+    (Response(200, {"items": [{"serviceName": "domain", "name": "example.cz"}]}),
+     "Invalid response from ACTIVE24 API"),
+    (Response(200, {"items": []}), "No ACTIVE24 DNS zone is available for this domain"),
+])
+def test_cleanup_cannot_confirm_absence_without_resolving_zone(provider, reply, error):
+    provider.session.request = Mock(side_effect=[reply])
+    result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+    assert result == (False, error)
+    assert provider.session.request.call_count == 1
+
+
+@pytest.mark.parametrize("body", [
+    None,
+    {},
+    {"records": None},
+    [{"type": "TXT", "name": "_acme-challenge"}],
+])
+def test_cleanup_rejects_incomplete_record_listing(provider, body):
+    provider.session.request = Mock(side_effect=[
+        Response(200, {"items": [{"serviceName": "domain", "name": "example.cz", "id": 7}]}),
+        Response(200, body),
+    ])
+    result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+    assert result == (False, "Invalid response from ACTIVE24 API")
+    assert provider.session.request.call_count == 2
+
+
+def test_cleanup_is_idempotent_after_a_complete_empty_listing(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(200, {"items": [{"serviceName": "domain", "name": "example.cz", "id": 7}]}),
+        Response(200, {"records": []}),
+        Response(200, {"records": []}),
+    ])
+    for _ in range(2):
+        result = provider.delete_txt_record("example.cz", "_acme-challenge.example.cz", "challenge")
+        assert result == (True, "TXT record is already absent")
+    assert provider.session.request.call_count == 3
+
+
 @pytest.mark.parametrize("status,message", [(401, "Invalid ACTIVE24 credentials"), (403, "Invalid ACTIVE24 credentials"),
                                              (429, "ACTIVE24 API rate limit reached"), (500, "ACTIVE24 API error")])
 def test_http_errors_are_safe(provider, monkeypatch, status, message):
@@ -158,8 +203,8 @@ def test_active24_live_create_and_cleanup():
     try:
         success, message = provider.create_txt_record(zone, record_name, value)
         assert success, message
-        resolved = provider._resolve(zone)
-        assert resolved is not None
+        resolved, message = provider._resolve(zone)
+        assert resolved is not None, message
         records, message = provider._records(resolved[1])
         assert records is not None, message
         assert any(record.get("name") == label and provider._value(record) == value for record in records)
@@ -234,7 +279,8 @@ def test_client_and_proxy_use_active24_value_cleanup(app, monkeypatch):
                 return request(self, method, path, payload, params)
 
             monkeypatch.setattr(Active24DnsProvider, '_request', refused_delete)
-            assert service.cleanup_dns_challenge(order) == (False, 'ACTIVE24 API error (HTTP 503)')
+            assert service.cleanup_dns_challenge(order) == (
+                False, 'DNS cleanup refused for ' + name + ': ACTIVE24 API_UNAVAILABLE')
             assert any(r['content'] == 'ours' and r['name'] == '_acme-challenge' for r in records)
         finally:
             db.session.delete(row)
@@ -283,7 +329,8 @@ def test_validation_detail_redacts_secrets_and_omits_echoed_data(provider, caplo
     assert 'content: Rejected ***' in message
     assert 'name: dns.record.invalid' in message
     assert '\n' not in message and '\x1b' not in message
-    assert message in caplog.text
+    assert 'ACTIVE24 API POST returned HTTP 422' in caplog.text
+    assert message not in caplog.text
     for secret in ['identifier', 'super-secret', token, 'omit-echoed-data',
                    'omit-parameters', 'omit-debug', *echoed_auth]:
         assert secret not in message
@@ -320,3 +367,279 @@ def test_validation_detail_redacts_txt_value_from_list_filter(provider, caplog):
     assert 'content: Invalid ***' in message
     assert token not in message
     assert token not in caplog.text
+
+
+def _dns_page(number, total, records, size=1):
+    return {"currentPage": number, "rowsPerPage": size, "totalPages": total,
+            "totalRecords": total, "data": records}
+
+
+def _dns_record(identifier, value="challenge", name="_acme-challenge"):
+    return {"id": identifier, "type": "TXT", "name": name, "content": value}
+
+
+def _dns_service(identifier=7, name="example.cz"):
+    return {"serviceName": "domain", "name": name, "id": identifier}
+
+
+def _dns_calls(provider):
+    return [(args[0], args[1].removeprefix(provider.base_url), kwargs['params'])
+            for args, kwargs in provider.session.request.call_args_list]
+
+
+@pytest.mark.parametrize('first', [0, 1])
+def test_paginated_cleanup_collects_matches_before_deleting(provider, first):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(first, 4, [_dns_record(1, 'other')])),
+        Response(data=_dns_page(first + 1, 4, [_dns_record(2)])),
+        Response(data=_dns_page(first + 2, 4, [_dns_record(3, name='other')])),
+        Response(data=_dns_page(first + 3, 4, [_dns_record(4)])),
+        Response(status=204, content=False), Response(status=204, content=False),
+    ])
+    assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    calls = _dns_calls(provider)
+    assert [method for method, _, _ in calls] == ['GET'] * 5 + ['DELETE'] * 2
+    assert [path.rsplit('/', 1)[-1] for _, path, _ in calls[-2:]] == ['2', '4']
+    filters = calls[1][2]
+    assert filters == {'filters[type][0]':'TXT', 'filters[name]':'_acme-challenge', 'filters[content]':'challenge'}
+    assert [params for _, _, params in calls[2:5]] == [
+        dict(filters, page=n, rowsPerPage=1) for n in range(first + 1, first + 4)]
+
+
+def test_paginated_create_checks_later_matching_value(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 2, [_dns_record(1, 'other')])),
+        Response(data=_dns_page(2, 2, [_dns_record(2)])),
+    ])
+    assert provider.create_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge') == (
+        True, 'TXT record already exists')
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 3
+
+
+@pytest.mark.parametrize('second', [
+    Response(status=500, data={}),
+    Response(status=206, data=[]),
+    Response(data=_dns_page(1, 2, [_dns_record(2)])),
+    Response(data=_dns_page(3, 2, [_dns_record(2)])),
+    Response(data=_dns_page(2, 3, [_dns_record(2)])),
+    Response(data=_dns_page(2, 2, [_dns_record(1)])),
+    Response(data=_dns_page(2, 2, [])),
+])
+def test_uncertain_second_page_cannot_mutate_dns(provider, second):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 2, [_dns_record(1)])),
+        second,
+    ])
+    assert not provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 3
+
+
+@pytest.mark.parametrize('reply', [
+    Response(status=206, data=[]),
+    Response(data={'data': [], 'records': [_dns_record(1)]}),
+    Response(data={'data': [], 'currentPage': 1}),
+    Response(data=_dns_page(1, 101, [_dns_record(1)])),
+])
+def test_incomplete_listing_never_confirms_absence(provider, reply):
+    provider.session.request = Mock(side_effect=[Response(data={"items": [_dns_service()]}), reply])
+    assert not provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET'] * 2
+
+
+def test_paginated_empty_listing_is_idempotent(provider):
+    provider.session.request = Mock(side_effect=[
+        Response(data={"items": [_dns_service()]}),
+        Response(data=_dns_page(1, 0, [])),
+    ])
+    assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge') == (
+        True, 'TXT record is already absent')
+
+
+def test_mixed_services_select_longest_zone(provider):
+    provider.session.request = Mock(return_value=Response(data={
+        "items": [{"serviceName": "The Hosting"}, _dns_service(), _dns_service(8, "sub.example.cz")],
+        "pager": {"page": 1, "pagesize": None, "items": 3},
+    }))
+    assert provider.get_zone_for_domain('host.sub.example.cz') == 'sub.example.cz'
+
+
+@pytest.mark.parametrize('item', [{}, {"serviceName": "localized domain description"}])
+def test_ambiguous_service_is_not_skipped(provider, item):
+    provider.session.request = Mock(return_value=Response(data={"items": [_dns_service(), item]}))
+    assert provider.get_zone_for_domain('host.sub.example.cz') is None
+    assert not provider._zones
+
+
+def test_service_page_may_hide_more_specific_zone(provider):
+    first = {"items": [_dns_service()], "pager": {"page": 1, "pagesize": 1, "items": 2}}
+    second = {"items": [_dns_service(8, "sub.example.cz")], "pager": {"page": 2, "pagesize": 1, "items": 2}}
+    provider.session.request = Mock(side_effect=[Response(data=first), Response(data=second)])
+    assert not provider.delete_txt_record('host.sub.example.cz', '_acme-challenge.host.sub.example.cz', 'challenge')[0]
+    assert [method for method, _, _ in _dns_calls(provider)] == ['GET']
+    assert not provider._zones
+
+
+@pytest.mark.parametrize(('confirmation', 'present', 'expected'), [
+    ('same', [], True),
+    ('same', [_dns_record(1)], False),
+    ('same', [_dns_record(2)], False),
+    ('failed-records', [], False),
+    ('failed-zone', [], False),
+    ('changed-zone', [], False),
+])
+def test_delete_404_requires_fresh_complete_absence(provider, confirmation, present, expected):
+    listing = Response(data={"items": [_dns_service()]})
+    responses = [listing, Response(data=[_dns_record(1), _dns_record(2)]),
+                 Response(status=404, data={})]
+    if confirmation == 'failed-zone':
+        responses.append(Response(status=404, data={}))
+    elif confirmation == 'changed-zone':
+        responses.append(Response(data={"items": [_dns_service(8)]}))
+    else:
+        responses.append(listing)
+        responses.append(Response(status=500, data={}) if confirmation == 'failed-records'
+                         else Response(data=present))
+    provider.session.request = Mock(side_effect=responses)
+    ok, _ = provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')
+    assert ok is expected
+    calls = _dns_calls(provider)
+    assert [method for method, _, _ in calls] == ['GET', 'GET', 'DELETE', 'GET'] + (
+        [] if confirmation in ('failed-zone', 'changed-zone') else ['GET'])
+    assert calls[2][1].endswith('/7/dns/record/1')
+    if len(calls) == 5:
+        assert calls[-1][1:] == calls[1][1:]
+
+
+def test_transport_retry_then_delete_404_confirms_absence(provider):
+    # Exercise the actual requests/urllib3 retry configuration through a local
+    # scripted connection; the adapter exposes only the final 404 to _request.
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    methods = []
+    replies = iter([
+        (200, {"items": [_dns_service()]}), (200, [_dns_record(1)]),
+        (500, {}), (404, {}), (200, {"items": [_dns_service()]}), (200, []),
+    ])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self):
+            import json
+            methods.append(self.command)
+            status, body = next(replies)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        do_GET = respond
+        do_DELETE = respond
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        try:
+            assert provider.delete_txt_record('example.cz', '_acme-challenge.example.cz', 'challenge')[0]
+        finally:
+            server.shutdown()
+            thread.join()
+    assert methods == ['GET', 'GET', 'DELETE', 'DELETE', 'GET', 'GET']
+
+
+@pytest.mark.parametrize('statuses,message', [
+    ([429] * 3, 'ACTIVE24 API rate limit reached'),
+    ([500] * 3, 'ACTIVE24 API error (HTTP 500)'),
+    ([502] * 3, 'ACTIVE24 API error (HTTP 502)'),
+    ([503] * 3, 'ACTIVE24 API error (HTTP 503)'),
+    ([504] * 3, 'ACTIVE24 API error (HTTP 504)'),
+    ([503, 200], ''),
+])
+def test_real_adapter_retry_status(provider, statuses, message, caplog):
+    """Use the real Requests Session, HTTPAdapter and Retry with scripted loopback HTTP."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            seen.append(self.path)
+            status = statuses[len(seen) - 1]
+            body = json.dumps({'ok': True}).encode()
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        try:
+            ok, payload, result = provider._request('GET', '/v2/check')
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(seen) == len(statuses) and all(path == '/v2/check' for path in seen)
+    assert (ok, result) == (not message, message)
+    assert payload == ({'ok': True} if not message else None)
+    assert all('identifier' not in row.getMessage() for row in caplog.records)
+
+
+def test_real_adapter_retry_read_timeout(provider, caplog):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from time import sleep
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            seen.append(self.path)
+            sleep(.25)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{}')
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.daemon_threads = True
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        provider.base_url = f'http://127.0.0.1:{server.server_port}'
+        provider.session.trust_env = False
+        provider.TIMEOUT = (.2, .05)
+        try:
+            result = provider._request('GET', '/v2/check', params={'filters[content]': 'SYNTHETIC_TXT_VALUE'})
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(seen) == 3
+    assert result == (False, None, 'ACTIVE24 API timeout')
+    assert all('127.0.0.1' not in row.getMessage() and 'SYNTHETIC_TXT_VALUE' not in row.getMessage()
+               for row in caplog.records)
+
+
+def test_provider_warning_omits_raw_request_details(provider, monkeypatch, caplog):
+    marker = 'SYNTHETIC_SECRET_DETAIL'
+    monkeypatch.setattr(provider.session, 'request',
+                        Mock(side_effect=requests.ConnectionError(f'https://example.invalid/?token={marker}')))
+    assert provider._request('GET', '/v2/check')[2] == 'ACTIVE24 API is unavailable'
+    monkeypatch.setattr(provider.session, 'request', lambda *args, **kwargs:
+                        Response(422, {'title': marker}))
+    assert provider._request('POST', '/v2/service/7/dns/record', {'content': marker})[0] is False
+    assert all(marker not in row.getMessage() and 'token=' not in row.getMessage()
+               for row in caplog.records)

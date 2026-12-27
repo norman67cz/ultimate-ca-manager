@@ -32,6 +32,7 @@ import { copyRow, fact, yesNoState } from '../components/atelier/facts'
 import { parseDN } from './protocols/protocolStates'
 import ScepProfileForm from './scep/ScepProfileForm'
 import IntuneAppForm from './scep/IntuneAppForm'
+import ScepSetupWizard from './scep/ScepSetupWizard'
 
 const VIEWS = ['profiles', 'requests', 'challenges', 'intune', 'config']
 // The former tab names of /scep-config?tab=… keep their place
@@ -119,6 +120,9 @@ export default function SCEPPage() {
   const openApp = itemOf('intune')
   const setOpenApp = openIn
   const [appForm, setAppForm] = useState(null)
+  // The SCEP setup: open (`sheetId`: the values of one profile), and what it created, kept while the page lives
+  const [wizard, setWizard] = useState(null)
+  const [scepWizardResume, setScepWizardResume] = useState({})
   // Configuration form
   const [saving, setSaving] = useState(false)
   const [errors, setErrors] = useState({})
@@ -255,7 +259,10 @@ export default function SCEPPage() {
   const profileOf = (id) => profiles.find((p) => p.id === id)
 
   // ── Profiles (the mockup's list) ──
-  const profilePill = (p) => <Pill label={t(p.enabled ? 'common.active' : 'common.disabled')} tone={p.enabled ? 'good' : 'muted'} />
+  // An active profile the server refuses every new enrollment for (auto-approval without a challenge)
+  const profilePill = (p) => (p.enabled && p.enrollment_blocked
+    ? <Pill label={t('scep.enrollmentRefused')} tone="bad" />
+    : <Pill label={t(p.enabled ? 'common.active' : 'common.disabled')} tone={p.enabled ? 'good' : 'muted'} />)
   const profileFilters = [
     ['', t('common.all'), () => true],
     ['active', t('scep.filters.active'), (p) => p.enabled],
@@ -407,6 +414,7 @@ export default function SCEPPage() {
   // ── Configuration ──
   const savedDraft = configDraft(config)
   const changed = CONFIG_FIELDS.filter((k) => String(draft[k]) !== String(savedDraft[k]))
+  const wizardBlocked = loading || !!loadError || changed.length > 0
   const range = config.challenge_validity_range
   const validate = () => {
     const e = {}
@@ -418,9 +426,30 @@ export default function SCEPPage() {
     if (draft.enforce_signing_time && (!Number.isInteger(skew) || skew < 1 || skew > 1440)) e.time_skew_minutes = t('scep.timeSkewMinutesHelp')
     return e
   }
+  const configCaName = (id) => {
+    const ca = cas.find((c) => String(c.id) === String(id))
+    return ca?.descr || ca?.name || ca?.common_name || String(id)
+  }
+  // Auto-approval turned on, or moved to another CA, needs that CA's challenge (the server checks it again)
+  const challengeProblem = async () => {
+    if (config.no_challenge_allowed || !draft.auto_approve || draft.ca_id === '__none__') return null
+    if (savedDraft.auto_approve && draft.ca_id === savedDraft.ca_id) return null
+    let states
+    try {
+      states = extractData(await scepService.getChallengeStates()) || []
+    } catch {
+      return null
+    }
+    const state = states.find((st) => String(st.ca_id) === draft.ca_id)
+    return state?.configured ? null : t('scep.autoApproveNeedsCaChallenge', { name: configCaName(draft.ca_id) })
+  }
   const handleSaveConfig = async () => {
     if (!canEdit) return
     const e = validate()
+    if (!Object.keys(e).length) {
+      const problem = await challengeProblem()
+      if (problem) e.auto_approve = problem
+    }
     setErrors(e)
     if (Object.keys(e).length) {
       setAnnounce(t('scep.fixBeforeSaving', { count: Object.keys(e).length }))
@@ -441,6 +470,13 @@ export default function SCEPPage() {
       await loadData()
       stateRef.current?.focus()
     } catch (error) {
+      if (error?.data?.details?.reason === 'scep_challenge_required') {
+        const text = t('scep.autoApproveNeedsCaChallenge', { name: configCaName(error.data.details.ca_id ?? draft.ca_id) })
+        setErrors({ auto_approve: text })
+        setFailed([t('common.securitySettings')])
+        showError(text)
+        return
+      }
       setFailed([t('scep.serverSettings')])
       showError(error.message || t('messages.errors.updateFailed.settings'))
     } finally {
@@ -467,7 +503,7 @@ export default function SCEPPage() {
       }],
     },
     {
-      id: 'security', label: t('common.securitySettings'), icon: 'lock', desc: t('scep.securityDesc'),
+      id: 'security', label: t('common.securitySettings'), icon: 'lock', desc: t('scep.securityDesc'), error: errors.auto_approve,
       groups: [{
         legend: t('common.securitySettings'),
         fields: [
@@ -482,7 +518,10 @@ export default function SCEPPage() {
           ...(draft.enforce_signing_time ? [{ key: 'time_skew_minutes', label: t('scep.timeSkewMinutes'), hint: t('scep.timeSkewMinutesHelp'), numeric: true, short: true, disabled: off || !draft.enabled }] : []),
         ],
       }],
-      children: draft.auto_approve && <Notice tone="warn" id="scep-auto-approve-warning">{t('scep.autoApproveWarning')}</Notice>,
+      children: draft.auto_approve && <>
+        <Notice tone="warn" id="scep-auto-approve-warning">{t('scep.autoApproveWarning')}</Notice>
+        {config.auto_approve_blocked && draft.ca_id === savedDraft.ca_id && <Notice tone="bad" id="scep-auto-approve-blocked">{t('scep.enrollmentRefusedNotice')}</Notice>}
+      </>,
     },
     {
       id: 'info', label: t('scep.connectionDetails'), icon: 'help', desc: t('scep.aboutScepDesc'),
@@ -520,6 +559,7 @@ crypto ca enroll UCM-CA`}</pre>
           </Btn>
           {!opened.intune_enabled && <Btn icon="refresh" id="scep-rotate" write onClick={() => setRotate(opened)}>{t('scep.rotate')}</Btn>}
           <Btn icon="settings" id="scep-edit" write onClick={() => setProfileForm({ profile: opened })}>{t('common.edit')}</Btn>
+          <Btn icon="file" id="scep-values" disabled={wizardBlocked || undefined} aria-describedby={changed.length ? 'scep-wizard-draft' : undefined} onClick={() => setWizard({ sheetId: opened.id })}>{t('scep.wizard.valuesAction')}</Btn>
           <Btn icon="close" tone="danger" id="scep-delete" onClick={() => deleteProfile(opened)}>{t('common.delete')}</Btn>
         </>}>
         <div className="module-detail">
@@ -529,6 +569,7 @@ crypto ca enroll UCM-CA`}</pre>
               opened.intune_enabled || opened.challenge_set ? [t('scep.challenge'), challengeText(opened)] : { label: t('scep.challenge'), absent: challengeText(opened) },
             ]} />
             <CopyUrlButton url={profileUrl(opened)} copy={copy} />
+            {opened.enrollment_blocked && <Notice tone="bad" id="scep-profile-blocked">{t('scep.enrollmentRefusedNotice')}</Notice>}
           </Section>
           <Section title={t('scep.sections.issuance')}>
             <Facts items={[
@@ -689,7 +730,8 @@ crypto ca enroll UCM-CA`}</pre>
       ) : (
         // Secondary: the head's « Nouveau profil » is the primary action
         <SetupEmptyBlock id="scep" icon="globe" title={t('scep.noProfiles')} text={t('scep.emptyProfilesText')}
-          action={canEdit ? { label: t('scep.newProfile'), icon: 'plus', onClick: () => setProfileForm({ profile: null }) } : undefined} />
+          action={canEdit ? { label: t('scep.wizard.open'), icon: 'settings', onClick: () => setWizard({}), disabled: wizardBlocked,
+            describedBy: changed.length ? 'scep-wizard-draft' : undefined } : undefined} />
       )}
       footer={{ range: t('scep.range', profileList.counts(profiles.length)) }} />
   )
@@ -795,7 +837,12 @@ crypto ca enroll UCM-CA`}</pre>
 
   const configView = loading ? <SkeletonPanel label={t('common.loading')} /> : loadError ? loadErr : (
     <SettingsView sections={soleLegendsOff(sections)} values={draft} errors={errors} changed={changed}
-      onChange={(k, v) => { setDraft((d) => ({ ...d, [k]: v })); if (errors[k]) setErrors((e) => { const n = { ...e }; delete n[k]; return n }) }}
+      onChange={(k, v) => {
+        setDraft((d) => ({ ...d, [k]: v }))
+        // A CA's missing challenge is cleared by another CA as by turning auto-approval off
+        const cleared = k === 'ca_id' ? [k, 'auto_approve'] : [k]
+        if (cleared.some((x) => errors[x])) setErrors((e) => { const n = { ...e }; cleared.forEach((x) => delete n[x]); return n })
+      }}
       onSave={handleSaveConfig} onReset={() => { setDraft(savedDraft); setErrors({}) }} saving={saving} failed={failed} announce={announce}
       stateRef={stateRef} tocLabel={t('protocols.sectionsOf', { name: 'SCEP' })} />
   )
@@ -807,6 +854,13 @@ crypto ca enroll UCM-CA`}</pre>
     intune: t('scep.intuneUnit', { count: (apps || []).length }),
     config: t('protocols.sections', { count: sections.length }),
   }
+  // Its close reads the page again: not while the first read is pending or failed, nor over a configuration draft
+  const wizardButton = (id) => canEdit && view === 'profiles' && (
+    <Btn icon="settings" id={id} onClick={() => setWizard({})} disabled={wizardBlocked || undefined}
+      aria-describedby={changed.length ? 'scep-wizard-draft' : undefined}>{t('scep.wizard.open')}</Btn>
+  )
+  const headWizard = wizardButton('scep-wizard-open')
+  const closeWizard = () => { setWizard(null); loadData() }
   const create = canEdit && (view === 'profiles'
     ? <Btn tone="primary" icon="plus" id="scep-new" onClick={() => setProfileForm({ profile: null })}>{t('scep.newProfile')}</Btn>
     : view === 'intune' ? <Btn tone="primary" icon="plus" id="scep-app-new" onClick={() => setAppForm({ app: null })}>{t('scep.newIntuneAppShort')}</Btn> : null)
@@ -814,8 +868,19 @@ crypto ca enroll UCM-CA`}</pre>
   return (
     <Zone dock={dock} after={<>
       {profileForm && (
-        <ScepProfileForm profile={profileForm.profile} cas={cas} templates={templates} onClose={() => setProfileForm(null)}
+        <ScepProfileForm profile={profileForm.profile} cas={cas} templates={templates} noChallengeAllowed={!!config.no_challenge_allowed} onClose={() => setProfileForm(null)}
           onSaved={() => { setProfileForm(null); loadData() }} onManageIntuneApps={() => setView('intune')} />
+      )}
+      {wizard && (
+        <ScepSetupWizard cas={cas} templates={templates} sheetId={wizard.sheetId ?? null} resume={scepWizardResume}
+          onResume={(patch) => setScepWizardResume((r) => ({ ...r, ...patch }))} onClose={closeWizard}
+          onFinish={(id) => {
+            if (wizard.sheetId == null) setScepWizardResume({})
+            closeWizard()
+            if (id != null) setOpenProfile(id)
+          }}
+          onEditProfile={(p) => { closeWizard(); setProfileForm({ profile: p }) }}
+          onOpenConfig={() => { closeWizard(); setView('config') }} />
       )}
       {appForm && (
         <IntuneAppForm app={appForm.app} onClose={() => setAppForm(null)}
@@ -858,7 +923,7 @@ crypto ca enroll UCM-CA`}</pre>
       )}
     </>}>
       <PageHead title="SCEP" total={totals[view]} intent={t('shell.moduleDesc.scep')}
-        actions={create} />
+        actions={(headWizard || create) ? <>{headWizard || null}{create || null}</> : undefined} />
       <ViewSwitch id="scep-view" label={t('protocols.view')} value={view} onChange={setView}
         options={[
           { value: 'profiles', label: t('scep.profiles'), count: loading ? null : profiles.length },
@@ -868,6 +933,9 @@ crypto ca enroll UCM-CA`}</pre>
         ]}>
         {{ profiles: profilesView, requests: requestsView, challenges: challengesView, intune: intuneView, config: configView }[view]}
       </ViewSwitch>
+      {canEdit && view === 'profiles' && changed.length > 0 && <p className="small muted" id="scep-wizard-draft">{t('scep.wizard.draftPending')}</p>}
+      {/* The phone hides the head's secondary buttons: the setup stays one tap away under the view */}
+      {canEdit && view === 'profiles' && <p className="phone-only">{wizardButton('scep-wizard-open-phone')}</p>}
     </Zone>
   )
 }

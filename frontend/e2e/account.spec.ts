@@ -28,7 +28,10 @@ test('TOTP enrolled on screen is asked at the next sign-in', async ({ api, signI
   await page.getByRole('button', { name: 'Enable 2FA' }).click()
   const { data } = await (await enrolment).json()
   const dialog = page.getByRole('dialog')
-  await dialog.getByPlaceholder(/\d{6}|code/i).fill(totp(data.secret))
+  // The key under the QR code is the one the app needs
+  const shown = await dialog.getByLabel('Or enter this key in the app:').inputValue()
+  expect(shown).toBe(data.secret)
+  await dialog.getByPlaceholder(/\d{6}|code/i).fill(totp(shown))
   const confirmation = page.waitForResponse(r => r.url().endsWith('/api/v2/account/2fa/confirm'))
   await dialog.getByRole('button', { name: 'Verify & Enable' }).click()
   const confirmed = await confirmation
@@ -60,6 +63,28 @@ test('a user with TOTP signs in on the sign-in screen with the code of the momen
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible()
   const verify = await (await page.request.get('/api/v2/auth/verify')).json()
   expect(verify.data).toMatchObject({ authenticated: true, user: { username: user.username } })
+})
+
+test('a user with TOTP signs in on the sign-in screen with a backup code', async ({ page, api, signIn }) => {
+  const user = await createUser(api, 'viewer')
+  const { api: own } = await signIn(user.username, user.password)
+  const { secret } = await own.post('/account/2fa/enable')
+  const { backup_codes } = await own.post('/account/2fa/confirm', { code: totp(secret) })
+
+  await page.context().clearCookies()
+  await page.goto('/login')
+  await page.getByLabel('Username', { exact: true }).fill(user.username)
+  await page.getByLabel('Password', { exact: true }).fill(user.password)
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByRole('button', { name: 'Use a backup code' }).click()
+  // Typed key by key, lower case and without dashes: the field takes letters and leaves them alone
+  const typed = String(backup_codes[0]).replaceAll('-', '').toLowerCase()
+  const field = page.getByLabel('Backup code', { exact: true })
+  await field.pressSequentially(typed)
+  await expect(field).toHaveValue(typed)
+  await page.getByRole('button', { name: 'Verify', exact: true }).click()
+
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible()
 })
 
 // The server never takes back an identifier it replaced (session fixation): a request the page

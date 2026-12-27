@@ -4,16 +4,50 @@
 # Packages stay verified by apt against the archive signing keys, whichever mirror serves them.
 set -u
 
-[ "$#" -gt 0 ] || { echo "usage: $0 <package>..." >&2; exit 2; }
-
 MIRRORS="${UCM_APT_FALLBACK_MIRRORS:-https://mirrors.kernel.org/ubuntu https://mirror.math.princeton.edu/pub/ubuntu https://mirror.csclub.uwaterloo.ca/ubuntu https://ftp.halifax.rwth-aachen.de/ubuntu}"
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 APT="$SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
 
-install() {
-  # Error-Mode=any: an index that could not be fetched fails the update instead of a warning.
-  $APT -o APT::Update::Error-Mode=any update && $APT install -y "$@"
+# Links into $2 the files of $1 (sources.list.d) that point at the Ubuntu archive, the runner
+# mirror list or one of $MIRRORS (where use_mirror rewrote them); third-party sources (e.g. a
+# preinstalled vendor repo) are left out. Sets SOURCEPARTS to $2, or to $1 when none was kept.
+distro_sourceparts() {
+  local f m kept=0
+  local -a fallback=()
+  for m in $MIRRORS; do fallback+=(-e "${m#*://}"); done
+  mkdir -p "$2"
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    if grep -qE '(archive|security|ports)\.ubuntu\.com|apt-mirrors\.txt|mirrors?\.[a-z0-9.-]+/ubuntu' "$f" \
+        || { [ "${#fallback[@]}" -gt 0 ] && grep -qF "${fallback[@]}" "$f"; }; then
+      ln -sf "$f" "$2/$(basename "$f")"
+      kept=$((kept + 1))
+    fi
+  done
+  SOURCEPARTS="$2"
+  if [ "$kept" -eq 0 ]; then
+    echo "::warning::apt: no distribution source recognised in $1, keeping every source"
+    SOURCEPARTS="$1"
+  fi
+  return 0
 }
+
+install() {
+  # Only the distribution sources count: a dead third-party source must not fail the update.
+  local parts; parts="$(mktemp -d)"
+  distro_sourceparts "${UCM_APT_SOURCEPARTS:-/etc/apt/sources.list.d}" "$parts"
+  # Error-Mode=any: an index that could not be fetched fails the update instead of a warning.
+  $APT -o Dir::Etc::sourceparts="$SOURCEPARTS" -o APT::Update::Error-Mode=any update \
+    && $APT -o Dir::Etc::sourceparts="$SOURCEPARTS" install -y "$@"
+  local rc=$?
+  rm -rf "$parts"
+  return $rc
+}
+
+# Sourced by the tests: the functions above only.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
+
+[ "$#" -gt 0 ] || { echo "usage: $0 <package>..." >&2; exit 2; }
 
 install "$@" && exit 0
 

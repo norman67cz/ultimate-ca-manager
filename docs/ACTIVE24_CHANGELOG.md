@@ -4,6 +4,11 @@ Upstream release notes remain in [CHANGELOG](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Local upstream 3.12 candidate (G08.02)
+
+- Merge upstream v3.12 history into the isolated ACTIVE24 branch; add CA import race regressions and safe ACTIVE24 retry diagnostics. This is a local candidate, not an approved release.
+- Prepare the [direct 3.10.0 → 3.12 upgrade and rollback plan](ACTIVE24_UPGRADE_3.12.md). Production publication remains disabled; full qualification and owner approval remain pending.
+
 ### Changed
 
 - Implement the owner-approved origin-based release policy: retain complete scanner reports, record ordinary external HIGH findings without individual exceptions, require exact-image owner decisions for CRITICAL, and compare production with the same fresh database. No distribution or application changes.

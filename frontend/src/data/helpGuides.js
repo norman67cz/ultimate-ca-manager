@@ -16,7 +16,7 @@ export const helpGuides = {
 The Overview is the home page: a strip of four figures and three counts under it, then the cards of the overview over the live data of your PKI. Each card loads on its own and shows its own loading, empty, error or missing-permission state.
 
 ## First steps
-On an instance without any certificate, an administrator sees three steps above the figures: create a root CA, then an issuing CA, then set up a protocol (ACME, SCEP or EST). Each step leads to the screen that does it; a step waits for the one before. **Later** folds the steps into one line that keeps the progress, **Resume** brings them back. Once the three are done, **Issue a first certificate** opens the certificate form and **Hide** closes the steps for good.
+On an instance without any certificate, an administrator sees three steps above the figures: create a root CA, then an issuing CA, then set up a protocol (ACME, SCEP or EST). Each step leads to the screen that does it (the first two open **Set up a PKI**); a step waits for the one before. **Later** folds the steps into one line that keeps the progress, **Resume** brings them back. Once the three are done, **Issue a first certificate** opens the certificate form and **Hide** closes the steps for good.
 
 ## Figures
 Four figures head the page, each with what situates it. **Certificates**: the full inventory, a curve of the certificates issued per day over 30 days, how many were issued and how many are active (valid or expiring). **To handle**: the items to handle, split in a bar into critical, to do and to watch. **Expiring within 30 days**: the certificates that expire in the coming 30 days, the next 30 UTC days in weekly columns with the busiest day named, and those already expired under it. **Failures today**: the ACME, SCEP and EST failures of the current UTC day, 14 days in columns and the gap with yesterday, a rise in red. Pointing at a figure, or focusing it, shows its details. Certificates and Expiring open the certificate list; To handle shows the To handle card, bringing it back if you had hidden it; the failures show the Automation health card, one row per protocol. A figure the server did not give reads as a dash. Under the figures, one line counts the pending signing requests, the revoked certificates and the SSH certificates; each count opens its list (the pending requests, the certificates filtered on Revoked, the SSH certificates for who may read them).
@@ -102,7 +102,19 @@ Beside the tree (under it on a phone) the selected CA shows its identity, its ke
 ### List View
 Flat table with sortable columns, beside the side panel, 25 authorities a page (10, 50 or 100 on choice). A row carries one action (download the certificate) and a chevron that shows the CA in the panel. On a phone each CA is a card with the same facts and its chevron; a tap anywhere on it shows the CA.
 
+### Tags
+A **Tag** is a free word on a CA (a client, a site, production, test) that sorts CAs and certificates in lists. It grants and removes no right, and never enters a certificate, a CRL or an issuance decision. A CA without a tag takes that of its nearest tagged parent, so tagging a root tags its whole branch; a sub-authority with its own tag keeps it. The filter by tag shows here and on the Certificates page once a CA carries one, with **No tag** for the rest.
+
 ## Creating a CA
+
+### Set up a PKI
+**Set up a PKI**, in the page head and on the empty page, builds a first hierarchy in one dialog of four steps:
+1. **Address**: the protocol address every CRL, OCSP and AIA pointer starts with, in plain HTTP and reachable by the clients (a global setting)
+2. **Root**: an existing root, or a new one with its CRL, OCSP and AIA pointers turned on
+3. **Issuing CA**: an existing issuing CA under that root, or a new one; the first CRLs are produced
+4. **Check**: the pointers the issuing CA's certificate actually carries, and those of the certificates it will issue
+
+An intermediate's certificate copies its parent's pointers when it is signed, and nothing adds them afterwards: this is why the root's are turned on first. Each step saves on **Next**; closing keeps what was created, and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**.
 
 ### Create Root CA
 1. Click **Create CA** and choose the root type in the dialog
@@ -432,6 +444,15 @@ Export formats:
 
 > ⚠ Exporting the **private key** (PKCS#12/PFX, JKS, or key file) requires the admin-only **read:private_keys** permission. Roles without it, including the built-in Operator role, must retrieve archived keys through the approval-gated **Key Recovery** workflow instead.
 
+## Deploying to a Server
+**Deploy to a server**, in the ⋯ menu of a certificate's details or beside **Attach target** in its **Deployment** section (administrators), links the certificate to an SSH or HTTP target in four steps:
+1. **Target**: an existing target, or a new one
+2. **Access**: for SSH, UCM's public key and the command that authorizes it on the server, then a connection test; for HTTP, a test of the API
+3. **Files**: where the server receives the files; **Next** saves the deployment and queues the first delivery
+4. **Delivery and renewal**: the first delivery, and what automatic renewal will do for this certificate; where that global setting is off and would renew it, a box turns it on for every certificate whose key UCM holds
+
+**Deploy a certificate**, in Settings › Deployment, opens the same assistant, which asks for the certificate at its third step.
+
 ## Hybrid Certificate Pairs (RFC 9763)
 
 A hybrid pair links a classical certificate (**A**, RSA or EC) and a post-quantum one (**B**, ML-DSA) for the same subject. B carries the non-critical **relatedCertificate** extension, which names A by its hash, so a relying party can require both.
@@ -474,6 +495,7 @@ A confirmation names the selected certificates. When the server refuses some of 
 
 - **State tabs**: All, To renew, Valid, Expired, Revoked and Archived, plus Orphans and Revoked chain when there are some; each shows its count, except Archived. The tab is part of the address, so a reload or a shared link keeps it
 - **CA filter**: Show certificates from a specific CA
+- **CA tag filter**: Show certificates whose issuing CA carries a tag, its own or a parent's, or none (**No tag**, certificates of no known CA included); offered once a CA carries a tag
 - **Source filter**: Filter by how the certificate entered UCM (issued, imported, ACME, SCEP, etc.)
 - **Validation type filter**: DV, OV, IV, EV or none, the CA/Browser Forum type read from the certificate's own policy OID. The list marks that type after the name, as text (its tooltip gives the full name and the OID), and the inspector's heading beside the state; the filter is part of the address
 - **Template filter** (in the **Filters** dialog at the end of the toolbar, a chip once on): Find certificates **modified from template**: issued from a template but with the key type or validity explicitly overridden at request time. The divergent fields are listed on the certificate detail; the record is frozen at issuance
@@ -954,7 +976,7 @@ View all SCEP enrollment requests:
 Configure the SCEP server:
 - **Enable/Disable**: Toggle the SCEP service
 - **Signing CA**: Select which CA signs SCEP-enrolled certificates. Devices encrypt their request to this CA, so it must hold an RSA key in software: EC, HSM-backed, keyless, offline and revoked CAs are not listed (v2.248)
-- **Auto-Approve**: Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued
+- **Auto-Approve**: Automatically approve requests with valid challenge passwords, or renewals signed by a certificate the same endpoint issued. Auto-approval needs a challenge password, or Intune validation on a profile: without one every new enrollment is refused, so it is not saved; a profile or a setting saved so before shows Enrollment refused
 - **Serve on plain HTTP**: off by default. Also answers SCEP on the HTTP protocol port (8080 by default) for clients that cannot use HTTPS, such as sscep. RFC 8894 §7.10: SCEP messages are already protected, so TLS is not required; the CMS envelope keeps the challenge password private
 
 ### Profiles
@@ -1052,6 +1074,9 @@ Intune doesn't support a static challenge password: it issues its own encrypted,
 3. In Intune, point the device SCEP profile's server URL at this profile's \`/scep/<segment>/pkiclient.exe\` endpoint
 
 Intune-enabled profiles must have **Auto-Approve** on. Intune's enrollment flow is a synchronous validate-then-issue round trip, with no queue on Intune's side for a human to review.
+
+### SCEP setup
+**SCEP setup**, at the head of the profiles, does this in one dialog: the client (Intune for Windows or iOS/iPadOS, another MDM, a network device), the Entra app registration for Intune, created then tested by its id, the profile with its CA, template and challenge password, then a sheet of the values to report. Intune gets the SCEP Server URL of each platform (Windows without \`/pkiclient.exe\`, which its client appends), the Root Certificate and its SHA-1 thumbprint, the key usages and validity of the template and the trusted certificates to deploy first, each downloadable as a DER \`.cer\`; an MDM or a device gets the URL, the challenge password, the CA's thumbprints and, for a device, the Cisco IOS snippet. The public address of the sheet is not saved. **Values to report**, in a profile's detail, opens the sheet of an existing profile.
 `
   },
 
@@ -1192,6 +1217,13 @@ ACME Proxy lets internal clients request certificates from a public CA (Let's En
 - Internal servers that cannot reach the internet directly
 - Centralized DNS-01 challenge handling through UCM's configured DNS providers
 - Audit and tracking of all public certificate issuance
+
+### Setup dialog
+**Set up the proxy**, in any view of the ACME client, sets up the proxy in four steps; each saves on **Next**, so closing keeps what was saved:
+1. **DNS provider**: an existing provider, or a new one, created then tested
+2. **Domains**: each new zone is tested with that provider, then added
+3. **Upstream CA account**: an existing account, or a new one from a preset (Let's Encrypt, ZeroSSL, Google Trust Services, HARICA or another CA), tested, registered with the CA and put on the proxy
+4. **Clients**: the proxy directory URL and configurations to copy for certbot, acme.sh and Traefik
 
 ### Configuration
 1. Open **ACME**, view **Client settings**
@@ -1350,6 +1382,18 @@ Each credential can be restricted to the **domains it may request certificates f
 Restrictions are enforced on new-order and new-authz, on both the built-in ACME server and the proxy. They are only meaningful when **EAB is required**: otherwise clients can simply register without a credential.
 
 Each credential can also be limited to **validation types** (DV, OV, IV, EV, or *No type* for a certificate without a CA/Browser Forum policy), read from the template bound to the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA's own policy with its CPS when it is a reserved OID, and to **ACME profiles**. **Issuance limits** count the certificates issued to the accounts bound to the credential over a sliding window, from 1 second to 10 years, for every type or one (for example 10 DV every 10 minutes and 5 OV every 5 hours); every limit applies. A type or profile left out refuses new-order with \`unauthorized\`; a limit reached refuses new-order and finalize with \`rateLimited\` and a Retry-After that says when the order may succeed. The list shows each limit with its use (\`3 / 10 in 10 minutes\`). These limits apply to the built-in ACME server only.
+
+### Devices (Apple attestation)
+**ACME → Devices** lets listed Apple devices obtain a certificate for a key their hardware protects (IETF draft *device-attest-01*). Off by default.
+
+1. Choose the issuing CA, and an ACME profile if 90 days of client authentication do not suit, then turn the service on
+2. Add the devices: serial number or UDID exactly as the device shows it, case included, and the name its certificates carry
+3. Put the device directory URL in the ACME certificate payload of your MDM, with the values listed under **Values for the Apple profile** (**Settings**), and the root CA of the TLS certificate of UCM in the same profile
+
+- A device enrolled by User Enrollment, whose attestation holds neither serial number nor UDID, cannot be identified and is refused
+- A device missing from the list learns it only after its attestation is verified; the refusal and its number are in the audit log
+- Two certificates of one device live side by side: neither is revoked by the other
+- Removing or disabling a device refuses its new and open orders and revokes nothing by itself
 
 ### Accounts
 View registered ACME client accounts:
@@ -1512,6 +1556,7 @@ Username and password authentication over HTTPS. Configured in EST Settings.
 - **Less secure**: credentials transmitted per request (protected by HTTPS)
 - **Use when** mTLS infrastructure is not available
 - **Password only**: with \`allow_empty_username\` set through \`PATCH /api/v2/est/config\`, a client may send an empty username with the password (RFC 7030 §3.2.3, v2.252)
+- **A password is required**: A username is saved only with a password, and without a colon (:); leave the username empty to accept client certificates only. A username saved without a password before shows a notice: Basic stays off until a password is saved
 
 A CSR whose key was revoked as compromised is refused with 400, and every enrollment refusal, rate limiting included, comes as a plain-text message saying why (RFC 8951 §5, v2.252).
 
@@ -1929,6 +1974,9 @@ Permissions are organized by category:
 - **Key Recovery**: Request recoveries and view requests (approval is admin-only)
 
 A custom role can grant every permission UCM checks except those kept for administrators: full access and wildcards, every administration action (approving key recoveries, system and user administration), account management, SSO, deployments, AD connector and HSM provider changes, system-wide events and deleting the audit trail. A stored permission the role cannot grant is shown as ignored and kept as it is.
+
+### Inheriting from a Role
+**Inherits From**, set when the role is created, adds what another role gives: a custom role, or the built-in **Operator**, **Auditor** or **Viewer**. The permissions of a built-in role are read when they are used, so they follow UCM versions: a permission an update adds to Operator reaches the roles that inherit from it. Admin and No access cannot be a parent.
 
 ### Category Toggles
 Click a category header to enable/disable all permissions in that category at once.
@@ -2370,7 +2418,7 @@ Settings › Scheduler surfaces the background tasks.
 
 ## Auto-renewal
 The auto-renewal settings drive the renewal scheduler.
-- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol
+- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol. Certificates issued by an approved request ("approval") are renewed once that source is ticked; the scheduler asks for a new approval only under a policy that governs renewals
 - **Awaiting approval**: a certificate whose renewal is queued for approval is left to that decision, as long as it can come before the certificate expires
 - **Renewed meanwhile**: a certificate an operator renewed during the batch is not renewed a second time; one deleted during the batch is skipped
 - **Run now**: runs a renewal pass at once and reports the expiring certificates it left alone, counted by reason: not yet in the last third of their lifetime, private key not held by the server, source not selected
@@ -2389,7 +2437,7 @@ Settings › Backup enables automatic backups.
 
 UCM's own LDAP connection to Active Directory, independent of any LDAP provider configured under SSO. That one is for logging into UCM; this one is used for certificate-related AD lookups and works whether or not SSO is configured at all.
 
-- **Connectors**: One per directory (forest or domain), listed under Settings → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them
+- **Connectors**: One per directory (forest or domain), listed under Settings → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them, each a link to its editor
 - **Purpose**: Resolves a Kerberos machine or user principal to its AD object, so UCM can derive a certificate subject/SAN the same way a real Windows CA would
 - **Domain Controllers**: One per row, each by its own hostname, without port or scheme, tried in order: lookups fail over to the next one when a DC is down. A bare domain name fails certificate verification, since a domain controller certificate names only its own host
 - **LDAPS**: Toggle to use LDAP over SSL/TLS; **Verify SSL Certificate** validates the DC's certificate (optionally against a custom CA bundle when it isn't publicly trusted)
@@ -2413,7 +2461,7 @@ One **profile per Active Directory realm**. UCM routes a client to its profile b
 - **Templates**: The subset offered; none selected offers the templates of the CA. A required AD group and pinned subject fields can replace the template's own for the whole profile
 - **State**: Complete, Keytab missing, Connector failing or Disabled. A disabled profile refuses the machines of its realm; its keys stay in the served keytab so that the refusal is made and audited by realm
 
-The **default profile** is the one a 2.x installation turned into; it serves the UsernamePassword binding and holds its accounts. A new installation has none: while no profile is the default, the profile editor offers **Default profile** (on a new profile or a saved one), and the accounts appear once it is checked. The default is then neither withdrawn nor moved, from this screen or the API. Without a realm, Kerberos is refused until one is set (in capitals, or read from its keytab); the screen says so.
+The **default profile** is the one a 2.x installation turned into; it serves the UsernamePassword binding and holds its accounts. A new installation has none: while no profile is the default, the profile editor offers **Default profile** (on a new profile or a saved one), and the accounts appear once it is checked. The default is then neither withdrawn nor moved, from this screen or the API; it is deleted only as the last profile. Without a realm, Kerberos is refused until one is set (in capitals, or read from its keytab); the screen says so.
 
 ### Setup Checklist, per profile
 
@@ -2438,9 +2486,13 @@ Binds the Kerberos-authenticated XCEP/WSTEP endpoints used for silent GPO autoen
 - **Service Principal Name (SPN)**: e.g. \`HTTP/ucm.example.com@EXAMPLE.COM\`, shared by every profile with the XCEP, WSTEP and Kerberos switches
 - **Keytab**: One per profile, generated with \`ktpass\` or \`ktutil\` on the domain controller of its realm. Every entry must be \`HTTP/<host>@<realm of the profile>\`; the form lists the entries of the chosen file by realm and flags a realm that is not the profile's. The keytabs of all profiles are served as one file
 
-> ⚠ Kerberos requires the server-side **\`gssapi\` backend** (the Python \`gssapi\` library plus the system Kerberos libraries): the base SPNEGO package alone is not enough. Without it, Kerberos authentication won't work even when enabled here, and the Kerberos binding is not advertised; a warning is shown on the tab.
+> ⚠ Kerberos requires the server-side **\`gssapi\` backend** (the Python \`gssapi\` and \`krb5\` modules, both installed by \`pyspnego[kerberos]\`, plus the system Kerberos libraries): the base SPNEGO package alone is not enough. Without it, Kerberos authentication won't work even when enabled here, and the Kerberos binding is not advertised; a warning is shown on the tab.
 
 The Docker images ship this backend since v2.251.
+
+**Add a forest**: the button of the tab opens a wizard that sets up one Active Directory forest in five steps: the shared switches and the service name (the SPN \`HTTP/<host>\`, shared by every forest and read-only once a keytab is served), an AD connector tested before it is created, the profile of its realm, the keytab, then the GPO and the checks of a station. The domain controller commands (service account, SPN, keytab by \`ktpass\` on a new account or \`ktutil\` on an existing one) are composed from the service name, the realm and the account typed, so they are not repeated here; the keytab is dry run, then uploaded. Each step saves through the same routes as the tab, and closing keeps what is saved.
+
+**Withdraw Windows enrollment**: once no profile remains and a switch, the SPN or a template flag is left, the action under the profiles turns off XCEP, WSTEP and Kerberos and clears the SPN in one step. It lists the templates that still carry **Allow autoenrollment** or **Build subject from Active Directory**, all ticked: the ticked ones lose both flags, an unticked one keeps them, and the section then says how many templates keep a flag (a template still flagged is offered again if Windows enrollment is turned back on). A ticked user template whose common name pattern needs **Build subject from Active Directory** loses that pattern too, and the dialog marks it. Delete the profiles first (a profile through which valid certificates were issued is refused: revoke them first; the default one goes last), then the AD connectors. Turning WSTEP off reloads the TLS listener, which lifts the TLS 1.2 cap of the HTTPS port. The action needs write:xcep, write:wstep and write:kerberos, and write:templates with read:templates to clear template flags (the templates are named to read:templates only). The Kerberos library installed by hand stays: the Administration Guide says how to remove it.
 
 ### Enrollment Policy URLs
 
@@ -2455,7 +2507,7 @@ Besides Username/Password and Kerberos, WSTEP supports **client-certificate rene
 
 Such a client discovers the policy over the **Certificate policy URL** (\`/ADPolicyProvider_CEP_Certificate/service.svc\`), under the same conditions as the renewal: a certificate stored here, issued through Windows enrollment under an enabled profile, not revoked, expired or superseded, from the profile's issuing CA or a former CA it lists, presented as TLS client certificate (mTLS on, or a proxy that forwards it). It reads the templates of that profile, announced for key-based renewal: this URL renews only. The renewal keeps the subject and SAN of the certificate, signs the request with its key, and Windows archives the old certificate. A client without Kerberos, where the Kerberos binding is refused in FIPS mode for instance, thus enrolls once over Username/Password and renews with its certificate alone.
 
-For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the same policy ID on this URL's entry and on the entry of first enrollment, so both serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (\`NTE_SILENT_CONTEXT\`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy, Windows reads the policy and requests nothing; \`certreq -machine -q -enroll -cert <thumbprint> renew\` renews in either case.
+For autoenrollment to use this URL, Windows needs: the group policy **Certificate Services Client - Auto-Enrollment** enabled, with both **Renew expired certificates, update pending certificates, and remove revoked certificates** and **Update certificates that use certificate templates** checked; the box **Enable for automatic enrollment and renewal** checked on this URL's entry and on the entry of first enrollment; the same policy ID on this URL's entry and on the entry of first enrollment, so both serve the same profile; and the Extended Key Usage **Client Authentication** in the template, since the certificate authenticates as TLS client. Autoenrollment then renews a certificate over this URL once the certificate enters its renewal period: Windows waits for 80% of the certificate lifetime and for the renewal period UCM announces, 20% of the template validity (Microsoft recommends a renewal period of more than 8 hours). A certificate first enrolled over Username/Password renews over this URL when both share the profile's policy ID. A certificate that has less than one hour left is treated by Windows as expired: autoenrollment then asks for a new certificate, which this URL cannot serve, and each cycle logs events 80, 82 and 13 (\`NTE_SILENT_CONTEXT\`); enroll the computer again over the first-enrollment URL. Without the autoenrollment policy or that box, Windows asks for nothing: no request reaches UCM, and no error shows on either side; \`certreq -machine -q -enroll -cert <thumbprint> renew\` renews in either case.
 
 XML-DSig has no ML-DSA signature method, so an **ML-DSA** certificate cannot renew this way: UCM names the key in its refusal, and the client enrolls a new certificate instead.
 
@@ -2507,9 +2559,11 @@ When UCM asks for a new password at login (the first-boot \`admin\` account when
 Add a time-based one-time password using any authenticator app:
 
 1. Click **Enable 2FA**
-2. Scan the QR code with your authenticator app (Google Authenticator, Authy, 1Password, etc.)
+2. Scan the QR code with your authenticator app (Google Authenticator, Authy, 1Password, etc.), or copy the key shown under it into an app that cannot scan
 3. Enter the 6-digit code to confirm
 4. Save the **backup codes**: they are shown only once
+
+Without your authenticator, choose **Use a backup code** when signing in or unlocking. Each backup code works once, and one also disables 2FA. **Regenerate**, next to **Backup codes**, replaces them all against a code from your authenticator.
 
 > ⚠ If you lose access to your authenticator and backup codes, an admin must disable your 2FA.
 
@@ -2593,8 +2647,12 @@ The Smart Import wizard auto-detects file types and processes them:
 - **DER**: Binary certificate, key or CSR
 - **PKCS#12 (P12/PFX)**: Certificate + key + chain (requires password)
 - **PKCS#7 (P7B)**: Certificate chain without keys
+- **ZIP, TAR, TAR.GZ**: Archive of the files above, in any folder
 
-A file is refused when it is added unless it holds a PEM block, one DER value (spaces, line ends or zero bytes after it are ignored) or that value in base64 without a header line. One import takes up to 1000 files and pasted texts. A file or a block that gives nothing is shown as an error naming the file, or the block's position in the pasted text, and its reason when known (a PKCS#12 sent without its password, for instance).
+A file is refused when it is added unless it holds a PEM block, one DER value (spaces, line ends or zero bytes after it are ignored), that value in base64 without a header line, or an archive. One import takes up to 1000 files and pasted texts, those of the archives included, and 5 MB once unpacked. A file or a block that gives nothing is shown as an error naming the file, or the block's position in the pasted text, and its reason when known (a PKCS#12 sent without its password, for instance).
+
+### Archives
+Each file of an archive is read as if it had been added alone, and named after the archive and its folder. The password of an archive opens the encrypted keys and PKCS#12 files inside, not the archive: extract an encrypted archive first. An archive inside an archive is refused; links and files the import does not read are named in a warning and left out. The archives as sent are limited to 5 MB too, and a binary file (DER, PKCS#12) counts for its size in base64, a third more than on disk.
 
 ### How It Works
 1. Click **Import** or drag files onto the drop zone
@@ -2874,7 +2932,7 @@ Supported key types:
 5. Click **Test** on the new provider to verify the connection
 
 ### Testing Connection
-Always test the connection after creating or modifying a provider. UCM verifies it can communicate with the HSM and authenticate. For a PKCS#11 module, the test also records what the module reports (library, manufacturer, library and firmware versions), shown on the provider's page.
+Always test the connection after creating or modifying a provider. UCM verifies it can communicate with the HSM and authenticate. Until it connects, the provider is listed in the CA and SSH CA creation forms with its state, and no CA can be created on it; the form offers the test to whoever holds \`write:hsm\`. For a PKCS#11 module, the test also records what the module reports (library, manufacturer, library and firmware versions), shown on the provider's page.
 
 ### Provider Status
 Each provider shows a connection status indicator:
@@ -2928,6 +2986,9 @@ An HSM key backs one authority, X.509 or SSH. Creating a CA on an HSM key needs 
 ## Overview
 
 SSO allows users to authenticate using their organization's Identity Provider (IDP), eliminating the need for separate UCM credentials. UCM supports **SAML 2.0**, **OAuth2/OIDC**, and **LDAP**.
+
+## Setup wizard
+**Configure**, on a protocol without a provider, opens a wizard in five steps: **Type** (a preset: Microsoft Entra ID, Google, GitHub or another OpenID Connect provider; SAML by metadata URL or by hand; Active Directory, OpenLDAP or another directory), **Exchange** (the values to declare at the provider and to copy from it; the provider is saved disabled), **Trial** (a real sign-in on that saved provider; for LDAP, a read of a named user and their groups), **Roles** (rules from the groups the trial received, the default role and account creation) and **Activation**. Each step saves on **Next**. **Resume setup**, on a disabled provider, reopens the wizard where it stood. Options the wizard does not carry stay in the full form (**Edit**).
 
 ## SAML 2.0
 
@@ -3232,8 +3293,9 @@ The \`allowed_signature_schemes\` rule, set through the API only (the policy for
 When **Require Approval** is enabled, certificate issuance is paused until the required number of approvers from the assigned group have approved the request.
 
 ### Configuration
-- **Approval Group**: Select a user group responsible for approvals
-- **Min Approvers**: Number of approvals required (e.g. 2 of 3 group members)
+- **Approval Group**: Select a user group responsible for approvals. **Anyone allowed to approve (no group)** lets every user holding the approval permission vote; administrators can always vote
+- **Min Approvers**: Number of approvals required, from 1 to 10 (e.g. 2 of 3 group members). It cannot exceed the users who can approve: the active administrators, and the active users holding write:approvals on every CA or on the policy's CA, members of the group when one is chosen. An active policy needing more is refused when saved; when they are exactly as many, it is saved with a warning, since nobody approves their own request. A policy already stored that can no longer be approved (its group emptied since, for instance) shows **Cannot be approved** in the list and the inspector, with the number of users who can approve
+- **Don't require approval for ACME renewals**: for a policy that governs issuance and not renewals. An ACME order is then issued without approval when it renews the newest certificate the same ACME account got from UCM's ACME server for the same names, CA and profile, with the same subject apart from the common name (CN), no added key usage and no dates asked for, while that certificate is valid, not revoked nor on hold, and in the last third of its lifetime or in the renewal window UCM announces for it (ARI, the earlier of the two; about the last 32 days of a 90-day certificate). A client that renews earlier is held, as is a first certificate. Each certificate exempts one order, every other matching policy requiring approval must have the option too, and the rules still apply. The audit log records each order let through (\`acme.order.approval_waived\`) with the policy and the previous certificate. Requests already waiting stay waiting
 - **Notifications**: e-mail when the policy refuses an operation (a rule broken) or holds one for approval. They go to the policy's notification addresses, else to its approvers (the members of its approval group, or every user who may approve). Each held request is reported once, with a link to it; the same refusal repeated, by an ACME client retrying for instance, once per hour. SMTP must be configured
 
 > 💡 Use approval workflows for high-value certificates like code signing and wildcard certificates.
@@ -3293,6 +3355,10 @@ Beyond the issue form, a policy that requires approval also queues:
 - The **renewal scheduler**, under a renewal policy: it queues the renewal once, and the approval performs it as the scheduler would have
 
 Administrators bypass the queue on every path.
+
+## Who decides
+
+An administrator can always vote. Otherwise a user holding write:approvals, on every CA or on the CA of the request, votes; when the policy names an approval group, only its members do. Nobody approves their own request. A policy that fewer users can approve than it needs is refused when saved; one already stored that way shows **Cannot be approved** on the Policies page.
 
 ## Requests closed for you
 - A queued request whose target an administrator **signed or renewed directly** meanwhile is closed as approved by that action and linked to the certificate
@@ -3370,14 +3436,17 @@ An administrator reviews the request and approves it. With dual control on (the 
 ### 3. Download
 Once approved, the archived key is released as a **password-protected PKCS#12** bundle. The download is recorded in the audit trail.
 
+An approval stands for a limited time, seven days by default. Past it the request reads **Expired** and the key is not released, not even to an administrator: open a new request on the certificate.
+
 ## The queue
 
-The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**; closed requests (recovered, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the inspector, with its **Request** and **Log** sections.
+The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**, each with the date its approval expires; closed requests (recovered, expired, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the inspector, with its **Request** and **Log** sections.
 
 ## Requirements
 
 - **Archived key**: the certificate's private key must be present in the database. Certificates whose key was never archived cannot be recovered.
 - **Dual control**: on by default, the request and the approval are distinct steps performed by different users. An administrator can turn it off, and then approve their own request.
+- **Approval valid for (hours)**: in **Settings › Security**, from 1 to 720 hours, 168 by default. A change applies to the approvals that follow: it neither extends nor shortens those already given.
 
 ## Permissions
 

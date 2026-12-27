@@ -400,6 +400,7 @@ def run_health_probe(budget=PROBE_BUDGET_SECONDS, clock=None):
     clock = clock or time.monotonic
     started = clock()
     rows = sorted(ADConnectorConfig.query.all(), key=_probe_order)
+    # Without a connector each wake is a skip, under the reason the scheduler screen translates
     if not rows:
         return {'status': 'skipped', 'reason': 'not configured or disabled'}
 

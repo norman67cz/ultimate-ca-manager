@@ -18,6 +18,7 @@ import base64
 import uuid
 import fips_mode
 from utils.datetime_utils import cert_not_before, utc_isoformat, utc_now
+from utils.json_body import optional_json_text
 from utils.leaf_key_usage import (key_usage_for_key, key_usage_notice, requested_key_usage,
                                   template_key_usage_flags)
 from utils.revocation_reasons import revocable
@@ -707,6 +708,17 @@ def _issue_approved_certificate(approval):
             subject_attrs.append(x509.NameAttribute(oid, val))
     
     subject = x509.Name(subject_attrs)
+    # Queued before the IA5 check: no vote can ever issue it
+    from utils.request_names import subject_encoding_error
+    subject_err = subject_encoding_error(subject)
+    if subject_err:
+        raise UnissuableRequest(f'The stored request cannot be issued: {subject_err}')
+    # A URI SAN queued before the ASCII check: refused here, not by UniformResourceIdentifier
+    from utils.san_parse import validate_uri_san
+    for uri in data.get('san_uri', []) or []:
+        uri_err = validate_uri_san(uri)
+        if uri_err:
+            raise UnissuableRequest(f'The stored request cannot be issued: {uri_err}')
     now = utc_now()
     from utils.validity import NO_EXPIRY_NOT_AFTER
     from utils.validity import end_after  # stored, checked when queued: refused if it now reaches 9999
@@ -723,7 +735,7 @@ def _issue_approved_certificate(approval):
     builder = builder.issuer_name(ca_cert.subject)
     builder = builder.public_key(new_key.public_key())
     builder = builder.serial_number(x509.random_serial_number())
-    builder = builder.not_valid_before(cert_not_before())
+    builder = builder.not_valid_before(cert_not_before(now))  # one clock: the span is exact
     builder = builder.not_valid_after(not_after)
     
     builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
@@ -1182,12 +1194,85 @@ def effective_policy_algorithms():
         data['default_key_error'] = str(exc)
     return success_response(data=data)
 
+MIN_APPROVERS_BOUNDS = (1, 10)
+# The fields that decide whether a policy can be approved at all
+_APPROVAL_STATE = ('requires_approval', 'min_approvers', 'approval_group_id', 'is_active', 'ca_id')
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _as_stored(data, policy, field):
+    """Whether *data* sends *field* back as *policy* stores it (same type, same value)."""
+    if policy is None or field not in data:
+        return False
+    stored = getattr(policy, field)
+    return type(data[field]) is type(stored) and data[field] == stored
+
+
+def _refusal(message, reason, field, **extra):
+    return error_response(message, 400, details={'reason': reason, 'field': field, **extra})
+
+
+def _approval_fields_refusal(data, policy=None):
+    """400 for a malformed approval field the request names; a value sent back as stored passes (R0)."""
+    for flag in ('requires_approval', 'acme_renewal_without_approval'):
+        if flag in data and not isinstance(data[flag], bool) and not _as_stored(data, policy, flag):
+            return _refusal(f'{flag} must be true or false', f'{flag}_invalid', flag)
+    if 'min_approvers' in data and not _as_stored(data, policy, 'min_approvers'):
+        low, high = MIN_APPROVERS_BOUNDS
+        value = data['min_approvers']
+        if not (_is_int(value) and low <= value <= high):
+            return _refusal(f'min_approvers must be a whole number between {low} and {high}',
+                            'min_approvers_invalid', 'min_approvers')
+    group_id = data.get('approval_group_id')
+    if group_id is not None and not _as_stored(data, policy, 'approval_group_id'):
+        from models.group import Group
+        if not _is_int(group_id) or db.session.get(Group, group_id) is None:
+            return _refusal('Approval group not found', 'approval_group_not_found', 'approval_group_id')
+    return None
+
+
+def _approval_feasibility(state, policy=None, data=None):
+    """``(refusal, warnings, pool)`` for the approval state a save leaves: refused when an active policy
+    needs more approvals than users can give; checked only when the save changes one of
+    _APPROVAL_STATE (R0, a stored state is not refused for itself). *pool*: the approver_pool() read,
+    None when none was, for the to_dict() of the answer."""
+    if policy is not None and data is not None and not any(
+            f in data and not _as_stored(data, policy, f) for f in _APPROVAL_STATE):
+        return None, [], None
+    if not (state['requires_approval'] and state['is_active']):
+        return None, [], None
+    from services.policy_notifications import approver_pool, eligible_approvers
+    pool = approver_pool()
+    eligible = eligible_approvers(state['ca_id'], state['approval_group_id'], pool)
+    needed = state['min_approvers'] or 1  # the count a request is given (policy_service)
+    if eligible < needed:
+        return _refusal(f'This policy needs {needed} approvals but only {eligible} user(s) can approve its '
+                        'requests: add approvers or lower the number.', 'not_enough_approvers', 'min_approvers',
+                        eligible=eligible, min_approvers=needed), [], pool
+    # Nobody approves their own request: one of them asking leaves one vote short
+    return None, (['approver_may_be_requester'] if eligible == needed else []), pool
+
+
+def _approval_state(data, policy=None):
+    """The approval fields a save leaves: those *data* names, else the stored or default ones."""
+    defaults = {'requires_approval': False, 'min_approvers': 1, 'approval_group_id': None,
+                'is_active': True, 'ca_id': None}
+    return {f: data[f] if f in data else (getattr(policy, f) if policy is not None else defaults[f])
+            for f in _APPROVAL_STATE}
+
+
 @bp.route('/api/v2/policies', methods=['GET'])
 @require_auth(['read:policies'])
 def list_policies():
     """List all certificate policies"""
+    from services.policy_notifications import approver_pool
     policies = CertificatePolicy.query.order_by(CertificatePolicy.priority).all()
-    return success_response(data=[p.to_dict() for p in policies])
+    # The voters are read once for the whole list
+    pool = approver_pool() if any(p.requires_approval for p in policies) else []
+    return success_response(data=[p.to_dict(pool) for p in policies])
 
 
 @bp.route('/api/v2/policies/<int:policy_id>', methods=['GET'])
@@ -1217,6 +1302,12 @@ def create_policy():
     emails, emails_error = validated_emails(data.get('notification_emails'))
     if emails_error:
         return error_response(emails_error, 400)
+    refused = _approval_fields_refusal(data)
+    if refused:
+        return refused
+    refused, warnings, pool = _approval_feasibility(_approval_state(data))
+    if refused:
+        return refused
 
     policy = CertificatePolicy(
         name=data['name'],
@@ -1226,6 +1317,7 @@ def create_policy():
         requires_approval=data.get('requires_approval', False),
         approval_group_id=data.get('approval_group_id'),
         min_approvers=data.get('min_approvers', 1),
+        acme_renewal_without_approval=data.get('acme_renewal_without_approval', False),
         notify_on_violation=bool(data.get('notify_on_violation', True)),
         is_active=data.get('is_active', True),
         priority=data.get('priority', 100),
@@ -1259,7 +1351,7 @@ def create_policy():
         success=True
     )
     
-    return success_response(data=policy.to_dict(), message="Policy created")
+    return success_response(data={**policy.to_dict(pool), 'warnings': warnings}, message="Policy created")
 
 
 @bp.route('/api/v2/policies/<int:policy_id>', methods=['PUT'])
@@ -1278,6 +1370,12 @@ def update_policy(policy_id):
     emails, emails_error = validated_emails(data.get('notification_emails'))
     if emails_error:
         return error_response(emails_error, 400)
+    refused = _approval_fields_refusal(data, policy)
+    if refused:
+        return refused
+    refused, warnings, pool = _approval_feasibility(_approval_state(data, policy), policy, data)
+    if refused:
+        return refused
 
     # Update fields
     if 'name' in data:
@@ -1300,6 +1398,8 @@ def update_policy(policy_id):
         policy.approval_group_id = data['approval_group_id']
     if 'min_approvers' in data:
         policy.min_approvers = data['min_approvers']
+    if 'acme_renewal_without_approval' in data:
+        policy.acme_renewal_without_approval = data['acme_renewal_without_approval']
     if 'notify_on_violation' in data:
         policy.notify_on_violation = bool(data['notify_on_violation'])
     if 'is_active' in data:
@@ -1324,7 +1424,7 @@ def update_policy(policy_id):
         success=True
     )
     
-    return success_response(data=policy.to_dict(), message="Policy updated")
+    return success_response(data={**policy.to_dict(pool), 'warnings': warnings}, message="Policy updated")
 
 
 @bp.route('/api/v2/policies/<int:policy_id>', methods=['DELETE'])
@@ -1388,11 +1488,15 @@ def delete_policy(policy_id):
 def toggle_policy(policy_id):
     """Enable/disable policy"""
     policy = db.get_or_404(CertificatePolicy, policy_id)
+    refused, warnings, pool = _approval_feasibility(
+        {**_approval_state({}, policy), 'is_active': not policy.is_active}, policy, {'is_active': not policy.is_active})
+    if refused:
+        return refused
     policy.is_active = not policy.is_active
     try:
         db.session.commit()
         status = "enabled" if policy.is_active else "disabled"
-        return success_response(data=policy.to_dict(), message=f"Policy {status}")
+        return success_response(data={**policy.to_dict(pool), 'warnings': warnings}, message=f"Policy {status}")
     except Exception as e:
         db.session.rollback()
         logger.error(f"Failed to toggle policy {policy_id}: {e}")
@@ -1500,7 +1604,8 @@ def get_approval(request_id):
 @require_auth(['write:approvals'], ca_scoped=True)
 def approve_request(request_id):
     """Approve a request — triggers certificate issuance if fully approved."""
-    return approve_approval_request(request_id, (request.get_json(silent=True) or {}).get('comment'))
+    comment, refused = optional_json_text('comment')
+    return refused or approve_approval_request(request_id, comment or None)
 
 
 def approve_approval_request(request_id, comment=None):
@@ -1697,7 +1802,8 @@ def approve_approval_request(request_id, comment=None):
 @require_auth(['write:approvals'], ca_scoped=True)
 def reject_request(request_id):
     """Reject a request (race-safe, single vote per user)"""
-    return reject_approval_request(request_id, (request.get_json(silent=True) or {}).get('comment'))
+    comment, refused = optional_json_text('comment')
+    return refused or reject_approval_request(request_id, comment)
 
 
 def reject_approval_request(request_id, comment):

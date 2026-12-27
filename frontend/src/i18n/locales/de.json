@@ -582,6 +582,11 @@
     "twoFactorDescription": "Geben Sie den Code aus Ihrer Authentifizierungs-App ein",
     "totpCode": "Bestätigungscode",
     "totpCodeRequired": "Bitte geben Sie einen 6-stelligen Code ein",
+    "backupCode": "Backup-Code",
+    "backupCodeDescription": "Geben Sie einen Ihrer gespeicherten Backup-Codes ein.",
+    "backupCodeRequired": "Geben Sie den vollständigen 16-stelligen Backup-Code ein.",
+    "useBackupCode": "Backup-Code verwenden",
+    "useTotpCode": "Authentifizierungs-App verwenden",
     "invalidTotpCode": "Ungültiger Bestätigungscode",
     "twoFactorKeyDescription": "Bestätigen Sie mit Ihrem Sicherheitsschlüssel",
     "twoFactorUseSecurityKey": "Sicherheitsschlüssel verwenden",
@@ -809,6 +814,7 @@
     "sanEmailInvalid": "Ungültige E-Mail-Adresse: {{value}}",
     "sanUriUseUri": "{{value}} ist eine URI: URI-Typ mit Schema (https://…) verwenden",
     "sanUriInvalid": "URI muss ein Schema haben, z. B. https://example.com (erhalten: {{value}})",
+    "sanUriNotAscii": "Die URI muss ASCII sein: Pfad prozentkodieren und Host in A-Label-Form schreiben, xn-- (erhalten: {{value}})",
     "sanUpnInvalid": "Ungültiger UPN: {{value}} (erwartet: user@domain)",
     "keySizeRsa2048": "2048 Bit",
     "keySizeRsa3072": "3072 Bit",
@@ -1220,6 +1226,8 @@
     "caption": "Zertifikate. Aktivieren Sie einen Namen, um den Inspektor zu öffnen.",
     "noneInRange": "Kein Zertifikat",
     "filterByCa": "Nach CA filtern",
+    "caTag": "CA-Etikett",
+    "filterByCaTag": "Nach CA-Etikett filtern",
     "filterBySource": "Nach Quelle filtern",
     "filterByTemplate": "Nach Vorlage filtern",
     "presets": {
@@ -1330,7 +1338,6 @@
       "keys": "Passende Schlüssel",
       "keyId": "Schlüssel-ID",
       "reading": "Schlüssel des Anbieters werden gelesen…",
-      "noProviders": "Kein HSM-Anbieter ist aktiviert.",
       "noMatch": "Kein Schlüssel dieses Anbieters passt zum öffentlichen Schlüssel des CA-Zertifikats.",
       "heldBy": "Bereits verwendet von: {{holder}}",
       "confirmText": "Die CA signiert mit dem HSM-Schlüssel {{label}} (ID {{id}}, {{algorithm}}). Ihr privater Schlüssel bleibt im HSM.",
@@ -1469,7 +1476,12 @@
       "keyStorageHsm": "HSM",
       "hsmProvider": "HSM-Anbieter",
       "hsmProviderRequired": "HSM-Anbieter auswählen",
-      "hsmNoProviders": "Kein verbundener HSM-Anbieter. Konfigurieren Sie zuerst einen in der HSM-Verwaltung.",
+      "hsmNoProviderConfigured": "Kein HSM-Anbieter ist konfiguriert. Fügen Sie einen unter <link>HSM-Verwaltung</link> hinzu.",
+      "hsmProviderNotTestedOption": "{{name}} ({{type}}): nicht getestet",
+      "hsmProviderTestFailedOption": "{{name}} ({{type}}): letzter Test fehlgeschlagen",
+      "hsmProviderUntested": "Dieser Anbieter wurde seit seiner Erstellung oder letzten Änderung nicht getestet. Testen Sie die Verbindung, um ihn zu verwenden.",
+      "hsmProviderLastTestFailed": "Der letzte Verbindungstest dieses Anbieters ist fehlgeschlagen: {{error}}",
+      "hsmAskAdmin": "Bitten Sie einen Administrator mit HSM-Rechten, ihn in der HSM-Verwaltung zu testen.",
       "hsmKeyMode": "HSM-Schlüssel",
       "hsmKeyModeGenerate": "Neuen Schlüssel generieren",
       "hsmKeyModeExisting": "Vorhandenen Schlüssel verwenden",
@@ -1752,10 +1764,20 @@
       "descriptionHint": "Nur Text: Zeilenumbrüche bleiben erhalten. Leer lassen, um die Beschreibung zu entfernen.",
       "descriptionCount": "{{length}} / {{max}} Zeichen",
       "edit": "Bearbeiten",
-      "dialogTitle": "Name und Beschreibung",
-      "saved": "Name und Beschreibung gespeichert",
-      "saveFailed": "Name und Beschreibung konnten nicht gespeichert werden",
+      "dialogTitle": "Name, Beschreibung und Etikett",
+      "saved": "Name, Beschreibung und Etikett gespeichert",
+      "saveFailed": "Name, Beschreibung und Etikett konnten nicht gespeichert werden",
       "nameRequired": "Der Anzeigename darf nicht leer sein"
+    },
+    "tag": {
+      "label": "Etikett",
+      "hint": "Sortiert CAs in Listen; gewährt keinen Zugriff. Eine Zwischen-CA ohne Etikett übernimmt das ihrer übergeordneten CA.",
+      "importHint": "Wird den CAs gegeben, die dieser Import anlegt; eine bereits vorhandene CA behält ihr eigenes.",
+      "none": "Keines",
+      "inherited": "Von einer übergeordneten CA geerbt",
+      "filter": "Nach Etikett filtern",
+      "all": "Alle Etiketten",
+      "untagged": "Ohne Etikett"
     },
     "serial": {
       "mark": "Nicht konformes Zertifikat",
@@ -1874,7 +1896,99 @@
     },
     "validityDaysHelpEnd": "Mindestens 1 Tag, Ende vor dem 31. Dezember 9999. Eine Zwischen-CA überdauert ihre übergeordnete CA nie.",
     "noExpiryHelp": "notAfter 9999-12-31 (RFC 5280): Die CA läuft nie ab, nur ihre Sperrung beendet sie. Sie darf dann Zertifikate ohne Ablauf ausstellen.",
-    "noExpiryRefused": "Ohne Ablauf erfordert eine Root-CA oder eine übergeordnete CA ohne Ablauf, außerhalb des CA/Browser-Forum-Modus."
+    "noExpiryRefused": "Ohne Ablauf erfordert eine Root-CA oder eine übergeordnete CA ohne Ablauf, außerhalb des CA/Browser-Forum-Modus.",
+    "pkiWizard": {
+      "open": "PKI einrichten",
+      "title": "PKI einrichten",
+      "progress": "Einrichtungsschritte",
+      "stepAddress": "Adresse",
+      "stepRoot": "Root",
+      "stepIssuing": "Ausstellende CA",
+      "stepCheck": "Prüfung",
+      "intro0": "Die CRL-, OCSP- und AIA-Verweise in den Zertifikaten beginnen mit dieser Adresse. Clients müssen sie über einfaches HTTP erreichen.",
+      "intro1": "Die Root signiert die ausstellende CA. Ihre Verweise werden vor dieser Signatur aktiviert, damit das Zertifikat der ausstellenden CA sie enthält.",
+      "intro2": "Die ausstellende CA signiert Ihre Zertifikate. Ihr Zertifikat übernimmt die Verweise der Root so, wie sie bei der Signatur sind.",
+      "intro3": "Was das Zertifikat der ausstellenden CA enthält und was die von ihr ausgestellten Zertifikate enthalten werden.",
+      "addressCurrent": "Protokolladresse",
+      "addressForms": "In die Zertifikate geschriebene Formen:",
+      "caPlaceholder": "CA",
+      "addressEdit": "Adresse ändern",
+      "addressField": "Protokolladresse (http://)",
+      "addressHint": "Einfaches HTTP, erreichbar für alle Clients, die Zertifikate prüfen.",
+      "addressGlobal": "Globale Einstellung: Sie gilt für alle CAs. Bereits ausgestellte Zertifikate behalten die alte Adresse, die erreichbar bleiben muss.",
+      "addressMissing": "Keine Protokolladresse: Ohne sie können die Verweise nicht in die Zertifikate geschrieben werden.",
+      "addressFallbackPort": "Ersatzweise würde der Server die Adresse schreiben, über die Ihr Browser ihn erreicht, mit dem HTTP-Port.",
+      "addressFallbackLoop": "Ersatzweise würde der Server die HTTPS-Adresse der Verwaltung schreiben, was bei Clients eine Schleife erzeugt (TLS, um TLS zu prüfen).",
+      "addressAskAdmin": "Bitten Sie einen Administrator, sie festzulegen unter",
+      "addressSettingsLink": "Einstellungen > Allgemein",
+      "addressRequired": "Geben Sie die Protokolladresse ein.",
+      "addressStillMissing": "Der Server hat noch keine Protokolladresse: Prüfen Sie den Wert und versuchen Sie es erneut.",
+      "check": "Adresse prüfen",
+      "checkDns": "DNS",
+      "checkHttp": "HTTP",
+      "checkSkipped": "Nicht geprüft",
+      "checkNote": "Vom Server aus geprüft: Ein Fehlschlag hält den nächsten Schritt nicht auf.",
+      "rootMode": "Zu verwendende Root",
+      "rootExisting": "Vorhandene Root verwenden",
+      "rootNew": "Root erstellen",
+      "rootPick": "Root",
+      "rootChoose": "Wählen Sie eine Root.",
+      "cabfListed": "{{name}}: CA/Browser-Forum-Modus, nur vollständiges Formular",
+      "cabfHint": "Eine Root im CA/Browser-Forum-Modus erhält ihre ausstellende CA über das vollständige Formular.",
+      "fullFormRoot": "Root auf einem HSM, von einer externen CA signierte CA oder erweiterte Einstellungen: vollständiges Formular.",
+      "fullFormIssuing": "Ausstellende CA auf einem HSM oder erweiterte Einstellungen: vollständiges Formular.",
+      "openFullForm": "Vollständiges Formular öffnen",
+      "requireHsm": "Das Konformitätsprofil verlangt den CA-Schlüssel auf einem HSM: Erstellen Sie diese CA mit dem vollständigen Formular.",
+      "policyBlocks": "Die Richtlinien lassen keinen Schlüsseltyp, Signatur-Hash oder Signaturverfahren zu: Erstellen Sie diese CA mit dem vollständigen Formular.",
+      "importCa": "CA importieren",
+      "pointers": "Verweise der Root",
+      "pointersIssuing": "Verweise in den Zertifikaten, die sie ausstellen wird",
+      "pointerCdp": "Sperrliste (CRL)",
+      "pointerOcsp": "OCSP",
+      "pointerAia": "AIA (Aussteller der CA)",
+      "crlServer": "vom Server bei der Erstellung aktiviert",
+      "unchecked": "Abgewählt fehlt dieser Verweis im Zertifikat der ausstellenden CA, und nur eine neue ausstellende CA kann ihn tragen.",
+      "willTurnOn": "Diese Verweise werden für {{name}} aktiviert ({{pointers}}): Die danach ausgestellten Zertifikate enthalten sie.",
+      "rootElsewhere": "{{name}} veröffentlicht seine Verweise unter einer anderen Adresse ({{url}}): Die ausstellende CA übernimmt diese, nicht die Adresse aus Schritt 1. Der Assistent ändert sie nicht: Ändern Sie die URLs der Root auf der Seite CRL und OCSP und kehren Sie dann zurück.",
+      "rootElsewhereLink": "URLs der Root bearbeiten",
+      "created": "Erstellt: {{name}}, {{key}}, gültig bis {{date}}.",
+      "issuingMode": "Zu verwendende ausstellende CA",
+      "issuingExisting": "Vorhandene ausstellende CA verwenden",
+      "issuingNew": "Ausstellende CA erstellen",
+      "issuingPick": "Ausstellende CA",
+      "issuingChoose": "Wählen Sie eine ausstellende CA.",
+      "boundByRoot": "Begrenzt auf das Ende der Gültigkeit der Root ({{date}}).",
+      "rootLost": "Die Root veröffentlicht {{pointers}} nicht mehr: Kehren Sie zum Schritt Root zurück.",
+      "backToRoot": "Zurück zum Schritt Root",
+      "nameRequired": "Geben Sie einen Namen ein.",
+      "nameTooLong": "Der Name umfasst höchstens 64 Zeichen.",
+      "countryInvalid": "Das Land besteht aus zwei Großbuchstaben (FR, DE…) oder bleibt leer.",
+      "sameAsRoot": "Gleicher Name, gleiche Organisation und gleiches Land wie die Root: Geben Sie der ausstellenden CA einen anderen Namen, sonst wäre ihr Zertifikat selbstausgestellt (RFC 5280).",
+      "crlFailed": "Erste CRL von {{name}} nicht erzeugt: {{message}}",
+      "inCert": "Im Zertifikat der ausstellenden CA",
+      "forIssued": "Für die Zertifikate, die sie ausstellen wird",
+      "state": {
+        "present": "Vorhanden",
+        "missing": "Fehlt",
+        "notRequested": "Nicht angefordert",
+        "https": "HTTPS"
+      },
+      "missingWhy": "Diese ausstellende CA wurde erstellt, bevor die Root diesen Verweis veröffentlichte; nur eine neue ausstellende CA wird ihn tragen.",
+      "httpsWhy": "Eine https://-Adresse: Clients bräuchten TLS, um TLS zu prüfen.",
+      "noneActive": "Keine.",
+      "crl": "CRL",
+      "crlLine": "{{name}}: {{status}}, nächste Aktualisierung {{next}}",
+      "crlPublished": "veröffentlicht",
+      "crlNone": "noch nicht erzeugt",
+      "crlNoPermission": "Die CRL wird bei der ersten Anfrage an den Verteilungspunkt erzeugt.",
+      "crlPage": "Seite CRL und OCSP",
+      "nextSteps": "Weiter",
+      "issueCert": "Zertifikat ausstellen",
+      "enableProtocol": "Protokoll aktivieren",
+      "rootOffline": "Root offline nehmen",
+      "rootOfflineWhy": "Bevor Sie sie offline nehmen: Geben Sie ihrer CRL eine lange Gültigkeit und erzeugen Sie sie neu, und stellen Sie einen delegierten OCSP-Responder für sie aus (Seite CRL und OCSP); ohne ihn antwortet OCSP nicht mehr für das Zertifikat der ausstellenden CA.",
+      "delegatedLink": "Delegierter Responder der Root"
+    }
   },
   "csrs": {
     "uploadCSR": "CSR hochladen",
@@ -1931,6 +2045,7 @@
     "sanEmailInvalid": "Ungültige E-Mail-Adresse: {{value}}",
     "sanUriUseUri": "{{value}} ist eine URI: URI-Typ mit Schema (https://…) verwenden",
     "sanUriInvalid": "URI muss ein Schema haben, z. B. https://example.com (erhalten: {{value}})",
+    "sanUriNotAscii": "Die URI muss ASCII sein: Pfad prozentkodieren und Host in A-Label-Form schreiben, xn-- (erhalten: {{value}})",
     "sanUpnInvalid": "Ungültiger UPN: {{value}} (erwartet: user@domain)",
     "certTypeForSign": "Zertifikatstyp",
     "generateFailed": "CSR-Generierung fehlgeschlagen",
@@ -2853,6 +2968,90 @@
       "limitsSaved": "Einschränkungen und Kontingente gespeichert",
       "limitsSaveFailed": "Einschränkungen und Kontingente konnten nicht gespeichert werden"
     },
+    "devices": {
+      "add": "Gerät hinzufügen",
+      "addTitle": "Gerät zulassen",
+      "editTitle": "Gerät bearbeiten",
+      "added": "Gerät hinzugefügt",
+      "updated": "Gerät aktualisiert",
+      "saveFailed": "Die Änderung konnte nicht gespeichert werden",
+      "loadFailed": "Die Geräte konnten nicht gelesen werden",
+      "search": "Name oder Nummer suchen",
+      "caption": "Geräte, die ein Zertifikat erhalten dürfen. Aktivieren Sie einen Namen, um die Details zu öffnen.",
+      "empty": "Kein Gerät zugelassen",
+      "emptyDesc": "Fügen Sie die Seriennummer oder UDID der Apple-Geräte hinzu, die ein Zertifikat erhalten dürfen, oder importieren Sie sie aus einer CSV-Datei.",
+      "totalCount_one": "{{count}} Gerät",
+      "totalCount_other": "{{count}} Geräte",
+      "identifier": "Seriennummer oder UDID",
+      "identifierHint": "Wie das Gerät sie anzeigt, einschließlich Groß- und Kleinschreibung. Später nicht mehr änderbar.",
+      "name": "Name",
+      "nameHint": "Allgemeiner Name (CN) der Zertifikate dieses Geräts, unabhängig von dessen Anforderung",
+      "nameTooLong": "Der Name ist länger als {{max}} Byte: Ein Umlaut zählt zwei, andere Schriften bis zu vier.",
+      "sanDns": "DNS-Namen (SAN)",
+      "sanEmail": "E-Mail-Adressen (SAN)",
+      "sanHint": "Optional, einer pro Zeile. Die Zertifikate enthalten genau diese Namen.",
+      "authorized": "Zugelassen",
+      "disabled": "Deaktiviert",
+      "authorizedLabel": "Darf ein Zertifikat erhalten",
+      "authorizedDesc": "Wenn aus, werden neue und offene Bestellungen abgelehnt; vorhandene Zertifikate bleiben gültig.",
+      "enabledDone": "{{name}} darf ein Zertifikat erhalten",
+      "disabledDone": "{{name}} ist deaktiviert; die Zertifikate bleiben gültig",
+      "lastIssued": "Zuletzt ausgestellt",
+      "validCertificates": "Gültige Zertifikate",
+      "validUntil": "Bis {{date}}",
+      "noValidCertificate": "Dieses Gerät besitzt kein gültiges Zertifikat.",
+      "settings": "Einstellungen der Geräteattestierung",
+      "settingsSaved": "Geräteeinstellungen gespeichert",
+      "enable": "Apple-Geräte per Attestierung registrieren",
+      "enableDesc": "Ein gelistetes Gerät erhält ein Zertifikat für einen hardwaregeschützten Schlüssel, sobald die Attestierung von Apple belegt, um welches Gerät es sich handelt.",
+      "profile": "ACME-Profil",
+      "profileHint": "Legt Gültigkeit und Vorlage der Gerätezertifikate fest. Die Vorlage muss Clientauthentifizierung erlauben.",
+      "profileNone": "Keines (90 Tage, Clientauthentifizierung)",
+      "identifierInSan": "Seriennummer oder UDID in das Zertifikat aufnehmen",
+      "identifierInSanDesc": "Als permanenter Bezeichner (SAN). Jeder Server, an dem sich das Gerät anmeldet, kann sie dann lesen.",
+      "directory": "Verzeichnis-URL für Geräte",
+      "copyDirectory": "Verzeichnis-URL für Geräte kopieren",
+      "directoryDesc": "Nur für das Profil der Geräte: verlangt keine externe Kontobindung und bestellt ausschließlich Gerätezertifikate.",
+      "directoryHttp": "Apple-Geräte benötigen eine https-Adresse: Legen Sie die öffentliche ACME-URL fest.",
+      "payload": {
+        "title": "Werte für das Apple-Profil",
+        "sub": "ACME-Zertifikat-Payload des MDM",
+        "clientIdentifier": "Die Seriennummer oder UDID des Geräts, wie in der Liste",
+        "keySize": "256 oder 384",
+        "subject": "Von Apple verlangt; UCM ignoriert ihn und verwendet den Namen der Liste",
+        "san": "Weglassen",
+        "trust": "Das Gerät muss diese Adresse erreichen und dem TLS-Zertifikat von UCM vertrauen: Nehmen Sie dessen Stamm-CA in dasselbe Profil auf."
+      },
+      "warning": {
+        "acme_disabled": "Der ACME-Server ist deaktiviert: Geräte können sich erst registrieren, wenn er aktiviert ist.",
+        "older_nodes": "Kein Gerät kann sich registrieren, solange ein Knoten älter als {{version}} läuft: Aktualisieren Sie {{nodes}}.",
+        "ca_post_quantum": "Diese CA signiert mit {{algorithm}}: Prüfen Sie vor der Verteilung des Profils, ob Ihre Geräte ihre Zertifikate akzeptieren.",
+        "approval_policy": "Die Richtlinie „{{policy}}“ verlangt eine Genehmigung für diese CA oder Vorlage: Eine davon erfasste Gerätebestellung wartet auf eine genehmigende Person."
+      },
+      "import": "CSV importieren",
+      "importTitle": "Geräte importieren",
+      "importFile": "CSV-Datei",
+      "importHint": "Die erste Zeile benennt die Spalten: identifier und name, bei Bedarf san_email und san_dns (mehrere Namen durch Leerzeichen getrennt). Ein bereits gelistetes Gerät bleibt unverändert.",
+      "importPick": "Wählen Sie zuerst eine Datei",
+      "importFailed": "Die Datei konnte nicht importiert werden",
+      "imported_one": "{{count}} Gerät importiert",
+      "imported_other": "{{count}} Geräte importiert",
+      "importSkipped_one": "{{count}} Zeile übersprungen",
+      "importSkipped_other": "{{count}} Zeilen übersprungen",
+      "importLine": "Zeile {{line}}: {{error}}",
+      "remove": "Gerät entfernen",
+      "removeTitle": "Dieses Gerät entfernen?",
+      "removeText": "{{name}} erhält kein neues Zertifikat mehr, und offene Bestellungen werden abgelehnt.",
+      "removeValid_one": "Es besitzt {{count}} gültiges Zertifikat, das durch das Entfernen nicht widerrufen wird:",
+      "removeValid_other": "Es besitzt {{count}} gültige Zertifikate, die durch das Entfernen nicht widerrufen werden:",
+      "revokeToo": "Diese Zertifikate ebenfalls widerrufen",
+      "removed": "{{name}} entfernt",
+      "removedRevoked_one": "{{name}} entfernt, {{count}} Zertifikat widerrufen",
+      "removedRevoked_other": "{{name}} entfernt, {{count}} Zertifikate widerrufen",
+      "removedNotRevoked_one": "{{name}} entfernt, aber {{count}} Zertifikat ist nicht widerrufen: siehe Zertifikate und Genehmigungsanfragen",
+      "removedNotRevoked_other": "{{name}} entfernt, aber {{count}} Zertifikate sind nicht widerrufen: siehe Zertifikate und Genehmigungsanfragen",
+      "removeFailed": "Das Gerät konnte nicht entfernt werden"
+    },
     "termsOfServiceTitlePlaceholder": "Nutzungsbedingungen (leer lassen zum Ausblenden)",
     "termsOfServiceBodyPlaceholder": "Schreiben Sie hier Ihre Bedingungen...\n\nUnterstützt: **Fett**, *Kursiv*, [Links](url), - Listen\n\nLeerzeilen für Absätze verwenden.",
     "termsOfServiceHelper": "Klartext mit Markdown-ähnlicher Formatierung. Leerzeilen für Absätze verwenden.",
@@ -3063,6 +3262,7 @@
       "localorders": "Bestellungen",
       "localdomains": "Domänen",
       "eab": "EAB-Zugangsdaten",
+      "devices": "Geräte",
       "config": "Servereinstellungen",
       "letsencrypt": "Clienteinstellungen",
       "client": "ACME-Client",
@@ -3119,7 +3319,77 @@
     "changeDnsProvider": "DNS-Anbieter ändern",
     "changeDnsProviderConfirm": "Die ausgewählten Bestellungen auf einen anderen DNS-Anbieter umstellen. Die nächste Erneuerung verwendet ihn.",
     "chooseDnsProvider": "DNS-Anbieter wählen",
-    "orderDnsProviderUpdated": "DNS-Anbieter aktualisiert"
+    "orderDnsProviderUpdated": "DNS-Anbieter aktualisiert",
+    "proxyWizard": {
+      "open": "Proxy einrichten",
+      "title": "ACME-Proxy einrichten",
+      "unsetHint": "Noch kein Upstream-Konto bedient den Proxy: richten Sie einen DNS-Anbieter, seine Domains und ein Konto bei einer öffentlichen CA in einem Dialog ein.",
+      "progress": "Schritte der Einrichtung",
+      "stepDns": "DNS-Anbieter",
+      "stepDomains": "Domains",
+      "stepAccount": "Konto der Upstream-CA",
+      "stepClients": "Clients",
+      "intro0": "UCM schreibt die _acme-challenge-TXT-Einträge Ihrer Clients über diesen Anbieter.",
+      "intro1": "Die Zonen, für deren Namen Ihre Clients Zertifikate anfordern.",
+      "intro2": "Das Konto, das UCM bei der öffentlichen CA hält und für die Aufträge Ihrer Clients nutzt.",
+      "intro3": "Geben Sie Ihren Clients dieses Verzeichnis und eine dieser Konfigurationen.",
+      "testFailedZones": "Der Test ist fehlgeschlagen:",
+      "zoneMessage": "{{zone}}: {{message}}",
+      "dnsMode": "DNS-Anbieter",
+      "dnsExisting": "Vorhandenen Anbieter verwenden",
+      "dnsNew": "Anbieter hinzufügen",
+      "dnsProvider": "Anbieter",
+      "dnsChoose": "Wählen Sie einen DNS-Anbieter.",
+      "dnsTypeRequired": "Wählen Sie den Anbietertyp.",
+      "dnsManualUnusable": "{{name}}: manuell, schreibt keinen TXT-Eintrag",
+      "zonesLinked": "Bereits von {{name}} bediente Zonen",
+      "zonesNone": "Noch keine.",
+      "zonesAdd": "Hinzuzufügende Zonen",
+      "zonesHint": "Eine pro Zeile oder durch Kommas getrennt, zum Beispiel example.com.",
+      "zonesRequired": "Fügen Sie mindestens eine Zone hinzu.",
+      "zoneElsewhere": "{{zone}} wird bereits von {{name}} bedient: Der Proxy nutzt dafür {{name}}.",
+      "wildcard": "Wildcard-Zertifikate erlauben",
+      "singleTxt": "{{name}} hält einen TXT-Wert pro Name: Eine Domain und ihr Wildcard können nicht im selben Auftrag stehen, fordern Sie sie nacheinander an.",
+      "accountMode": "Upstream-Konto",
+      "accountExisting": "Vorhandenes Konto verwenden",
+      "accountNew": "Konto erstellen",
+      "account": "Konto",
+      "accountChoose": "Wählen Sie ein Konto.",
+      "preset": "Zertifizierungsstelle",
+      "presetOther": "Andere CA",
+      "haricaToken": "HARICA-Token oder Verzeichnis-URL",
+      "haricaHint": "Das Token Ihres ACME-Kontos im HARICA CertManager oder die vollständige, von dort kopierte Verzeichnis-URL. Der Verbindungstest prüft das Token nicht: Ein falsches wird bei der Registrierung abgelehnt.",
+      "haricaTokenRequired": "Geben Sie das HARICA-Token oder die Verzeichnis-URL ein.",
+      "directoryUrl": "Verzeichnis-URL",
+      "urlRequired": "Geben Sie die https://-Verzeichnis-URL der CA ein.",
+      "email": "Kontakt-E-Mail",
+      "emailHint": "Die CA schreibt an diese Adresse zum Konto. Eine öffentliche Domain ist erforderlich.",
+      "emailInvalid": "Geben Sie eine gültige E-Mail-Adresse ein.",
+      "emailPrivate": "Die E-Mail-Domain muss öffentlich sein: nicht .local, .lan oder .internal.",
+      "label": "Bezeichnung",
+      "labelRequired": "Geben Sie eine Bezeichnung ein.",
+      "eabKid": "EAB-Schlüssel-ID",
+      "eabHmac": "EAB-HMAC-Schlüssel",
+      "eabHint": "Die External-Account-Binding-Zugangsdaten, die Ihnen die CA gibt.",
+      "gtsEabHint": "Google Trust Services gibt einen Einmalschlüssel, 7 Tage gültig: Ein neuer Versuch kann einen neuen Schlüssel erfordern.",
+      "eabFieldsRequired": "Diese CA verlangt External Account Binding: Geben Sie die Schlüssel-ID und den HMAC-Schlüssel ein.",
+      "tosLink": "Nutzungsbedingungen von {{ca}}",
+      "tosAccept": "Ich akzeptiere die Nutzungsbedingungen von {{ca}}",
+      "tosRequired": "Akzeptieren Sie die Nutzungsbedingungen der CA.",
+      "tosNone": "{{ca}} veröffentlicht keine Nutzungsbedingungen: Es gibt nichts zu akzeptieren.",
+      "caUnreachable": "Die CA hat nicht geantwortet: {{message}}",
+      "defaultPathFallback": "Dieses Konto bedient /acme/proxy/directory: Clients, die diese URL über ein anderes Konto nutzten (das Standardkonto, eine frühere Einstellung oder Staging), laufen dann über dieses.",
+      "ownPath": "{{name}} bedient bereits /acme/proxy/directory: Dieses Konto erhält einen eigenen Pfad, der Standardpfad bleibt unverändert.",
+      "slugExhausted": "Für diese Bezeichnung wurde kein freier Proxy-Pfad gefunden: Ändern Sie die Bezeichnung.",
+      "settingsReadFailed": "Die Proxy-Einstellungen konnten nicht erneut gelesen werden: {{message}}. Es wurde nichts aktiviert; versuchen Sie es erneut.",
+      "abandoned": "Das für {{url}} erstellte Konto {{label}} wird nicht verwendet.",
+      "abandonedDeleteConfirm": "Konto {{label}} löschen?",
+      "proxyUrl": "Verzeichnis-URL des Proxys",
+      "trustUcm": "Ihre Clients müssen dem HTTPS-Zertifikat von UCM vertrauen.",
+      "eabUcm": "Der ACME-Server von UCM verlangt EAB: In diesen Konfigurationen sind <EAB_KID> und <EAB_HMAC> Zugangsdaten aus der EAB-Ansicht von UCM, nicht die der Upstream-CA.",
+      "eabUcmLink": "EAB-Ansicht öffnen",
+      "clients": "Client-Konfiguration"
+    }
   },
   "scep": {
     "title": "SCEP-Protokoll",
@@ -3300,7 +3570,124 @@
     "raPreviousUntil": "Entschlüsselt noch bis {{date}}",
     "raNotIssued": "Kein verwendbares RA-Zertifikat: Ein neues wird bei der nächsten Anfrage ausgestellt, oder mit RA-Zertifikat erneuern.",
     "raRenew": "RA-Zertifikat erneuern",
-    "raRenewed": "RA-Zertifikat erneuert"
+    "raRenewed": "RA-Zertifikat erneuert",
+    "wizard": {
+      "open": "SCEP-Assistent",
+      "title": "SCEP einrichten",
+      "progress": "Schritte der Einrichtung",
+      "valuesAction": "Zu übernehmende Werte",
+      "draftPending": "Speichern oder verwerfen Sie zuerst die Änderungen der Ansicht Konfiguration: Der SCEP-Assistent liest die Seite beim Schließen neu.",
+      "step_client": "Client",
+      "step_app": "Entra-App-Registrierung",
+      "step_profile": "Profil",
+      "step_values": "Zu übernehmende Werte",
+      "intro_client": "Wer fordert über diesen SCEP-Endpunkt Zertifikate an? In diesem Schritt wird nichts gespeichert.",
+      "intro_app": "UCM prüft jedes Intune-Challenge-Passwort über diese App-Registrierung bei Microsoft. Weiter speichert sie und testet sie dann.",
+      "intro_profile": "Das SCEP-Profil: sein URL-Segment, die signierende CA und die Vorlage, die die Zertifikate prägt. Weiter speichert es.",
+      "intro_values_intune": "Übernehmen Sie diese Werte in das SCEP-Zertifikatprofil von Intune, ein Profil pro Plattform.",
+      "intro_values_other": "Übernehmen Sie diese Werte in das MDM oder auf das Gerät.",
+      "typeLegend": "Client",
+      "type_intune": "Microsoft Intune",
+      "type_mdm": "Anderes MDM (gemeinsames Challenge-Passwort)",
+      "type_device": "Netzwerkgerät oder SCEP-Client",
+      "platforms": "Plattformen",
+      "platform_windows": "Windows",
+      "platform_ios": "iOS/iPadOS",
+      "platformsRequired": "Wählen Sie mindestens eine Plattform.",
+      "sameProfileBoth": "Ein UCM-Profil bedient beide Plattformen, außer mit dem RA-Zertifikat.",
+      "challengeLifetime": "Ein Challenge-Passwort gilt höchstens 30 Tage (720 Stunden): Es muss danach neu erzeugt und neu verteilt werden.",
+      "fips": "Im FIPS-Modus lehnt UCM den RSA-Schlüsseltransport nach PKCS#1 v1.5 und SHA-1-Signaturen ab: Ein Client ohne RSAES-OAEP und SHA-2 scheitert.",
+      "scepOff": "Der SCEP-Server ist deaktiviert: Kein Profil antwortet.",
+      "enableScep": "SCEP-Server aktivieren (globale Einstellung)",
+      "scepEnabled": "Der SCEP-Server ist aktiviert (globale Einstellung).",
+      "configReadFailed": "Die SCEP-Einstellungen konnten nicht erneut gelesen werden, nichts wurde geändert: {{message}}",
+      "loadFailed": "Die SCEP-Einstellungen, -Profile oder App-Registrierungen konnten nicht gelesen werden: {{message}}",
+      "retry": "Erneut versuchen",
+      "appHelp": "In Microsoft Entra ID braucht die App-Registrierung zwei Anwendungsberechtigungen, Intune scep_challenge_provider und Microsoft Graph Application.Read.All, mit Administratorzustimmung.",
+      "appHelpLink": "Schritt 2 der Intune-Anleitung",
+      "appMode": "App-Registrierung",
+      "appExisting": "Eine vorhandene App-Registrierung verwenden",
+      "appNew": "Eine App-Registrierung erstellen",
+      "appLastTest": "Letzter Test: {{date}}, {{result}}",
+      "appFieldsRequired": "Name, Mandanten-ID, Client-ID und Clientgeheimnis sind erforderlich.",
+      "appChoose": "Wählen Sie eine App-Registrierung.",
+      "appTwin": "Eine App-Registrierung hat bereits diesen Mandanten und diese Client-ID: {{name}} wird verwendet, nichts wurde erstellt.",
+      "abandoned": "Die hier erstellte App-Registrierung {{name}} wird nicht mehr verwendet.",
+      "abandonedDeleteConfirm": "App-Registrierung {{name}} löschen? Kein Profil verwendet sie.",
+      "nameIntune": "Intune",
+      "nameIntuneWindows": "Intune Windows",
+      "nameIntuneIos": "Intune iOS",
+      "nameMdm": "MDM",
+      "nameDevice": "Netzwerkgeräte",
+      "nameRequired": "Benennen Sie das Profil.",
+      "slugInvalid": "Das URL-Segment besteht aus 1 bis 64 Kleinbuchstaben, Ziffern oder Bindestrichen, ohne Bindestrich am Anfang oder Ende.",
+      "caRequired": "Wählen Sie eine CA.",
+      "noCa": "Keine CA kann hier SCEP bedienen: Nötig ist eine RSA-CA, deren Schlüssel UCM in Software hält.",
+      "noCaLink": "CAs öffnen",
+      "templateChoose": "Vorlage wählen",
+      "templateRequired": "Wählen Sie eine Vorlage: Die Werte für Intune übernehmen ihre Schlüsselverwendungen und Gültigkeit.",
+      "noTemplates": "Keine Vorlage ist lesbar: Das Profil stellt mit den Standardwerten der CA aus.",
+      "rootCertLegend": "In Intune als Root Certificate angegebenes Zertifikat",
+      "rootCertIssuing": "Die ausstellende CA {{name}} (empfohlen)",
+      "rootCertRoot": "Die Stamm-CA {{name}}: UCM stellt für dieses Profil ein RA-Zertifikat aus",
+      "rootCertRootHidden": "Die Stamm-CA, hier nicht sichtbar (siehe Seite der CAs): UCM stellt für dieses Profil ein RA-Zertifikat aus",
+      "rootCertRootOutside": "Die Stamm-CA, außerhalb von UCM: UCM stellt für dieses Profil ein RA-Zertifikat aus",
+      "raCabf": "Nicht verfügbar: {{name}} ist im CA/Browser-Forum-Modus, der kein RA-Zertifikat ausstellt.",
+      "raRefused": "Das Profil wurde nicht erstellt. Es kann ohne das RA-Zertifikat erstellt werden.",
+      "raRefusedKept": "Das Profil wurde nicht geändert. Es kann ohne das RA-Zertifikat bleiben.",
+      "raWithout": "Ohne das RA-Zertifikat",
+      "rootOutside": "Stamm-CA außerhalb von UCM",
+      "caHidden": "CA hier nicht sichtbar: siehe Seite der CAs",
+      "challengeGenerate": "Ein Challenge-Passwort erzeugen",
+      "challengeOwn": "Eigenes eingeben",
+      "challengeOwnLabel": "Zu verwendendes Challenge-Passwort",
+      "challengeRequired": "Geben Sie das Challenge-Passwort ein.",
+      "challengeKeep": "Leer lassen, um das gespeicherte zu behalten.",
+      "autoApprove": "Ohne manuelle Genehmigung ausstellen",
+      "autoApproveAny": "Jede Anfrage mit dem Challenge-Passwort erhält ein Zertifikat, auf den Namen, den sie anfordert.",
+      "manualQueue": "Jede Anfrage wartet in der Ansicht Anfragen auf einen Bediener.",
+      "validityNow": "Das Challenge-Passwort läuft {{hours}} h nach seiner Erstellung ab (globale Einstellung: alle Profile und die Challenge-Passwörter der CAs).",
+      "validityChange": "Challenge-Passwort-Gültigkeit (Stunden, globale Einstellung)",
+      "validityApplies": "Optional, zwischen {{min}} und {{max}}. Die neue Dauer gilt sofort für die Challenge-Passwörter im Einsatz.",
+      "validityLower": "Challenge-Passwörter im Einsatz, die älter als {{hours}} h sind, werden sofort nicht mehr angenommen, für alle Profile und CAs.",
+      "validityMoved": "Die gespeicherte Dauer wurde inzwischen geändert: Sie beträgt jetzt {{hours}} h. Lesen Sie die Warnung unten und klicken Sie dann erneut auf Weiter.",
+      "validityRange": "Die Dauer ist eine ganze Zahl von Stunden zwischen {{min}} und {{max}}.",
+      "publicBase": "Öffentliche Adresse von UCM für die Geräte",
+      "publicBaseHint": "Nicht gespeichert. Die Geräte müssen diese Adresse über HTTPS erreichen (Anleitung, Schritt 4).",
+      "windowsUrl": "Ohne /pkiclient.exe: Der Windows-Client fügt es hinzu.",
+      "rootCertIsRoot": "Die Stamm-CA: Das RA-Zertifikat des Profils vervollständigt die Kette.",
+      "rootCertIsIssuing": "Die ausstellende CA, die das Zertifikat des Geräts signiert.",
+      "sha1": "SHA-1-Fingerabdruck",
+      "sha256": "SHA-256-Fingerabdruck",
+      "seeCasPage": "siehe Seite der CAs",
+      "days": "{{days}} Tage",
+      "validityNote": "Dieser Wert erreicht UCM nie: Die Vorlage entscheidet.",
+      "trustedTitle": "Zuerst zu erstellende vertrauenswürdige Zertifikate, derselben Gruppe zugewiesen",
+      "store": "Speicher: {{store}}",
+      "role_root": "Stamm-CA",
+      "role_intermediate": "Zwischen-CA",
+      "role_issuing": "Ausstellende CA",
+      "download": "Herunterladen (.cer)",
+      "downloadCa": "{{name}} herunterladen (.cer)",
+      "httpUrl": "HTTP-Adresse",
+      "httpSeeSettings": "HTTP-Adresse: siehe Einstellungen > Allgemein.",
+      "challengeEnds": "Läuft ab am {{date}}.",
+      "caToDeclare": "Anzugebende CA",
+      "keyUsage": "Schlüsselverwendung",
+      "eku": "Erweiterte Schlüsselverwendung",
+      "validity": "Gültigkeit",
+      "keySize": "Schlüssel",
+      "keySizeRsa": "RSA, 2048 Bit oder mehr",
+      "plainHttpOff": "Ein Client ohne HTTPS braucht SCEP über unverschlüsseltes HTTP (Ansicht Konfiguration, globale Einstellung).",
+      "plainHttpLink": "Konfiguration öffnen",
+      "regenerateConfirm": "Das Challenge-Passwort dieses Profils neu erzeugen? Das aktuelle funktioniert sofort nicht mehr: Die damit konfigurierten Geräte brauchen das neue.",
+      "editProfile": "Profil bearbeiten",
+      "profileGone": "Dieses Profil existiert nicht mehr."
+    },
+    "enrollmentRefused": "Registrierung abgelehnt",
+    "enrollmentRefusedNotice": "Die automatische Genehmigung ist ohne Challenge-Passwort aktiv: Jede neue Registrierung wird abgelehnt. Legen Sie ein Challenge-Passwort fest oder schalten Sie die automatische Genehmigung aus.",
+    "autoApproveNeedsChallenge": "Die automatische Genehmigung benötigt ein Challenge-Passwort: Legen Sie eines fest oder schalten Sie die automatische Genehmigung aus, damit Anfragen auf die manuelle Genehmigung warten.",
+    "autoApproveNeedsCaChallenge": "Die automatische Genehmigung benötigt ein Challenge-Passwort für die CA {{name}}: Erzeugen Sie zuerst eines unter Challenges."
   },
   "crlOcsp": {
     "crl": "Zertifikatssperrliste",
@@ -3542,7 +3929,74 @@
     "kindColumn": "Typ",
     "connectionColumn": "Verbindung",
     "deliveryColumn": "Übertragung",
-    "lastSuccessColumn": "Letzter Erfolg"
+    "lastSuccessColumn": "Letzter Erfolg",
+    "wizard": {
+      "title": "Zertifikat auf einem Server bereitstellen",
+      "progress": "Bereitstellungsschritte",
+      "open": "Auf einem Server bereitstellen",
+      "openSettings": "Zertifikat bereitstellen",
+      "stepTarget": "Ziel",
+      "stepAccess": "Zugriff",
+      "stepFiles": "Dateien",
+      "stepSend": "Übertragung und Erneuerung",
+      "intro0": "Wählen Sie den Server, der das Zertifikat erhält, oder legen Sie ihn an.",
+      "intro1": "Autorisieren Sie diesen öffentlichen Schlüssel für das Konto {{username}} auf {{host}} und führen Sie dann den Test aus.",
+      "intro1Http": "Weiter testet die Verbindung zur API.",
+      "intro2": "Geben Sie an, wo der Server die Dateien erhält; Weiter speichert die Bereitstellung und stellt die erste Übertragung in die Warteschlange.",
+      "intro3": "Die erste Übertragung startet aus der UCM-Warteschlange. Darunter sehen Sie, was die automatische Erneuerung für dieses Zertifikat tun wird.",
+      "loadFailed": "Die Bereitstellungsdaten konnten nicht gelesen werden.",
+      "mode": "Ziel",
+      "modeExisting": "Vorhandenes Ziel verwenden",
+      "modeNew": "Ziel erstellen",
+      "targetDisabled": "deaktiviert",
+      "targetBound": "bereits verknüpft: übernehmen",
+      "targetRequired": "Wählen Sie ein Ziel.",
+      "publicKey": "Öffentlicher UCM-Schlüssel",
+      "authorizeCommand": "Auf dem Server als {{username}} auszuführender Befehl",
+      "authorizeCommandLabel": "authorized_keys-Befehl",
+      "testScopeSsh": "Der Test prüft die Verbindung und SFTP; er führt den Reload-Befehl nicht aus und prüft die Ordner nicht.",
+      "testScopeHttp": "Der Test sendet eine HEAD-Anfrage an die URL: Er belegt die Adresse und das TLS-Vertrauen, nicht die Body-Vorlage.",
+      "testOkSsh": "Verbindung und SFTP OK. Fingerabdruck des Host-Schlüssels erfasst: {{fingerprint}}.",
+      "compareFingerprint": "Vergleichen Sie ihn mit dem des Servers.",
+      "testOkHttp": "API erreichbar (HTTP {{status}}).",
+      "authHint": "Der öffentliche Schlüssel ist für {{username}} wahrscheinlich noch nicht autorisiert.",
+      "hostKeyReset": "Der Host-Schlüssel wird unter Einstellungen › Bereitstellung im Formular des Ziels {{name}} zurückgesetzt.",
+      "noCertificate": "Kein Zertifikat gewählt",
+      "chooseCertificate": "Wählen",
+      "certificateRequired": "Wählen Sie das bereitzustellende Zertifikat.",
+      "bindingExists": "Dieses Zertifikat ist auf diesem Ziel bereits bereitgestellt: Ihre Änderungen ändern diese Bereitstellung.",
+      "bindingRaced": "Diese Bereitstellung wurde gerade an anderer Stelle erstellt: Ihre Änderungen ändern sie jetzt. Prüfen Sie die Felder und klicken Sie dann auf Weiter.",
+      "bindingDisabled": "Diese Bereitstellung ist deaktiviert: Beim Speichern wird nichts an das Ziel gesendet.",
+      "foldersHint": "Der Ordner jedes Pfads muss auf dem Server bereits vorhanden sein.",
+      "firstDelivery": "Erste Übertragung",
+      "renewal": "Erneuerung",
+      "waiting": "Warten auf die erste Übertragung: UCM arbeitet die Warteschlange alle 30 Sekunden ab.",
+      "stalled": "Wartet weiterhin: Der Scheduler scheint nicht zu laufen.",
+      "delivered": "Bereitgestellt am {{date}}",
+      "httpStatus": "API-Antwort: HTTP {{status}}",
+      "reloadExit": "Reload: Exitcode {{code}}",
+      "pinnedAtDelivery": "Bei der ersten Übertragung erfasster Fingerabdruck des Host-Schlüssels: {{fingerprint}}. Vergleichen Sie ihn mit dem des Servers.",
+      "deliveryFailed": "Die Übertragung ist fehlgeschlagen: {{message}}",
+      "noMoreRetry": "Kein weiterer automatischer Versuch.",
+      "noDelivery": "Noch keine Übertragung für diese Bereitstellung.",
+      "noneQueued": "Es wurde keine Übertragung in die Warteschlange gestellt: Das Ziel oder diese Bereitstellung ist deaktiviert.",
+      "coverage": {
+        "acme_client": "Dieses Zertifikat wird vom UCM-ACME-Client gemäß seiner Bestellung erneuert; jede Erneuerung wird erneut bereitgestellt.",
+        "windows": "Dieses Zertifikat wird über die Windows-Registrierung erneuert.",
+        "no_key": "UCM besitzt den Schlüssel dieses Zertifikats nicht: Es wird über sein Protokoll oder manuell erneuert. Erneuert das Gerät, indem es dieses Zertifikat vorlegt, folgt die Bereitstellung dem neuen Zertifikat; eine neue Anfrage erzeugt ein weiteres Zertifikat, das erneut verknüpft werden muss.",
+        "source_excluded": "Die automatische Erneuerung deckt die Quelle „{{source}}“ dieses Zertifikats nicht ab.",
+        "source_excluded_disabled": "Die automatische Erneuerung ist deaktiviert und deckt die Quelle „{{source}}“ dieses Zertifikats nicht ab.",
+        "too_short": "Dieses Zertifikat ist weniger als {{hours}} Stunden gültig: Es wird über sein Protokoll erneuert, nicht über die automatische Erneuerung.",
+        "no_expiry": "Dieses Zertifikat läuft nicht ab.",
+        "covered": "Die automatische Erneuerung erfasst es ab dem {{date}} (ein Durchlauf alle 12 Stunden); bei Erfolg wird das Zertifikat erneut auf {{target}} bereitgestellt.",
+        "coveredDue": "Die automatische Erneuerung erfasst es beim nächsten Durchlauf (alle 12 Stunden); bei Erfolg wird das Zertifikat erneut auf {{target}} bereitgestellt.",
+        "disabled": "Die automatische Erneuerung ist deaktiviert: Dieses Zertifikat wird vor seinem Ablauf am {{date}} weder erneuert noch erneut bereitgestellt.",
+        "unknown": "Status der automatischen Erneuerung nicht lesbar: {{message}}."
+      },
+      "renewalSettings": "Einstellungen › Automatische Erneuerung",
+      "enableRenewal": "Automatische Erneuerung einschalten",
+      "enableRenewalHint": "Globale Einstellung: Sie gilt für jedes Zertifikat, dessen Schlüssel UCM besitzt, nicht nur für dieses. Zertifikate, die bereits in ihrem Erneuerungsfenster liegen, werden im nächsten Durchlauf erneuert."
+    }
   },
   "crlDeploy": {
     "title": "CRL-Bereitstellung",
@@ -4209,7 +4663,6 @@
     "backupPasswordNotSet": "Kein Passwort gesetzt",
     "backupPasswordKeepHelper": "Leer lassen, um das aktuelle Passwort beizubehalten",
     "clearBackupPassword": "Passwort entfernen",
-    "clearBackupPasswordConfirm": "Das Passwort für automatische Sicherungen entfernen? Geplante Sicherungen schlagen fehl, bis ein neues gesetzt ist.",
     "backupPasswordCleared": "Sicherungspasswort entfernt",
     "autoBackupsDesc": "Tägliche verschlüsselte Sicherungen in /opt/ucm/data/backups gespeichert",
     "automaticBackups": "Automatische Sicherungen",
@@ -4287,6 +4740,8 @@
     "keyRecoveryDualControl": "Vier-Augen-Prinzip",
     "keyRecoveryDualControlDesc": "Erfordert die Genehmigung jeder Anfrage zur Wiederherstellung eines privaten Schlüssels durch einen zweiten Administrator (der Genehmiger muss sich vom Antragsteller unterscheiden).",
     "keyRecoveryDualControlLocked": "Diese Einstellung wird durch die Umgebungsvariable KEY_RECOVERY_DUAL_CONTROL gesteuert und kann hier nicht geändert werden.",
+    "keyRecoveryApprovalHours": "Gültigkeit einer Genehmigung (Stunden)",
+    "keyRecoveryApprovalHoursDesc": "Danach erfordert ein noch nicht wiederhergestellter Schlüssel eine neue Anfrage; 1 bis 720 Stunden, für die folgenden Genehmigungen.",
     "adminAllowlistTitle": "Admin-Zugriffs-Allowlist",
     "adminAllowlistDesc": "Nur diese IP-Adressen und Netzwerke erreichen die Weboberfläche und die Management-API. PKI-Protokolle (ACME, SCEP, EST, OCSP, CRL, AIA, TSA, WSTEP/XCEP) und Health-Checks bleiben von überall erreichbar. Leer lassen, um jede Adresse zuzulassen.",
     "adminAllowlistYourIp": "Ihre Adresse, wie der Server sie sieht",
@@ -4763,6 +5218,7 @@
     "autoRenewalSource_scep": "SCEP",
     "autoRenewalSource_acme": "ACME",
     "autoRenewalSource_est": "EST",
+    "autoRenewalSource_approval": "Genehmigte Anfragen",
     "autoRenewalNotifications": "Benachrichtigungen",
     "autoRenewalNotifyOnRenewal": "E-Mail bei erfolgreicher Erneuerung",
     "autoRenewalNotifyOnFailure": "E-Mail bei fehlgeschlagener Erneuerung",
@@ -5106,7 +5562,9 @@
       "required": "Geben Sie einen Wert ein.",
       "host": "Ungültiger Hostname, zum Beispiel smtp.example.com oder 192.0.2.25.",
       "email": "Ungültige Adresse: zum Beispiel pki@example.com.",
-      "url": "Ungültige URL: eine vollständige Adresse, zum Beispiel https://pki.example.com."
+      "url": "Ungültige URL: eine vollständige Adresse, zum Beispiel https://pki.example.com.",
+      "backupPasswordRequired": "Legen Sie ein Sicherungspasswort fest, um geplante Sicherungen zu aktivieren.",
+      "expiryRecipientsRequired": "Fügen Sie mindestens einen Empfänger hinzu oder schalten Sie die Warnungen aus."
     },
     "history": {
       "general": "Allgemein geändert",
@@ -5141,7 +5599,18 @@
       "family": "Design",
       "mode": "Modus",
       "following": "Instanz-Design ({{theme}})"
-    }
+    },
+    "backupScheduleActive": "Geplante Sicherungen sind aktiv: Schalten Sie sie aus oder legen Sie ein neues Passwort fest, statt es zu löschen.",
+    "backupScheduleNoPassword": "Geplante Sicherungen sind aktiv, aber es ist kein Passwort festgelegt: Es wird nichts gesichert, bis Sie eines festlegen.",
+    "clearBackupPasswordScheduleOff": "Sicherungspasswort löschen? Geplante Sicherungen werden ausgeschaltet, bis ein neues Passwort festgelegt wird.",
+    "expiryAlertsNoRecipient": "Ablaufwarnungen sind aktiv, haben aber keinen Empfänger: Es wird keine E-Mail gesendet.",
+    "expiryCheckNoRecipient": "Keine E-Mail gesendet: Die Ablaufwarnungen haben keinen Empfänger.",
+    "httpsNameMismatchTitle": "Das Zertifikat passt nicht zum Namen dieses Servers",
+    "httpsNameMismatchBody": "Das Zertifikat gilt für {{names}}, diese Oberfläche wird aber über {{hosts}} aufgerufen. Browser zeigen einen Zertifikatsfehler an.",
+    "httpsNameMismatchNoSan": "Das Zertifikat hat keinen alternativen Antragstellernamen: Browser lehnen es für jede Adresse ab.",
+    "httpsNameMismatchHsts": "HSTS ist aktiv: Browser verweigern die Verbindung, ohne die Möglichkeit fortzufahren.",
+    "httpsNameMismatchApply": "Trotzdem anwenden",
+    "httpsNameNotCovered": "Dieses Zertifikat gilt nicht für {{hosts}}."
   },
   "account": {
     "profile": "Profil",
@@ -5163,11 +5632,12 @@
     "good": "Gut",
     "strong": "Stark",
     "authenticatorApp": "Authenticator-App (TOTP)",
-    "enterCodeToDisable": "Geben Sie Ihren 2FA-Code ein, um zu deaktivieren:",
+    "enterCodeToDisable": "Geben Sie einen Code aus Ihrer Authentifizierungs-App oder einen Backup-Code ein, um zu deaktivieren:",
     "disableTwoFactor": "Zwei-Faktor-Authentifizierung deaktivieren",
     "enableTwoFactor": "Zwei-Faktor-Authentifizierung aktivieren",
     "scanQRCode": "1. Scannen Sie diesen QR-Code mit Ihrer Authenticator-App:",
     "qrCodeAlt": "QR-Code des Authenticator-Geheimnisses",
+    "totpSecret": "Oder geben Sie diesen Schlüssel in der App ein:",
     "enterDigitCode": "2. Geben Sie den 6-stelligen Code ein:",
     "backupCodes": "Backup-Codes - Diese speichern!",
     "verifyAndEnable": "Verifizieren & Aktivieren",
@@ -5277,6 +5747,13 @@
     "twoFaEnabled": "Zwei-Faktor-Authentifizierung aktiviert",
     "backupCodesHint": "Bewahren Sie diese Backup-Codes sicher auf. Jeder kann einmal verwendet werden, falls Sie den Zugriff auf Ihre Authentifizierungs-App verlieren.",
     "backupCodesSaved": "Ich habe meine Backup-Codes gespeichert",
+    "backupCodesTitle": "Backup-Codes",
+    "backupCodesRowHint": "Einmalcodes für die Anmeldung ohne Authentifizierungs-App.",
+    "backupCodesLeft": "Verbleibende Codes: {{count}}",
+    "regenerateCodes": "Neu erzeugen",
+    "regenerateCodesTitle": "Backup-Codes neu erzeugen",
+    "regenerateCodesPrompt": "Geben Sie einen Code aus Ihrer Authentifizierungs-App ein. Ihre bisherigen Backup-Codes werden ungültig.",
+    "backupCodesRegenerated": "Neue Backup-Codes erstellt.",
     "intent": "Ihr Profil, die Sicherheit Ihrer Anmeldung und Ihre API-Schlüssel.",
     "tocLabel": "Abschnitte des Kontos",
     "apiKeysIntent": "Schlüssel, die die API im Namen Ihres Kontos aufrufen.",
@@ -5313,7 +5790,7 @@
     "roleDescription": "Kurze Beschreibung dieser Rolle",
     "roleNamePlaceholder": "z.B. Zertifikats-Manager",
     "inheritNone": "Keine (eigenständige Rolle)",
-    "inheritHint": "Berechtigungen von einer anderen Rolle erben",
+    "inheritHint": "Berechtigungen von einer anderen Rolle erben. Eine integrierte Rolle kann gewählt werden: Ihre Berechtigungen folgen den UCM-Versionen",
     "inherited": "Geerbt von {{name}}",
     "inheritedCas": "Geerbt: {{cas}}",
     "helpSystemRoles": "Integrierte Rollen (admin, operator, auditor, viewer) können nicht geändert werden.",
@@ -5735,6 +6212,7 @@
     "signInTestGroupSource": "Gelesen aus",
     "signInTestRole": "Zugewiesene Rolle",
     "signInTestRoleChange": "(geändert von {{from}} zu {{to}})",
+    "signInTestRoleKept": "(beibehalten: letzter aktiver Administrator, die Regel ergibt {{role}})",
     "signInTestAccount": "Konto",
     "signInTestAccountOpen": "öffnet das vorhandene Konto {{username}}",
     "signInTestAccountCreate": "erstellt das Konto {{username}}",
@@ -5758,7 +6236,97 @@
     "signInTestCompleteBack": "Zurück zu den SSO-Anbietern",
     "signInTestLaunching": "Identitätsanbieter wird geöffnet…",
     "signInTestCompleteClose": "Dieses Fenster hat sich nicht selbst geschlossen: Schließen Sie es, um zur Anbieterseite zurückzukehren.",
-    "signInTestCancel": "Abbrechen"
+    "signInTestCancel": "Abbrechen",
+    "wizard": {
+      "title": "Identitätsanbieter anbinden",
+      "progress": "Einrichtungsschritte",
+      "resume": "Einrichtung fortsetzen",
+      "stepType": "Typ",
+      "stepExchange": "Austausch",
+      "stepTrial": "Probe",
+      "stepRoles": "Rollen",
+      "stepActivate": "Aktivierung",
+      "intro0": "Wählen Sie das Protokoll und, falls aufgeführt, Ihren Anbieter. In diesem Schritt wird nichts gespeichert.",
+      "intro1_oauth2": "Tragen Sie UCM beim Anbieter ein und übernehmen Sie dann dessen Werte hier. Weiter speichert den Anbieter deaktiviert und prüft dann, ob seine Autorisierungsadresse antwortet.",
+      "intro1_saml": "Tragen Sie UCM beim Identitätsanbieter ein und übernehmen Sie dann dessen Werte hier. Weiter speichert den Anbieter deaktiviert und prüft dann, ob sein Zertifikat lesbar ist.",
+      "intro1_ldap": "Weiter speichert den Anbieter deaktiviert und prüft dann, ob sich das Dienstkonto bindet und die Basis lesbar ist.",
+      "intro2_sso": "Melden Sie sich beim Anbieter mit einem Konto an, das Zugang zu UCM erhalten soll. Die Probe läuft auf dem gespeicherten, deaktivierten Anbieter: Sie legt kein Konto an und öffnet keine Sitzung.",
+      "intro2_ldap": "Nennen Sie einen Verzeichnisbenutzer: UCM bindet sich mit dem Dienstkonto und liest dann diesen Benutzer und seine Gruppen. Nichts wird angelegt.",
+      "intro3": "Regeln geben den Gruppen, die der Anbieter sendet, eine UCM-Rolle. Weiter speichert sie mit der Standardrolle.",
+      "intro4": "Prüfen Sie, wen der Anbieter hereinlassen wird, und aktivieren Sie ihn dann: Er erscheint dann auf der Anmeldeseite.",
+      "typeLegend": "Protokoll",
+      "type_oauth2": "OpenID Connect",
+      "type_saml": "SAML 2.0",
+      "type_ldap": "LDAP / Active Directory",
+      "typeTaken": "Bereits konfiguriert: Verwenden Sie Bearbeiten oder Einrichtung fortsetzen.",
+      "typeLocked": "Der Typ ändert sich nicht mehr, sobald der Anbieter gespeichert ist.",
+      "preset_oauth2": "Anbieter",
+      "preset_saml": "Werte des Identitätsanbieters",
+      "preset_ldap": "Verzeichnis",
+      "presetOther": "Andere (Keycloak, Authentik…)",
+      "samlMetadata": "Über die Metadaten-URL",
+      "samlManual": "Manuelle Eingabe",
+      "ldapOther": "Andere",
+      "fullForm": "Vollständiges Formular verwenden",
+      "fullFormHint": "Signierte Anfragen, mehrere Entra-Mandanten, erzwungene Zwei-Faktor-Authentifizierung und der Standardanbieter werden dort eingestellt.",
+      "nameRequired": "Benennen Sie den Anbieter.",
+      "tenantId": "Verzeichnis-ID (Mandant)",
+      "tenantHint": "Die GUID des Entra-Verzeichnisses. common und organizations werden im vollständigen Formular eingestellt.",
+      "tenantNotGuid": "Die Verzeichnis-ID ist eine GUID, kein Domänenname.",
+      "tenantRequired": "Geben Sie die Verzeichnis-ID (Mandant) ein: Die URLs enthalten noch {tenant}.",
+      "declare": "Beim Anbieter einzutragen",
+      "copy": "Vom Anbieter zu übernehmen",
+      "ldapNothing": "Im Verzeichnis ist nichts einzutragen: Ein Dienstkonto mit Lesezugriff genügt.",
+      "groupSearch": "Gruppensuche",
+      "foundDisabled": "Ein Anbieter dieses Typs, {{name}}, wurde inzwischen gespeichert: Seine Werte sind hier geladen. Prüfen Sie sie, dann speichert Weiter sie.",
+      "foundEnabled": "{{name}} ist bereits konfiguriert und aktiviert: Verwenden Sie Bearbeiten.",
+      "passed_oauth2": "Test bestanden: Die Autorisierungsadresse antwortet.",
+      "passed_saml": "Test bestanden: Das Zertifikat ist lesbar.",
+      "passed_ldap": "Test bestanden: Das Dienstkonto bindet sich und die Basis ist lesbar.",
+      "mappedRetry": "{{name}} wird nun als Gruppen gelesen und ist gespeichert: Wiederholen Sie die Probe.",
+      "trialUser": "Zu prüfender Benutzer",
+      "trialRun": "Prüfen",
+      "skipTrial": "Ohne erfolgreiche Probe fortfahren",
+      "trialNeeded_sso": "Führen Sie zuerst eine Probe durch: Der Anbieter muss eine Identität zurückgeben.",
+      "trialNeeded_ldap": "Prüfen Sie zuerst einen Verzeichnisbenutzer.",
+      "trialProtocol": "Der Anbieter hat abgelehnt, bevor er eine Identität zurückgab: Korrigieren Sie den Austauschschritt und wiederholen Sie die Probe.",
+      "trialNotFound": "Das Verzeichnis enthält diesen Benutzer nicht: Versuchen Sie einen anderen Namen oder prüfen Sie die Benutzersuche im Austauschschritt.",
+      "groupsReceived": "Empfangene Gruppen",
+      "addRule": "Regel hinzufügen",
+      "addRuleFor": "Regel für {{group}} hinzufügen",
+      "groupCut": "Diese Gruppen wurden bei 64 Zeichen abgeschnitten: Geben Sie sie vollständig in einer Regel ein.",
+      "groupsMore": "{{number}} weitere Gruppen sind nicht aufgeführt.",
+      "noGroupsUntested": "Keine Gruppen: Keine Probe war erfolgreich.",
+      "noGroups_oauth2": "Der Anbieter hat keinen Gruppen-Claim gesendet: Konfigurieren Sie ihn so, dass er einen sendet, oder geben Sie die Regeln von Hand ein.",
+      "noGroups_saml": "Kein Attribut wurde als Gruppen gelesen.",
+      "noGroups_samlCandidates": "Kein Attribut wurde als Gruppen gelesen. Empfangen: {{names}}. Eines davon kann im Probeschritt als Gruppen gelesen werden.",
+      "noGroups_ldap": "Das Verzeichnis hat für diesen Benutzer keine Gruppen geliefert: Prüfen Sie die Gruppensuche.",
+      "toTrial": "Zurück zur Probe",
+      "toExchange": "Zurück zum Austauschschritt",
+      "defaultRoleNone": "Keine: ablehnen, wen keine Regel erfasst",
+      "autoCreate": "Konten bei der ersten Anmeldung anlegen",
+      "syncRole": "Rolle bei jeder Anmeldung abgleichen",
+      "syncWarning": "Eine zutreffende Regel kann einem Administrator bei seiner nächsten Anmeldung die Rolle entziehen. Der letzte aktive Administrator behält seine Rolle: Legen Sie einen zweiten Administrator an.",
+      "summaryProof": "Probe",
+      "summaryRules": "Rollenregeln",
+      "summarySync": "Rollenabgleich bei jeder Anmeldung",
+      "proofNone": "Ohne erfolgreiche Probe",
+      "proofLdap": "Das Verzeichnis hat {{username}} und seine Gruppen gelesen",
+      "proofAccepted": "Der Anbieter hat {{username}} zurückgegeben, angenommen",
+      "proofAccount": "Der Anbieter hat {{username}} zurückgegeben, beim Kontoschritt abgelehnt",
+      "retryTrial": "Wiederholen Sie die Probe mit diesen Rollen (empfohlen): Sie zeigt die Rolle, die jedes Konto erhält.",
+      "demote": "Das Konto {{username}} würde bei seiner nächsten Anmeldung von der Rolle {{from}} zur Rolle {{role}} wechseln.",
+      "keptLastAdmin": "Das Konto {{username}} behält die Administratorrolle: Es ist der letzte aktive Administrator. Solange es keinen zweiten Administrator gibt, gilt die Regel, die {{role}} vergibt, für dieses Konto nicht.",
+      "confirmUntested": "Keine Probe war erfolgreich: Nichts zeigt, dass die Anmeldung funktioniert.",
+      "confirmLdapSync": "Die Probe sagt nicht, ob sich die Rolle eines bestehenden Kontos bei seiner nächsten Anmeldung ändert.",
+      "confirmAnyone": "Jedes Konto, das {{name}} authentifiziert, erhält Zugang als {{role}}.",
+      "confirmNoRules": "Keine Rollenregel: Allein die Standardrolle entscheidet, wer hereinkommt.",
+      "confirm": "Ich habe das Obige gelesen und aktiviere den Anbieter.",
+      "activate": "Aktivieren",
+      "activated": "{{name}} ist aktiviert: Er erscheint auf der Anmeldeseite.",
+      "alreadyEnabled": "{{name}} war bereits aktiviert: Er erscheint auf der Anmeldeseite.",
+      "keptDisabled": "Schließen lässt den Anbieter deaktiviert; was jeder Schritt gespeichert hat, bleibt gespeichert."
+    }
   },
   "notifications": {
     "certificateIssued": "Zertifikat ausgestellt: {{name}}",
@@ -6065,7 +6633,7 @@
     "privateKeysMatched_one": "{{count}} privater Schlüssel zugeordnet",
     "privateKeysMatched_other": "{{count}} private Schlüssel zugeordnet",
     "importMore": "Mehr importieren",
-    "allFormats": "Alle Formate: PEM, DER, CRT, CER, KEY, CSR, P12/PFX, P7B",
+    "allFormats": "Alle Formate: PEM, DER, CRT, CER, KEY, CSR, P12/PFX, P7B, ZIP, TAR, TAR.GZ",
     "dropFileHere": "Datei hier ablegen oder",
     "filePassword": "Entschlüsselungspasswort für diese Datei",
     "useGlobalPassword": "Gleiches Passwort für alle Dateien verwenden",
@@ -6087,7 +6655,9 @@
     "unverifiableParentUnnamed": "{{ca}} ohne übergeordnete CA: Signatur hier nicht prüfbar ({{algorithm}}), die wahrscheinliche übergeordnete CA liegt außerhalb Ihres Bereichs",
     "filePasswordFor": "Passwort von {{name}}",
     "readFailed": "{{name}} konnte nicht gelesen werden",
-    "notRecognized": "{{name}} ist weder PEM-Text noch eine DER- oder PKCS#12-Datei: Sie wurde nicht hinzugefügt"
+    "notRecognized": "{{name}} ist weder PEM-Text noch eine DER- oder PKCS#12-Datei: Sie wurde nicht hinzugefügt",
+    "notAnArchive": "{{name}} ist kein ZIP-, TAR- oder TAR.GZ-Archiv: Es wurde nicht hinzugefügt",
+    "archivePasswordHint": "Öffnet die darin enthaltenen verschlüsselten Schlüssel und PKCS#12-Dateien. Ein selbst verschlüsseltes Archiv muss zuerst entpackt werden."
   },
   "webhooks": {
     "eventLabels": {
@@ -6586,6 +7156,8 @@
         "csrId": "Gespeicherter CSR",
         "validity": "Gültigkeit",
         "extraSan": "Hinzugefügte alternative Namen",
+        "posedNames": "Von UCM gesetzte Namen",
+        "posedNamesOnly": "Aus dem CSR unten wird nur der öffentliche Schlüssel übernommen: Das Zertifikat trägt die obigen Namen aus der Geräteliste und nichts von dem, was der CSR anfordert.",
         "days_one": "{{count}} Tag",
         "days_other": "{{count}} Tage",
         "decision": "Entscheidung",
@@ -6948,11 +7520,26 @@
     "policyNamePlaceholder": "z.B. Produktions-TLS-Richtlinie",
     "priority": "Priorität",
     "requireApproval": "Genehmigung vor Ausstellung erforderlich",
+    "acmeRenewalWithoutApproval": "Keine Genehmigung für ACME-Erneuerungen verlangen",
+    "acmeRenewalWithoutApprovalHelp": "Gleiches Konto, gleiche Namen, gleicher Betreff, gleiche CA und gleiches Profil, das vorherige Zertifikat ist noch gültig, nicht widerrufen und im letzten Drittel seiner Laufzeit oder in dem Erneuerungsfenster, das UCM dafür ankündigt (ARI).",
+    "acmeRenewalAlwaysHeld": "Diese Richtlinie gilt auch für Erneuerungen: Sie hält sie immer zur Genehmigung zurück.",
+    "acmeRenewals": "ACME-Erneuerungen",
+    "acmeRenewalsPass": "Ohne Genehmigung kurz vor Ablauf",
+    "acmeRenewalsHeld": "Zur Genehmigung zurückgehalten",
     "rules": "Regeln",
     "saveFailed": "Richtlinie konnte nicht gespeichert werden",
     "scope": "Geltungsbereich",
     "searchPlaceholder": "Richtlinien suchen...",
-    "selectGroup": "Gruppe auswählen...",
+    "anyApprover": "Jeder Genehmigungsberechtigte (keine Gruppe)",
+    "approvalGroupHelp": "Ohne Gruppe stimmt jeder Benutzer mit der Genehmigungsberechtigung ab. Administratoren können immer abstimmen.",
+    "minApproversRange": "Geben Sie eine ganze Zahl von 1 bis 10 ein.",
+    "eligibleApprovers": "Benutzer, die genehmigen können",
+    "cannotBeApproved": "Kann nicht genehmigt werden",
+    "approverMayBeRequester_one": "Nur {{count}} Benutzer kann genehmigen: Eine von ihm gestellte Anfrage kann nie {{count}} Genehmigung erhalten, da niemand seine eigene Anfrage genehmigt.",
+    "approverMayBeRequester_other": "Nur {{count}} Benutzer können genehmigen: Eine von einem von ihnen gestellte Anfrage kann nie {{count}} Genehmigungen erhalten, da niemand seine eigene Anfrage genehmigt.",
+    "notEnoughApprovers_one": "Diese Richtlinie benötigt {{min}} Genehmigungen, aber nur {{count}} Benutzer kann ihre Anfragen genehmigen: Fügen Sie Genehmigende hinzu oder senken Sie die Zahl.",
+    "notEnoughApprovers_other": "Diese Richtlinie benötigt {{min}} Genehmigungen, aber nur {{count}} Benutzer können ihre Anfragen genehmigen: Fügen Sie Genehmigende hinzu oder senken Sie die Zahl.",
+    "approvalGroupNotFound": "Diese Genehmigungsgruppe existiert nicht mehr: Wählen Sie eine andere.",
     "unit_one": "{{count}} Richtlinie",
     "unit_other": "{{count}} Richtlinien",
     "range_one": "{{shown}} von {{count}} Richtlinie",
@@ -7389,7 +7976,11 @@
       "list": "Endpunkte"
     },
     "emptyTitle": "Kein EST-Endpunkt konfiguriert",
-    "emptyText": "EST registriert Geräte über HTTPS mit einem Clientzertifikat; es benötigt eine ausstellende CA."
+    "emptyText": "EST registriert Geräte über HTTPS mit einem Clientzertifikat; es benötigt eine ausstellende CA.",
+    "passwordRequired": "Geben Sie ein Passwort ein oder löschen Sie den Benutzernamen.",
+    "usernameColon": "Der Benutzername darf keinen Doppelpunkt (:) enthalten.",
+    "usernameHint": "Leer lassen, um nur Clientzertifikate zu akzeptieren.",
+    "basicWithoutPassword": "Ein Benutzername ist ohne Passwort gespeichert: Die Passwortauthentifizierung ist aus."
   },
   "discovery": {
     "adHocScan": "Ad-hoc-Scan",
@@ -7891,6 +8482,185 @@
       "connectorDomain": "Realm entspricht der Domäne des AD-Connectors",
       "templates": "Mindestens eine Vorlage erlaubt die Autoregistrierung (derzeit {{count}})",
       "enabled": "Profil aktiviert"
+    },
+    "forestWizard": {
+      "open": "Gesamtstruktur hinzufügen",
+      "pendingChanges": "Speichern oder verwerfen Sie zuerst die ausstehenden Änderungen der gemeinsamen Einstellungen.",
+      "title": "Active-Directory-Gesamtstruktur hinzufügen",
+      "progress": "Schritte der Einrichtung der Gesamtstruktur",
+      "stepSettings": "Einstellungen",
+      "stepConnector": "AD-Connector",
+      "stepProfile": "Profil",
+      "stepKeytab": "Keytab",
+      "stepStations": "Arbeitsplätze",
+      "intro0": "Diese Einstellungen sind global: Sie gelten für jede Gesamtstruktur, und der Dienstname wird von allen geteilt.",
+      "intro1": "Der AD-Connector liest das Verzeichnis für die Anfragen dieser Gesamtstruktur; sein Realm wird der Realm des Profils.",
+      "intro2": "Das Profil des Realms: die signierende CA und die angebotenen Vorlagen.",
+      "intro3": "Die Keytab enthält den Schlüssel des Dienstkontos: Die Befehle unten erzeugen sie auf Seiten der Gesamtstruktur, dann wird sie hier hochgeladen.",
+      "intro4": "Was die Arbeitsplätze brauchen: die Richtlinienadresse, die GPO und die Befehle zur Prüfung eines Arbeitsplatzes. In diesem Schritt wird nichts gespeichert.",
+      "services": "Dienste",
+      "alreadyOn": "Aktiv",
+      "wstepTls": "Das Aktivieren von WSTEP begrenzt TLS auf 1.2 für den gesamten HTTPS-Port und lädt den Listener neu.",
+      "wstepUnreadable": "Der Zustand von WSTEP ist mit Ihren Berechtigungen nicht lesbar: Der Assistent lässt ihn unverändert.",
+      "wstepPermission": "WSTEP ist deaktiviert, und das Aktivieren erfordert die Berechtigung write:wstep.",
+      "libraryMissing": "Die Kerberos-Bibliothek fehlt: Keine Keytab kann hochgeladen werden, bis sie installiert ist.",
+      "checkAgain": "Erneut prüfen",
+      "serviceHost": "Hostname des Dienstes",
+      "hostHint": "Der DNS-Name, unter dem die Arbeitsplätze UCM erreichen. Für alle Gesamtstrukturen gespeicherter SPN: {{spn}}",
+      "hostShared": "Von den bereits eingerichteten Gesamtstrukturen geteilt: Eine Änderung würde ihre Schlüssel ungültig machen.",
+      "hostSharedLink": "In den gemeinsamen Einstellungen ändern",
+      "spnNotHttp": "Der gespeicherte SPN, {{spn}}, ist kein HTTP-Dienst: Die Arbeitsplätze fragen für eine HTTPS-Adresse HTTP/<Host> an. Der Assistent behält seinen Dienst.",
+      "hostHttps": "Die Arbeitsplätze müssen UCM unter diesem Namen über HTTPS erreichen.",
+      "hostAlias": "Erreichen die Arbeitsplätze UCM über einen DNS-Alias (CNAME), fragt Windows das Ticket für den Namen an, auf den der Alias zeigt: Der SPN muss diesen Namen tragen, und das HTTPS-Zertifikat muss den Alias abdecken. Am einfachsten: ein A-Eintrag im DNS jeder Gesamtstruktur.",
+      "hostNotComputer": "Der Dienstname darf nicht der Name eines Computers der Domäne sein: setspn erkennt das nicht, und die Webdienste dieses Computers würden Kerberos verlieren.",
+      "hostTrust": "Die Arbeitsplätze müssen dem HTTPS-Zertifikat von UCM vertrauen, und dieses Zertifikat muss diesen Namen abdecken.",
+      "hostProblem": {
+        "required": "Geben Sie den Hostnamen ein, den die Arbeitsplätze verwenden.",
+        "scheme": "Der Hostname enthält kein Schema (https://).",
+        "spaces": "Der Hostname enthält kein Leerzeichen.",
+        "path": "Der Hostname enthält keinen Pfad.",
+        "port": "Der Hostname enthält keinen Port.",
+        "noDot": "Geben Sie den vollständigen DNS-Namen mit seiner Domäne ein (ucm.example.com).",
+        "ip": "Eine IP-Adresse kann keinen Kerberos-Dienstnamen tragen: Geben Sie einen DNS-Namen ein.",
+        "label": "Dies ist kein gültiger DNS-Name."
+      },
+      "connectorMode": "Connector",
+      "connectorExisting": "Vorhandenen Connector verwenden",
+      "connectorNew": "Connector hinzufügen",
+      "connectorNoRead": "Ihre Berechtigungen erlauben das Lesen der AD-Connectoren nicht.",
+      "connectorAdminOnly": "Ein Administrator legt den Connector im Reiter Active Directory an.",
+      "connectorNone": "Kein Connector kann gewählt werden.",
+      "connectorHealth": "Zustand: {{state}}. Letzter Test: {{result}}.",
+      "healthUnknown": "Unbekannt",
+      "realmFromConnector": "Der Realm des Connectors, den das Profil übernimmt.",
+      "ldapsCertificate": "LDAPS erfordert ein Zertifikat auf dem Domänencontroller; eine Gesamtstruktur ohne CA hat keines: Stellen Sie es zuerst aus und fügen Sie seine CA in das Feld CA-Bundle ein.",
+      "defaultGetsConnector": "Der Server gibt diesen Connector dem Standardprofil {{name}}, das keinen hat.",
+      "defaultRealmDiffers": "Sein Realm, {{realm}}, ist ein anderer: Dieses Profil wird als Profil mit einem anderen Realm als der Domäne seines Connectors markiert.",
+      "defaultTakesRealm": "Es übernimmt den Realm {{realm}} und wird das Profil dieser Gesamtstruktur: Der nächste Schritt nimmt es wieder auf.",
+      "connectorChoose": "Wählen Sie einen Connector.",
+      "connectorNameRequired": "Benennen Sie den Connector.",
+      "connectorServersRequired": "Fügen Sie mindestens einen Domänencontroller hinzu.",
+      "connectorBaseDn": "Der Basis-DN muss DC=-Komponenten enthalten (DC=corp,DC=example).",
+      "connectorBindRequired": "Ein aktivierter Connector erfordert einen Bind-DN und sein Passwort.",
+      "connectorNoRealm": "Der Realm dieses Connectors ist nicht lesbar: Sein Basis-DN enthält keine DC=-Komponente.",
+      "connectorPartial": "Nur ein Teil der Domänencontroller hat geantwortet.",
+      "savedTestFailed": "Der Connector ist gespeichert, aber sein Test ist fehlgeschlagen: {{message}}",
+      "connectorFixLink": "Im Reiter Active Directory korrigieren",
+      "templatesNone": "Keine angehakt: Die Vorlagen der CA werden angeboten.",
+      "templatesUnreadable": "Ihre Berechtigungen erlauben das Lesen der Vorlagen nicht: Sie können hier nicht ausgewählt werden.",
+      "autoenroll": "Autoregistrierung",
+      "noAutoenroll": "Keine aktive Vorlage hat die Autoregistrierung: Die Autoregistrierung per GPO wird nichts anfragen.",
+      "templatesLink": "Vorlagen öffnen",
+      "machineTemplate": "Ein Computerzertifikat erfordert eine Vorlage vom Typ Maschine.",
+      "profileResumed": "Das Profil {{name}} bedient diesen Realm bereits: Der Assistent vervollständigt es.",
+      "profileElsewhere": "Gültigkeit, Richtlinien-CA, festgelegte Felder und gemeinsame Konten werden im Profileditor eingestellt.",
+      "profileNameRequired": "Benennen Sie das Profil.",
+      "profileCaRequired": "Wählen Sie die ausstellende CA.",
+      "tool": "Werkzeug",
+      "tool_ktpass": "Neues Konto (ktpass, auf dem Controller)",
+      "tool_ktutil": "Vorhandenes Konto (ktutil, unter Linux)",
+      "account": "Dienstkonto (sAMAccountName)",
+      "accountHint": "Das Konto, das den Dienstnamen in dieser Gesamtstruktur trägt.",
+      "accountProblem": {
+        "required": "Geben Sie den Kontonamen ein.",
+        "length": "Höchstens 20 Zeichen.",
+        "chars": "Nur Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich.",
+        "dot": "Der Name darf nicht mit einem Punkt enden.",
+        "dash": "Der Name darf nicht mit einem Bindestrich beginnen."
+      },
+      "kvno": "kvno des Kontos",
+      "kvnoHint": "msDS-KeyVersionNumber, vom ersten Befehl gelesen.",
+      "kvnoProblem": "Eine ganze Zahl, 1 oder mehr.",
+      "salt": "Gelesenes Salt",
+      "saltHint": "Der Text zwischen den Anführungszeichen, den der Salt-Befehl ausgibt.",
+      "saltProblem": "Nur Buchstaben, Ziffern und . - _ / @, ohne die Anführungszeichen.",
+      "where": {
+        "dc": "Auf einem Domänencontroller der Gesamtstruktur, PowerShell als Domänenadministrator.",
+        "linux": "Auf einem Linux-Host mit MIT Kerberos, der den Realm erreicht."
+      },
+      "blockLabel": {
+        "account": "Neues Dienstkonto",
+        "setspn": "SPN am Konto",
+        "ktpass": "Keytab per ktpass",
+        "check": "Kontoprüfung",
+        "salt": "Salt auslesen",
+        "addent": "ktutil addent",
+        "wkt": "ktutil wkt",
+        "quit": "ktutil quit",
+        "klist": "Dienstticket",
+        "gpupdate": "Richtlinienaktualisierung",
+        "pulse": "Auslösen der automatischen Registrierung",
+        "getCertificate": "Direkte Anforderung"
+      },
+      "ktpass": {
+        "accountNote": "Legt das dedizierte Konto an. Sein erstes Passwort dient nur zum Anlegen: ktpass ersetzt es durch ein zufälliges, das niemand kennen muss.",
+        "passwordRefused": "Wird das Passwort abgelehnt, wird das Konto deaktiviert angelegt: Entfernen Sie es (Remove-ADUser {{account}}), bevor Sie den Befehl erneut ausführen.",
+        "setspnNote": "Registriert den Dienstnamen auf dem Konto; ein doppelter SPN bricht ab.",
+        "ktpassNote": "Gibt dem Konto ein zufälliges Passwort, schreibt seinen UPN auf den Dienstnamen um (auch wenn es danach scheitert) und schreibt die Keytab. Ein Konto trägt auf diese Weise nur einen Dienst. Erfolg lautet Key created. (der Exit-Code kann bei einem Fehler 0 sein).",
+        "secretOutput": "ktpass gibt den Schlüssel im Klartext aus: Kopieren Sie seine Ausgabe nirgendwohin.",
+        "lastFile": "Jeder Lauf von ktpass ändert den Schlüssel: Laden Sie die zuletzt erzeugte Datei hoch.",
+        "checkNote": "Prüft den SPN, dann das Konto: seine kvno, seine Verschlüsselungstypen (16 für AES256) und seinen UPN. Das Konto muss sein Passwort behalten, sonst ändert sich der Schlüssel und Kerberos scheitert."
+      },
+      "ktutil": {
+        "setspnNote": "Registriert den Dienstnamen auf dem vorhandenen Konto und liest dann seine kvno, seine Verschlüsselungstypen (16 für AES256 ist erforderlich) und seinen UPN.",
+        "saltNote": "kinit scheitert absichtlich, nachdem es das Salt ausgegeben hat. Das Salt folgt dem UPN des Kontos zum Zeitpunkt der letzten Passwortänderung: Lesen Sie es, setzen Sie es nicht selbst zusammen.",
+        "ktutilNote": "In ktutil eine Zeile pro Eingabeaufforderung; addent fragt nach dem Passwort des Kontos.",
+        "waiting": "Geben Sie die kvno und das gelesene Salt ein, um die ktutil-Befehle zu erhalten."
+      },
+      "spnMissing": "Kein SPN ist gespeichert: Legen Sie im ersten Schritt den Hostnamen des Dienstes fest.",
+      "realmUnexpected": "Unerwarteter Realm {{realm}}: Befehle nicht erstellt. Die Keytab kann trotzdem hochgeladen werden.",
+      "spnUnexpected": "Unerwarteter gespeicherter SPN {{spn}}: Befehle nicht erstellt.",
+      "keytabReplace": "Keytab ersetzen (optional)",
+      "keytabNoAes": "Ein Eintrag hat keinen AES256-Schlüssel (enctype 18): Die Arbeitsplätze fragen AES an.",
+      "keytabRequired": "Wählen Sie die von den Befehlen erzeugte Keytab-Datei.",
+      "keytabUploaded": "Keytab hochgeladen.",
+      "keytabDelete": "Löschen Sie die Keytab-Datei vom Controller oder Host, auf dem sie erzeugt wurde: Sie ist so viel wert wie das Passwort des Kontos.",
+      "kerberosServed": "Kerberos wird für {{realm}} bedient.",
+      "readiness": "Checkliste",
+      "ready": {
+        "xcep": "XCEP aktiv",
+        "wstep": "WSTEP aktiv",
+        "kerberos": "Kerberos aktiv",
+        "library": "Kerberos-Bibliothek vorhanden",
+        "spn": "SPN gesetzt",
+        "realmKey": "Schlüssel des Realms bereitgestellt",
+        "connector": "Connector aktiv und erreichbar",
+        "templates": "Eine Vorlage mit Autoregistrierung angeboten",
+        "enabled": "Profil aktiv",
+        "served": "Kerberos für das Profil bedient"
+      },
+      "todo": "Offen",
+      "policyUrl": "Von den Arbeitsplätzen gesehene Adresse",
+      "policyUrlHint": "Die Kerberos-Richtlinienadresse auf dem Host des SPN. Ändern Sie sie, wenn die Arbeitsplätze über einen Proxy gehen; sie wird nicht gespeichert.",
+      "gpo": "Gruppenrichtlinie",
+      "gpoWhere": "Bearbeiten Sie in {{gpmc}} eine mit den Computern der Gesamtstruktur verknüpfte GPO, unter {{computer}} (und unter {{user}} für Benutzerzertifikate).",
+      "gpoPolicy": "{{enrollPolicy}}: {{model}} {{enabled}}; fügen Sie die obige Adresse mit der Authentifizierung {{auth}} hinzu, dann {{validate}}, und haken Sie {{autoFlag}} an. Behalten Sie {{adPolicy}}, wenn die Gesamtstruktur eine eigene Unternehmens-CA hat, sonst endet die Autoregistrierung bei ihr.",
+      "gpoAuto": "{{autoEnroll}}: {{model}} {{enabled}}, haken Sie {{renew}} und {{update}} an. Ohne sie fragt Windows nichts an: Keine Anfrage erreicht UCM, und auf keiner Seite erscheint ein Fehler.",
+      "gpoRoots": "Der Stamm der ausstellenden CA und der Stamm des HTTPS-Zertifikats von UCM in {{roots}}.",
+      "stationCheck": "Einen Arbeitsplatz prüfen",
+      "station": {
+        "klist": "Auf einem Mitglied der Domäne, PowerShell als Administrator: das Ticket des Dienstnamens, in AES256.",
+        "gpupdate": "Wendet die GPO sofort an.",
+        "pulse": "Startet die Autoregistrierung sofort.",
+        "getCertificate": "Eine direkte Anfrage ohne die GPO, mit der ersten angebotenen Vorlage mit Autoregistrierung."
+      },
+      "stationErrors": "0x803d0005 auf dem Arbeitsplatz: Der Schlüssel passt nicht (alte Keytab, anderer Realm, SPN fehlt), und UCM schreibt keinen Audit-Eintrag. 0x803d0013: Der Server hat die Anfrage abgelehnt, und das Audit-Protokoll nennt den Grund. Bei der Autoregistrierung öffnen Sie Ereignisanzeige > Windows-Protokolle > Anwendung, Quellen CertificateServicesClient-AutoEnrollment (Ereignis 6) und CertificateServicesClient-CertEnroll (Ereignisse 13 und 82): Eine Ablehnung durch UCM erscheint dort als 0x80090022 (NTE_SILENT_CONTEXT).",
+      "auditLink": "Ablehnungen im Audit-Protokoll ansehen"
+    },
+    "withdraw": {
+      "title": "Windows-Registrierung zurückziehen",
+      "description": "Es bleibt kein Registrierungsprofil. Das Zurückziehen schaltet XCEP, WSTEP und Kerberos aus und löscht den Dienstprinzipalnamen.",
+      "effects": "XCEP, WSTEP und Kerberos werden ausgeschaltet und der Dienstprinzipalname wird gelöscht. Das Ausschalten von WSTEP hebt die TLS-1.2-Begrenzung des Listeners auf, der neu lädt.",
+      "action": "Windows-Registrierung zurückziehen",
+      "confirm": "Zurückziehen",
+      "templatesIntro": "Diese Vorlagen tragen noch ein Kennzeichen der Windows-Registrierung. Die markierten verlieren beide Kennzeichen; entfernen Sie die Markierung einer Vorlage, um ihre Kennzeichen zu behalten.",
+      "templatesNeedWrite": "Das Löschen der Vorlagenkennzeichen erfordert die Schreibberechtigung für Vorlagen: Jede Vorlage behält ihre Kennzeichen.",
+      "noTemplates": "Keine Vorlage trägt ein Kennzeichen der Windows-Registrierung.",
+      "losesCnPattern": "Verliert sein Common-Name-Muster",
+      "templatesLeft_one": "{{count}} Vorlage trägt noch ein Kennzeichen der Windows-Registrierung (Autoregistrierung zulassen oder Betreff aus Active Directory erstellen).",
+      "templatesLeft_other": "{{count}} Vorlagen tragen noch ein Kennzeichen der Windows-Registrierung (Autoregistrierung zulassen oder Betreff aus Active Directory erstellen).",
+      "done": "Windows-Registrierung zurückgezogen",
+      "failed": "Die Windows-Registrierung wurde nicht zurückgezogen"
     }
   },
   "adConnector": {
@@ -8497,7 +9267,8 @@
       "approved": "Genehmigt",
       "rejected": "Abgelehnt",
       "recovered": "Wiederhergestellt",
-      "cancelled": "Abgebrochen"
+      "cancelled": "Abgebrochen",
+      "expired": "Abgelaufen"
     },
     "work": {
       "intent": "Private Schlüssel, die angefordert, von einem Administrator genehmigt und dann einmal wiederhergestellt werden.",
@@ -8525,6 +9296,9 @@
       "certificate": "Zertifikat",
       "recoveredBy": "Wiederhergestellt von",
       "recoveredOn": "Wiederhergestellt am",
+      "expiresDue": "Läuft {{due}} ab",
+      "expiredOn": "Genehmigung abgelaufen am {{date}}",
+      "validUntil": "Genehmigung gültig bis",
       "dialog": {
         "approveOne": "Wiederherstellung genehmigen",
         "approveMany": "Wiederherstellungen genehmigen",
@@ -8542,7 +9316,8 @@
         "requested": "Wiederherstellung angefordert",
         "approved": "Anfrage genehmigt",
         "rejected": "Anfrage abgelehnt",
-        "recovered": "Schlüssel wiederhergestellt"
+        "recovered": "Schlüssel wiederhergestellt",
+        "expired": "Genehmigung abgelaufen, Schlüssel nicht wiederhergestellt"
       },
       "toast": {
         "approvedOne": "Anfrage Nr. {{id}} genehmigt",
@@ -9175,6 +9950,7 @@
       "smtp": "E-Mail",
       "webhooks": "Webhooks",
       "auto_renewal": "Auto-Erneuerung",
+      "strict_readers": "Strenge X.509-Leser",
       "witness": {
         "smtp": {
           "not_configured": "Nicht konfiguriert",
@@ -9192,6 +9968,11 @@
         "auto_renewal": {
           "enabled": "Aktiviert",
           "disabled": "Deaktiviert"
+        },
+        "strict_readers": {
+          "ok": "Kein gespeichertes Zertifikat abgelehnt",
+          "found_one": "{{count}} gespeichertes Zertifikat erneuern oder neu ausstellen",
+          "found_other": "{{count}} gespeicherte Zertifikate erneuern oder neu ausstellen"
         },
         "unavailable": "Status nicht verfügbar"
       },
@@ -9633,7 +10414,35 @@
     "pageActions": "Weitere Aktionen für {{name}}",
     "pageActionsTitle": "Seitenaktionen",
     "tableView": "Tabellenansicht",
-    "chartView": "Diagrammansicht"
+    "chartView": "Diagrammansicht",
+    "stepDone": "erledigt",
+    "wizard": {
+      "close": "Schließen",
+      "previous": "Zurück",
+      "next": "Weiter",
+      "finish": "Fertig",
+      "keptNote": "Was jeder Schritt gespeichert hat, bleibt beim Schließen gespeichert.",
+      "testFailed": "Der Test ist fehlgeschlagen: {{message}}",
+      "fix": "Korrigieren",
+      "continueAnyway": "Trotzdem fortfahren"
+    }
+  },
+  "connectionTest": {
+    "reasons": {
+      "unreachable": "Der Server war nicht erreichbar.",
+      "timeout": "Der Server hat nicht rechtzeitig geantwortet.",
+      "tls": "Die TLS-Verbindung ist fehlgeschlagen (Zertifikat oder Protokoll).",
+      "auth": "Die Zugangsdaten wurden abgelehnt.",
+      "secret_unreadable": "Ein gespeichertes Geheimnis kann auf diesem Knoten nicht gelesen werden.",
+      "record_create_failed": "Der Anbieter hat die Erstellung des Testeintrags abgelehnt.",
+      "record_delete_failed": "Der Testeintrag wurde erstellt, konnte aber nicht gelöscht werden.",
+      "loopback_blocked": "Diese Adresse liegt auf diesem Rechner (Loopback). Aktivieren Sie „Allow loopback ACME CA“ in den ACME-Client-Einstellungen, um eine hier betriebene CA zu verwenden.",
+      "forbidden_target": "Diese Adresse ist ein Cloud-Metadaten-Endpunkt und kann nicht verwendet werden.",
+      "not_https": "Die Verzeichnis-URL muss mit https:// beginnen.",
+      "unresolvable": "Der Servername wird nicht aufgelöst.",
+      "failed": "Der Test ist fehlgeschlagen."
+    },
+    "answer": "Antwort: {{message}}"
   },
   "protocols": {
     "copyValue": "{{name}} kopieren",
@@ -9689,6 +10498,7 @@
       "aia_not_http": "Die caIssuers-URL {{url}} ist nicht http",
       "authority_key_identifier": "authorityKeyIdentifier enthält nur keyIdentifier, den SKI der ausstellenden CA",
       "bound_acme": "ACME stellt von dieser CA aus: vom Modus abgelehnte Namen werden bei newOrder abgelehnt",
+      "bound_acme_devices": "ACME-Gerätezertifikate stammen von dieser CA: Sie werden in diesem Modus abgelehnt, der nur TLS-Serverzertifikate ausstellt",
       "bound_acme_profile": "Das ACME-Profil {{name}} stellt für {{days}} Tage aus",
       "bound_acme_profile_capped": "Das ACME-Profil {{name}} stellt für {{days}} Tage aus: im Modus auf {{capped}} Tage begrenzt (heute höchstens {{limit}} Tage)",
       "bound_est": "EST stellt von dieser CA aus: /serverkeygen wird abgelehnt (der Schlüssel wäre der der CA)",
@@ -9793,6 +10603,513 @@
       "root_validity_too_long": "ein Root-CA-Zertifikat gilt höchstens 25 Jahre (9132 Tage), dieses {{days}} Tage",
       "validity_too_long": "ein Zertifikat dieser Art gilt höchstens {{limit}} Tage, dieses {{days}} Tage",
       "validity_too_short": "ein Zertifikat dieser Art gilt mindestens {{limit}} Tage, dieses {{days}} Tage"
+    }
+  },
+  "dnsProviderFields": {
+    "active24": {
+      "api_key": {
+        "label": "API-Schlüssel"
+      },
+      "api_secret": {
+        "label": "API-Geheimnis"
+      },
+      "api_base_url": {
+        "label": "API-Basis-URL (erweitert)"
+      }
+    },
+    "custom_command": {
+      "create_command": {
+        "label": "Befehl zum Erstellen des TXT-Eintrags",
+        "help": "Name eines Hooks in /etc/ucm/dns-hooks, dann seine Argumente, z. B. ucm-dns.sh --zone example.com: Der Eintrag kommt in den Umgebungsvariablen $RECORD_NAME / $RECORD_VALUE an."
+      },
+      "delete_command": {
+        "label": "Befehl zum Löschen des TXT-Eintrags (optional)",
+        "help": "Ein Hook desselben Verzeichnisses, dieselben Umgebungsvariablen; ohne Angabe entfällt die Bereinigung."
+      },
+      "timeout_seconds": {
+        "label": "Befehlszeitlimit (Sekunden)"
+      },
+      "working_directory": {
+        "label": "Arbeitsverzeichnis (optional)"
+      }
+    },
+    "ovh": {
+      "application_key": {
+        "label": "Application Key"
+      },
+      "application_secret": {
+        "label": "Application Secret"
+      },
+      "consumer_key": {
+        "label": "Consumer Key"
+      },
+      "endpoint": {
+        "label": "Endpunkt"
+      }
+    },
+    "hetzner": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "console.hetzner.cloud > Project > Security > API Tokens"
+      }
+    },
+    "gandi": {
+      "api_key": {
+        "label": "API-Schlüssel / PAT",
+        "help": "Persönliches Zugriffstoken von account.gandi.net"
+      }
+    },
+    "infomaniak": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "Erhältlich unter manager.infomaniak.com/v3/ng/accounts/token"
+      }
+    },
+    "scaleway": {
+      "api_token": {
+        "label": "Geheimer API-Schlüssel",
+        "help": "console.scaleway.com > IAM > API Keys > Secret Key"
+      }
+    },
+    "ionos": {
+      "public_prefix": {
+        "label": "Öffentliches Präfix",
+        "help": "Öffentliches Präfix der IONOS-API (z. B. abc123)"
+      },
+      "api_key": {
+        "label": "API-Geheimnis",
+        "help": "Geheimer Schlüssel der IONOS-API"
+      }
+    },
+    "netcup": {
+      "customer_number": {
+        "label": "Kundennummer",
+        "help": "Netcup-Kundennummer"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "customercontrolpanel.de > Stammdaten > API"
+      },
+      "api_password": {
+        "label": "API-Passwort",
+        "help": "API-Passwort (nicht Ihr Anmeldepasswort)"
+      }
+    },
+    "inwx": {
+      "username": {
+        "label": "Benutzername",
+        "help": "INWX-Benutzername"
+      },
+      "password": {
+        "label": "Passwort",
+        "help": "INWX-Passwort"
+      },
+      "shared_secret": {
+        "label": "Gemeinsames 2FA-Geheimnis",
+        "help": "Gemeinsames TOTP-Geheimnis für 2FA (optional)"
+      },
+      "sandbox": {
+        "label": "Sandbox verwenden",
+        "help": "Sandbox-Umgebung zum Testen verwenden"
+      }
+    },
+    "bookmyname": {
+      "username": {
+        "label": "Handle",
+        "help": "Ihr BookMyName-Handle (z. B. HANDLE-FREE)"
+      },
+      "password": {
+        "label": "Passwort",
+        "help": "Handle-Passwort oder Authinfo der Domain"
+      }
+    },
+    "cloudflare": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "Empfohlen. Erstellen unter dash.cloudflare.com/profile/api-tokens"
+      },
+      "api_key": {
+        "label": "Globaler API-Schlüssel (veraltet)",
+        "help": "Nur verwenden, wenn kein API-Token verwendet wird"
+      },
+      "email": {
+        "label": "E-Mail (veraltet)",
+        "help": "Erforderlich beim globalen API-Schlüssel"
+      }
+    },
+    "digitalocean": {
+      "api_token": {
+        "label": "Persönliches Zugriffstoken",
+        "help": "Erhältlich unter cloud.digitalocean.com/account/api/tokens"
+      }
+    },
+    "route53": {
+      "aws_access_key_id": {
+        "label": "Zugriffsschlüssel-ID",
+        "help": "AWS-IAM-Zugriffsschlüssel-ID"
+      },
+      "aws_secret_access_key": {
+        "label": "Geheimer Zugriffsschlüssel",
+        "help": "Geheimer AWS-IAM-Zugriffsschlüssel"
+      },
+      "aws_region": {
+        "label": "Region",
+        "help": "AWS-Region (Standard: us-east-1)"
+      }
+    },
+    "gcloud": {
+      "project_id": {
+        "label": "Projekt-ID",
+        "help": "Google-Cloud-Projekt-ID"
+      },
+      "service_account_json": {
+        "label": "Dienstkonto-JSON",
+        "help": "Fügen Sie den vollständigen Inhalt der JSON-Schlüsseldatei des Dienstkontos ein"
+      }
+    },
+    "azure": {
+      "tenant_id": {
+        "label": "Mandanten-ID",
+        "help": "Azure-AD-Mandanten-ID (Verzeichnis-ID) aus Azure Portal > Azure Active Directory > Overview"
+      },
+      "client_id": {
+        "label": "Client-ID",
+        "help": "Anwendungs-ID (Client-ID) aus Azure Portal > App registrations"
+      },
+      "client_secret": {
+        "label": "Client-Geheimnis",
+        "help": "Client-Geheimnis aus App registrations > Certificates & secrets"
+      },
+      "subscription_id": {
+        "label": "Abonnement-ID",
+        "help": "Azure-Abonnement-ID aus Azure Portal > Subscriptions"
+      },
+      "resource_group": {
+        "label": "Ressourcengruppe",
+        "help": "Ressourcengruppe, die die DNS-Zonen enthält"
+      }
+    },
+    "linode": {
+      "api_token": {
+        "label": "Persönliches Zugriffstoken",
+        "help": "cloud.linode.com > Account > API Tokens (erfordert domains:read_write)"
+      }
+    },
+    "vultr": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "my.vultr.com > Account > API"
+      }
+    },
+    "godaddy": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "developer.godaddy.com > API Keys"
+      },
+      "api_secret": {
+        "label": "API-Geheimnis",
+        "help": "GoDaddy-API-Geheimnis"
+      }
+    },
+    "namecheap": {
+      "api_user": {
+        "label": "API-Benutzer",
+        "help": "Namecheap-Benutzername"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "namecheap.com > Profile > Tools > API Access"
+      },
+      "client_ip": {
+        "label": "Client-IP",
+        "help": "Ihre freigegebene IP-Adresse"
+      },
+      "sandbox": {
+        "label": "Sandbox verwenden",
+        "help": "Sandbox-Umgebung zum Testen verwenden"
+      }
+    },
+    "desec": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "desec.io > Account > Token Management"
+      }
+    },
+    "tencentcloud": {
+      "secret_id": {
+        "label": "SecretId",
+        "help": "SecretId der Tencent-Cloud-API"
+      },
+      "secret_key": {
+        "label": "SecretKey",
+        "help": "SecretKey der Tencent-Cloud-API"
+      }
+    },
+    "duckdns": {
+      "token": {
+        "label": "Token",
+        "help": "Ihr DuckDNS-Token (nach der Anmeldung auf duckdns.org angezeigt)"
+      }
+    },
+    "freedns": {
+      "username": {
+        "label": "Benutzername/E-Mail",
+        "help": "FreeDNS-Benutzername oder -E-Mail von afraid.org"
+      },
+      "password": {
+        "label": "Passwort",
+        "help": "FreeDNS-Passwort von afraid.org"
+      }
+    },
+    "dynu": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "Dynu Control Panel > API Credentials"
+      }
+    },
+    "dnsimple": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "dnsimple.com > Account > Access Tokens"
+      },
+      "account_id": {
+        "label": "Konto-ID",
+        "help": "Numerische Konto-ID aus der URL oder der API"
+      }
+    },
+    "dnsmadeeasy": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "dnsmadeeasy.com > Config > Account Info"
+      },
+      "secret_key": {
+        "label": "Geheimer Schlüssel",
+        "help": "Geheimer HMAC-Schlüssel"
+      }
+    },
+    "easydns": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "cp.easydns.com > User > API Keys"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "EasyDNS-API-Schlüssel"
+      }
+    },
+    "dreamhost": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "panel.dreamhost.com > Web Panel API"
+      }
+    },
+    "cloudns": {
+      "auth_id": {
+        "label": "Auth-ID",
+        "help": "auth-id des ClouDNS-API-Benutzers"
+      },
+      "auth_password": {
+        "label": "Auth-Passwort",
+        "help": "auth-password der ClouDNS-API"
+      },
+      "sub_auth_id": {
+        "label": "Sub-Auth-ID",
+        "help": "Optional: sub-auth-id statt auth-id"
+      }
+    },
+    "domeneshop": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "domeneshop.no > My Pages > API"
+      },
+      "api_secret": {
+        "label": "API-Geheimnis",
+        "help": "API-Geheimnis von Domeneshop"
+      }
+    },
+    "porkbun": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "porkbun.com > Account > API Access"
+      },
+      "secret_api_key": {
+        "label": "Geheimer API-Schlüssel",
+        "help": "Geheimer Porkbun-API-Schlüssel"
+      }
+    },
+    "vercel": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "vercel.com > Settings > Tokens"
+      },
+      "team_id": {
+        "label": "Team-ID",
+        "help": "Nur für Domains eines Teams: die Team-ID aus dessen Einstellungen (team_...)"
+      }
+    },
+    "bunny": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "bunny.net > Account Settings > API Key"
+      }
+    },
+    "alwaysdata": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "admin.alwaysdata.com > Profile > API Keys"
+      },
+      "account": {
+        "label": "Kontoname",
+        "help": "Nur für ein Token eines anderen Kontos: dessen Kontoname"
+      }
+    },
+    "corenetworks": {
+      "username": {
+        "label": "Benutzername",
+        "help": "Benutzername des Core-Networks-Kontos"
+      },
+      "password": {
+        "label": "Passwort",
+        "help": "Passwort des Core-Networks-Kontos"
+      }
+    },
+    "checkdomain": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "checkdomain.de > API Access"
+      }
+    },
+    "netlify": {
+      "api_token": {
+        "label": "Persönliches Zugriffstoken",
+        "help": "app.netlify.com > User Settings > Applications > Personal access tokens"
+      }
+    },
+    "ns1": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "my.nsone.net > Account Settings > API Keys"
+      }
+    },
+    "constellix": {
+      "api_key": {
+        "label": "API-Schlüssel"
+      },
+      "secret_key": {
+        "label": "Geheimer Schlüssel",
+        "help": "Constellix portal > User Administration > API"
+      }
+    },
+    "rackspace": {
+      "username": {
+        "label": "Benutzername"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "Account Settings > Rackspace API Key"
+      }
+    },
+    "powerdns": {
+      "server_url": {
+        "label": "Server-URL",
+        "help": "z. B. http://pdns.example.com:8081"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "In pdns.conf festlegen: api-key=your-key"
+      }
+    },
+    "hostinger": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "hPanel > Account > API Token"
+      }
+    },
+    "hover": {
+      "username": {
+        "label": "Benutzername/E-Mail"
+      },
+      "password": {
+        "label": "Passwort"
+      }
+    },
+    "namecom": {
+      "username": {
+        "label": "Benutzername"
+      },
+      "api_token": {
+        "label": "API-Token",
+        "help": "name.com > Account > API Token"
+      }
+    },
+    "epik": {
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "Epik > Account > API key"
+      }
+    },
+    "hurricane": {
+      "password": {
+        "label": "DDNS-Schlüssel",
+        "help": "dns.he.net > Edit Zone > DDNS auf dem TXT-Eintrag aktivieren > erzeugten Schlüssel kopieren"
+      }
+    },
+    "mythicbeasts": {
+      "api_key": {
+        "label": "API-Schlüssel"
+      },
+      "api_secret": {
+        "label": "API-Geheimnis",
+        "help": "mythic-beasts.com > API Keys"
+      }
+    },
+    "rcodezero": {
+      "api_token": {
+        "label": "API-Token",
+        "help": "my.rcodezero.at > API Tokens: ein Token mit Lese- und Schreibzugriff auf die Zone, nicht eines, das auf die ACME-Berechtigung beschränkt ist"
+      }
+    },
+    "rfc2136": {
+      "server": {
+        "label": "DNS-Server",
+        "help": "IP-Adresse oder Hostname des autoritativen DNS-Servers"
+      },
+      "port": {
+        "label": "Port"
+      },
+      "zone": {
+        "label": "Zone",
+        "help": "DNS-Zone (automatisch erkannt, falls leer)"
+      },
+      "tsig_key_name": {
+        "label": "TSIG-Schlüsselname",
+        "help": "z. B. acme-update.example.com"
+      },
+      "tsig_key_secret": {
+        "label": "TSIG-Schlüsselgeheimnis",
+        "help": "Base64-kodiertes TSIG-Geheimnis"
+      },
+      "tsig_algorithm": {
+        "label": "TSIG-Algorithmus"
+      }
+    },
+    "plesk": {
+      "server_url": {
+        "label": "Plesk-Server-URL",
+        "help": "URL des Plesk-Panels, zum Beispiel https://plesk.example.com:8443"
+      },
+      "api_key": {
+        "label": "API-Schlüssel",
+        "help": "Geheimer Plesk-Schlüssel mit der Berechtigung, die gehosteten DNS-Zonen zu verwalten"
+      },
+      "verify_ssl": {
+        "label": "TLS-Zertifikat prüfen",
+        "help": "Nur deaktivieren, wenn der Plesk-Server ein nicht vertrauenswürdiges selbstsigniertes Zertifikat verwendet"
+      },
+      "propagation_delay_seconds": {
+        "label": "DNS-Propagierungsverzögerung (Sekunden)",
+        "help": "So lange nach dem Erstellen des TXT-Eintrags warten, bevor die ACME-Validierung beginnt"
+      }
     }
   }
 }

@@ -123,8 +123,21 @@ def test_release_gate_requires_the_same_validation_digest(job, value):
 def test_generated_profiles_cover_every_authoritative_matrix_slot():
     workflow = load('active24-tests.yml')
     expected = expected_profiles()
-    assert len(expected) == 21
-    assert {v['job'] for v in expected.values()} == set(parity.ROLES)
+    upstream = load('tests.yml')['jobs']
+    assert upstream['test-backend-postgres-app']['strategy']['matrix']['shard'] == [1, 2, 3, 4]
+    matrix_slots = {}
+    for job, role in parity.ROLES.items():
+        matrix = upstream[job].get('strategy', {}).get('matrix', {})
+        if 'include' in matrix:
+            count = len(matrix['include'])
+        else:
+            count = 1
+            for values in matrix.values():
+                count *= len(values)
+        for index in range(count):
+            matrix_slots[f'{job}-{index}'] = {'job': job, 'profile': role}
+    assert len(matrix_slots) == 22
+    assert expected == matrix_slots
     for job in parity.ROLES:
         steps = workflow['jobs'][job]['steps']
         assert 'active24_python.py capture' in steps[-2]['run']

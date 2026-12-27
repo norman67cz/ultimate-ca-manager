@@ -32,7 +32,7 @@ On a page, the **list** holds the items and the **details** show the selected it
 
 ### Dashboard
 
-Open **Overview** in the top bar. On an instance without any certificate, an administrator first sees three steps: a root CA, an issuing CA, then a protocol (ACME, SCEP or EST), each leading to its screen; **Later** folds them into one line that keeps the progress. The overview then shows four figures (certificates, items to handle, certificates expiring within 30 days with those already expired, and the ACME, SCEP and EST failures of the current UTC day) with, under them, the pending signing requests, revoked certificates and SSH certificates, each opening its list; then ten cards, each loading on its own: **To handle**, **Automation health**, **Issuances by source**, **Expiry horizon**, **Compliance**, **Revocation coverage**, **Hierarchy**, **Latest operations**, **Authorities and HSM** and **Revocations per day**. The header offers **Issue** to who may issue certificates.
+Open **Overview** in the top bar. On an instance without any certificate, an administrator first sees three steps: a root CA, an issuing CA, then a protocol (ACME, SCEP or EST), each leading to its screen (the first two open **Set up a PKI**); **Later** folds them into one line that keeps the progress. The overview then shows four figures (certificates, items to handle, certificates expiring within 30 days with those already expired, and the ACME, SCEP and EST failures of the current UTC day) with, under them, the pending signing requests, revoked certificates and SSH certificates, each opening its list; then ten cards, each loading on its own: **To handle**, **Automation health**, **Issuances by source**, **Expiry horizon**, **Compliance**, **Revocation coverage**, **Hierarchy**, **Latest operations**, **Authorities and HSM** and **Revocations per day**. The header offers **Issue** to who may issue certificates.
 
 - The **Operator** and **Manager** presets of the header choose which cards are shown; **Cards** opens a dialog to tick the cards, move them up and down or apply a preset (**All cards** shows them all in the initial order). The menu of a card hides it or opens the same dialog. The layout follows your account. The **To handle** figure, or a link of another card, shows the To handle card again if you had hidden it; the failures figure does the same with **Automation health**, one row per protocol. A type asked for that has no row keeps its chip, at 0, and says so, with **See the whole queue**.
 - **To handle** lists the interventions by urgency, critical first, six of them, and a button under them shows the rest. Each row gives the name, its type and the cause, then a short delay with the exact date. A button acts where UCM can: **Renew** for a manual renewal, **Retry** for a renewal the ACME client failed, **Publish now** for a CRL due or missing, each with the matching write permission, and the name then opens the object; any other row has **Review**, **View the CA** or **Open**, which opens the object it names: the approval, the SCEP or key recovery request, the ACME order, the CA or its CRL; if someone handled it meanwhile, a message says so. A failed Retry or publication leaves a message with **Retry** to start it again. The chips filter by type, and what needs no action today is counted on a line of its own that **Show** unfolds.
@@ -84,17 +84,23 @@ Open **Certificates** in the top bar.
 
 **Certificates of a CA held without its key.** UCM signs no CRL or OCSP answer for a CA imported without its key (a public CA), nor for a certificate linked to no CA: **Delete** removes a valid certificate of such a CA without revoking it, and says so. A revocation made there was never published: an administrator lifts it with **Lift revocation** in the certificate's actions, after a confirmation, recorded in the audit log, and the certificate stays valid when it is imported again. A revocation recorded by an earlier release asks to acknowledge that it may have been published. Under a CA whose key UCM holds, an offline CA or one with a delegated OCSP responder, a revocation is never lifted, except a hold with **Remove Hold**.
 
+**Deploying to a server.** **Deploy to a server**, in the ⋯ menu of a certificate's details or beside **Attach target** in its **Deployment** section (administrators), links it to an SSH or HTTP target in four steps: the target, access (UCM's public key, the command that authorizes it and a connection test), the files, then the first delivery and whether automatic renewal will renew and redeploy it, with a box that turns that global setting on where it is off and would renew the certificate.
+
 ### Certificate Authorities
 
 Open **Authorities** in the top bar.
 
 **Creating a CA.** Click **Create CA**. The dialog chooses what to make: a self-signed root, an intermediate signed by a parent CA, or a CA signed by an external CA (CSR). Set the common name, organization, key type and validity. **Without expiry** makes a root, or an intermediate under a CA without expiry, whose notAfter is 9999-12-31; it is not offered in the CA/Browser Forum mode. RSA 4096 or ECDSA P-384 are sensible choices; ML-DSA keys are offered too. EdDSA (Ed25519, Ed448) suits only clients that verify it (OpenSSL, Go, Java 15 and later): web browsers, Windows (CryptoAPI/CNG) and SCEP clients reject what such a CA issues. **Import** brings in an existing CA certificate, with or without its private key.
 
+**Setting up a PKI.** **Set up a PKI**, in the page head and on the empty page (the first-run card of the overview leads there too), builds a first hierarchy in one dialog of four steps. **Address**: the protocol address every CRL, OCSP and AIA pointer starts with; it must be plain HTTP and reachable by the clients, and it can be set there with `write:settings` and `admin:settings` (a global setting). **Root**: an existing root, or a new one from a name, organization, country, key type and validity in years, its CRL, OCSP and AIA pointers turned on. **Issuing CA**: the root is read again, then an existing issuing CA is reused or a new one created under it, and the first CRLs are produced with `write:crl`. **Check**: the pointers the issuing CA's certificate actually carries, and those of the certificates it will issue. The certificate of an intermediate CA copies its parent's CRL, OCSP and AIA pointers as they are when it is signed, and nothing adds them afterwards: a pointer turned on later on the parent only reaches a new intermediate. Each step saves when **Next** is pressed; closing keeps what was created and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**. It needs `write:cas` and `read:settings`.
+
 **Duplicating a CA.** **Duplicate**, under **Other actions** in the panel of a CA, opens the creation dialog prefilled from it: type, parent CA (only while it can sign), the subject without its common name, key type and size (on the same HSM provider while it is connected), validity, path length, name constraints, the CA name in URLs, digest, RSA scheme, compliance profile, key usage, serverAuth, and the policy constraints, inhibitAnyPolicy and SIA addresses. The common name is left empty on purpose: RFC 5280 allows two CAs with the same name, but many clients then build the wrong chain, so enter a new one. A new key is always generated; the serial number, key identifiers, signature and dates are never copied. The CRL distribution point, OCSP, AIA, the CPS and the other settings of the CA details are not taken at creation: set them again on the new CA. A notice above the form lists what was not carried over. A revoked, expired or keyless CA can be duplicated too. It needs the right to create a CA (write:cas).
 
 **Prefilling from a file.** **Prefill from a file**, at the top of the creation dialog, reads a CA certificate you choose or paste (PEM or DER) and fills the dialog as **Duplicate** does, the common name left empty; nothing is stored. A .p12, .pfx or .key file is refused, a key in a PEM is never sent, and of a file holding several certificates only the first is read. A file carries no compliance profile and no HSM key; the parent CA is chosen only when the file's authority key identifier is the subject key identifier of a CA you may read. A certificate that is not a CA's is refused: it prefills the issue form.
 
 **Views.** The page opens on the trust hierarchy as a tree: each root with its sub-authorities, folded beyond the first level, each node with its state and the number of its certificates and sub-authorities; roots without a sub-authority take one line each, and those without a certificate either fold into one group once there are many. The tabs (All, Roots, Intermediates, Expired, and Offline, Revoked or Awaiting certificate when there are some) and the search field filter it, and two buttons switch to columns (one per level) or to a flat list. Select a CA, or press Enter on it in the tree, to see its details and issued certificates. The chain repair strip shows by itself when there is something to repair; otherwise the **Chain Repair** button opens it.
+
+**Tags.** Each CA takes a free tag of at most 64 characters (a client, a site, production, test) that sorts CAs and certificates in lists. It grants and removes no right, and never enters a certificate, a CRL or an issuance decision. Set it in **Create CA**, with **Edit** beside the display name in the CA details, or in **Smart Import**, where one tag goes to every CA the import creates; a CA already here keeps its own. A CA without a tag takes that of its nearest tagged parent, marked **Inherited from a parent CA** in its details, and follows it when it changes. Two spellings that differ by case are one tag: a CA given a tag another CA already carries takes the spelling of that one. Once a CA carries one, the tree and the list show it, and a filter by tag appears here and on the Certificates page, with **No tag** for the rest. Duplicating a CA carries its own tag. Changing a tag needs `write:cas` and is audited with the old and the new value.
 
 **Algorithms and profiles.** The key type and validity are chosen at creation, and a CA can sign RSA certificates with RSA-PSS instead of PKCS#1 v1.5 (**Sign with RSA-PSS** in its details). A **Compliance profile** (ANSSI, BSI or EU ACM) binds what the CA issues: key types, digests, RSA scheme and date horizons. Pick one at creation or attach it from the CA details; the rules apply to future issuance only. Templates and policies carry their own key types and digests (see Templates and Policies below), and the protocols sign with those of the profile or template they use.
 
@@ -203,7 +209,7 @@ In the details of ACME, SCEP, EST, TSA, CRL & OCSP and HSM, a URL, a path, an id
 
 Open **Modules** > **Protocols** > **ACME**. The page opens on the accounts of the local ACME server: a state chip per state, the contact, creation date, state and number of orders of each account. An account opens its detail (**Account**, **Orders**, **Challenges**), with **Disable the account…**, which is final (RFC 8555 §7.3.6). **Copy the directory URL** gives the URL clients use, `https://your-server:8443/acme/directory`.
 
-The view menu of the page head reaches the rest of the page. For the server: **Orders**, **Domains** (the domains it may issue for and their CA), **EAB credentials** and **Server settings** (enable it, choose the default CA, certificate profiles chosen per order with a template and a validity). For the ACME client, which obtains certificates from public CAs such as Let's Encrypt: **Client settings** (with the ACME proxy), **Client orders** (a DNS-01 order's DNS provider can be changed from its detail, or on several ticked orders with **Change DNS provider**; the next renewal uses it), **Upstream CAs**, **DNS providers** and **Client domains**. **Issued certificates** lists what both issued. To put UCM in front of a public ACME CA, see [ACME proxy clients](integrations/acme-proxy-clients.md).
+The view menu of the page head reaches the rest of the page. For the server: **Orders**, **Domains** (the domains it may issue for and their CA), **EAB credentials** and **Server settings** (enable it, choose the default CA, certificate profiles chosen per order with a template and a validity). For the ACME client, which obtains certificates from public CAs such as Let's Encrypt: **Client settings** (with the ACME proxy), **Client orders** (a DNS-01 order's DNS provider can be changed from its detail, or on several ticked orders with **Change DNS provider**; the next renewal uses it), **Upstream CAs**, **DNS providers** and **Client domains**. **Issued certificates** lists what both issued. To put UCM in front of a public ACME CA, see [ACME proxy clients](integrations/acme-proxy-clients.md); **Set up the proxy**, in any view of the ACME client, does it in four steps (DNS provider, domains, upstream CA account, clients), described in the [Admin Guide](ADMIN_GUIDE.md#acme-proxy-setup-dialog).
 
 An EAB credential limits the accounts registered with it: the domains they may order, and under **Restrictions and quotas** (at creation, or **Edit restrictions and quotas** in its details) the validation types (DV, OV, IV, EV, or *No type*), read from the template of the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA's own policy with its CPS when it is a reserved OID, the ACME profiles, and issuance limits such as 10 certificates every 10 minutes, for every type or one, from 1 second to 10 years. Every limit applies; the list shows each with its use (`3 / 10 in 10 minutes`). A type or profile left out refuses the order; a limit reached refuses it until the window moves, with the wait in the answer. These restrictions apply to the built-in ACME server, not to the ACME proxy.
 
@@ -212,6 +218,8 @@ An EAB credential limits the accounts registered with it: the domains they may o
 Open **Modules** > **Protocols** > **SCEP**. SCEP enrolls network devices and MDM solutions with a challenge password. The page opens on the profiles, named endpoints each with its own URL (`/scep/<segment>/pkiclient.exe`), CA, template and challenge; a profile opens its detail with **Enable** or **Disable** and **Regenerate the password…**, whose new value is shown once.
 
 The view menu of the page head reaches the **Requests** (pending ones are approved or rejected in their detail), the **Challenges of the authorities** (the challenge of each CA, for `https://your-server:8443/scep/pkiclient.exe`), the **Intune app registrations** that let a profile validate Microsoft Intune challenges (see [Intune SCEP](integrations/intune-scep.md)), and the **Configuration**, which enables the server and chooses the CA.
+
+**SCEP setup**, at the head of the profiles, connects Microsoft Intune (Windows, iOS/iPadOS), another MDM or a network device in one dialog: the Entra app registration for Intune, the profile with its CA, template and challenge, then the values to report on the other side and the trusted certificates to download. **Values to report**, in a profile's detail, shows them again. See the [Admin Guide](ADMIN_GUIDE.md#scep-administration).
 
 ### EST
 
@@ -229,9 +237,11 @@ Open **Modules** > **Protocols** > **CRL & OCSP**. The page lists the CAs with t
 
 Native Windows enrollment, with policy discovery by MS-XCEP and issuance by MS-WSTEP, is configured under **Settings** > **Windows Autoenrollment** (see Settings below). Enrollment is organized in profiles, one per Active Directory realm: each has its own issuing CA, template subset, Active Directory connector and keytab, and a client is routed to a profile by the realm of its Kerberos principal. The form of each profile lists what it still lacks (realm, CA, keytab, a reachable connector, a template that allows autoenrollment, the profile enabled).
 
+**Add a forest**, in that section, sets up one Active Directory forest in five steps (shared settings, AD connector, profile, keytab, stations) and gives the domain controller commands composed from the service name, the realm and the account ([step by step](ADMIN_GUIDE.md#setting-up-a-forest-step-by-step)). Once no profile remains, **Withdraw Windows enrollment** turns off XCEP, WSTEP and Kerberos, clears the SPN and the flags of the templates left ticked ([Withdrawing Windows enrollment](ADMIN_GUIDE.md#withdrawing-windows-enrollment)).
+
 ### Approvals on protocols
 
-When a policy requires approval, an ACME finalize, an EST enrollment, a SCEP request or a WSTEP enrollment or renewal is held: the client is told the request is pending and polls, and the approval issues the certificate through that protocol. A rejection or an expiry is reported to the client as a refusal. See Approvals below.
+When a policy requires approval, an ACME finalize, an EST enrollment, a SCEP request or a WSTEP enrollment or renewal is held: the client is told the request is pending and polls, and the approval issues the certificate through that protocol. A rejection or an expiry is reported to the client as a refusal. The one exception is an ACME renewal near the end of its certificate, when every such policy has [Don't require approval for ACME renewals](ADMIN_GUIDE.md#acme-renewals-without-approval). See Approvals below.
 
 ---
 
@@ -247,7 +257,7 @@ Open **Modules** > **Governance** > **Approvals**. When a policy requires approv
 
 ### Key Recovery
 
-Open **Modules** > **Governance** > **Key Recovery**. It recovers the archived private key of an issued certificate under dual control. A user asks from the certificate (**Recover key**) with a reason; an approver other than the requester approves; the key is then released as a password-protected PKCS#12 file. Dual control is on by default, and every step is audited. A key that was never archived cannot be recovered.
+Open **Modules** > **Governance** > **Key Recovery**. It recovers the archived private key of an issued certificate under dual control. A user asks from the certificate (**Recover key**) with a reason; an approver other than the requester approves; the key is then released as a password-protected PKCS#12 file. An approval stands seven days, or the time set in **Settings** > **Security** (**Approval valid for (hours)**): the page shows when each one expires, and past that date the key needs a new request. Dual control is on by default, and every step is audited. A key that was never archived cannot be recovered.
 
 ### Reports
 
@@ -281,7 +291,9 @@ The **Protocol** of an analysis or a quick scan applies to all its ports: Automa
 
 ### Operations
 
-Open **Modules** > **Administration** > **Operations** (administrators). The **Import** tab imports certificates from files or from OPNsense (Smart Import detects the file type), **Export** downloads bundles and **Bulk Actions** acts on many items at once.
+Open **Modules** > **Administration** > **Operations** (administrators). The **Import** tab imports certificates from files or from OPNsense (Smart Import detects the file type, and reads the files of a ZIP, TAR or TAR.GZ archive), **Export** downloads bundles and **Bulk Actions** acts on many items at once.
+
+An archive added to Smart Import is one file of the list. The server opens it in memory and reads each `.pem`, `.crt`, `.cer`, `.key`, `.csr`, `.p7b`, `.p7c`, `.der`, `.p12` or `.pfx` file inside, in any folder, as if it had been added alone; the preview names a file as `archive.zip/folder/file.pem`. Its password field is for the encrypted keys and PKCS#12 files inside. Other files and links are named in a warning and left out. The whole archive is refused, with the reason, when it is damaged, when an entry is encrypted or uses a compression method other than deflate, when a `.zip`, `.tar.gz` or similar file inside, or one named as a certificate or a key, is another archive, or when it holds nothing to import. One import takes 5 MB of files once unpacked and 1000 files, archives included. The archives as sent are limited to 5 MB too, and a binary file (DER, PKCS#12) counts for its size in base64, a third more than on disk.
 
 ### Users
 
@@ -346,6 +358,8 @@ Open **Modules** > **Administration** > **Settings** (administrators), or **Sett
 - **Scheduler** shows the scheduled tasks, with their last run and a **Run now**.
 - **Windows Autoenrollment** holds the XCEP and WSTEP profiles described above.
 - **About** shows system information and, for administrators, **Check FIPS readiness** and **Check profile** (the compliance profile check), which list what would be refused and change nothing; **Default profile for new CAs** sets the profile a CA receives when none is chosen.
+- **Auto-Renewal** chooses the sources the scheduler renews: certificates issued by the server (form, signed requests), SCEP, ACME, EST, and **Approved requests** for certificates issued through an approval.
+- **Deployment** lists the deploy targets; **Deploy a certificate** opens the four-step deployment assistant, which asks for the certificate at its third step.
 
 ---
 
@@ -357,7 +371,7 @@ UCM supports external identity providers for authentication:
 - **OAuth2**: Google, GitHub, Azure AD, or any OpenID Connect provider
 - **SAML 2.0**: Enterprise identity providers (Okta, Azure AD, ADFS)
 
-Configure SSO in **Settings** > **SSO** (administrators only). Each provider type supports automatic role mapping based on group membership.
+Configure SSO in **Settings** > **SSO** (administrators only). Each provider type supports automatic role mapping based on group membership. **Configure** opens a five-step wizard that saves the provider disabled, tries a real sign-in (for LDAP, a read of a named user) and sets the role rules from the groups received before it activates the provider; **Resume setup** reopens it on a provider still disabled.
 
 ---
 
@@ -369,9 +383,11 @@ Open **My Account** from the account menu (your name, right end of the top bar).
 
 1. Open **My Account** > **Security**
 2. Click **Enable 2FA**
-3. Scan QR code with authenticator app
+3. Scan QR code with authenticator app, or copy the key shown under it into an app that cannot scan
 4. Enter verification code
 5. Save backup codes securely
+
+To replace used or lost backup codes, click **Regenerate** next to **Backup codes** and enter a code from the authenticator app.
 
 ### Adding WebAuthn Key
 

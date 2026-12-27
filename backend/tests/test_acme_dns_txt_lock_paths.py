@@ -18,7 +18,7 @@ def held():
     names = []
 
     @contextmanager
-    def _recording(name):
+    def _recording(name, *, required=False):
         names.append(name)
         yield
         names.remove(name)
@@ -104,8 +104,8 @@ def test_cleanups_log_a_refused_delete(app, monkeypatch, caplog):
         db.session.add(row)
         db.session.commit()
         AcmeClientService.cleanup_dns_challenge(_order(row.id))
-        assert any('zone is locked' in r.getMessage() and r.name == client_mod.logger.name
-                   for r in caplog.records)
+        assert any(r.getMessage() == f'DNS cleanup refused for {NAME}'
+                   and r.name == client_mod.logger.name for r in caplog.records)
         caplog.clear()
         AcmeProxyService._delete_dns_record(provider, 'example.com', NAME, 'v')
         assert any('zone is locked' in r.getMessage() and r.name == proxy_mod.logger.name

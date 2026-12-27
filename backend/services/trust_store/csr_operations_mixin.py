@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import List, NamedTuple, Optional, Tuple
 
 from cryptography import x509
-from utils.csr_extensions import csr_extensions
+from utils.csr_extensions import requested_extensions
 from utils.request_names import (RequestRejected, cn_implied_names, cn_may_name_host,
                                  cn_without_name_notice, refuse_malformed_request,
                                  subject_email_names)
@@ -488,6 +488,58 @@ def _key_usage_with_ca_signing(usage, enabled):
     )
 
 
+_KEY_USAGE_BITS = ('digital_signature', 'content_commitment', 'key_encipherment', 'data_encipherment',
+                   'key_agreement', 'key_cert_sign', 'crl_sign')
+
+
+def _default_tls_key_usage(cabf_leaf) -> x509.KeyUsage:
+    """Key Usage of a TLS leaf whose CSR asks for none; a CA in CA/Browser Forum mode gives
+    RSA digitalSignature alone."""
+    return x509.KeyUsage(
+        digital_signature=True, key_encipherment=not cabf_leaf,
+        content_commitment=False, data_encipherment=False,
+        key_agreement=False, key_cert_sign=False, crl_sign=False,
+        encipher_only=False, decipher_only=False,
+    )
+
+
+class ServerLeafUsages(NamedTuple):
+    """What a server CSR obtains through sign_csr, before the key's algorithm trims Key Usage."""
+    key_usage: Optional[frozenset]  # None: the bound template decides
+    ekus: Optional[frozenset]       # None: the bound template decides
+    tls_features: Optional[frozenset]
+    ocsp_no_check: bool
+
+    def within(self, other) -> bool:
+        """Whether *self* obtains nothing *other* did not: usages included, TLS features identical."""
+        return ((self.key_usage is None or other.key_usage is None or self.key_usage <= other.key_usage)
+                and (self.ekus is None or other.ekus is None or self.ekus <= other.ekus)
+                and self.tls_features == other.tls_features
+                and (other.ocsp_no_check or not self.ocsp_no_check))
+
+
+def server_leaf_usages(csr, template_ext=None, cabf_leaf=False) -> ServerLeafUsages:
+    """The usages sign_csr gives a ``server_cert`` leaf for *csr*, by the filters it applies itself."""
+    asked = {e.oid: e.value for e in requested_extensions(csr)}
+    tpl_ku, tpl_ekus = _template_key_purposes(template_ext) if template_ext else (None, None)
+    key_usage = ekus = None
+    if tpl_ku is None:
+        usage = asked.get(ExtensionOID.KEY_USAGE)
+        usage = (_default_tls_key_usage(cabf_leaf) if usage is None
+                 else _key_usage_with_ca_signing(usage, enabled=False))
+        key_usage = {bit for bit in _KEY_USAGE_BITS if getattr(usage, bit)}
+        if usage.key_agreement:  # the two bits are readable under keyAgreement only
+            key_usage |= {bit for bit in ('encipher_only', 'decipher_only') if getattr(usage, bit)}
+        key_usage = frozenset(key_usage)
+    if tpl_ekus is None:
+        wanted = asked.get(ExtensionOID.EXTENDED_KEY_USAGE)
+        ekus = frozenset(_default_ekus_for_cert_type('server_cert') if wanted is None
+                         else _filter_csr_ekus(wanted, 'server_cert', False)[0])
+    features = asked.get(ExtensionOID.TLS_FEATURE)
+    return ServerLeafUsages(key_usage, ekus, None if features is None else frozenset(features),
+                            ExtensionOID.OCSP_NO_CHECK in asked)
+
+
 def _synthesize_san_from_subject(subject, cert_type='server_cert'):
     """SAN entries a request without its own SAN gets from its subject, for
     every CSR path (utils.request_names.cn_implied_names)."""
@@ -508,7 +560,7 @@ def certificate_names(csr, cert_type='server_cert', *, csr_exts=None, override_s
     """Subject and SAN entries of the certificate *csr* is signed into (see sign_csr's arguments),
     template SAN types and name syntax checked; the one rule of the signature and its preview."""
     if csr_exts is None:
-        csr_exts = csr_extensions(csr)
+        csr_exts = requested_extensions(csr)
     # Effective subject: an override (if any) wins outright; otherwise
     # fall back to populating CN from the CSR's own first SAN DNS name
     # or IP address if the CSR's subject is empty.
@@ -578,9 +630,9 @@ def certificate_names(csr, cert_type='server_cert', *, csr_exts=None, override_s
         allowed = allowed_san_types(san_template)
         if allowed is not None and override_san is None and not has_csr_san:
             effective_sans = [n for n in effective_sans if san_type_of(n) in allowed]
-    # Subject bounds and the syntax of the names that land; an override subject is the caller's
-    refuse_malformed_request(subject if override_subject is None else None,
-                             effective_sans, renewal_of)
+    # Subject bounds and the syntax of the names that land; an override subject's bounds are the caller's
+    refuse_malformed_request(subject, effective_sans, renewal_of,
+                             caller_subject=override_subject is not None)
     return CertificateNames(subject, effective_sans, san_rebuilt, has_csr_san, override_san)
 
 
@@ -748,6 +800,7 @@ class CSROperationsMixin:
         before_publication=None,
         validity_seconds: Optional[int] = None,
         no_expiry: bool = False,
+        key_only: bool = False,
     ) -> bytes:
         """Sign a CSR with a CA. ``validity_seconds``: the exact duration (#477), which wins
         over ``validity_days``. ``before_publication``: called with the signed leaf before
@@ -805,12 +858,17 @@ class CSROperationsMixin:
         ``custom_extensions``: validated ``{oid, critical, value}`` entries
         (utils.custom_extensions) added verbatim.
         ``no_expiry``: the caller asked for a certificate without expiry, the only way
-        a ``not_after`` at 9999-12-31T23:59:59Z is signed."""
+        a ``not_after`` at 9999-12-31T23:59:59Z is signed.
+        ``key_only``: the CSR gives its public key and nothing else; its subject, extensions and
+        attributes are not read (ACME device attestation), and ``override_subject`` and
+        ``override_san`` are the certificate's names."""
+        if key_only and (override_subject is None or override_san is None):
+            raise ValueError('key_only needs override_subject and override_san')
         from utils.eku_validation import normalize_extra_ekus, to_object_identifiers, merge_eku_lists
 
         # Load CSR
         csr = x509.load_pem_x509_csr(csr_pem, default_backend())
-        csr_exts = csr_extensions(csr)
+        csr_exts = x509.Extensions([]) if key_only else requested_extensions(csr)
 
         # Key-strength floor. Enforced here rather than at each caller so every
         # issuance path (admin sign-CSR, ACME finalize, EST/SCEP, renewal)
@@ -827,7 +885,7 @@ class CSROperationsMixin:
         if require_pop and not csr.is_signature_valid:
             from utils.csr_diagnostics import weak_csr_hash_error
             raise RequestRejected(weak_csr_hash_error(csr) or "CSR has invalid signature")
-        related_a = _verified_related_certificate(csr, cert_type)
+        related_a = None if key_only else _verified_related_certificate(csr, cert_type)
 
         names = certificate_names(csr, cert_type, csr_exts=csr_exts, override_subject=override_subject,
                                   override_san=override_san, renewal_of=renewal_of, extra_san=extra_san,
@@ -909,12 +967,13 @@ class CSROperationsMixin:
         builder = builder.issuer_name(ca_cert.subject)
         builder = builder.public_key(csr.public_key())
         builder = builder.serial_number(x509.random_serial_number())
-        start = not_before or cert_not_before()
+        now = utc_now()  # one clock for both ends: the span is exact
+        start = not_before or cert_not_before(now)
         if not_after is not None and clamp_not_after(not_after, ca_cert) != not_after:
             raise ValueError('The requested notAfter is later than the issuing CA certificate expires')
         builder = builder.not_valid_before(start)
         builder = builder.not_valid_after(not_after if not_after is not None else granted_not_after(
-            (not_before or utc_now()), duration, ca_cert))
+            (not_before or now), duration, ca_cert))
 
         # Copy only extensions appropriate for the requested certificate role.
         # CA-only constraints from an enrollee CSR must never reach a leaf.
@@ -1094,16 +1153,7 @@ class CSROperationsMixin:
                 # `openssl req -new` shape) got this TLS pair. The profile
                 # split must not silently drop the extension — a leaf with no
                 # KeyUsage is unrestricted (RFC 5280 §4.2.1.3).
-                # A CA in CA/Browser Forum mode gives RSA digitalSignature alone
-                builder = builder.add_extension(
-                    x509.KeyUsage(
-                        digital_signature=True, key_encipherment=not cabf_leaf,
-                        content_commitment=False, data_encipherment=False,
-                        key_agreement=False, key_cert_sign=False, crl_sign=False,
-                        encipher_only=False, decipher_only=False,
-                    ),
-                    critical=True,
-                )
+                builder = builder.add_extension(_default_tls_key_usage(cabf_leaf), critical=True)
             elif cert_type in _PROFILE_FOR_CERT_TYPE:
                 # A client, code-signing or S/MIME leaf gets its type's usage too,
                 # as from the issue form; the key's algorithm trims it below

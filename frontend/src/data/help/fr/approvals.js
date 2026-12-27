@@ -22,7 +22,7 @@ export default {
           { label: 'Renouvellement', text: 'Le renouvellement d’un certificat, seul ou en masse, est également mis en file ; un renouvellement impossible à honorer (révoqué, clé non détenue par le serveur) est refusé immédiatement' },
           { label: 'Révocation', text: 'La révocation d’un certificat (seul, en masse, depuis les certificats utilisateur) ou d’une AC intermédiaire sous une politique de révocation est mise en file ; l’approbation révoque avec le motif demandé' },
           { label: 'Planificateur', text: 'Sous une politique de renouvellement, le planificateur met le renouvellement en file ; l’approbation re-signe la clé détenue par le serveur, comme l’aurait fait le planificateur' },
-          { label: 'Protocoles d’enrôlement', text: "Une finalisation ACME, un enrôlement, un réenrôlement ou une génération de clé côté serveur EST, une demande SCEP (même sur un profil à approbation automatique) ou un enrôlement ou renouvellement WSTEP soumis à une politique d’approbation est retenu : le client est informé que la demande est en attente et l’interroge à intervalles réguliers ; l’approbation émet le certificat par ce protocole, un rejet ou une expiration est signalé au client comme un refus" },
+          { label: 'Protocoles d’enrôlement', text: "Une finalisation ACME, un enrôlement, un réenrôlement ou une génération de clé côté serveur EST, une demande SCEP (même sur un profil à approbation automatique) ou un enrôlement ou renouvellement WSTEP soumis à une politique d’approbation est retenu : le client est informé que la demande est en attente et l’interroge à intervalles réguliers ; l’approbation émet le certificat par ce protocole, un rejet ou une expiration est signalé au client comme un refus. Un renouvellement ACME proche de l’échéance de son certificat passe quand toutes ces politiques ont l’option Ne pas exiger d’approbation pour les renouvellements ACME" },
           { label: 'Administrateurs', text: 'Contournent la file sur tous les chemins, comme sur le formulaire d’émission' },
         ]
       },
@@ -77,6 +77,10 @@ Au-delà du formulaire d’émission, une politique qui exige une approbation me
 - Le **planificateur de renouvellement**, sous une politique de renouvellement : il met le renouvellement en file une fois, et l’approbation l’effectue comme l’aurait fait le planificateur
 
 Les administrateurs contournent la file sur tous les chemins.
+
+## Qui décide
+
+Un administrateur peut toujours voter. Sinon vote un utilisateur qui détient write:approvals, sur toutes les AC ou sur l’AC de la demande ; quand la politique nomme un groupe d’approbation, seuls ses membres votent. Personne n’approuve sa propre demande. Une politique que moins d’utilisateurs peuvent approuver qu’elle n’en exige est refusée à l’enregistrement ; une politique déjà enregistrée dans cet état affiche **Approbation impossible** dans la page Politiques.
 
 ## Demandes clôturées à votre place
 

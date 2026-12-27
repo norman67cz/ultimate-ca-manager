@@ -7,6 +7,7 @@
  *   cas        — array of existing CAs (for parent CA select dropdown)
  *   onSuccess  — called with the new CA after it is created
  *   initialData — a duplicate's prefill (lib/duplicateCertificate duplicateCA), read once on mount
+ *   initialType, initialParentId — 'root' | 'intermediate' and its parent's id, read once on mount
  */
 import { Fragment, cloneElement, isValidElement, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -23,7 +24,8 @@ import { useWebSocket } from '../../hooks'
 import { extractData, downloadBlob } from '../../lib/utils'
 import { dnLabel } from '../../lib/dnLabel'
 import { signingCas, unlistedSigningCas, withLevels } from '../../lib/caSelection'
-import { CA_KEY_CHOICES, POLICY_DIGESTS, caKeyLabel, isAllowed, useEffectiveAlgorithms } from '../../lib/policyAlgorithms'
+import { POLICY_DIGESTS, caKeyLabel, isAllowed, useEffectiveAlgorithms } from '../../lib/policyAlgorithms'
+import { VALIDITY_YEAR_PRESETS, allowedCaKeys, caSchemeChoices, pastProfileHorizon as pastHorizon, rsaShortPastHorizon } from '../../lib/caKeyChoices'
 import { PSS_HSM_TYPES } from '../../lib/signatureName'
 import {
   CA_DEFAULT_LABELS, KEY_ALGORITHMS, algorithmForKeyType, algorithmName, defaultDigestFor, defaultKeyChoice, findAlgorithm,
@@ -33,17 +35,17 @@ import {
 import { COMPLIANCE_PROFILE_NAMES, limitsWithProfile, useComplianceDefault, useComplianceProfiles } from '../../lib/complianceProfiles'
 import { duplicateCA, resolveDuplicateDigest, resolveDuplicateHsm, resolveDuplicateParent } from '../../lib/duplicateCertificate'
 import { PrefillFromFile } from '../../components/PrefillFromFile'
+import { HsmNoProviders, HsmProviderState } from '../../components/cas/HsmProviderState'
+import { hsmConnected, hsmProviderLabel, initialHsmProviderId } from '../../lib/hsmProviders'
 import { VALIDATION_TYPES, cabfRefusalOf } from '../../lib/cabf'
+import { CATagField } from '../../components/cas/CATag'
+import { tagsOf } from '../../lib/caTags'
 import { CabfRefusal } from '../../components/cabf/CabfRefusal'
 import { maxDurationSeconds } from '../../lib/expiry'
 
 const CA_FAMILY_OPTIONS = keyFamilyOptions('ca')
 const [DEFAULT_KEY_ALGO, DEFAULT_KEY_SIZE] = findAlgorithm(CA_DEFAULT_LABELS[0]).ca
-const VALIDITY_YEAR_PRESETS = [1, 2, 3, 5, 10, 15, 20]
 const CUSTOM_VALIDITY = 'custom'
-// ANSSI PG-083 accepts RSA below 3072 bits until the end of 2030, ETSI TS 119 312 until the end of 2026
-const SHORT_RSA_BITS = 3072
-const SHORT_RSA_HORIZON = Date.UTC(2031, 0, 1)
 // Without expiry (#497): notAfter 99991231235959Z, a root or an intermediate under a parent without expiry
 const NO_EXPIRY_VALIDITY = 'never'
 // serverAuth and anyExtendedKeyUsage: a CA certificate with either may issue TLS server certificates
@@ -122,7 +124,7 @@ export function CreateCAModal(props) {
     onPrefillFile={prefillFile} />
 }
 
-function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPrefillFile }) {
+function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, initialType = null, initialParentId = null, onPrefillFile }) {
   const { t } = useTranslation()
   const { showSuccess, showError } = useNotification()
   const { muteToasts } = useWebSocket()
@@ -144,8 +146,12 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
   const addDupNote = (n) => setDupNotes((all) => (all.some((x) => noteId(x) === noteId(n)) ? all : [...all, n]))
   const carried = dup?.carried || {}
 
-  const [createFormType, setCreateFormType] = useState(dup?.type || 'root')
-  const [createFormParentCAId, setCreateFormParentCAId] = useState(seed?.parentId ?? null)
+  // The PKI setup assistant hands its type and parent over, read at the mount as a duplicate is
+  const handed = !dup && ['root', 'intermediate'].includes(initialType) ? initialType : null
+  const [createFormType, setCreateFormType] = useState(dup?.type || handed || 'root')
+  const [createFormTag, setCreateFormTag] = useState(dup?.tag || '')
+  const [createFormParentCAId, setCreateFormParentCAId] = useState(
+    seed?.parentId ?? (handed === 'intermediate' && initialParentId != null ? String(initialParentId) : null))
   const [createFormKeyAlgo, setCreateFormKeyAlgo] = useState(dup?.key?.keyAlgo ?? DEFAULT_KEY_ALGO)
   const [createFormKeySize, setCreateFormKeySize] = useState(dup?.key?.keySize ?? DEFAULT_KEY_SIZE)
   const [createFormValidity, setCreateFormValidity] = useState(
@@ -194,26 +200,28 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
   const [hsmDenied, setHsmDenied] = useState(false)
   const [hsmRefusal, setHsmRefusal] = useState('')
 
-  // Load HSM providers when modal opens
+  // Every provider is listed, its state beside it: one not connected says why rather than vanishing
+  const loadHsmProviders = useCallback((isLive = () => true) => hsmService.getProviders()
+    .then(res => {
+      if (!isLive()) return
+      const list = extractData(res) || []
+      setHsmProviders(list)
+      setCreateFormHsmProviderId((current) => current || initialHsmProviderId(list))
+      setHsmDenied(false)
+    })
+    .catch((error) => {
+      if (!isLive()) return
+      setHsmProviders([])
+      setHsmDenied(error?.status === 403)
+    }), [])
   useEffect(() => {
     if (!open) return
     let cancelled = false
     setHsmLoading(true)
-    hsmService.getProviders()
-      .then(res => {
-        if (cancelled) return
-        const list = extractData(res) || []
-        setHsmProviders(list.filter(p => p.enabled))
-        setHsmDenied(false)
-      })
-      .catch((error) => {
-        if (cancelled) return
-        setHsmProviders([])
-        setHsmDenied(error?.status === 403)
-      })
+    loadHsmProviders(() => !cancelled)
       .finally(() => { if (!cancelled) { setHsmLoading(false); setHsmLoaded(true) } })
     return () => { cancelled = true }
-  }, [open])
+  }, [open, loadHsmProviders])
 
   // A duplicate's HSM key is generated anew on the same provider while it is offered, else locally
   const hsmSeeded = useRef(false)
@@ -312,9 +320,7 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
   }, [createFormType, mldsaKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const { fips, fipsKeys, mldsa } = policyLimits
   const allowedLocalKeys = useMemo(
-    () => CA_KEY_CHOICES.filter(([algo, size]) => isAllowed(allowedKeyTypes, caKeyLabel(algo, size))
-      && isUsable(findAlgorithm(caKeyLabel(algo, size)), { fips, fipsKeys, mldsa })
-      && !(pqStandalone && isPostQuantum(caKeyLabel(algo, size)))),
+    () => allowedCaKeys({ allowedKeyTypes, fips, fipsKeys, mldsa, pqStandalone }),
     [allowedKeyTypes, fips, fipsKeys, mldsa, pqStandalone],
   )
   const allowedDigestChoices = useMemo(
@@ -364,11 +370,9 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
   const horizonLabel = keyStorage === 'local'
     ? caKeyLabel(createFormKeyAlgo, createFormKeySize)
     : createFormHsmKeyMode === 'generate' ? createFormHsmKeyAlgorithm : null
-  const horizonRow = findAlgorithm(horizonLabel)
-  const usesShortRsa = horizonRow?.family === 'RSA' && horizonRow.bits < SHORT_RSA_BITS
-  const rsa2048PastHorizon = createFormType !== 'external' && usesShortRsa
-    && Number.isFinite(validityDaysValue) && Date.now() + validityDaysValue * 86400000 >= SHORT_RSA_HORIZON
-  const hsmProviderType = hsmProviders.find(p => String(p.id) === createFormHsmProviderId)?.provider_type
+  const rsa2048PastHorizon = createFormType !== 'external' && rsaShortPastHorizon(horizonLabel, validityDaysValue)
+  const hsmProvider = hsmProviders.find(p => String(p.id) === createFormHsmProviderId)
+  const hsmProviderType = hsmProvider?.provider_type
   // Brainpool only on a PKCS#11 provider; none shown until a provider is chosen. An HSM key
   // signs outside the loaded module: in FIPS mode only what every module approves (no fipsKeys)
   const hsmAlgorithms = useMemo(
@@ -386,14 +390,10 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
   const keyIsRsa = keyRow?.family === 'RSA' || /^RSA-\d+$/.test(keyLabel ?? '')
   const pssAvailable = keyIsRsa && (keyStorage === 'local' || PSS_HSM_TYPES.includes(hsmProviderType))
   // The schemes the profile leaves: PSS imposed under bsi
-  const schemeChoices = [
-    ...(isAllowed(allowedSchemes, 'rsa_pkcs1v15') ? ['pkcs1v15'] : []),
-    ...(pssAvailable && isAllowed(allowedSchemes, 'rsa_pss') ? ['pss'] : []),
-  ]
+  const schemeChoices = caSchemeChoices({ pssAvailable, allowedSchemes })
   const noSchemeAllowed = keyIsRsa && schemeChoices.length === 0
   const profileHorizon = createFormType !== 'external' ? horizons[horizonLabel] : null
-  const pastProfileHorizon = Boolean(profileHorizon) && Number.isFinite(validityDaysValue)
-    && Date.now() + validityDaysValue * 86400000 > Date.parse(profileHorizon) + 86400000
+  const pastProfileHorizon = pastHorizon(profileHorizon, validityDaysValue)
   // An intermediate is signed by a parent: without one the server refuses it
   const missingParent = createFormType === 'intermediate' && !createFormParentCAId
   const parentCa = createFormType === 'intermediate' && createFormParentCAId
@@ -471,6 +471,7 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
         state: formData.get('state'),
         locality: formData.get('locality'),
         description: formData.get('description'),
+        ...(createFormTag.trim() && { tag: createFormTag.trim() }),
         keyAlgo: createFormKeyAlgo,
         // RSA bits and ML-DSA levels are numbers, curves are names
         keySize: /^\d+$/.test(createFormKeySize) ? parseInt(createFormKeySize, 10) : createFormKeySize,
@@ -657,6 +658,7 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
           {field('ca-organization', dnLabel(t, 'organization'), <input id="ca-organization" name="organization" placeholder={t('cas.orgPlaceholder')} autoComplete="off" defaultValue={subject.organization || ''} />)}
           {field('ca-ou', dnLabel(t, 'orgUnit'), <input id="ca-ou" name="organizationalUnit" placeholder={t('csrs.departmentPlaceholder')} autoComplete="off" defaultValue={subject.organizational_unit || ''} />)}
           {field('ca-description', t('cas.label.displayName'), <input id="ca-description" name="description" placeholder={t('cas.label.displayNamePlaceholder')} maxLength={255} autoComplete="off" />)}
+          <CATagField id="ca-tag" value={createFormTag} onChange={setCreateFormTag} tags={tagsOf(cas)} />
 
           {field('ca-profile', t('cas.complianceProfile'), select('ca-profile', profileName, (v) => setCreateFormProfile(v), [
             { value: '', label: t('cas.complianceProfileNone') },
@@ -717,11 +719,12 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
           {rsa2048PastHorizon && warn(t('cas.create.rsa2048Horizon'), undefined)}
 
           {keyStorage === 'hsm' && (
-            !hsmLoading && hsmProviders.length === 0 ? warn(t('cas.create.hsmNoProviders'), undefined) : (
+            !hsmLoading && hsmProviders.length === 0 ? <HsmNoProviders /> : (
               <>
                 {field('ca-hsm-provider', t('cas.create.hsmProvider'), select('ca-hsm-provider', createFormHsmProviderId,
                   (v) => { setCreateFormHsmProviderId(v); setCreateFormHsmKeyId('') },
-                  hsmProviders.map((p) => ({ value: p.id.toString(), label: `${p.name} (${p.provider_type})` })), { required: true }))}
+                  hsmProviders.map((p) => ({ value: p.id.toString(), label: hsmProviderLabel(p, t) })), { required: true }))}
+                <HsmProviderState provider={hsmProvider} onTested={loadHsmProviders} selectId="ca-hsm-provider" />
                 <fieldset className="field">
                   <legend>{t('cas.create.hsmKeyMode')}</legend>
                   <div className="choice-grid">
@@ -835,6 +838,8 @@ function CreateCAForm({ open, onClose, cas, onSuccess, initialData = null, onPre
               creating || policyBlocksCreate || missingParent || (
                 keyStorage === 'hsm' && (
                   hsmProviders.length === 0
+                  // Nothing is created on a provider that is not connected
+                  || (!!hsmProvider && !hsmConnected(hsmProvider))
                   || (createFormHsmKeyMode === 'existing' && !!createFormHsmProviderId && usableHsmKeys.length === 0)
                 )
               )
