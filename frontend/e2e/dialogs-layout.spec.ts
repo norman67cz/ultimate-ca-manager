@@ -1,4 +1,4 @@
-import { test, expect, uid } from './support/fixtures'
+import { test, expect, uid, createCA, issueCert } from './support/fixtures'
 import { PALETTES, usePalette, expectPalette } from './support/themes'
 
 // The product's dialogs drawn as the mockup's modal(): a native dialog, its widths, focus in and back
@@ -159,16 +159,22 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
       const f = foot.getBoundingClientRect()
       const b = d.getBoundingClientRect()
       const left = b.left + d.clientLeft, right = left + d.clientWidth
-      const hit = document.elementFromPoint(left + 4, f.top + f.height / 2)
+      const stack = document.elementsFromPoint(left + 4, f.top + f.height / 2)
+      const footAt = stack.findIndex((element) => foot.contains(element))
+      const toast = d.querySelector('#toast.visible[popover]')
+      // A server notice from another test can occupy the deliberate top popover
+      // layer. The foot must still be the next painted layer, with nothing else over it.
+      const coveredByToast = !!toast && toast.matches(':popover-open') && footAt > 0 &&
+        stack.slice(0, footAt).every((element) => toast.contains(element))
       return {
         scrolls: d.scrollHeight > d.clientHeight + 1, left: f.left - left, right: right - f.right,
-        drawn: !!hit && foot.contains(hit), overflowX: d.scrollWidth - d.clientWidth,
+        drawn: footAt === 0, coveredByToast, overflowX: d.scrollWidth - d.clientWidth,
       }
     }, FOOT)
     expect(edges.scrolls).toBe(true)
     expect(Math.abs(edges.left), JSON.stringify(edges)).toBeLessThanOrEqual(1)
     expect(Math.abs(edges.right), JSON.stringify(edges)).toBeLessThanOrEqual(1)
-    expect(edges.drawn).toBe(true)
+    expect(edges.drawn || edges.coveredByToast, JSON.stringify(edges)).toBe(true)
     expect(edges.overflowX).toBe(0)
 
     // (c) Tab through the fields from the top: each one focused ends above the foot
@@ -201,3 +207,33 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
     await expect(dialog).toHaveCSS('scroll-padding-bottom', /^\d+px$/)
   })
 }
+
+// A server notice is an intentional popover above a modal; it may arrive from another session
+// during a layout measurement. Verify that only this notice can cover the painted footer.
+test('a live certificate notice is the only layer above the mobile CA footer', async ({ page, api }) => {
+  const ca = await createCA(api)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
+    .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }))
+  await page.goto('/cas')
+  await connected
+  await page.locator('[data-action=create-ca]').first().click()
+  const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
+  await expect(dialog).toBeVisible()
+  await issueCert(api, ca.id)
+  const toast = dialog.locator('#toast.visible')
+  await expect(toast).toContainText('Certificate issued')
+  const layers = await dialog.evaluate((d) => {
+    d.scrollTop = (d.scrollHeight - d.clientHeight) / 2
+    const foot = d.querySelector('.modal-body .modal-actions:last-child')!
+    const f = foot.getBoundingClientRect()
+    const b = d.getBoundingClientRect()
+    const stack = document.elementsFromPoint(b.left + d.clientLeft + 4, f.top + f.height / 2)
+    const notice = d.querySelector('#toast.visible[popover]')
+    return {
+      topIsToast: !!notice && notice.contains(stack[0]) && notice.matches(':popover-open'),
+      footImmediatelyUnder: stack.length > 1 && foot.contains(stack[1]),
+    }
+  })
+  expect(layers).toEqual({ topIsToast: true, footImmediatelyUnder: true })
+})
