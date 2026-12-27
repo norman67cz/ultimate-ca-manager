@@ -406,6 +406,62 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
     try { shown = el.matches(':popover-open') } catch { /* an engine without the selector */ }
     if (!shown) try { el.showPopover() } catch { /* not in the document */ }
   }, [host, id])
+  // Keep the popover interactive without covering a modal's action bar. Work from the
+  // toast's *default* viewport position each time, so moving it cannot oscillate the measurement.
+  useLayoutEffect(() => {
+    const line = ref.current
+    if (!host || !id || !line) return undefined
+    const footSelector = ':scope > .modal-body > .modal-actions:last-child, :scope > .modal-body > form > .modal-actions:last-child'
+    let foot = null
+    let frame = 0
+    const sizes = typeof ResizeObserver === 'function' ? new ResizeObserver(() => schedule()) : null
+    const setVar = (element, name, value) => {
+      if (element.style.getPropertyValue(name) !== value) {
+        if (value) element.style.setProperty(name, value)
+        else element.style.removeProperty(name)
+      }
+    }
+    const measure = () => {
+      const next = host.querySelector(footSelector)
+      if (next !== foot) {
+        if (foot) sizes?.unobserve(foot)
+        foot = next
+        if (foot) sizes?.observe(foot)
+      }
+      if (!foot || !foot.getClientRects().length || !line.getClientRects().length) {
+        setVar(line, '--toast-bottom', '')
+        setVar(host, '--toast-clearance', '')
+        return
+      }
+      const bar = foot.getBoundingClientRect()
+      const notice = line.getBoundingClientRect()
+      const defaultBottom = window.innerHeight - 40
+      const defaultTop = defaultBottom - notice.height
+      const overlaps = notice.left < bar.right && notice.right > bar.left &&
+        defaultTop < bar.bottom && defaultBottom > bar.top
+      setVar(line, '--toast-bottom', overlaps ? `${Math.ceil(window.innerHeight - bar.top + 12)}px` : '')
+      setVar(host, '--toast-clearance', overlaps ? `${Math.ceil(notice.height + 12)}px` : '')
+    }
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure() })
+    }
+    measure()
+    sizes?.observe(line)
+    sizes?.observe(host)
+    const tree = new MutationObserver(schedule)
+    tree.observe(host, { childList: true, subtree: true })
+    host.addEventListener('scroll', schedule, true)
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(frame)
+      tree.disconnect()
+      sizes?.disconnect()
+      host.removeEventListener('scroll', schedule, true)
+      window.removeEventListener('resize', schedule)
+      setVar(line, '--toast-bottom', '')
+      setVar(host, '--toast-clearance', '')
+    }
+  }, [host, id])
 
   // Escape outside a dialog or a menu closes the message shown; one typed in a dialog stays the dialog's.
   // F8 takes the focus to the message shown.

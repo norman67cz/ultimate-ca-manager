@@ -72,6 +72,14 @@ test('a toast raised before a dialog opens stays above it and its button answers
   await expect(dialog.locator('#toast')).toHaveCount(1)
   expect(await toast.evaluate((el) => el.matches(':popover-open'))).toBe(true)
   const retry = toast.locator('#toast-retry')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(toast).toBeVisible()
+  const placement = await toast.evaluate((line) => {
+    const r = line.getBoundingClientRect()
+    return { visible: r.top >= 0 && r.bottom <= innerHeight, bottom: Math.round(innerHeight - r.bottom) }
+  })
+  expect(placement.visible && placement.bottom >= 0).toBe(true)
+  await expect(toast).toHaveText(/E2E: publication failed/)
   expect(await hitInside(page, retry)).toBe(true)
   await retry.click()
   await expect.poll(() => publishes).toBe(2)
@@ -81,6 +89,6 @@ test('a toast raised before a dialog opens stays above it and its button answers
   const close = toast.locator('#toast-close')
   expect(await hitInside(page, close)).toBe(true)
   await close.click()
-  await expect(toast).not.toHaveClass(/visible/)
+  await expect(toast).not.toHaveText(/E2E: publication failed/)
   await expect(dialog).toBeVisible()
 })
