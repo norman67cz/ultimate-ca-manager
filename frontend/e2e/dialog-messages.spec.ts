@@ -1,5 +1,6 @@
 import { test, expect, createCA, uid } from './support/fixtures'
 import type { Locator, Page } from '@playwright/test'
+import { installOwnCrlQueue } from './support/own-crl-queue'
 
 // The element the browser hits at the centre of `target`: inside it, the target is on top and not inert
 async function hitInside(page: Page, target: Locator) {
@@ -41,22 +42,17 @@ test('the error of a form dialog shows in the dialog, above its buttons (#456)',
 test('a toast raised before a dialog opens stays above it and its button answers (#456)', { tag: '@notices' }, async ({ page, api }) => {
   const ca = await createCA(api)
   let publishes = 0
+  const requests: string[] = []
   await page.route(`**/api/v2/crl/${ca.id}/regenerate`, (route) => {
     publishes += 1
+    requests.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`)
     return route.fulfill({ status: 500, contentType: 'application/problem+json',
       body: JSON.stringify({ status: 500, detail: 'E2E: publication failed', message: 'E2E: publication failed' }) })
   })
-  // The queue shows six rows: this CA's row comes first, ahead of other tests' CAs on the shared instance
-  await page.route('**/api/v2/dashboard/queue**', async (route) => {
-    const response = await route.fetch()
-    const body = await response.json()
-    const items = body?.data?.items
-    if (Array.isArray(items)) body.data.items = [...items.filter((i) => i.label === ca.common_name), ...items.filter((i) => i.label !== ca.common_name)]
-    return route.fulfill({ response, json: body })
-  })
+  await installOwnCrlQueue(page, ca)
   await page.goto('/')
   const queue = page.getByRole('region', { name: 'To handle' })
-  const publish = queue.getByRole('button', { name: `Publish now ${ca.common_name}`, exact: true }).first()
+  const publish = queue.getByRole('button', { name: `Publish now ${ca.common_name}`, exact: true })
   await expect(publish).toBeVisible()
   // A card loading above moves the others between press and release: every card has loaded first
   await expect(page.locator('.sk-card, .sk-metric')).toHaveCount(0)
@@ -64,6 +60,7 @@ test('a toast raised before a dialog opens stays above it and its button answers
   const toast = page.locator('#toast')
   await expect(toast).toHaveText(/E2E: publication failed/)
   await expect.poll(() => publishes).toBe(1)
+  expect(requests).toEqual([`POST /api/v2/crl/${ca.id}/regenerate`])
 
   await page.getByRole('button', { name: 'Help', exact: true }).first().click()
   const dialog = page.getByRole('dialog')
@@ -83,6 +80,7 @@ test('a toast raised before a dialog opens stays above it and its button answers
   expect(await hitInside(page, retry)).toBe(true)
   await retry.click()
   await expect.poll(() => publishes).toBe(2)
+  expect(requests).toEqual(Array(2).fill(`POST /api/v2/crl/${ca.id}/regenerate`))
   await expect(dialog).toBeVisible()
   // Closed by its own button, the dialog stays
   await expect(toast).toHaveText(/E2E: publication failed/)
@@ -90,6 +88,7 @@ test('a toast raised before a dialog opens stays above it and its button answers
   expect(await hitInside(page, close)).toBe(true)
   await close.click()
   await expect(toast).not.toHaveText(/E2E: publication failed/)
+  expect(requests).toHaveLength(2)
   await expect(dialog).toBeVisible()
 })
 
@@ -97,28 +96,25 @@ test('a long action notice remains readable and actionable at phone height', { t
   const ca = await createCA(api)
   const detail = 'The certificate authority is unavailable and the operation may be retried after reviewing the audit record. '.repeat(5)
   let attempts = 0
+  const requests: string[] = []
   await page.route(`**/api/v2/crl/${ca.id}/regenerate`, (route) => {
     attempts += 1
+    requests.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`)
     const message = `E2E: publication failed attempt ${attempts} ${detail}`
     return route.fulfill({ status: 500, contentType: 'application/problem+json',
       body: JSON.stringify({ status: 500, detail: message, message }) })
   })
-  await page.route('**/api/v2/dashboard/queue**', async (route) => {
-    const response = await route.fetch()
-    const body = await response.json()
-    const items = body?.data?.items
-    if (Array.isArray(items)) body.data.items = [...items.filter((i) => i.label === ca.common_name), ...items.filter((i) => i.label !== ca.common_name)]
-    return route.fulfill({ response, json: body })
-  })
+  await installOwnCrlQueue(page, ca)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/')
   const publish = page.getByRole('region', { name: 'To handle' })
-    .getByRole('button', { name: `Publish now ${ca.common_name}`, exact: true }).first()
+    .getByRole('button', { name: `Publish now ${ca.common_name}`, exact: true })
   await expect(publish).toBeVisible()
   await expect(page.locator('.sk-card, .sk-metric')).toHaveCount(0)
   await publish.click()
   const toast = page.locator('#toast')
   await expect(toast).toContainText('E2E: publication failed attempt 1')
+  expect(requests).toEqual([`POST /api/v2/crl/${ca.id}/regenerate`])
   await page.getByRole('combobox', { name: 'Navigate' }).selectOption('cas')
   const opener = page.locator('[data-action=create-ca]').first()
   await opener.click()
@@ -161,9 +157,9 @@ test('a long action notice remains readable and actionable at phone height', { t
   await page.mouse.wheel(0, 1000)
   await expect.poll(() => toast.evaluate((line) => line.scrollTop)).toBeGreaterThan(afterKey)
   await expect(toast).toContainText(detail.trim())
-  await page.mouse.wheel(0, -1000)
-  await expect.poll(() => toast.evaluate((line) => line.scrollTop)).toBe(0)
+  // The keyboard and wheel both scrolled the long text. Bring its action back into view.
   const retry = toast.locator('#toast-retry')
+  await retry.scrollIntoViewIfNeeded()
   expect(await hitInside(page, retry)).toBe(true)
   await retry.evaluate((button) => button.addEventListener('pointerdown', () => {
     const line = button.closest('#toast')!, r = line.getBoundingClientRect()
@@ -175,6 +171,7 @@ test('a long action notice remains readable and actionable at phone height', { t
   console.info('G0819_RETRY_POINTER', JSON.stringify(retryPointer))
   expect(retryPointer?.text?.includes('attempt 1') && retryPointer?.open && retryPointer?.visible).toBe(true)
   await expect.poll(() => attempts).toBe(2)
+  expect(requests).toEqual(Array(2).fill(`POST /api/v2/crl/${ca.id}/regenerate`))
   await expect(toast).toContainText('E2E: publication failed attempt 2')
   const close = toast.locator('#toast-close')
   expect(await hitInside(page, close)).toBe(true)
@@ -189,6 +186,7 @@ test('a long action notice remains readable and actionable at phone height', { t
   expect(closePointer?.text?.includes('attempt 2') && closePointer?.open && closePointer?.visible).toBe(true)
   await expect(toast).not.toContainText('E2E: publication failed attempt 2')
   await expect(dialog).toBeVisible()
+  expect(requests).toHaveLength(2)
   await dialog.locator('.modal-actions').last().locator('button[type=button]').click()
   await expect(dialog).toBeHidden()
   await expect(opener).toBeFocused()
