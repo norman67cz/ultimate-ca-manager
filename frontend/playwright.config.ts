@@ -10,6 +10,7 @@ const desktop = { ...devices['Desktop Chrome'], viewport: { width: 1440, height:
 const RESTORE = /backup-restore\.spec\.ts/
 // The overview lists the six latest operations: its tests need to be the only ones acting
 const OVERVIEW = /overview\.spec\.ts/
+const NOTICES = /@notices/
 const LAB = lab ? [] : ['lab/**']
 
 export default defineConfig({
@@ -35,8 +36,12 @@ export default defineConfig({
     navigationTimeout: 30_000,
   },
   projects: [
-    { name: 'chromium', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW] },
-    { name: 'overview', use: desktop, testMatch: [OVERVIEW], dependencies: ['chromium'], fullyParallel: false },
+    { name: 'chromium', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW], grepInvert: NOTICES },
+    // Exact-message cases run only after all concurrent Chromium sources have finished.
+    // A project worker limit applies across files, unlike fullyParallel: false alone.
+    { name: 'notices', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW], grep: NOTICES,
+      dependencies: ['chromium'], workers: 1, fullyParallel: false },
+    { name: 'overview', use: desktop, testMatch: [OVERVIEW], dependencies: ['notices'], fullyParallel: false },
     // A restore replaces the database under every other test: it runs alone, last
     ...(managed ? [{ name: 'restore', use: desktop, testMatch: [RESTORE], dependencies: ['overview'], fullyParallel: false }] : []),
   ],

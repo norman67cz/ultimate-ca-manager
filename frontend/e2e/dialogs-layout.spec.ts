@@ -13,6 +13,10 @@ const box = async (locator): Promise<Box> => {
 
 const CA_FOOT = ':scope > .modal-body > .modal-actions:last-child, :scope > .modal-body > form > .modal-actions:last-child'
 
+test.afterEach(async ({ page }) => {
+  if (!page.isClosed()) await page.evaluate(() => (window as any).__g0818StopNotices?.()).catch(() => undefined)
+})
+
 // Read the notice identity and paint stack in one browser turn. A held/action notice is not
 // permission to leave controls covered: only a temporary notice may be over the footer.
 async function measureCAFoot(dialog: Locator, expectedCn?: string, selector = CA_FOOT, probeHeld = false, wrongCn?: string) {
@@ -268,7 +272,7 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
 
 // The same unique certificate event is checked before, during and after its natural notice.
 // A different worker's certificate notice cannot satisfy the identity check.
-test('a temporary certificate notice leaves the mobile CA footer reachable', async ({ page, api }) => {
+test('a temporary certificate notice leaves the mobile CA footer reachable', { tag: '@notices' }, async ({ page, api }) => {
   const ca = await createCA(api)
   const cn = `${uid('foot-notice')}.example.com`
   const wrongCn = `${uid('other-notice')}.example.com`
@@ -330,6 +334,17 @@ test('a temporary certificate notice leaves the mobile CA footer reachable', asy
     await dialog.evaluate((d) => d.querySelector('#g0814-foreign-layer')?.remove())
   }
 
+  // The notice must disappear by its own timer, without a new event or a close action.
+  await expect(dialog.locator('#toast.visible')).toHaveCount(0, { timeout: 10_000 })
+  const timeline = await observations()
+  const firstOwn = timeline.findIndex((sample) => sample.text?.includes(cn))
+  const expiry = timeline.findIndex((sample, index) => index > firstOwn && !sample.hasToast)
+  const intervening = timeline.slice(firstOwn, expiry).filter((sample) => sample.text && !sample.text.includes(cn))
+  console.info('G0819_NATURAL_EXPIRY', JSON.stringify({ cn, firstOwn, expiry, intervening, timeline }))
+  expect(firstOwn).toBeGreaterThanOrEqual(0)
+  expect(expiry).toBeGreaterThan(firstOwn)
+  expect(intervening).toEqual([])
+
   const after = await measureCAFoot(dialog)
   console.info('G0814_FOOT_AFTER', JSON.stringify(after))
   expect(after.footExists && after.drawn && !after.coveredByToast, JSON.stringify(after)).toBe(true)
@@ -351,16 +366,18 @@ async function watchNoticeSamples(page: Page, dialogSelector: string, footSelect
         const r = button.getBoundingClientRect(), hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
         return { type: button.type, reachable: !!hit && button.contains(hit) }
       })
-      const sample = { text: toast?.textContent?.trim() || '', hasToast: !!toast, hasFoot: !!foot,
+      const sample = { at: Date.now(), text: toast?.textContent?.trim() || '', hasToast: !!toast, hasFoot: !!foot,
         open: !!toast?.matches(':popover-open'), visible: !!t && t.top >= 0 && t.bottom <= innerHeight,
         top: t?.top, bottom: t?.bottom, footTop: f?.top, footBottom: f?.bottom, hits,
         focused: document.activeElement?.id, windowFocused: document.hasFocus(), visibility: document.visibilityState }
-      if (JSON.stringify(samples.at(-1)) !== JSON.stringify(sample)) samples.push(sample)
+      const previous = samples.at(-1)
+      if (!previous || JSON.stringify({ ...previous, at: undefined }) !== JSON.stringify({ ...sample, at: undefined })) samples.push(sample)
     }
     const observer = new MutationObserver(() => { capture(); requestAnimationFrame(capture) })
     observer.observe(document.body, { subtree: true, childList: true, characterData: true,
       attributes: true, attributeFilter: ['class', 'style', 'open'] })
     ;(window as any).__g0818StopNotices = () => observer.disconnect()
+    ;(window as any).__g0818CaptureNotice = capture
     capture()
   }, { dialogSelector, footSelector })
 }
@@ -389,8 +406,9 @@ async function captureCancelAtPointer(dialog: Locator, footSelector: string) {
         const r = button.getBoundingClientRect(), hit = document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)
         return { type: button.type, reachable: !!hit && button.contains(hit) }
       })
-      ;(window as any).__g0818Pointer = { text: toast?.textContent?.trim() || '', open: !!toast?.matches(':popover-open'),
-        visible: !!t && t.top >= 0 && t.bottom <= innerHeight, bottom: t?.bottom, footTop: f?.top, hits }
+      ;(window as any).__g0818Pointer = { at: Date.now(), text: toast?.textContent?.trim() || '', open: !!toast?.matches(':popover-open'),
+        visible: !!t && t.top >= 0 && t.bottom <= innerHeight, top: t?.top, bottom: t?.bottom,
+        footTop: f?.top, focused: document.activeElement?.id, hits }
     }, { once: true })
   }, footSelector)
 }
@@ -490,6 +508,79 @@ test('notice assessment distinguishes missing identity from bad placement', () =
   expect(assessOwnNotice([base], own).state).toBe('valid')
 })
 
+test('overlapping certificate sources keep current CA actions reachable', async ({ page, api }) => {
+  const ca = await createCA(api)
+  const first = `${uid('overlap-a')}.example.com`, second = `${uid('overlap-b')}.example.com`, third = `${uid('overlap-c')}.example.com`
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
+    .then(async (ws) => { await ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }); return ws })
+  await page.goto('/cas')
+  const ws = await connected
+  const opener = page.locator('[data-action=create-ca]').first()
+  await opener.click()
+  const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
+  await expect(dialog).toBeVisible()
+  await dialog.locator('#ca-cn').fill(`${uid('new-ca')}.example.com`)
+  await watchNoticeSamples(page, 'dialog[data-testid=create-ca-dialog]', CA_FOOT)
+  const observations = () => page.evaluate(() => (window as any).__g0818NoticeSamples)
+  const firstReceived = ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes(first) })
+  await issueCert(api, ca.id, { cn: first })
+  await firstReceived
+  const firstAt = Date.now()
+  await page.setViewportSize({ width: 390, height: 320 })
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await page.evaluate(() => (window as any).__g0818CaptureNotice?.())
+  const before = (await observations()).at(-1)
+  console.info('G0819_PARALLEL_BEFORE', JSON.stringify({ first, second, before }))
+  const secondReceived = ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes(second) })
+  const thirdReceived = ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes(third) })
+  let sourceRunning = true
+  let secondAt = 0, pointerAt = 0, thirdAt = 0
+  const source = (async () => {
+    try {
+      await issueCert(api, ca.id, { cn: second })
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await issueCert(api, ca.id, { cn: third })
+    } finally { sourceRunning = false }
+  })()
+  try {
+    await secondReceived
+    secondAt = Date.now()
+    const samples = await observations()
+    const firstIndex = samples.findIndex((sample) => sample.text?.includes(first))
+    const secondIndex = samples.findIndex((sample) => sample.text?.includes(second))
+    console.info('G0819_PARALLEL_TIMELINE', JSON.stringify({ first, second, firstIndex, secondIndex, samples }))
+    const cancel = dialog.locator(CA_FOOT).locator('button[type=button]')
+    await expect.poll(() => dialog.evaluate((d, selector) => {
+      const notice = d.querySelector('#toast.visible'), foot = d.querySelector(selector)
+      if (!notice || !foot) return false
+      const t = notice.getBoundingClientRect(), f = foot.getBoundingClientRect()
+      const hits = [...foot.querySelectorAll('button')].map((button) => {
+        const r = button.getBoundingClientRect(), hit = document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)
+        return !!hit && button.contains(hit)
+      })
+      return notice.matches(':popover-open') && t.top >= 0 && t.bottom <= innerHeight && t.bottom < f.top && hits.length === 2 && hits.every(Boolean)
+    }, CA_FOOT)).toBe(true)
+    await captureCancelAtPointer(dialog, CA_FOOT)
+    await cancel.click()
+    const pointer = await page.evaluate(() => (window as any).__g0818Pointer)
+    pointerAt = pointer?.at || 0
+    console.info('G0819_PARALLEL_POINTER', JSON.stringify({ pointer, sourceRunning, third }))
+    expect(pointer?.open && pointer?.visible && !!pointer?.text && sourceRunning, JSON.stringify(pointer)).toBe(true)
+    expect(pointer.hits).toEqual([{ type: 'button', reachable: true }, { type: 'submit', reachable: true }])
+    await expect(dialog).toBeHidden()
+    await expect(opener).toBeFocused()
+  } finally {
+    await source
+    await thirdReceived
+    thirdAt = Date.now()
+    console.info('G0819_PARALLEL_SOURCE_ORDER', JSON.stringify({ firstAt, secondAt, pointerAt, thirdAt }))
+  }
+  expect(firstAt).toBeLessThan(secondAt)
+  expect(secondAt).toBeLessThan(pointerAt)
+  expect(pointerAt).toBeLessThan(thirdAt)
+})
+
 // Four real API events remain live during the click. Another worker may replace
 // the displayed notice, so own delivery and current pointer access are separate.
 test('a paced active certificate source permits a real CA Cancel click', async ({ page, api }) => {
@@ -557,7 +648,7 @@ test('a paced active certificate source permits a real CA Cancel click', async (
 })
 
 // A narrow confirmation uses the default placement when its foot is clear of the toast.
-test('a short confirmation keeps its actions and a live notice usable', async ({ page, api }) => {
+test('a short confirmation keeps its actions and a live notice usable', { tag: '@notices' }, async ({ page, api }) => {
   const ca = await createCA(api)
   const csrCn = `${uid('short-dialog')}.example.com`
   const certCn = `${uid('short-notice')}.example.com`
@@ -600,7 +691,7 @@ test('a short confirmation keeps its actions and a live notice usable', async ({
 })
 
 // Resize and line wrapping change the popover height while the modal and its actions remain open.
-test('a wrapped certificate notice repositions above the CA foot on resize', async ({ page, api }) => {
+test('a wrapped certificate notice repositions above the CA foot on resize', { tag: '@notices' }, async ({ page, api }) => {
   const ca = await createCA(api)
   const cn = `${uid('wrapped')}-${'x'.repeat(24)}.example.com`
   await page.setViewportSize({ width: 1280, height: 800 })
@@ -639,9 +730,56 @@ test('a wrapped certificate notice repositions above the CA foot on resize', asy
       above: !!t && !!f && t.bottom < f.top, visible: !!t && t.top >= 0 && t.bottom <= innerHeight,
       fieldReachable: !!field && !!fieldHit && field.contains(fieldHit), hits }
   }, { selector: CA_FOOT, cn })
-  expect(state.own && state.open && state.visible && state.above && state.fieldReachable).toBe(true)
+  console.info('G0819_WRAPPED_RESIZE', JSON.stringify({ cn, ...state }))
+  expect(state.own && state.open && state.visible && state.above && state.fieldReachable, JSON.stringify(state)).toBe(true)
   expect(state.height).toBeGreaterThan(40)
   expect(state.hits).toEqual([true, true])
   await dialog.locator(CA_FOOT).locator('button[type=button]').click()
   await expect(dialog).toBeHidden()
+})
+
+test('a second certificate notice replaces the first without covering CA actions', { tag: '@notices' }, async ({ page, api }) => {
+  const ca = await createCA(api)
+  const first = `${uid('notice-a')}.example.com`, second = `${uid('notice-b')}.example.com`
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
+    .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }))
+  await page.goto('/cas')
+  await connected
+  const opener = page.locator('[data-action=create-ca]').first()
+  await opener.click()
+  const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
+  await expect(dialog).toBeVisible()
+  await dialog.locator('#ca-cn').fill(`${uid('new-ca')}.example.com`)
+  await watchNoticeSamples(page, 'dialog[data-testid=create-ca-dialog]', CA_FOOT)
+  const observations = () => page.evaluate(() => (window as any).__g0818NoticeSamples)
+  await issueCert(api, ca.id, { cn: first })
+  await expect.poll(async () => assessOwnNotice(await observations(), first).state).toBe('valid')
+  await page.setViewportSize({ width: 390, height: 320 })
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await page.evaluate(() => (window as any).__g0818CaptureNotice?.())
+  const before = await observations()
+  const firstAtResize = before.at(-1)
+  console.info('G0819_REPLACEMENT_BEFORE', JSON.stringify({ first, second, firstAtResize }))
+  expect(firstAtResize.text?.includes(first) && firstAtResize.open && firstAtResize.visible, JSON.stringify(firstAtResize)).toBe(true)
+  await issueCert(api, ca.id, { cn: second })
+  await expect.poll(async () => assessOwnNotice(await observations(), second).state).toBe('valid')
+  const samples = await observations()
+  const firstIndex = samples.findIndex((sample) => sample.text?.includes(first))
+  const secondIndex = samples.findIndex((sample) => sample.text?.includes(second))
+  console.info('G0819_REPLACEMENT_TIMELINE', JSON.stringify({ first, second, firstIndex, secondIndex, samples }))
+  expect(firstIndex).toBeGreaterThanOrEqual(0)
+  expect(secondIndex).toBeGreaterThan(firstIndex)
+  const current = samples.at(-1)
+  expect(current.text?.includes(second) && !current.text?.includes(first) && current.open && current.visible, JSON.stringify(current)).toBe(true)
+  expect(current.bottom).toBeLessThan(current.footTop)
+  expect(current.hits).toEqual([{ type: 'button', reachable: true }, { type: 'submit', reachable: true }])
+  await captureCancelAtPointer(dialog, CA_FOOT)
+  await dialog.locator(CA_FOOT).locator('button[type=button]').click()
+  const pointer = await page.evaluate(() => (window as any).__g0818Pointer)
+  console.info('G0819_REPLACEMENT_POINTER', JSON.stringify(pointer))
+  expect(pointer?.text?.includes(second) && !pointer?.text?.includes(first) && pointer?.open && pointer?.visible, JSON.stringify(pointer)).toBe(true)
+  expect(pointer.hits).toEqual([{ type: 'button', reachable: true }, { type: 'submit', reachable: true }])
+  await expect(dialog).toBeHidden()
+  await expect(opener).toBeFocused()
 })

@@ -153,7 +153,7 @@ test('a phone keeps the picker beside the brand, the mockup targets and scrolls 
   expect(Math.abs((await box(page.locator('.masthead'))).y)).toBeLessThanOrEqual(EPS)
 })
 
-test('offline, the banner says so and the write buttons wait for the network', async ({ page, context, api }) => {
+test('offline, the banner says so and the write buttons wait for the network', { tag: '@notices' }, async ({ page, context, api }) => {
   await page.setViewportSize({ width: 1600, height: 1000 })
   await page.goto('/certificates')
   const issue = page.locator('.atl .page-head .btn.primary')
