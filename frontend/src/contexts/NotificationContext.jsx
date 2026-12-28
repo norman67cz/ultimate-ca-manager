@@ -430,17 +430,37 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
       }
       if (!foot || !foot.getClientRects().length || !line.getClientRects().length) {
         setVar(line, '--toast-bottom', '')
+        setVar(line, '--toast-max-height', '')
+        setVar(line, '--toast-overflow', '')
         setVar(host, '--toast-clearance', '')
         return
       }
       const bar = foot.getBoundingClientRect()
       const notice = line.getBoundingClientRect()
+      // A capped popover still has its full message in scrollHeight. Use that
+      // natural size to decide collision so the cap cannot toggle on each resize.
+      const naturalHeight = Math.max(line.scrollHeight, notice.height)
       const defaultBottom = window.innerHeight - 40
-      const defaultTop = defaultBottom - notice.height
+      const defaultTop = defaultBottom - naturalHeight
       const overlaps = notice.left < bar.right && notice.right > bar.left &&
         defaultTop < bar.bottom && defaultBottom > bar.top
+      const room = Math.max(0, bar.top - Math.max(0, host.getBoundingClientRect().top) - 24)
+      const cap = Math.min(Math.max(0, bar.top - 16), Math.max(72, Math.floor(room / 2)))
+      const bounded = overlaps && naturalHeight > cap
+      const shownHeight = bounded ? cap : naturalHeight
       setVar(line, '--toast-bottom', overlaps ? `${Math.ceil(window.innerHeight - bar.top + 12)}px` : '')
-      setVar(host, '--toast-clearance', overlaps ? `${Math.ceil(notice.height + 12)}px` : '')
+      setVar(line, '--toast-max-height', bounded ? `${cap}px` : '')
+      setVar(line, '--toast-overflow', bounded ? 'auto' : '')
+      setVar(host, '--toast-clearance', overlaps ? `${Math.ceil(shownHeight + 12)}px` : '')
+      // Resizing does not re-focus an already focused field. Keep it in the
+      // remaining visible part of the scrollable dialog without changing focus.
+      const active = document.activeElement
+      if (overlaps && active && host.contains(active) && !line.contains(active) &&
+          active.matches('input, textarea, select, [contenteditable="true"]')) {
+        const field = active.getBoundingClientRect()
+        const toastTop = bar.top - 12 - shownHeight
+        if (field.bottom > toastTop - 8) host.scrollTop += Math.ceil(field.bottom - toastTop + 8)
+      }
     }
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure() })
@@ -459,6 +479,8 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
       host.removeEventListener('scroll', schedule, true)
       window.removeEventListener('resize', schedule)
       setVar(line, '--toast-bottom', '')
+      setVar(line, '--toast-max-height', '')
+      setVar(line, '--toast-overflow', '')
       setVar(host, '--toast-clearance', '')
     }
   }, [host, id])
