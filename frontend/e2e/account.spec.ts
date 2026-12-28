@@ -48,8 +48,13 @@ test('a user with TOTP signs in on the sign-in screen with the code of the momen
   const user = await createUser(api, 'viewer')
   const { api: own } = await signIn(user.username, user.password)
   const { secret } = await own.post('/account/2fa/enable')
-  // Confirmed with the previous step's code: a code is taken once, the sign-in gives the current one
-  await own.post('/account/2fa/confirm', { code: totp(secret, Date.now() - 30_000) })
+  // TOTP is one-time: confirm in this step, then sign in with a code from a later step.
+  // An assumed previous step can expire while the server is processing confirmation.
+  const confirmedStep = Math.floor(Date.now() / 30_000)
+  await own.post('/account/2fa/confirm', { code: totp(secret) })
+  while (Math.floor(Date.now() / 30_000) <= confirmedStep) {
+    await new Promise((resolve) => setTimeout(resolve, 30_000 - (Date.now() % 30_000) + 10))
+  }
 
   await page.context().clearCookies()
   await page.goto('/login')
