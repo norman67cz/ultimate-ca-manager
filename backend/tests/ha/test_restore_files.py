@@ -28,8 +28,24 @@ def _cert_names(cluster):
     return names
 
 
-def _crt_files(node):
-    return {p.name: p.read_bytes() for p in (node.data_dir / 'certs').glob('*.crt')}
+class _IncompleteFileSnapshot(Exception):
+    """The known post-backup file disappeared while this sample was being read."""
+
+
+def _crt_files(node, *, removed_name=None):
+    directory = node.data_dir / 'certs'
+    if not directory.is_dir():
+        raise FileNotFoundError(directory)
+    files = {}
+    for path in directory.glob('*.crt'):
+        try:
+            files[path.name] = path.read_bytes()
+        except FileNotFoundError:
+            if (path.name != removed_name or path.exists() or path.is_symlink()
+                    or not directory.is_dir()):
+                raise
+            raise _IncompleteFileSnapshot from None
+    return files
 
 
 def _served(node):
@@ -37,10 +53,12 @@ def _served(node):
     return x509.load_pem_x509_certificate(pem.encode())
 
 
-def _matches(node, cluster):
-    files, wanted = _crt_files(node), _cert_names(cluster)
-    return all(files.get(name) == data for name, data in wanted.items()) and \
-        set(files) <= set(wanted)
+def _matches(node, cluster, removed_name):
+    try:
+        files = _crt_files(node, removed_name=removed_name)
+    except _IncompleteFileSnapshot:
+        return False
+    return files == _cert_names(cluster)
 
 
 def test_after_a_restore_on_a_every_node_holds_the_files_of_the_database(cluster, admin):
@@ -113,7 +131,8 @@ def test_after_a_restore_on_a_every_node_holds_the_files_of_the_database(cluster
 
     assert base64.b64decode(kept_crt) == _cert_names(cluster)[kept_name]
     for node in cluster.nodes:
-        wait_until(lambda: _matches(node, cluster), 120, f'{node.name} files match the database')
+        wait_until(lambda: _matches(node, cluster, removed_name), 120,
+                   f'{node.name} files match the database')
         assert removed_name not in _crt_files(node)
         assert (node.data_dir / 'https_cert.pem').read_bytes() == archived_https, node.name
         assert _served(node) == x509.load_pem_x509_certificate(archived_https), node.name
