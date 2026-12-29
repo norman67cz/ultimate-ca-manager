@@ -25,7 +25,7 @@ const fsStandIn = vi.hoisted(() => async (importOriginal) => {
 vi.mock('node:fs', fsStandIn)
 vi.mock('fs', fsStandIn)
 
-const VARS = ['UCM_E2E_MANAGED', 'UCM_LAB', 'UCM_E2E_BASE_URL', 'UCM_BASE_URL', 'UCM_E2E_ADMIN_PASSWORD', 'UCM_PASSWORD']
+const VARS = ['UCM_E2E_MANAGED', 'UCM_LAB', 'UCM_E2E_BASE_URL', 'UCM_BASE_URL', 'UCM_E2E_ADMIN_PASSWORD', 'UCM_PASSWORD', 'CI']
 let saved
 
 function setEnv(env) {
@@ -62,9 +62,20 @@ describe('end-to-end harness', () => {
     const file = 'e2e/overview.spec.ts'
     expect(by.chromium.testIgnore.some((re) => re instanceof RegExp && re.test(file))).toBe(true)
     expect(by.overview.testMatch.some((re) => re.test(file))).toBe(true)
-    expect(by.overview.dependencies).toEqual(['chromium'])
+    expect(by.notices.dependencies).toEqual(['chromium'])
+    expect(by.notices.workers).toBe(1)
+    expect(by.notices.fullyParallel).toBe(false)
+    expect(by.notices.grep.test('@notices')).toBe(true)
+    expect(by.chromium.grepInvert.test('@notices')).toBe(true)
+    expect(by.overview.dependencies).toEqual(['notices'])
     expect(by.overview.fullyParallel).toBe(false)
     expect(by.restore.dependencies).toEqual(['overview'])
+    expect(by.chromium.testIgnore.some((re) => re instanceof RegExp && re.test('e2e/backup-restore.spec.ts'))).toBe(true)
+    expect(by.notices.testIgnore.some((re) => re instanceof RegExp && re.test(file))).toBe(true)
+    expect(by.notices.testIgnore.some((re) => re instanceof RegExp && re.test('e2e/backup-restore.spec.ts'))).toBe(true)
+    expect(by.restore.testMatch.some((re) => re.test('e2e/backup-restore.spec.ts'))).toBe(true)
+    expect((await loadConfig({ UCM_E2E_MANAGED: '1', CI: '1' })).workers).toBe(4)
+    expect((await loadConfig({ UCM_E2E_MANAGED: '1' })).retries).toBe(0)
   })
 
   it('runs the restore project only against the instance the script started', async () => {

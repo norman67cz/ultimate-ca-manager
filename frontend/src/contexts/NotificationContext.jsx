@@ -406,6 +406,84 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
     try { shown = el.matches(':popover-open') } catch { /* an engine without the selector */ }
     if (!shown) try { el.showPopover() } catch { /* not in the document */ }
   }, [host, id])
+  // Keep the popover interactive without covering a modal's action bar. Work from the
+  // toast's *default* viewport position each time, so moving it cannot oscillate the measurement.
+  useLayoutEffect(() => {
+    const line = ref.current
+    if (!host || !id || !line) return undefined
+    const footSelector = ':scope > .modal-body > .modal-actions:last-child, :scope > .modal-body > form > .modal-actions:last-child'
+    let foot = null
+    let frame = 0
+    const sizes = typeof ResizeObserver === 'function' ? new ResizeObserver(() => schedule()) : null
+    const setVar = (element, name, value) => {
+      if (element.style.getPropertyValue(name) !== value) {
+        if (value) element.style.setProperty(name, value)
+        else element.style.removeProperty(name)
+      }
+    }
+    const measure = () => {
+      const next = host.querySelector(footSelector)
+      if (next !== foot) {
+        if (foot) sizes?.unobserve(foot)
+        foot = next
+        if (foot) sizes?.observe(foot)
+      }
+      if (!foot || !foot.getClientRects().length || !line.getClientRects().length) {
+        setVar(line, '--toast-bottom', '')
+        setVar(line, '--toast-max-height', '')
+        setVar(line, '--toast-overflow', '')
+        setVar(host, '--toast-clearance', '')
+        return
+      }
+      const bar = foot.getBoundingClientRect()
+      const notice = line.getBoundingClientRect()
+      // A capped popover still has its full message in scrollHeight. Use that
+      // natural size to decide collision so the cap cannot toggle on each resize.
+      const naturalHeight = Math.max(line.scrollHeight, notice.height)
+      const defaultBottom = window.innerHeight - 40
+      const defaultTop = defaultBottom - naturalHeight
+      const overlaps = notice.left < bar.right && notice.right > bar.left &&
+        defaultTop < bar.bottom && defaultBottom > bar.top
+      const room = Math.max(0, bar.top - Math.max(0, host.getBoundingClientRect().top) - 24)
+      const cap = Math.min(Math.max(0, bar.top - 16), Math.max(72, Math.floor(room / 2)))
+      const bounded = overlaps && naturalHeight > cap
+      const shownHeight = bounded ? cap : naturalHeight
+      setVar(line, '--toast-bottom', overlaps ? `${Math.ceil(window.innerHeight - bar.top + 12)}px` : '')
+      setVar(line, '--toast-max-height', bounded ? `${cap}px` : '')
+      setVar(line, '--toast-overflow', bounded ? 'auto' : '')
+      setVar(host, '--toast-clearance', overlaps ? `${Math.ceil(shownHeight + 12)}px` : '')
+      // Resizing does not re-focus an already focused field. Keep it in the
+      // remaining visible part of the scrollable dialog without changing focus.
+      const active = document.activeElement
+      if (overlaps && active && host.contains(active) && !line.contains(active) &&
+          active.matches('input, textarea, select, [contenteditable="true"]')) {
+        const field = active.getBoundingClientRect()
+        const toastTop = bar.top - 12 - shownHeight
+        if (field.bottom > toastTop - 8) host.scrollTop += Math.ceil(field.bottom - toastTop + 8)
+      }
+    }
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure() })
+    }
+    measure()
+    sizes?.observe(line)
+    sizes?.observe(host)
+    const tree = new MutationObserver(schedule)
+    tree.observe(host, { childList: true, subtree: true })
+    host.addEventListener('scroll', schedule, true)
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(frame)
+      tree.disconnect()
+      sizes?.disconnect()
+      host.removeEventListener('scroll', schedule, true)
+      window.removeEventListener('resize', schedule)
+      setVar(line, '--toast-bottom', '')
+      setVar(line, '--toast-max-height', '')
+      setVar(line, '--toast-overflow', '')
+      setVar(host, '--toast-clearance', '')
+    }
+  }, [host, id])
 
   // Escape outside a dialog or a menu closes the message shown; one typed in a dialog stays the dialog's.
   // F8 takes the focus to the message shown.

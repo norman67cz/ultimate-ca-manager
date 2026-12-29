@@ -15,9 +15,11 @@ test.describe('Set up a PKI', () => {
   })
 
   test('sets the address, creates a root and an issuing CA, and shows the pointers its certificate carries', async ({ page, api }) => {
-    await page.goto('/cas')
-    await page.getByRole('button', { name: 'Set up a PKI' }).click()
+    // Open the wizard through its supported action URL. On a shared instance, CA
+    // list refreshes can replace the page action while a pointer click is in flight.
+    await page.goto('/cas?action=setup-pki')
     const dialog = page.getByRole('dialog', { name: 'Set up a PKI' })
+    await expect(dialog).toBeVisible()
 
     // 1. The address, changed in the step itself
     await dialog.getByRole('button', { name: 'Change the address' }).click()

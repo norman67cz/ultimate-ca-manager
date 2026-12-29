@@ -40,7 +40,7 @@ test.describe('desktop', () => {
     await expect(open).toBeFocused()
   })
 
-  test('Escape closes the schedule dialog while a toast sits above it', async ({ page, api }) => {
+  test('Escape closes the schedule dialog while a toast sits above it', { tag: '@notices' }, async ({ page, api }) => {
     // The server's events reach the page once its socket has said "connected"
     const socket = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
       .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30000 }))

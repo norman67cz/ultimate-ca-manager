@@ -50,9 +50,14 @@ test.describe('desktop', () => {
     await page.getByRole('main').getByRole('button', { name: cert.common_name, exact: true }).click()
     await expect(page.locator('#inspector')).toBeVisible()
     await page.getByRole('navigation', { name: 'Main navigation' }).locator('a[data-module="cas"]').click()
-    await expect(page.locator('h1#main-title')).toBeVisible()
+    // A changed URL can precede rendering of the destination page. Wait for the
+    // authorities page itself before following the Certificates link back.
+    await expect(page).toHaveURL(/\/cas(?:\?|$)/)
+    await expect(page.getByRole('heading', { level: 1, name: 'Certificate Authorities' })).toBeVisible()
     await page.getByRole('navigation', { name: 'Main navigation' }).locator('a[data-module="certificates"]').click()
+    await expect(page).toHaveURL(/\/certificates(?:\?|$)/)
     await expect(page.locator('#inspector')).toBeVisible()
+    await expect(page.locator('#inspector')).toContainText(cert.common_name)
   })
 })
 
