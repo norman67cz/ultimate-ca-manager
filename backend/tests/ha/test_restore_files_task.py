@@ -55,7 +55,7 @@ def test_each_node_reconciles_its_own_directories_at_its_restart(cluster, admin)
         node.start()
         wait_until(node.ready, READY_TIMEOUT, f'node {node.name} ready again')
     for node in cluster.nodes:
-        wait_until(lambda node=node: _matches(node, cluster), 60,
+        wait_until(lambda node=node: _matches(node, cluster, removed_name), 60,
                    f'{node.name} follows the restore')
         assert removed_name not in _crt_files(node), node.name
     assert (b.data_dir / 'certs' / kept_name).read_bytes() == wanted
