@@ -12,6 +12,7 @@ from services.audit_service import AuditService
 from utils.acme_public_url import get_acme_public_base
 from utils.datetime_utils import utc_isoformat
 from utils.db_transaction import safe_commit
+from utils.request_fields import BOOL, CHECKED, Body, accepts
 from utils.export_options import json_boolean
 from utils.pagination import parse_request_pagination, parse_request_sort
 from utils.response import created_response, error_response, success_response
@@ -63,6 +64,9 @@ def get_device_settings():
 
 @bp.route('/api/v2/acme/devices/settings', methods=['PATCH'])
 @require_auth(['write:acme'])
+@accepts(Body({
+    'enabled': BOOL, 'issuing_ca_id': CHECKED, 'profile': CHECKED, 'identifier_in_san': BOOL,
+}, read_only=('issuing_ca_name', 'directory_url', 'problem', 'warnings')))
 def update_device_settings():
     """Change the fields given; the CA and the profile must be able to issue when they are
     chosen and when the service is turned on."""
@@ -133,6 +137,7 @@ def list_devices():
         safe = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         query = query.filter(db.or_(AcmeDevice.identifier.ilike(f'%{safe}%', escape='\\'),
                                     AcmeDevice.name.ilike(f'%{safe}%', escape='\\')))
+    states = dict(query.with_entities(AcmeDevice.enabled, db.func.count()).group_by(AcmeDevice.enabled).all())
     wanted = request.args.get('enabled')
     if wanted in ('true', 'false'):
         query = query.filter(AcmeDevice.enabled.is_(wanted == 'true'))
@@ -141,7 +146,8 @@ def list_devices():
     last = registry.last_certificates(devices)
     return success_response(data={
         'items': [{**d.to_dict(), 'last_certificate_id': last.get(d.id)} for d in devices],
-        'meta': {'page': page, 'per_page': per_page, 'total': total},
+        'meta': {'page': page, 'per_page': per_page, 'total': total,
+                 'states': {'enabled': states.get(True, 0), 'disabled': states.get(False, 0)}},
     })
 
 
@@ -164,6 +170,7 @@ def get_device(device_id):
 
 @bp.route('/api/v2/acme/devices', methods=['POST'])
 @require_auth(['write:acme'])
+@accepts(Body({'identifier': CHECKED, 'name': CHECKED, 'enabled': BOOL, 'san_dns': CHECKED, 'san_email': CHECKED}))
 def create_device():
     data = _json_object()
     if data is None:
@@ -191,6 +198,10 @@ def create_device():
 
 @bp.route('/api/v2/acme/devices/<int:device_id>', methods=['PATCH'])
 @require_auth(['write:acme'])
+@accepts(Body({
+    'identifier': CHECKED, 'name': CHECKED, 'enabled': BOOL, 'san_dns': CHECKED, 'san_email': CHECKED,
+}, read_only=(
+    'id', 'created_at', 'updated_at', 'last_issued_at', 'created_by', 'last_certificate_id', 'valid_certificates')))
 def update_device(device_id):
     """Change the name, the SAN or the state; the identifier names the device and never changes."""
     device = db.session.get(AcmeDevice, device_id)

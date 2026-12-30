@@ -224,6 +224,48 @@ describe('measured again when the content changes under the same rows', () => {
   }))
 })
 
+describe('no column left to fold and still no room', () => {
+  // The cells on several lines (table.tight), then by their words (.by-word), are narrower
+  const wide = (natural, body) => {
+    const before = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function rect() {
+      const table = this.closest?.('table')
+      const step = table?.classList.contains('by-word') ? 2 : table?.classList.contains('tight') ? 1 : 0
+      const width = this.tagName !== 'TH' ? 0 : narrow(this) ? 40 : natural[idOf(this)]?.[step] ?? NATURAL[idOf(this)] ?? 100
+      return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0 }
+    }
+    try { body() } finally { HTMLElement.prototype.getBoundingClientRect = before }
+  }
+  const natural = { name: [300, 300, 300], status: [190, 110, 90], expiry: [250, 170, 100] }
+
+  it('the cells go on several lines by their parts, then by their words, every other column folded; room back, one line', () => wide(natural, () => {
+    room.width = 700
+    const { container } = render(table({ sort: { key: 'days', asc: true } }))
+    const list = container.querySelector('table')
+    expect(heads(container)).toEqual(['name', 'status', 'expiry', '·'])
+    expect(list).not.toHaveClass('tight')
+    // 600 of room for 200 + 190 + 250: by parts, and the issuer that would then fit stays folded
+    resize(640)
+    expect(list).toHaveClass('tight')
+    expect(list).not.toHaveClass('by-word')
+    expect(list).not.toHaveClass('measuring')
+    expect(heads(container)).toEqual(['name', 'status', 'expiry', '·'])
+    // 420 for 200 + 110 + 170: by words, the name at its floor
+    resize(460)
+    expect(list).toHaveClass('tight', 'by-word')
+    expect(cellOf(container, 'name').style.maxWidth).toBe('200px')
+    resize(700)
+    expect(list).not.toHaveClass('tight')
+  }))
+
+  it('a list narrower than any layout settles at the last one', () => wide(natural, () => {
+    room.width = 300
+    const { container } = render(table({ sort: { key: 'days', asc: true } }))
+    expect(container.querySelector('table')).toHaveClass('tight', 'by-word')
+    expect(container.querySelector('table')).not.toHaveClass('measuring')
+  }))
+})
+
 describe('a list without a footer of its own', () => {
   it('gets one that says how many columns it folded, and their whole names', () => {
     room.width = 850
@@ -341,12 +383,6 @@ describe('the fixed columns and the rows', () => {
     expect(into.mock.contexts[0]).toHaveClass('opened')
   })
 
-  it('marks an action that gives way short of room (the Certificates\' Export); the chevron is never one', () => {
-    const { container } = render(table({ rowActions: () => [{ icon: 'download', label: 'Exporter', spare: true }, { icon: 'refresh', label: 'Renouveler' }] }))
-    const buttons = container.querySelectorAll('tbody tr:first-child .table-actions > button')
-    expect([...buttons].map((b) => b.hasAttribute('data-spare'))).toEqual([true, false, false])
-  })
-
   it('refuses a column declared by halves', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     expect(() => render(table({ columns: [columns[0], { id: 'x', label: 'X', kind: 'fit', cell: () => 'x' }] }))).toThrow(/x: no priority/)
@@ -355,10 +391,10 @@ describe('the fixed columns and the rows', () => {
 })
 
 describe('the certificates declare the contract', () => {
-  it('fold the comment and the description first, then the qualifiers from the right, the expiry and the issuer last', () => {
+  it('fold the comment and the description first, then the qualifiers from the right, the issuer, the expiry last', () => {
     const cols = certificateColumns((k) => k)
     expect(columnErrors(cols)).toEqual([])
-    expect(foldOrder(cols)).toEqual(['comment', 'description', 'created', 'pair', 'grade', 'key', 'source', 'expiry', 'ca'])
+    expect(foldOrder(cols)).toEqual(['comment', 'description', 'created', 'pair', 'grade', 'key', 'source', 'ca', 'expiry'])
     expect(foldOrder(cols, 'days')).not.toContain('expiry')
   })
 })

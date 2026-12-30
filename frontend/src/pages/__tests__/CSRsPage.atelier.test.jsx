@@ -3,7 +3,7 @@
  * dock and its tabs, the read error, the empty and no-match blocks, the server sort, the rights.
  */
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router'
 import { renderAtUrl } from '../../test/dockUrl'
 import { sortKeys, sortedHeaders, absorbing } from '../../test/listColumns'
@@ -83,12 +83,20 @@ beforeEach(() => {
 })
 
 describe('CSRs list', () => {
+  it('is read again when a certificate changed elsewhere, on the list and the words shown', async () => {
+    renderAt()
+    await screen.findByRole('button', { name: 'CSR-139' })
+    getAll.mockImplementation(() => page([{ ...PENDING, id: 140 }], 7))
+    act(() => { window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'certificate' } })) })
+    expect(await screen.findByRole('button', { name: 'CSR-140' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'CSR-139' })).toBeNull()
+  })
+
   it('draws the module head, the two lists as counted chips and the rows in the mockup\'s columns', async () => {
     const { container } = renderAt()
     const row = (await screen.findByRole('button', { name: 'CSR-139' })).closest('tr')
-    expect(container.querySelector('.atl h1#main-title')).toHaveTextContent('Certificate Signing Requests')
-    expect(container.querySelector('.page-head .total')).toHaveTextContent('44 requests')
-    const chips = [...container.querySelectorAll('.views .view-btn')].map((b) => b.textContent)
+    expect(container.querySelector('.atl h1#main-title')).toHaveTextContent('Signing requests')
+    const chips = [...container.querySelectorAll('.state-chips .state-chip')].map((b) => b.textContent)
     expect(chips).toEqual(['Pending6', 'Signed38'])
     expect([...container.querySelectorAll('thead th')].map((th) => th.textContent).slice(0, 6)).toEqual(['Name', 'Subject', 'Requester', 'Key', 'Submitted', 'State'])
     expect(within(row).getByText('e2e-appr.example.test')).toBeTruthy()
@@ -231,11 +239,10 @@ describe('CSR dock', () => {
     const dock = await waitFor(() => { const d = container.querySelector('#inspector'); expect(d).toBeTruthy(); return d })
     expect(within(dock).queryByRole('button', { name: 'Sign' })).toBeNull()
     fireEvent.click(within(dock).getByRole('button', { name: /Other actions/ }))
-    const menu = await screen.findByTestId('inspector-actions-dialog')
-    expect(within(menu).getByRole('heading', { name: 'Request actions' })).toBeTruthy()
-    expect(within(menu).queryByRole('button', { name: /Re-key/ })).toBeNull()
-    expect(within(menu).queryByRole('button', { name: /Upload Key/ })).toBeNull()
-    expect(within(menu).getByRole('button', { name: /Delete/ })).toBeTruthy()
+    const menu = await screen.findByTestId('action-menu')
+    expect(within(menu).queryByRole('menuitem', { name: /Re-key/ })).toBeNull()
+    expect(within(menu).queryByRole('menuitem', { name: /Upload Key/ })).toBeNull()
+    expect(within(menu).getByRole('menuitem', { name: /Delete/ })).toBeTruthy()
   })
 })
 

@@ -1,8 +1,10 @@
 import { test, expect, createCA, issueCert, uid, type Api } from './support/fixtures'
-import { MODULES, REDIRECTS, MAIN_IDS, menuLabelKey } from '../src/navigation/registry.js'
 import { readFileSync } from 'node:fs'
+import { MODULES, REDIRECTS, menuOf } from '../src/navigation/registry.js'
+import { entry } from './support/shell'
 
 const en = JSON.parse(readFileSync(new URL('../src/i18n/locales/en.json', import.meta.url), 'utf8'))
+const translate = (key: string) => key.split('.').reduce((o: any, k) => o?.[k], en) as string | undefined
 
 // Every route the registry declares, detail routes with an object the test creates
 type Route = { module: string; path: string }
@@ -24,8 +26,6 @@ const DETAIL: Record<string, (api: Api) => Promise<{ id: number; name: string }>
     return { id: entry.id, name }
   },
 }
-
-const translate = (key: string) => key.split('.').reduce((o: any, k) => o?.[k], en) as string | undefined
 
 test('the routes of the registry are all covered here', () => {
   const params = ROUTES.filter(r => r.path.includes(':')).map(r => r.path)
@@ -76,26 +76,33 @@ for (const redirect of REDIRECTS) {
   })
 }
 
-test('the Modules menu offers every grouped module but the main pages, under its translated label', async ({ page, api }) => {
+test('the side menu offers every page of the plan, under its translated label, each a link to it', async ({ page, api: _api }) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Modules' }).click()
-  const menu = page.getByRole('navigation', { name: translate('shell.modulesMenuLabel') })
-  const grouped = MODULES.filter(m => m.group && !MAIN_IDS.includes(m.id))
-  for (const m of grouped) {
-    const label = translate(menuLabelKey(m))
-    expect(label, `${menuLabelKey(m)} has an English text`).toBeTruthy()
-    expect(translate(m.descKey), `${m.descKey} has an English text`).toBeTruthy()
-    // The link reads its label then the line that says what the page is for
-    await expect(menu.locator(`a[data-module="${m.id}"] strong`)).toHaveText(label!)
-    await expect(menu.locator(`a[data-module="${m.id}"]`)).toHaveAttribute('href', m.path)
+  const all = { isAdmin: () => true, hasPermission: () => true, canAny: () => true }
+  const { top, groups } = menuOf(all)
+  const entries = [...top, ...groups.flatMap((g) => g.entries)]
+  expect(entries.length).toBeGreaterThan(20)
+  await expect(entry(page, 'settings')).toBeVisible()
+  await expect(page.locator('#side-menu a[data-module]')).toHaveCount(entries.length)
+  for (const e of entries) {
+    const label = translate(e.labelKey)
+    expect(label, `${e.labelKey} has an English text`).toBeTruthy()
+    await expect(entry(page, e.id).locator('.side-label')).toHaveText(label!)
+    await expect(entry(page, e.id)).toHaveAttribute('href', e.path)
   }
-  // The main pages are links of the bar, not of the menu
-  for (const id of MAIN_IDS) await expect(menu.locator(`a[data-module="${id}"]`)).toHaveCount(0)
-  const bar = page.getByRole('navigation', { name: 'Main navigation' })
-  await expect(bar.getByRole('link', { name: translate('shell.bar.activity'), exact: true })).toHaveAttribute('href', '/audit')
-  // A module opens from the menu
-  const target = grouped.find(m => m.id === 'templates')!
-  await menu.locator(`a[data-module="${target.id}"]`).click()
-  await expect(page).toHaveURL(new RegExp(`${target.path}$`))
+  for (const g of groups) {
+    const title = translate(g.labelKey)
+    expect(title, `${g.labelKey} has an English text`).toBeTruthy()
+    // A title that would repeat its single entry is not drawn
+    const alone = g.entries.length === 1 && translate(g.entries[0].labelKey) === title
+    await expect(page.locator(`#side-menu [data-group="${g.id}"] .side-title`)).toHaveText(alone ? [] : [title!])
+  }
+  // A tab of another page (the system logs, in Activity) has no entry of its own
+  const tabs = MODULES.filter((m) => m.tabOf)
+  expect(tabs.length).toBeGreaterThan(0)
+  for (const m of tabs) await expect(entry(page, m.id)).toHaveCount(0)
+  // A page opens from the menu
+  await entry(page, 'templates').click()
+  await expect(page).toHaveURL(/\/templates$/)
   await expect(page.getByRole('heading', { level: 1, name: translate('common.templates') })).toBeVisible()
 })

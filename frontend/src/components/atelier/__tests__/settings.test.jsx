@@ -4,13 +4,15 @@
  * section's test shows its result, the jump select and the links reach a section's title.
  */
 import { useState } from 'react'
-import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent, within } from '@testing-library/react'
+import { afterEach, describe, it, expect, vi } from 'vitest'
+import { act, render, screen, fireEvent, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (k, p) => (p ? `${k} ${JSON.stringify(p)}` : k), i18n: { language: 'fr' } }),
 }))
 
+import { PageHead } from '../PageHead'
 import { SettingsView } from '../SettingsView'
 
 const sections = [
@@ -31,25 +33,48 @@ function Page({ errors = {}, onSave = () => {}, test, failed, onJump }) {
   const changed = Object.keys(saved).filter((k) => String(values[k]) !== String(saved[k]))
   const s = test ? sections.map((x) => (x.id === 'smtp' ? { ...x, test } : x)) : sections
   return <SettingsView sections={s} values={values} errors={errors} changed={changed} failed={failed} tocLabel="Sections"
-    onChange={(k, v) => setValues((p) => ({ ...p, [k]: v }))} onReset={() => setValues(saved)} onSave={onSave} lastSaved={{ at: '6 nov.', by: 'admin' }} onJump={onJump} />
+    onChange={(k, v) => setValues((p) => ({ ...p, [k]: v }))} onReset={() => setValues(saved)} onSave={onSave} onJump={onJump} />
 }
 
 describe('the configuration form', () => {
-  it('says nothing is pending, with the last save, and holds its buttons', () => {
-    render(<Page />)
-    expect(document.getElementById('settings-state')).toHaveTextContent('sectioned.nothingPending sectioned.lastSavedBy {"date":"6 nov.","user":"admin"}')
-    expect(screen.getByRole('button', { name: 'sectioned.undo' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'common.save' })).toBeDisabled()
+  const bar = () => document.getElementById('settings-savebar')
+  const change = () => fireEvent.change(screen.getByLabelText('Port'), { target: { value: '465' } })
+  const phone = (on) => vi.stubGlobal('matchMedia', (query) => ({ matches: query.startsWith('not all') ? !on : on, media: query, addEventListener: () => {}, removeEventListener: () => {} }))
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('has no save bar while nothing is pending', () => {
+    render(<><PageHead title="Paramètres" /><Page /></>, { wrapper: MemoryRouter })
+    expect(bar()).toBeNull()
   })
-  it('keeps its save bar at the foot of its form, Enregistrer being that form\u2019s submit', () => {
-    render(<Page />)
-    const form = document.getElementById('settings-form')
-    expect(form).toContainElement(document.getElementById('settings-savebar'))
-    expect(document.getElementById('settings-state')).not.toHaveAttribute('title')
-    expect(screen.getByRole('button', { name: 'common.save' })).toHaveAttribute('type', 'submit')
+  it('puts its save bar in the page head, where it covers no field, Enregistrer still the submit of its form', () => {
+    const onSave = vi.fn()
+    render(<><PageHead title="Paramètres" /><Page onSave={onSave} /></>, { wrapper: MemoryRouter })
+    change()
+    expect(document.querySelector('.page-head')).toContainElement(bar())
+    expect(document.getElementById('settings-form')).not.toContainElement(bar())
+    expect(document.querySelectorAll('.settings-savebar')).toHaveLength(1)
+    expect(document.getElementById('settings-state')).toHaveAttribute('title', expect.stringContaining('Port'))
+    expect(screen.getByRole('button', { name: 'common.save' }).form).toBe(document.getElementById('settings-form'))
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+  })
+  it('keeps it at the foot of the form on a phone', () => {
+    phone(true)
+    render(<><PageHead title="Paramètres" /><Page /></>, { wrapper: MemoryRouter })
+    change()
+    expect(document.getElementById('settings-form')).toContainElement(bar())
+  })
+  it('gives the focus to the page\u2019s title when the bar that held it goes', () => {
+    render(<><PageHead title="Paramètres" /><Page /></>, { wrapper: MemoryRouter })
+    change()
+    const undo = screen.getByRole('button', { name: 'sectioned.undo' })
+    undo.focus()
+    fireEvent.click(undo)
+    expect(bar()).toBeNull()
+    expect(document.activeElement).toBe(document.getElementById('main-title'))
   })
   it('marks a changed field in the state, its section in the contents, and undoes it', () => {
-    const { container } = render(<Page />)
+    const { container } = render(<Page />, { wrapper: MemoryRouter })
     fireEvent.change(screen.getByLabelText('Port'), { target: { value: '465' } })
     fireEvent.click(screen.getByLabelText('Notifier'))
     expect(document.getElementById('settings-state')).toHaveTextContent('sectioned.pendingFields {"fields":"Port, Notifier"}')
@@ -59,18 +84,19 @@ describe('the configuration form', () => {
     expect(within(toc).getByRole('link', { name: /Général/ })).not.toHaveTextContent('sectioned.flagModified')
     fireEvent.click(screen.getByRole('button', { name: 'sectioned.undo' }))
     expect(screen.getByLabelText('Port')).toHaveValue('587')
-    expect(container.querySelector('#settings-savebar')).not.toHaveClass('dirty')
+    expect(container.querySelector('#settings-savebar')).toBeNull()
   })
-  it('saves by the form, Enter in a field included', () => {
+  it('saves by the form, Enter in a field included', async () => {
     const onSave = vi.fn()
-    render(<Page onSave={onSave} />)
+    render(<Page onSave={onSave} />, { wrapper: MemoryRouter })
     fireEvent.change(screen.getByLabelText('Nom de l’instance'), { target: { value: 'UCM 2' } })
-    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common.save' })) })
+    expect(onSave).toHaveBeenCalledTimes(1)
     fireEvent.submit(screen.getByLabelText('Nom de l’instance').closest('form'))
     expect(onSave).toHaveBeenCalledTimes(2)
   })
   it('shows an error under its field, names it, and marks its section to correct', () => {
-    render(<Page errors={{ smtpPort: 'Port hors plage.' }} />)
+    render(<Page errors={{ smtpPort: 'Port hors plage.' }} />, { wrapper: MemoryRouter })
     const port = screen.getByLabelText('Port')
     expect(port).toHaveAttribute('aria-invalid', 'true')
     expect(port).toHaveAttribute('aria-describedby', 'err-set-smtpPort')
@@ -79,7 +105,7 @@ describe('the configuration form', () => {
     expect(screen.getByLabelText('Nom de l’instance')).toHaveAttribute('aria-describedby', 'hint-set-instance')
   })
   it('draws a select, a checkbox line, a read-only value', () => {
-    render(<Page />)
+    render(<Page />, { wrapper: MemoryRouter })
     expect(screen.getByLabelText('Fuseau').tagName).toBe('SELECT')
     expect(screen.getByLabelText('Fuseau').closest('.field')).toHaveClass('short')
     expect(screen.getByLabelText('Notifier').closest('label')).toHaveClass('checkbox-line', 'field', 'full')
@@ -92,7 +118,7 @@ describe('the configuration form', () => {
   })
   it('runs a section test and shows its result, or the hint before', () => {
     const onTest = vi.fn()
-    const { rerender } = render(<Page test={{ label: 'Tester SMTP', hint: 'Test simulé.', onTest, result: null }} />)
+    const { rerender } = render(<Page test={{ label: 'Tester SMTP', hint: 'Test simulé.', onTest, result: null }} />, { wrapper: MemoryRouter })
     expect(document.getElementById('test-result-smtp')).toHaveTextContent('Test simulé.')
     fireEvent.click(screen.getByRole('button', { name: 'Tester SMTP' }))
     expect(onTest).toHaveBeenCalled()
@@ -101,7 +127,7 @@ describe('the configuration form', () => {
   })
   it('jumps to a section from the select and the contents, its title focused, and tells the page', () => {
     const onJump = vi.fn()
-    render(<Page onJump={onJump} />)
+    render(<Page onJump={onJump} />, { wrapper: MemoryRouter })
     const title = document.getElementById('set-title-smtp')
     fireEvent.change(screen.getByLabelText('sectioned.jumpLabel'), { target: { value: 'smtp' } })
     expect(document.activeElement).toBe(title)
@@ -111,7 +137,8 @@ describe('the configuration form', () => {
     expect(onJump.mock.calls).toEqual([['smtp'], ['smtp']])
   })
   it('says which sections failed to save', () => {
-    render(<Page failed={['SMTP']} />)
+    render(<Page failed={['SMTP']} />, { wrapper: MemoryRouter })
+    change()
     expect(document.getElementById('settings-state')).toHaveTextContent('sectioned.saveFailedIn {"sections":"SMTP"}')
   })
 })

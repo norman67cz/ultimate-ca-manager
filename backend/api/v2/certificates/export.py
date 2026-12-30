@@ -13,13 +13,13 @@ from auth.ca_scope import (NOT_IN_SCOPE, RELATED_OUT_OF_SCOPE, certificate_for, 
                            scope_of)
 from auth.unified import require_auth
 from cryptography import x509
-from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import pkcs12
 from utils.pkcs12_export import legacy_flag, pkcs12_encryption
 from utils.algorithm_refusal import refuse_unexportable_key
+from utils.dn_parse import most_specific_common_name
 from utils.kept_keys import refuse_kept_key
 from utils.p7b import p7b_from_pems
 from utils.export_pems import readable_pems, skipped_headers, nothing_readable
@@ -213,13 +213,11 @@ def _build_ca_chain(certificate, cert_pem, include_root=True, variant='auto'):
 
 def requested_chain_variant(source, certificate):
     """``(variant, None)`` from ``chain_variant`` in *source*, or ``(None, 400 response)`` when the chain cannot present it."""
-    from utils.ca_chain import AUTO, ChainVariantError, parse_variant, variant_ids
+    from utils.ca_chain import AUTO, ChainVariantError, check_variant
     value = source.get('chain_variant') or AUTO
     try:
-        parse_variant(value)
         start = CA.query.filter_by(refid=certificate.caref).first() if certificate.caref else None
-        if value not in variant_ids(start):
-            raise ChainVariantError(f'Chain variant {value} is not part of the chain of this certificate')
+        check_variant(start, value, 'certificate')
     except ChainVariantError as exc:
         return None, error_response(str(exc), 400)
     return value, None
@@ -238,8 +236,8 @@ def _named_cas(ca_certs):
     named = []
     for c in ca_certs:
         try:
-            attrs = c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-            fname = attrs[0].value if attrs else c.subject.rfc4514_string()
+            fname = most_specific_common_name(c.subject)
+            fname = c.subject.rfc4514_string() if fname is None else fname
         except Exception:
             fname = c.subject.rfc4514_string()
         named.append(pkcs12.PKCS12Certificate(c, fname.encode()))

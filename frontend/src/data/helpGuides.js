@@ -13,21 +13,23 @@ export const helpGuides = {
     content: `
 ## Overview
 
-The Overview is the home page: a strip of four figures and three counts under it, then the cards of the overview over the live data of your PKI. Each card loads on its own and shows its own loading, empty, error or missing-permission state.
+The Overview is the home page: the **To handle** card with what waits for you, then a strip of figures and three counts, then the other cards over the live data of your PKI. Statistics start folded at the foot of the page: a click on their title opens them. Each card loads on its own and shows its own loading, empty, error or missing-permission state.
 
 ## First steps
 On an instance without any certificate, an administrator sees three steps above the figures: create a root CA, then an issuing CA, then set up a protocol (ACME, SCEP or EST). Each step leads to the screen that does it (the first two open **Set up a PKI**); a step waits for the one before. **Later** folds the steps into one line that keeps the progress, **Resume** brings them back. Once the three are done, **Issue a first certificate** opens the certificate form and **Hide** closes the steps for good.
 
 ## Figures
-Four figures head the page, each with what situates it. **Certificates**: the full inventory, a curve of the certificates issued per day over 30 days, how many were issued and how many are active (valid or expiring). **To handle**: the items to handle, split in a bar into critical, to do and to watch. **Expiring within 30 days**: the certificates that expire in the coming 30 days, the next 30 UTC days in weekly columns with the busiest day named, and those already expired under it. **Failures today**: the ACME, SCEP and EST failures of the current UTC day, 14 days in columns and the gap with yesterday, a rise in red. Pointing at a figure, or focusing it, shows its details. Certificates and Expiring open the certificate list; To handle shows the To handle card, bringing it back if you had hidden it; the failures show the Automation health card, one row per protocol. A figure the server did not give reads as a dash. Under the figures, one line counts the pending signing requests, the revoked certificates and the SSH certificates; each count opens its list (the pending requests, the certificates filtered on Revoked, the SSH certificates for who may read them).
+Three figures follow, each with what situates it, and a fourth, To handle, while its card is hidden. **Certificates**: the full inventory, a curve of the certificates issued per day over 30 days, how many were issued and how many are active (valid or expiring). **To handle**: the items to handle, split in a bar into critical, to do and to watch. **Expiring within 30 days**: the certificates that expire in the coming 30 days, the next 30 UTC days in weekly columns with the busiest day named, and those already expired under it. **Failures today**: the ACME, SCEP and EST failures of the current UTC day, 14 days in columns and the gap with yesterday, a rise in red. Pointing at a figure, or focusing it, shows its details. Certificates and Expiring open the certificate list; To handle shows the To handle card, bringing it back if you had hidden it; the failures show the Automation health card, one row per protocol. A figure the server did not give reads as a dash. Under the figures, one line counts the pending signing requests, the revoked certificates and the SSH certificates; each count opens its list (the pending requests, the certificates filtered on Revoked, the SSH certificates for who may read them).
 
 ## Cards
 
 ### To handle
-The interventions by urgency, critical first, then by due date; six are shown and **Show the others** lists the rest. Each row has two lines: the name with its type, then the cause. On the right, a short delay ("in 12 d", "overdue by 3 d") with the exact date under it, and a button: **Renew** for a manual renewal, **Retry** for a renewal the ACME client failed, **Publish now** for a CRL due or missing, each with the matching write permission; then the name opens the record. Any other row has **Review** (a request waiting for approval), **View the CA** or **Open**. A Retry or a publication that fails leaves a message with **Retry**, to start it again. A deadline still to come carries, under its date, a thin bar that empties over its last 30 days, in the colour of its delay. The chips above the list filter by type and carry the total of each, and a link in the head of the card opens the manual renewals due. What needs no action today (certificates their client renews, authorities and trust anchors still far from expiry) is counted on a line of its own, **Show** unfolds it; a critical item is never put there. With the right to read the trust store, the trust store certificates that expire within 90 days or have already expired are listed too (the expired ones as critical).
+The interventions by urgency, critical first, then by due date; six are shown and **Show the others** lists the rest. Each row has two lines: the name with its type, then the cause. On the right, a short delay ("in 12 d", "overdue by 3 d") with the exact date under it, and a button: **Renew** for a manual renewal, **Retry** for a renewal the ACME client failed or for a deployment UCM gave up on, **Publish now** for a CRL due or missing, each with the matching write permission; then the name opens the record. Any other row has **Review** (a request waiting for approval, named by its object and who asked), **View the CA** or **Open**. A Retry or a publication that fails leaves a message with **Retry**, to start it again. A deadline still to come carries, under its date, a thin bar that empties over its last 30 days, in the colour of its delay. The chips above the list filter by type and carry the total of each, and a link in the head of the card opens the manual renewals due. What needs no action today (certificates their client renews, authorities and trust anchors still far from expiry), or needs a right your account does not hold, is counted on a line of its own, **Show** unfolds it. With the right to read the trust store, the trust store certificates that expire within 90 days or have already expired are listed too (the expired ones as critical).
+
+What UCM could not do stays here with its cause: an automatic renewal, a deployment, an order to a public CA, an HSM that no longer answers. The row leaves when the problem is settled, not when the certificate expires. **Revocation not published** stays until the CRL lists the revocation. Alerts that reach nobody are listed too, for who may read the settings.
 
 ### Automation health
-Per protocol (ACME, SCEP, EST), over 30 UTC days: the last operation, one bar per day, the successes rising in the colour of the protocol and the failures dropping in red, a day without operation as a grey dash, and the success rate with the successes and failures of the period. Pointing at a day, or focusing the chart and pressing the arrow keys (Home and End for the ends), shows the figures of that day; Escape closes them. The ACME success rate opens the To handle card on its ACME rows; a day with ACME failures opens the Audit Logs page on that UTC day's failed ACME operations, or the To handle card for who may not read the audit trail. A failed or unknown last state is said beside the name. Below, as pills, the TSA signer while the TSA is enabled (a warning while the CA certificate signs, since those tokens do not satisfy RFC 3161), the scheduler with its number of tasks and its last run, its pill pulsing when a reload brings a newer run, and, with the right to read settings, whether email, webhooks and auto-renewal are set up: a setting that is not configured is information, not an alert; email configured but disabled or incomplete, or webhooks with none active, show as alerts. A line under the card counts the lines that report a problem.
+Per protocol (ACME, SCEP, EST), over 30 UTC days: the last operation, one bar per day, the successes rising in the colour of the protocol and the failures dropping in red, a day without operation as a grey dash, and the success rate with the successes and failures of the period. Pointing at a day, or focusing the chart and pressing the arrow keys (Home and End for the ends), shows the figures of that day; Escape closes them. The ACME success rate opens the To handle card on its ACME rows; a day with ACME failures opens the Activity page on that UTC day's failed ACME operations, or the To handle card for who may not read the audit trail. A failed or unknown last state is said beside the name. Below, only what is in default; one line counts the protocols without operation and the services with nothing to report, and a click shows them. The services are the TSA signer while the TSA is enabled (a warning while the CA certificate signs, since those tokens do not satisfy RFC 3161), the scheduler with its number of tasks and its last run, its pill pulsing when a reload brings a newer run, and, with the right to read settings, whether email, webhooks and auto-renewal are set up: a setting that is not configured is information, not an alert; email configured but disabled or incomplete, or webhooks with none active, show as alerts. A line under the card counts the lines that report a problem.
 
 ### Hierarchy
 At most ten authorities, whatever the installation holds, one column per root: the trees that issued most over 7 days come first, then the largest. A root gives its offline mark, its CRL and the cross-signing; each authority under it gives its CRL, its OCSP responder and its issuances over 7 days. An authority whose children are not all shown says how many are below, and the line under the title says how many are shown. Each authority opens its page; **Explore** opens the Certificate Authorities page.
@@ -39,7 +41,7 @@ The expirations to come over 30 days, 90 days or a year, counted in UTC days. On
 A ring gives the average compliance score out of 100 with its grade, and a bar the grades A+ to F with their counts; the score, its grades and the gauges count the same certificates. Then one gauge per rule over the active certificates: RSA keys of at least 3072 bits, server validity of 398 days at most, safe signature hash, complete chain, private key kept in UCM. Each gauge gives the share that conforms and the count (22/211), the gap counted under its name, and its state as an icon: conform, to watch (90% and more conform), major gap; the private key is information only. A rule opens the certificate list filtered on its gaps.
 
 ### Latest operations
-The most recent operations on a timeline grouped by day (today, yesterday, then the date), one line each with the icon of its family, the operation, the object, who did it and the time; the exact date shows when pointing at it. Successive sign-ins of one user fold into one line, such as 5 sign-ins by admin, with their time span. Without **read:audit** you only see your own operations; with it, the object opens the Audit Logs page searched on that operation and **See all** opens the whole trail. **All**, **PKI** and **Access**, at the top of the card, keep every operation, the PKI operations only, or the sign-ins and account changes only; a filter that keeps nothing says so in one line.
+The most recent operations on a timeline grouped by day (today, yesterday, then the date), one line each with the icon of its family, the operation, the object, who did it and the time; the exact date shows when pointing at it. Successive sign-ins of one user fold into one line, such as 5 sign-ins by admin, with their time span. Without **read:audit** you only see your own operations; with it, the object opens the Activity page searched on that operation and **See all** opens the whole trail. **All**, **PKI** and **Access**, at the top of the card, keep every operation, the PKI operations only, or the sign-ins and account changes only; a filter that keeps nothing says so in one line.
 
 ### Issuances by source
 The certificates issued and renewed per UTC day over 7, 30 or 90 days, stacked by source: ACME, SCEP, EST, WSTEP, import and manual, WSTEP and import hatched in the colour of a neighbour. Above the chart, the total of the period, its gap with the period before and the share issued through a protocol. Pointing at a day, or focusing the chart and pressing the arrow keys, gives its figures per source; picking a day opens the Certificates page on the certificates created that day (a renewal that kept its certificate counts in the chart, not in that list). A period without any issuance shows a sentence instead of an empty chart.
@@ -60,13 +62,13 @@ The menu of a card with a chart (Automation health, Expiry horizon, Issuances by
 Every figure that has a list opens the Certificates page filtered to exactly the certificates it counts. The filter appears as a chip above the table; remove it with its x. An interval picked on the expiry horizon or on the issuances (a day, a week) reads as one chip giving its dates, whose x removes both bounds.
 
 ## Choosing and ordering the cards
-Pick the **Operator** preset (To handle, Automation health, Hierarchy, Expiry horizon) or the **Manager** preset (Compliance, Expiry horizon, Hierarchy, Latest operations) in the page header, or open **Cards** to tick the cards to show, move them up and down, or apply a preset (**All cards** shows every card in the initial order). The menu of a card hides it, the Cards button showing it again, or opens the same dialog. The order and the hidden cards are saved with your account and follow you across browsers; with every card hidden, the page says so and offers the Cards button.
+Open **Cards** to tick the cards to show, move them up and down, or apply a preset: **Operator** (To handle, Automation health, Hierarchy, Expiry horizon), **Manager** (Compliance, Expiry horizon, Hierarchy, Latest operations) or **All cards** (every card in the initial order). The menu of a card folds it at the foot of the page, where its title opens it again, hides it, or opens the same dialog. The order, the folded and the hidden cards are saved with your account and follow you across browsers; with every card hidden, the page says so and offers the Cards button.
 
 ## Quick actions
 The header offers **Issue**, which opens the certificate form, to who may issue certificates.
 
 ## Refreshing
-Cards load when the page opens and reload on their own, without leaving the page, when certificates or CAs change, when the live link comes back and when you return to the tab; the refresh button of the header reloads them all at once. While the live link is down they reload once a minute. A card that could not read says why (the status and the request) and offers **Retry**, and **View the log** for who may read it. The connection icon in the top bar shows the state of the live link, and the status bar at the bottom shows the version and whether the service answers.
+Cards load when the page opens and reload on their own, without leaving the page, when certificates or CAs change, when the live link comes back and when you return to the tab; the refresh button of the header reloads them all at once. While the live link is down they reload once a minute. A card that could not read says why (the status and the request) and offers **Retry**, and **View the log** for who may read it. The foot of the side menu shows the version, whether the service answers, and an icon while the live link is lost.
 `
   },
 
@@ -97,7 +99,7 @@ The tabs under the title count the CAs (All, Roots, Intermediates, Expired, then
 The default view. Each root that heads a hierarchy is drawn with its sub-authorities on its right, folded beyond the first level; a node gives its state, the number of its certificates and of its sub-authorities, and a dotted line joins a CA to the one that cross-certified it. A root without a sub-authority takes a single line, and the roots that have no certificate either fold into one group once there are many. The arrow keys move through the tree, right and left unfold and fold, and Enter or a click selects the CA.
 
 ### Side panel
-Beside the tree (under it on a phone) the selected CA shows its identity, its key, what it issued and its revocation: issuer, sub-authorities and cross-certificates are links that select them, the CRL gives its number, its publication and its next update (with a warning a day ahead), and the OCSP responder reads active or inactive. **View certificates** opens the certificate list on this CA, **Issue with this CA** opens the issue form on it (disabled, with the reason, when the CA cannot sign), **Download the chain** downloads its PEM chain, and **Other actions** holds export, CSR, revocation, taking offline, restore, template pins and deletion. The other details (constraints, extensions, fingerprints, PEM, metadata) are folded below. A CA opened from another page opens here.
+Beside the tree (under it on a phone) the selected CA shows its identity, its key, what it issued and its revocation: issuer, sub-authorities and cross-certificates are links that select them, the CRL gives its number, its publication and its next update (with a warning a day ahead), and the OCSP responder reads active or inactive. Under the name, a bar that stays in view while the panel scrolls starts with the main action: **Issue** opens the issue form on this CA, **Restore CA** takes its place when the CA is offline, **Upload certificate** while it awaits its certificate. **Certificates** opens the certificate list on this CA. **Other actions** (⋯) holds the rest: **Download the chain** (its PEM chain), export, CSR, duplication, revocation, taking offline, template pins and deletion. The other details (constraints, extensions, fingerprints, PEM, metadata) are folded below. A CA opened from another page opens here.
 
 ### List View
 Flat table with sortable columns, beside the side panel, 25 authorities a page (10, 50 or 100 on choice). A row carries one action (download the certificate) and a chevron that shows the CA in the panel. On a phone each CA is a card with the same facts and its chevron; a tap anywhere on it shows the CA.
@@ -114,7 +116,7 @@ A **Tag** is a free word on a CA (a client, a site, production, test) that sorts
 3. **Issuing CA**: an existing issuing CA under that root, or a new one; the first CRLs are produced
 4. **Check**: the pointers the issuing CA's certificate actually carries, and those of the certificates it will issue
 
-An intermediate's certificate copies its parent's pointers when it is signed, and nothing adds them afterwards: this is why the root's are turned on first. Each step saves on **Next**; closing keeps what was created, and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**.
+An intermediate's certificate copies its parent's pointers when it is signed, and nothing adds them afterwards: this is why the root's are turned on first. The button of each step says what it saves; closing keeps what was created, and a reopening picks it up. An HSM key, a CA signed by an external CA or advanced settings go to **Create CA**.
 
 ### Create Root CA
 1. Click **Create CA** and choose the root type in the dialog
@@ -169,7 +171,7 @@ Import existing CA certificates via:
 
 When importing without a private key, the CA can verify certificates but cannot sign new ones.
 
-A certificate that carries the subject and key of a CA already in UCM, under another issuer, is a cross-certificate and never replaces the CA's own certificate. On a self-signed root it is attached as a cross-certificate. On an intermediate, and when uploaded after **Renew via CSR**, the import is refused (409) and offers **Attach as cross certificate** or **Replace**; a root rollover (same issuer name, new key) replaces the certificate as a renewal does. Smart Import attaches one found next to a held root and lists it in the result; one it cannot attach is left out and reported as skipped.
+A certificate that carries the subject and key of a CA already in UCM, under another issuer, is a cross-certificate and never replaces the CA's own certificate. On a self-signed root it is attached as a cross-certificate. On an intermediate, and when uploaded after **Renew via CSR**, the import is refused (409) and offers **Attach as cross certificate** or **Replace**; a root rollover (same issuer name, new key) replaces the certificate as a renewal does. Smart Import attaches one found next to a held root and lists it in the result; one it cannot attach is left out and reported as skipped. A certificate with the name of a CA already in UCM but another key does not replace it: Smart Import adds it as a second CA, and an import through the API is refused (409).
 
 ## Exporting a CA
 
@@ -189,14 +191,19 @@ A cross-certificate carries a CA's subject and key under the signature of anothe
 In the CA details, **Cross certificates** lists them:
 - **Attach**: paste or pick a certificate issued by another CA for this CA's key (PEM or DER). Name or policy constraints it carries are reported.
 - **Cross-sign**: sign this CA's key with another CA held in UCM; choose the validity and the path length.
-- **Serve / Stop serving**: at most one per CA is served, in the default chain of TLS, PKCS#12, ACME, WSTEP, TSA and deployments, and by the AIA \`.cer\` and \`.pem\` URLs. A revoked, expired or not yet valid one is kept and exportable but never served.
-- **Export** and **Detach**.
+- **Serve / Stop serving**: at most one per CA is served, in the default chain of TLS, PKCS#12, ACME, WSTEP, TSA and deployments, and by the AIA \`.cer\` and \`.pem\` URLs. A revoked, expired or not yet valid one, one of a revoked CA or one whose key is compromised, is kept and exportable but never served.
+- **Revoke**: publishes it on the CRL and OCSP of the CA that issued it, when UCM holds that CA. This CA keeps its own certificate.
+- **Export** and **Detach**. Detaching only removes it from UCM: clients accept a cross-certificate that is still valid until it expires or is revoked.
 
 Exports and deploy bindings can pin another chain (**Chain to present** / **Chain variant**). The ACME server offers the other chains as alternates, selected by a client with \`--preferred-chain\`. Changes reach clients after the next issuance or deployment, and after the 24 hour cache of the AIA URLs.
 
 ### Repairing damaged records
 
 A bar under the CA statistics lists records an older import left behind: a duplicate record holding the cross-certificate of a root that is also held (**Convert to cross-certificate** moves its children and certificates to the root and deletes the duplicate), or a key shared by distinct certificates with no self-signed record (**Restore as primary** takes the self-signed certificate). Nothing is changed without a click. A self-signed root that was overwritten or deleted only comes back from a backup or through **Restore as primary**.
+
+## Replaced certificates
+
+Each time the certificate of a CA is replaced, UCM keeps the former one under **Replaced certificates**, in the CA details. Clients accept it until it expires, unless you revoke it with **Revoke**.
 
 ## Private Keys
 
@@ -207,7 +214,7 @@ Private keys are stored in the UCM database, encrypted under the master key that
 
 ## Chain Repair
 
-If parent-child relationships are broken (e.g., after import), use **Chain Repair** to automatically rebuild the hierarchy based on Issuer/Subject matching. Its strip shows by itself while a CA is orphaned, a record waits for its repair or a repair runs; otherwise the **Chain Repair** button of the page head opens it.
+If parent-child relationships are broken (e.g., after import), use **Chain Repair** to automatically rebuild the hierarchy based on Issuer/Subject matching. Its strip shows by itself while a CA is orphaned, a record waits for its repair or a repair runs; otherwise **Chain Repair**, in the ⋯ menu of the page head, opens it.
 
 ## Renewing a CA
 
@@ -219,13 +226,16 @@ An intermediate CA whose key is compromised or that is decommissioned is revoked
 
 1. Select the intermediate CA and click **Revoke CA**
 2. Choose the RFC 5280 reason (key compromise, CA compromise, cessation of operation, ...)
-3. Confirm: the revocation is permanent
+3. Look at **Other certificates of the same key**: the certificates the CA had before and its cross-certificates. A key compromise ticks every one UCM can revoke; for another reason, tick those you want. One marked **To revoke at** must be revoked by the CA it names
+4. Confirm: the revocation is permanent
 
 What happens next:
 - The CA's serial is published on the **parent CA's CRL** (regenerated immediately) and the parent's **OCSP responder** answers \`revoked\` with the reason
 - The revoked CA **can no longer sign** anything: certificates, CSRs, renewals, sub-CAs, and neither can the CAs below it
 - Certificates it issued are no longer trusted by clients that validate the chain; its own CRL and OCSP keep being served until the CA is deleted
 - Deleting the revoked CA keeps its entry on the parent's CRL until the certificate's original expiry
+- If other certificates of the key are still valid, a notice in the CA details names them, with **Revoke them**
+- When the parent cannot publish the revocation (offline, or its key not in UCM), the CA says so, with the cause and what to do
 
 > ⚠ A root CA cannot be revoked from UCM (self-signed: relying parties remove it from their trust stores), and an intermediate signed by an external root is revoked at that root. Its CRL can then be served from UCM (see Offline Mode).
 
@@ -237,6 +247,8 @@ Deletion is refused (409) while the CA has intermediate CAs, has issued certific
 
 In the list view, tick several authorities and use **Delete** in the selection bar (delete:cas on every CA) to delete them in one action; **Export PEM** downloads their certificates. The sub-CAs are sent before their parents, so a root goes with the intermediates ticked with it. A report names each authority the server refused, with its reason.
 
+Deleting a CA whose key is in an HSM never destroys that key: it stays in the module, where it can still sign, and another CA can use it. To destroy it, delete it on the **HSM** page.
+
 ## HSM-backed CAs
 
 UCM can store a CA's signing key on an external Hardware Security Module instead of the local encrypted database. This is the recommended option for production Root and Intermediate CAs.
@@ -247,7 +259,7 @@ UCM can store a CA's signing key on an external Hardware Security Module instead
 - Centralized key custody across multiple PKI tools
 
 ### Prerequisites
-1. Open **HSM Management** and configure a provider (PKCS#11 / OpenBao / etc.)
+1. Open **HSM** and configure a provider (PKCS#11 / OpenBao / etc.)
 2. Verify the provider is **Active** and **Connected**
 
 ### Step by step
@@ -256,7 +268,7 @@ UCM can store a CA's signing key on an external Hardware Security Module instead
 3. In **Key Storage**, switch from *Local* to **HSM**
 4. Pick the HSM provider
 5. Choose a key mode:
-   - **Generate new key**: provide a label (letters/digits/_/-) and pick the algorithm (RSA-2048/3072/4096 or EC-P256/P384/P521, RSA-3072 by default; Brainpool on PKCS#11, ML-DSA on the providers listed under HSM Management)
+   - **Generate new key**: provide a label (letters/digits/_/-) and pick the algorithm (RSA-2048/3072/4096 or EC-P256/P384/P521, RSA-3072 by default; Brainpool on PKCS#11, ML-DSA on the providers listed under HSM)
    - **Use existing key**: pick an unused signing key already present on the HSM
 6. Submit. UCM creates the CA certificate and binds it to the HSM key.
 
@@ -274,27 +286,27 @@ This is the standard way to protect a Root CA between rare ceremonies, while kee
 
 ### Two modes
 
-**Password protected**: the private key stays in the UCM database, wrapped (PKCS#8) under a password you choose. To bring the CA back online, click **Restore** and re-enter the password. Fast and convenient; security depends on the password's strength and on UCM not being compromised.
+**Password protected**: the private key stays in the UCM database, wrapped (PKCS#8) under a password you choose. To bring the CA back online, click **Restore CA** and re-enter the password. Fast and convenient; security depends on the password's strength and on UCM not being compromised.
 
-**File exported**: the private key is exported as a password-encrypted PEM file that downloads once. The key is then **removed from the database**. To bring the CA back online, click **Restore**, upload the file and enter the password. This is the strongest option (true air-gap) but you are fully responsible for the file: lose it and the key is unrecoverable.
+**File exported**: the private key is exported as a password-encrypted PEM file that downloads once. The key is then **removed from the database**. To bring the CA back online, click **Restore CA**, upload the file and enter the password. This is the strongest option (true air-gap) but you are fully responsible for the file: lose it and the key is unrecoverable.
 
 ### Password rules
 The password follows the standard UCM password complexity policy: minimum length, mix of character classes, no trivial sequences. The same rules as user passwords.
 
 ### Step by step. Take offline
-1. Open the CA in the inspector
+1. Open the CA in the detail panel
 2. Click **Take offline**
-3. Read the explanation, click **Continue**
+3. Read until when the CRL of the CA holds. UCM cannot sign one while the CA is offline: once it has ended, clients that check revocation may refuse what the CA issued. If it ends before your next ceremony, or if there is none, choose 90, 180 or 365 days and click **Publish the CRL**. Then click **Continue**
 4. Pick a mode (*Password protected* or *File exported*)
 5. Enter the password twice
 6. Confirm. For *File exported*, the encrypted key downloads immediately: store it safely.
 
 ### Step by step. Restore
-1. Open the offline CA in the inspector
-2. Click **Restore**
+1. Open the offline CA in the detail panel
+2. Click **Restore CA**, under its name
 3. Enter the password
 4. For *File exported*: also select the previously downloaded key file
-5. Confirm. Signing operations resume immediately.
+5. Confirm. Signing operations resume immediately, and UCM signs the CRL of the CA at once if revocations were made meanwhile.
 
 ### Effect on operations
 | Operation | Online | Offline |
@@ -308,6 +320,58 @@ The password follows the standard UCM password complexity policy: minimum length
 | Delete CA | Allowed | Allowed |
 
 > ⚠ Offline-mode passwords are **not recoverable**. Store them in your password manager / vault before confirming. Lost password = unusable CA = full re-issuance of subordinate hierarchy.
+
+## Have the root trusted
+
+A device accepts the certificates of your PKI once it trusts your root. Install the root certificate only: never an intermediate, which the servers send, and never a private key.
+
+1. Open the root CA, then **Other actions** (⋯) › **Export**, and take the certificate in PEM. If a system asks for a \`.crt\` file, rename it
+2. Read the SHA-256 fingerprint in the details of the CA
+3. Compare it on each device before you accept. Give it by another way than the file: whoever makes a device trust another root can pass for any site
+
+### Windows
+- **One computer**, in a command prompt opened as administrator: \`certutil -addstore -f Root root.crt\`
+- **A domain**: in Group Policy Management, edit a policy linked to the computers, open **Computer Configuration › Policies › Windows Settings › Security Settings › Public Key Policies**, then import the file under **Trusted Root Certification Authorities**. The computers take it when they next refresh their policies, or at once with \`gpupdate /force\`
+
+Edge and Chrome read this store.
+
+### Firefox
+On Windows and macOS, recent versions accept the roots an administrator installed in the system. Elsewhere: **Settings › Privacy & Security › Certificates › View Certificates › Authorities › Import**, and tick the trust for websites. For many computers, use the \`Certificates\` policy of Firefox.
+
+### macOS
+Import the file in **Keychain Access**, keychain **System**, open the certificate, then **Trust › When using this certificate: Always Trust**. In a terminal:
+
+\`\`\`bash
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain root.crt
+\`\`\`
+
+### iPhone and iPad
+1. Open the file on the device, then install the profile it brings, in **Settings**
+2. Turn the root on in **Settings › General › About › Certificate Trust Settings**. Without this step it is installed but not trusted
+
+A root sent by a device management tool (MDM) needs no second step.
+
+### Android
+In **Settings**, search for **CA certificate** and install the file: the place depends on the brand. Chrome accepts it, but many applications ignore the roots a user adds.
+
+### Linux
+Debian and Ubuntu (the file must end in \`.crt\`):
+
+\`\`\`bash
+sudo cp root.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+\`\`\`
+
+RHEL and Fedora:
+
+\`\`\`bash
+sudo cp root.crt /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust
+\`\`\`
+
+Firefox, Java and some other programs keep a list of their own.
+
+> ⚠ A root is never revoked: when it is retired, or its key exposed, remove it from every device.
 
 ## CA/Browser Forum mode
 
@@ -361,9 +425,9 @@ Central management for all X.509 certificates. Issue new certificates, import ex
 - **To renew**: Will expire within 30 days
 - **Expired**: Past the "Not After" date
 - **Revoked**: Explicitly revoked, published in CRL
-- **Revoked chain**: Not revoked itself, but its issuing CA or a CA above it is revoked, or the CA chain loops: the chain no longer validates (RFC 5280). The list and the inspector mark it **CA revoked** beside its state, with the CA and its revocation date in the tooltip; the **Chain** tab warns first and marks that CA with its date and reason. Counted apart, out of Valid and To renew; an expired or revoked one keeps that state
+- **Revoked chain**: Not revoked itself, but its issuing CA or a CA above it is revoked, or the CA chain loops: the chain no longer validates (RFC 5280). The list and the detail panel mark it **CA revoked** beside its state, with the CA and its revocation date in the tooltip; the **Chain** tab warns first and marks that CA with its date and reason. Counted apart, out of Valid and To renew; an expired or revoked one keeps that state
 - **Orphan**: Issuing CA no longer exists in UCM
-- **Archived**: Superseded by a renewal or re-enrolment that kept the old record for history (SCEP, EST, WSTEP, ACME, OCSP responder)
+- **Archived**: A previous version of a renewed certificate, or a certificate a device renewed through its protocol (SCEP, EST, WSTEP, ACME, OCSP responder), kept for history
 
 ## Issuing a Certificate
 
@@ -393,8 +457,10 @@ Since v2.214, renewal updates the certificate **in place**:
 - Same record: **id, refid and creation date never change**: integrations keep their references
 - Same Subject and SANs; new serial number and validity period
 - Renew from the page generates a **new key**; the automatic renewal keeps the key
-- A certificate whose key UCM does not hold (SCEP, EST, WSTEP or ACME enrolment, import without the key) is refused (409): renew it through its enrollment protocol or sign a new request
-- The **superseded serial stays published on the CRL** (reason \`superseded\`) and answers \`revoked\` over OCSP until the old certificate's original expiry
+- A certificate whose key UCM does not hold (SCEP, EST, WSTEP or ACME enrollment, import without the key) is refused (409): renew it through its enrollment protocol or sign a new request
+- The certificate it replaces is not revoked by the renewal: it is kept, with its key, as a **previous version**. The window says what becomes of it: revoke it once the new one is deployed (the default when a deployment can prove it), after a number of days, now, or keep it until its end
+- When a policy submits revocations to approval, only an administrator may choose another than **Keep it until its end**: renew, then ask for the revocation of the previous version
+- **Once the new one is deployed** means one hour after every deployment sent it and its reload command succeeded. An HTTP target, or a deployment without a reload command, proves nothing: the previous version stays valid until its end. A paused deployment holds the revocation until it is enabled and delivered, or removed
 - \`renewed_at\` / \`renewed_times\` track the renewal history
 - A revoked certificate cannot be renewed (409): issue a new one instead
 - **Renew** asks for the validity of the new certificate as an amount and a unit (seconds, minutes, hours, days or years, 60 seconds at least), prefilled with the current duration; issuance policies and the CA's expiry still cap it
@@ -406,11 +472,13 @@ Since v2.214, renewal updates the certificate **in place**:
 
 1. Select the certificate → **Revoke**
 2. Choose a revocation reason (Key Compromise, CA Compromise, Affiliation Changed, Superseded, Cessation of Operation, Certificate Hold, etc.)
-3. Confirm the revocation
+3. Read what the revocation will change for this certificate (on the CRL, over OCSP or in UCM only, for good or not), then confirm
 
-Revoked certificates are published in the CRL on next regeneration.
+UCM signs the CRL of the issuing CA again at once. When clients cannot learn of the revocation yet (the CA is offline, or its CRL could not be signed), the message, the certificate and **To handle** say so, with the cause and what to do.
 
-A certificate obtained over ACME (by the ACME client, or by the proxy under an upstream account UCM holds) is also revoked at that CA, whether it is revoked alone, in bulk, by an approved request, as a user certificate, with the enrolment or user it belongs to, as the related member of a pair, or by its key at UCM's own ACME server. If the CA does not confirm, the revocation is kept owed and sent again by the renewal task until the CA confirms or the certificate expires; a hold stays in UCM, ACME having none. If no account of UCM can speak for it, the revocation stays local and a warning says to revoke it with the CA directly. The reason is sent when it is keyCompromise, affiliationChanged, superseded, cessationOfOperation or privilegeWithdrawn.
+The previous versions of the certificate that are still valid are revoked with it, unless you clear the box, which a policy that submits the revocation to approval does not allow. With the reason Key compromise, UCM never certifies the key again: the replacement needs a new key. The message then names the other certificates still valid on that key: revoke them too. CA compromise speaks of the key of the CA that issued the certificate.
+
+A certificate obtained over ACME (by the ACME client, or by the proxy under an upstream account UCM holds) is also revoked at that CA, whether it is revoked alone, in bulk, by an approved request, as a user certificate, with the enrollment or user it belongs to, as the related member of a pair, or by its key at UCM's own ACME server. If the CA does not confirm, the revocation is kept owed and sent again by the renewal task until the CA confirms or the certificate expires; a hold stays in UCM, ACME having none. If no account of UCM can speak for it, the revocation stays local and a warning says to revoke it with the CA directly. The reason is sent when it is keyCompromise, affiliationChanged, superseded, cessationOfOperation or privilegeWithdrawn.
 
 > ⚠ Revocation is generally permanent: except for **Certificate Hold** which can be removed.
 
@@ -418,7 +486,7 @@ A certificate obtained over ACME (by the ACME client, or by the proxy under an u
 
 If a certificate was revoked with the **Certificate Hold** reason, it can be restored to valid status:
 
-1. Open the revoked certificate in the inspector
+1. Open the revoked certificate in the detail panel
 2. The **Remove Hold** button appears in the action bar (only for Certificate Hold revocations)
 3. Click **Remove Hold** to restore the certificate
 4. The certificate returns to valid status, the CRL is regenerated, and the OCSP cache is updated
@@ -448,10 +516,10 @@ Export formats:
 **Deploy to a server**, in the ⋯ menu of a certificate's details or beside **Attach target** in its **Deployment** section (administrators), links the certificate to an SSH or HTTP target in four steps:
 1. **Target**: an existing target, or a new one
 2. **Access**: for SSH, UCM's public key and the command that authorizes it on the server, then a connection test; for HTTP, a test of the API
-3. **Files**: where the server receives the files; **Next** saves the deployment and queues the first delivery
+3. **Files**: where the server receives the files; **Queue the deployment** saves it and queues the first delivery
 4. **Delivery and renewal**: the first delivery, and what automatic renewal will do for this certificate; where that global setting is off and would renew it, a box turns it on for every certificate whose key UCM holds
 
-**Deploy a certificate**, in Settings › Deployment, opens the same assistant, which asks for the certificate at its third step.
+**Deploy a certificate**, in Enrollment › Deployment, opens the same assistant, which asks for the certificate at its third step.
 
 ## Hybrid Certificate Pairs (RFC 9763)
 
@@ -459,7 +527,7 @@ A hybrid pair links a classical certificate (**A**, RSA or EC) and a post-quantu
 
 - **Issuing**: tick **Issue a hybrid pair** in the Issue Certificate form (or send \`hybrid\` in \`POST /api/v2/certificates\`) to issue both from the same CA, with the same subject, names and validity. B copies A's extensions with its own key identifier and key usage, and asserts no key usage or EKU that A lacks. Under the ANSSI, BSI and EU ACM compliance profiles, ML-DSA-65 and ML-DSA-87 are accepted only as B: never alone, and ML-DSA-44 not at all
 - **Linking by request**: a CSR carrying a **relatedCertRequest** signed by A's key issues a B linked to A, through Sign CSR, ACME, EST or WSTEP. A must be held by UCM, valid, unrevoked, an end-entity certificate issued by a CA of this instance whose chain is valid now, and the request must be at most 7 days old. A newer certificate that names the same A takes over the pair, and the previous one leaves it. A certificate given inline in the request's location must be A; other locations are not fetched
-- **Revoking** either member, alone or in bulk, revokes the other unless **Also revoke the linked certificate** is unticked. Under a policy that requires approval, the pair goes together, and two different approval policies on the two members leave the revocation to an administrator. If the other member cannot be revoked, the answer says so (\`related_not_revoked\`) and it must be revoked separately. ACME revokeCert revokes only the certificate presented (RFC 8555)
+- **Revoking** either member, alone or in bulk, revokes the other unless **Also revoke the linked certificate** is unticked. Under a policy that requires approval, the pair goes together, and under two different approval policies on the two members a single request waits for the most demanding one. If the other member cannot be revoked, the answer says so (\`related_not_revoked\`) and it must be revoked separately. ACME revokeCert revokes only the certificate presented (RFC 8555)
 - **Renewing** either member, by hand, in bulk or automatically, renews both, and the new B names the new A: UCM holds both keys and renews the pair as one. A member renewed alone names only the certificate its original named: once that one is renewed since, revoked, archived or expired, the renewed member carries no relatedCertificate extension and leaves the pair, and the renewal says why (a warning after a renewal from this page, the audit log in every case). The other member also leaves the pair when one is deleted. A renewal is refused, and nothing changes, when the other member or the relatedCertificate extension cannot be read
 - **Exporting**: the **hybrid-bundle** format is a ZIP of both certificates, and of both private keys when the key is included; it is refused when neither certificate names the other any more
 
@@ -483,11 +551,11 @@ Star ⭐ important certificates to bookmark them. Favorites are listed in the co
 
 Tick two to four certificates in the list and click **Compare** in the selection bar to see them side by side in a detached window (a dialog on a phone): subject, issuer, validity, key algorithm and size, alternative names, key usages, fingerprints, serial number and the other extensions, one column per certificate. A line identical for all is merged into one cell marked *Identical*; a line that differs is marked by a stroke beside its label, and in a list (names, usages, extensions) **+** marks the element not every certificate has. **Show only the differences** hides the identical lines.
 
-**Detach into a window**, among the tools of the inspector, opens the certificate in a window over the page with the same sections and actions. Several windows stay open at once, even on other pages: drag one by its title bar, resize it by an edge or a corner, or use the move button at the start of its title bar with the arrow keys (Shift and the arrow keys resize). Its maximize button, or a double-click on the title bar, spreads it between the top bar and the status bar, and gives back its place and size the next time; the comparison window has the same button. The status bar lists the open windows to bring one back in front; the cross or Escape closes it.
+**Detach into a window**, in the options of the detail panel, opens the certificate in a window over the page with the same sections and actions. Several windows stay open at once, even on other pages: drag one by its title bar, resize it by an edge or a corner, or use the move button at the start of its title bar with the arrow keys (Shift and the arrow keys resize). Its maximize button, or a double-click on the title bar, spreads it over the page, beside the menu, and gives back its place and size the next time; the comparison window has the same button. The foot of the side menu lists the open windows to bring one back in front; the cross or Escape closes it.
 
 ## Bulk Actions
 
-Tick certificates in the list and use **Renew**, **Revoke** or **Delete** in the selection bar to act on all of them at once, through the same routes as Operations. Each button shows to whoever holds its right on at least one CA: write:certificates for Renew and Revoke, delete:certificates for Delete. **Revoke** asks for the reason and, when the selection holds a member of a hybrid pair, whether to revoke the other member too. These actions take the ticked rows only: once **Select all N results** is chosen they are disabled, and only the export takes every result.
+Tick certificates in the list and use **Renew**, **Revoke** or **Delete** in the selection bar to act on all of them at once, through the same routes as Import and export. Each button shows to whoever holds its right on at least one CA: write:certificates for Renew and Revoke, delete:certificates for Delete. **Revoke** asks for the reason and, when the selection holds a member of a hybrid pair, whether to revoke the other member too. These actions take the ticked rows only: once **Select all N results** is chosen they are disabled, and only the export takes every result.
 
 A confirmation names the selected certificates. When the server refuses some of them, a report lists each one with its reason, for example a valid certificate under a CA that publishes its revocations, which must be revoked before it can be deleted. The list is then read again and the selection cleared.
 
@@ -497,15 +565,15 @@ A confirmation names the selected certificates. When the server refuses some of 
 - **CA filter**: Show certificates from a specific CA
 - **CA tag filter**: Show certificates whose issuing CA carries a tag, its own or a parent's, or none (**No tag**, certificates of no known CA included); offered once a CA carries a tag
 - **Source filter**: Filter by how the certificate entered UCM (issued, imported, ACME, SCEP, etc.)
-- **Validation type filter**: DV, OV, IV, EV or none, the CA/Browser Forum type read from the certificate's own policy OID. The list marks that type after the name, as text (its tooltip gives the full name and the OID), and the inspector's heading beside the state; the filter is part of the address
+- **Validation type filter**: DV, OV, IV, EV or none, the CA/Browser Forum type read from the certificate's own policy OID. The list marks that type after the name, as text (its tooltip gives the full name and the OID), and the detail panel's heading beside the state; the filter is part of the address
 - **Template filter** (in the **Filters** dialog at the end of the toolbar, a chip once on): Find certificates **modified from template**: issued from a template but with the key type or validity explicitly overridden at request time. The divergent fields are listed on the certificate detail; the record is frozen at issuance
-- **Text search**: Search by subject, issuer, display name, comment or serial number (SANs are not searched); the search runs once you stop typing and says how many results it found
+- **Text search**: Search by subject, issuer, display name, comment, serial number or alternative name (DNS, IP, email, URI, UPN); the search runs once you stop typing and says how many results it found
 - **Saved filters**: the **Filters** dialog at the end of the toolbar saves the search, the state and the filters under a name in this browser, and applies a saved set again
 - **Export the list**: the export button of the toolbar exports every result, the selection bar's **Export…** the ticked certificates: in PEM, or their metadata in CSV or JSON. Once the whole page is ticked, **Select all N results** extends the selection to every result
 - **Sorting**: By name, expiry date, creation date, status
 - **Columns**: Common name, description, state, issuer, source, expiry and key algorithm by default; the **Columns** button adds the compliance grade, the hybrid link, the creation date and the comment
-- **Row actions**: Export on the row; the other actions in the inspector a click on the row opens: Export and Renew in its heading, Rename, Revoke, Delete and the rest in its ⋯ menu
-- **Inspector**: opens under the list, inside the page margins, or on its right from 1200 px wide; its place and size follow your account on every page. A certificate opened from another page (the search, an approval, an authority) comes here, in this inspector. Drag its edge or use the arrow keys on it to resize it, fold it to its tab strip, enlarge it. Open certificates stay as tabs; those that do not fit go into a +N menu. Its tabs are Overview, Chain, Extensions, History and PEM; History lists the dates of the record and, with read:audit, the latest 100 audit entries of this certificate
+- **Row actions**: Export on the row; the other actions in the detail panel a click on the row opens: Export and Renew in its heading, Rename, Revoke, Delete and the rest in its ⋯ menu
+- **Detail panel**: opens beside the list, or over it when the list would lose its main columns; another row takes its place. Its place and size follow your account on every page. A certificate opened from another page (the search, an approval, an authority) comes here, in this detail panel. Drag its edge or use the arrow keys on it to resize it, or enlarge it over the page. Its ⋯ menu puts it under the list, detaches it, or keeps the certificate open: those kept stand as tabs, and those that do not fit go into a +N menu. Its tabs are Overview, Chain, Extensions, History and PEM; History lists the dates of the record and, with read:audit, the latest 100 audit entries of this certificate
 
 ## Conformance linting
 
@@ -670,7 +738,7 @@ The resulting certificate appears in the Certificates page.
 What a request may carry is checked as on the issue form, and a refusal names its reason:
 - **Subject**: CN, O and OU at most 64 characters, L and ST 128, C a two-letter country code as a PrintableString (RFC 5280 appendix A)
 - **DNS names**: letters, digits and hyphens in dot-separated labels (no underscore), a wildcard only as the whole first label, no trailing dot, a last label not all digits, never an IP address. An internationalized name typed in the form is issued as its A-label (\`xn--\`)
-- **Names from the CN**: a request without SAN gets a DNS name from its CN only when the CN is in DNS name syntax (never \`John Doe\`); a single label such as \`intranet\` counts for a server or device certificate only, not for client, email or code signing, and an email (S/MIME) certificate gets none, even from a dotted CN such as \`john.doe\`; a host-like server CN that gives none is named in a notice, and a sub-CA gets none
+- **Names from the CN**: a request without SAN gets a DNS name from its CN only when the CN is in DNS name syntax (never \`John Doe\`); a single label such as \`intranet\` counts for a server or device certificate only, not for client, email or code signing, and an email (S/MIME) certificate gets none, even from a dotted CN such as \`john.doe\`; a host-like server CN that gives none is named in a notice, and a sub-CA gets none. The issue form follows the same rule for a server certificate
 - **Email in the subject**: a valid emailAddress is also added to the SAN as an email name, for every certificate type
 - **Key Usage**: a request without Key Usage gets its type's, as on the issue form (client, code signing and email included)
 - A parent CA with pathLen 0, or a name outside the CA name constraints, is refused with that reason; the dotted CN of an email certificate is checked as a DNS name only when the certificate also carries Server Auth
@@ -703,7 +771,7 @@ When signing via Microsoft CA, you can enroll on behalf of another user:
 For a certificate from a public or third-party CA, keep the key in UCM and send only the request:
 
 1. **Generate CSR** in UCM, then **Download CSR** and submit it to the external CA
-2. When the certificate comes back, import it on the Certificates page (**Import**, file or pasted PEM) or through **Operations → Smart Import**
+2. When the certificate comes back, import it on the Certificates page (**Import**, file or pasted PEM) or through **Import and export → Smart Import**
 3. UCM recognises the certificate by its public key, completes the pending CSR and keeps its private key: the certificate then exports with the key (PEM, PKCS#12, JKS) like any other
 
 The CSR moves from **Pending** to **History**. If the certificate must be installed elsewhere, **Download Private Key** on the pending CSR provides the key (requires the read:private_keys permission, like every direct key export).
@@ -770,7 +838,7 @@ When issuing a certificate or signing a CSR, select a template from the dropdown
 
 ## Windows Autoenrollment Flags
 
-Templates carry three opt-in flags used by the Windows autoenrollment protocols (XCEP/WSTEP, configured per realm under **Settings → Windows Autoenrollment**):
+Templates carry three opt-in flags used by the Windows autoenrollment protocols (XCEP/WSTEP, configured per realm under **Enrollment → Windows → Automatic enrollment**):
 
 - **Allow autoenrollment**: Advertise the template as \`autoEnroll=true\` in Certificate Enrollment Policy, so GPO/Kerberos-authenticated clients request it automatically at logon with no user action. Off by default: like real ADCS, a template can still be enrolled manually (MMC "Request New Certificate", \`certreq\`) without this, since Enroll and Autoenroll are separate permissions.
 - **Build subject from Active Directory**: For unattended GPO autoenrollment: derive the certificate's subject and SAN from the requester's AD object (via the AD Connector) instead of requiring the client to supply one. On the Kerberos endpoints a subject named in the request is ignored and computer accounts are refused; machine templates always take the computer's DNS name.
@@ -813,7 +881,7 @@ A template can add extensions UCM has no setting for. Each one is an **OID**, a 
 - Extensions UCM sets itself (key usage, EKU, names, key identifiers, CRL and OCSP pointers, policies, name constraints, qcStatements...) are refused: use their own settings
 - A client that does not recognise a **critical** extension must reject the certificate (RFC 5280, section 4.2). Leave it non-critical unless every relying party understands it
 
-The inspector lists such extensions for certificates and CAs on the Extensions tab, each with its OID, name when known, criticality and value; for a certificate, a button copies the whole value.
+The detail panel lists such extensions for certificates and CAs on the Extensions tab, each with its OID, name when known, criticality and value; for a certificate, a button copies the whole value.
 
 ## Copying Templates
 
@@ -881,6 +949,9 @@ The CRL schedule (per CA) sets how long each published CRL remains valid. Option
 - **Online CAs** should keep a short validity (days) so relying parties pick up revocations quickly
 - **Offline CAs** (typically a Root that cannot re-sign CRLs on schedule) are the intended use case for the long options: 90d up to 5y
 - A warning is shown past one year: relying parties may keep stale revocation data for the whole validity window
+
+### Revocations missing
+**Revocations missing** means that the CRL in service does not list a revocation UCM knows: clients still accept that certificate. The page says why and what to do. For a CA whose key is kept elsewhere, download the list of missing revocations, revoke them where the key is, then upload the new CRL. When the uploaded CRL cannot be read, UCM signs none: upload a newer complete one.
 
 ### CRL Numbers
 Every CRL carries a CRL number (RFC 5280 §5.2.3). A CA's base and delta CRLs share one increasing sequence, and no number is ever given to two CRLs, even when a revocation and the scheduler generate one at the same time.
@@ -972,6 +1043,8 @@ View all SCEP enrollment requests:
 - **Approved**: Successfully issued
 - **Rejected**: Denied by an administrator
 
+The details of a request list every name it asks for and, while a policy holds it, that policy and the names it covers.
+
 ### Configuration
 Configure the SCEP server:
 - **Enable/Disable**: Toggle the SCEP service
@@ -1005,15 +1078,12 @@ Off by default. Turned on, the profile gets its own registration authority (RA) 
 - **CA/Browser Forum mode**: the RA certificate is no certificate profile of the Baseline Requirements (BR 7.1.2), so it cannot be turned on for a profile whose CA is in the mode, and the preflight names a profile that already has it; SCEP without RA keeps serving
 
 ### Challenge Passwords
-The **Challenges of the authorities** view shows the challenge passwords. Devices must include a valid challenge password in their enrollment request to authenticate.
+The challenge password of a profile is in its detail; the one of the default profile, kept per CA, is in the detail of **Default profile** and under its CA in the **Settings**. Devices must include a valid challenge password in their enrollment request to authenticate.
 
-- **View password**: Show the current challenge for a CA
+- **View password**: Show the current challenge of the default profile
 - **Regenerate**: Create a new challenge password (invalidates the old one for new enrollments)
 
 A renewal (RenewalReq) signed by a certificate that the same endpoint (profile or global) issued is authenticated by that certificate: its challenge password is not checked, so a regenerated secret does not stop enrolled devices from renewing (RFC 8894 §2.4). A certificate issued elsewhere, by another profile, ACME, EST or the UI, still needs the endpoint's challenge. An EC device still sends a password, which keys the encryption of its reply.
-
-### Information
-Displays the SCEP endpoint URL and integration instructions.
 
 ## SCEP Enrollment Flow
 
@@ -1082,14 +1152,190 @@ Intune-enabled profiles must have **Auto-Approve** on. Intune's enrollment flow 
 
   // ===================================================================
   acme: {
-    title: 'ACME',
+    title: 'ACME server',
     content: `
 ## Overview
 
-UCM supports ACME (Automated Certificate Management Environment) in two modes:
+UCM includes an ACME server (Automated Certificate Management Environment, RFC 8555): the ACME clients of your network obtain certificates signed by your CAs. The certificates UCM obtains from an outside authority are in the **Public certificates** chapter.
 
-- **ACME Client**: Obtain certificates from any RFC 8555-compliant CA (Let's Encrypt, ZeroSSL, HARICA, or custom)
-- **Local ACME Server**: Built-in ACME server for internal PKI automation with multi-CA support
+## Local ACME Server
+
+### Configuration
+- **Enable/Disable**: Toggle the built-in ACME server
+- **Default CA**: Select which CA signs certificates by default
+- **Terms of Service**: Optional title and Markdown text, served by UCM and linked from the directory
+
+### ACME Directory URL
+\`\`\`
+https://your-server:8443/acme/directory
+\`\`\`
+
+Clients like certbot, acme.sh, or Caddy use this URL to discover the ACME endpoints.
+
+### Local Domains (Multi-CA)
+Map internal domains to specific CAs. This allows different domains to be signed by different CAs.
+
+1. Click **Add Domain**
+2. Enter the domain (e.g., \`internal.corp\` or \`*.dev.local\`)
+3. Select the **Issuing CA**
+4. Enable/disable **Auto-Approve**
+5. Click **Save**
+
+### CA Resolution Order
+When an ACME client requests a certificate, UCM determines the signing CA in this order:
+1. **Local Domain mapping**: Exact match, then parent domain match
+2. **DNS Domain mapping**: The CA configured for the DNS provider
+3. **Global default**: The CA set in ACME server configuration
+4. **First available**: only when nothing above chose a CA, the first intermediate CA able to sign (private key, online, valid, not revoked), offered for issuance and free of limits (CA/Browser Forum mode, name constraints, an extended key usage without server authentication); without one, the first CA able to sign, a root included
+
+A CA chosen by a domain mapping or as the default that cannot sign (deleted, without its private key, offline or revoked) refuses the order: no other CA signs instead.
+
+### EAB Credentials (Server-side)
+When UCM is the ACME server (or proxy), you can require **External Account Binding**: clients must present a pre-issued kid + HMAC key to register an account. Issue and revoke credentials from **ACME → EAB Credentials**.
+
+Each credential can be restricted to the **domains it may request certificates for**:
+- \`*\`: any domain (the default for new and pre-existing credentials)
+- \`*.example.com\`: the domain and all its sub-domains
+- An explicit list of domains
+- An **empty list blocks issuance entirely** for that credential
+
+Restrictions are enforced on new-order and new-authz, on both the built-in ACME server and the proxy. They are only meaningful when **EAB is required**: otherwise clients can simply register without a credential.
+
+Each credential can also be limited to **validation types** (DV, OV, IV, EV, or *No type* for a certificate without a CA/Browser Forum policy), read from the template bound to the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA's own policy with its CPS when it is a reserved OID, and to **ACME profiles**. **Issuance limits** count the certificates issued to the accounts bound to the credential over a sliding window, from 1 second to 10 years, for every type or one (for example 10 DV every 10 minutes and 5 OV every 5 hours); every limit applies. A type or profile left out refuses new-order with \`unauthorized\`; a limit reached refuses new-order and finalize with \`rateLimited\` and a Retry-After that says when the order may succeed. The list shows each limit with its use (\`3 / 10 in 10 minutes\`). These limits apply to the built-in ACME server only.
+
+### Devices (Apple attestation)
+**ACME → Devices** lets listed Apple devices obtain a certificate for a key their hardware protects (IETF draft *device-attest-01*). Off by default.
+
+1. Choose the issuing CA, and an ACME profile if 90 days of client authentication do not suit, then turn the service on
+2. Add the devices: serial number or UDID exactly as the device shows it, case included, and the name its certificates carry
+3. Put the device directory URL in the ACME certificate payload of your MDM, with the values listed under **Values for the Apple profile** (**Settings**), and the root CA of the TLS certificate of UCM in the same profile
+
+- A device enrolled by User Enrollment, whose attestation holds neither serial number nor UDID, cannot be identified and is refused
+- A device missing from the list learns it only after its attestation is verified; the refusal and its number are in the audit log
+- Two certificates of one device live side by side: neither is revoked by the other
+- Removing or disabling a device refuses its new and open orders and revokes nothing by itself
+
+### Accounts
+View registered ACME client accounts:
+- Account ID and contact email
+- Registration date
+- Number of orders
+
+### History
+Browse the certificates issued through ACME:
+- Common name
+- Status
+- Issuer
+- Expiry date
+- Source
+
+### Requested dates
+An order may carry \`notBefore\` and \`notAfter\` (cert-manager with a \`duration\`, lego \`--not-after\`). The certificate is issued with exactly those dates, or the request is refused as \`malformed\`: a window longer than the profile's validity (15 minutes of clock skew aside), outside the issuing CA's validity, or already past. A window longer than a policy's maximum validity is refused at finalize as \`malformed\` and the order becomes invalid; one ending past a key type horizon is refused as \`badCSR\` and the order stays ready for a CSR with another key. Without them the profile's validity applies.
+
+### Revocation
+A client revokes with its account key or with the certificate's own key, and the certificate it sends must match the stored one byte for byte: a serial number alone is never enough. An account holding valid, unexpired authorizations for every name and IP address of a certificate this ACME server issued may revoke it too, whoever ordered it; authorizations granted by auto-approval do not count. Only an RSA or EC P-256, P-384 or P-521 key can sign an ACME request, so an ML-DSA, EdDSA or Brainpool certificate is revoked with the account that ordered it; UCM says so in the refusal.
+
+## IP Address Certificates (RFC 8738)
+
+The local ACME server can issue certificates for **IP addresses** (IPv4 and IPv6), not only DNS names. This is useful for internal services, appliances, and hosts addressed directly by IP.
+
+### Ordering an IP certificate
+Use the \`ip\` identifier type in the ACME order:
+\`\`\`json
+{
+  "identifiers": [
+    { "type": "ip", "value": "192.0.2.10" },
+    { "type": "ip", "value": "2001:db8::1" }
+  ]
+}
+\`\`\`
+Mixed DNS + IP orders are also supported.
+
+### Validation
+- **HTTP-01** and **TLS-ALPN-01** are the only challenges offered for IP identifiers. **DNS-01 is forbidden** for IPs by RFC 8738.
+- **HTTP-01** connects directly to the IP (IPv6 literals are bracketed, e.g. \`http://[2001:db8::1]/...\`).
+- **TLS-ALPN-01** uses the reverse-DNS form of the IP (\`in-addr.arpa\` / \`ip6.arpa\`) as the SNI hostname.
+
+- **TLS-ALPN-01** requires the validation certificate's SubjectAltName to hold exactly the validated name or IP, nothing else.
+
+### Issued certificate
+The signed certificate contains an **iPAddress** SubjectAltName entry for each validated IP. The CSR may also put one of the order's IP addresses in its common name.
+
+> 💡 Internal addresses (RFC1918, loopback) validate out of the box. UCM's primary deployment model. Cloud-metadata IPs remain blocked.
+
+## Persistent DNS Validation (dns-persist-01)
+
+The local ACME server supports **dns-persist-01** (draft-ietf-acme-dns-persist): validation through a **persistent** TXT record bound to the ACME account, renewals need no DNS writes.
+
+### Setup
+1. Enable it under **Settings → Persistent DNS Validation** (off by default).
+2. Create the record once:
+\`\`\`
+_validation-persist.app.example.com. IN TXT "ca.example.com; accounturi=https://ca.example.com/acme/acct/<id>"
+\`\`\`
+The challenge object advertises the expected \`accounturi\` and \`issuer-domain-names\`.
+
+### Options
+- \`policy=wildcard\`: also authorizes wildcard certificates and subdomains of the validated name (a record on a parent domain covers its children)
+- \`persistUntil=<unix-timestamp>\`: stops new validation attempts after that time
+
+> ⚠️ The record grants issuance capability to the ACME account key for as long as it exists: delete the TXT record to revoke it.
+
+## Using certbot
+
+\`\`\`
+# Register account (Let's Encrypt: default)
+certbot register --agree-tos --email admin@example.com
+
+# Register with custom ACME CA + EAB
+certbot register \\
+  --server 'https://acme.zerossl.com/v2/DV90' \\
+  --eab-kid 'your-key-id' \\
+  --eab-hmac-key 'your-hmac-key' \\
+  --agree-tos --email admin@example.com
+
+# Request certificate with ECDSA key
+certbot certonly --server https://your-server:8443/acme/directory \\
+  --standalone -d myserver.internal.corp \\
+  --key-type ecdsa --elliptic-curve secp256r1
+
+# Renew
+certbot renew --server https://your-server:8443/acme/directory
+\`\`\`
+
+## Using acme.sh
+
+\`\`\`
+# Default (Let's Encrypt)
+acme.sh --issue -d example.com --standalone
+
+# Custom ACME CA with EAB and ECDSA
+acme.sh --issue \\
+  --server 'https://acme-v02.harica.gr/acme/TOKEN/directory' \\
+  --eab-kid 'your-key-id' \\
+  --eab-hmac-key 'your-hmac-key' \\
+  --keylength ec-256 \\
+  -d example.com --standalone
+\`\`\`
+
+> ⚠ For internal ACME, clients must trust the UCM CA. Install the Root CA certificate in the client's trust store.
+
+## Renewal Information (ARI, RFC 9773)
+
+The local ACME server advertises \`renewalInfo\` in its directory and serves a per-certificate **suggested renewal window**.
+
+- Window centered before expiry → renewals spread over time
+- Revoked certificate → window in the past (renew now)
+- Unauthenticated GET on \`/acme/renewalInfo/<certID>\`
+- ACME proxy: the upstream CA's window is relayed with its Retry-After for a certificate issued through the proxy; computed locally when the CA has none or does not answer
+`
+  },
+  acmeClient: {
+    title: 'Public certificates',
+    content: `
+## Overview
+
+UCM is also an ACME client: it obtains and renews certificates from any RFC 8555-compliant CA (Let's Encrypt, ZeroSSL, HARICA, or custom), and its proxy obtains them for your own clients. The certificates your CAs sign over ACME are in the **ACME server** chapter.
 
 ## ACME Client
 
@@ -1104,7 +1350,8 @@ Manage your ACME client configuration:
 - **Failed renewals** (v2.251): the order list shows the failure count and the last error; after 5 failed scheduled renewals an order is retried once a day. The **Automatic renewal** switch of a selected order stops or resumes its renewal
 - **Orders list** (v2.251): every order is loaded, four pages at a time; a page still missing after its retries leaves a notice that the list is partial
 - **Compromised keys** (v2.251): a key revoked as compromised is refused (409) at the request and before any renewal opens an order
-- **Revocation at the CA**: A certificate obtained over ACME (by the ACME client, or by the proxy under an upstream account UCM holds) is also revoked at that CA, whether it is revoked alone, in bulk, by an approved request, as a user certificate, with the enrolment or user it belongs to, as the related member of a pair, or by its key at UCM's own ACME server. If the CA does not confirm, the revocation is kept owed and sent again by the renewal task until the CA confirms or the certificate expires; a hold stays in UCM, ACME having none. If no account of UCM can speak for it, the revocation stays local and a warning says to revoke it with the CA directly. The reason is sent when it is keyCompromise, affiliationChanged, superseded, cessationOfOperation or privilegeWithdrawn.
+- **Manual DNS**: the order shows the TXT record to create and waits, as long as the CA keeps the order open. Click **I have added the record** once it is there: UCM checks it, then carries the order to its certificate
+- **Revocation at the CA**: A certificate obtained over ACME (by the ACME client, or by the proxy under an upstream account UCM holds) is also revoked at that CA, whether it is revoked alone, in bulk, by an approved request, as a user certificate, with the enrollment or user it belongs to, as the related member of a pair, or by its key at UCM's own ACME server. If the CA does not confirm, the revocation is kept owed and sent again by the renewal task until the CA confirms or the certificate expires; a hold stays in UCM, ACME having none. If no account of UCM can speak for it, the revocation stays local and a warning says to revoke it with the CA directly. The reason is sent when it is keyCompromise, affiliationChanged, superseded, cessationOfOperation or privilegeWithdrawn.
 
 ### Custom ACME Server
 Use any RFC 8555-compliant CA, not just Let's Encrypt:
@@ -1116,9 +1363,9 @@ Use any RFC 8555-compliant CA, not just Let's Encrypt:
 | **HARICA** | \`https://acme-v02.harica.gr/acme/<token>/directory\` |
 | **Google Trust** | \`https://dv.acme-v02.api.pki.goog/directory\` |
 
-Set your CA's directory URL as the **ACME Directory URL** of its account in **Certificate Authorities (CA)**.
+Set your CA's directory URL as the **ACME Directory URL** of its account in **CA accounts**.
 
-### Certificate Authorities (CA)
+### CA accounts
 Manage every external CA account UCM registers with:
 
 - **Multiple accounts per CA allowed**: several accounts can share the same directory URL (e.g. two Let's Encrypt accounts with different contact emails for administrative separation, useful alongside dns-persist-01). The account row, not the URL, is the identity.
@@ -1131,7 +1378,7 @@ Manage every external CA account UCM registers with:
 Some CAs require EAB credentials to link your ACME account with an existing account at the CA:
 
 1. Register at your CA's portal to obtain **EAB Key ID** and **HMAC Key**
-2. Enter both values (**EAB Key ID**, **EAB HMAC Key**) on the CA account in **Certificate Authorities (CA)**
+2. Enter both values (**EAB Key ID**, **EAB HMAC Key**) on the CA account in **CA accounts**
 3. The HMAC key is base64url-encoded (provided by the CA)
 
 > 💡 EAB is required by ZeroSSL, HARICA, Google Trust Services, and most enterprise CAs.
@@ -1219,24 +1466,23 @@ ACME Proxy lets internal clients request certificates from a public CA (Let's En
 - Audit and tracking of all public certificate issuance
 
 ### Setup dialog
-**Set up the proxy**, in any view of the ACME client, sets up the proxy in four steps; each saves on **Next**, so closing keeps what was saved:
+**Set up the proxy** does it in four steps; the button of each says what it saves, so closing keeps what was saved:
 1. **DNS provider**: an existing provider, or a new one, created then tested
 2. **Domains**: each new zone is tested with that provider, then added
 3. **Upstream CA account**: an existing account, or a new one from a preset (Let's Encrypt, ZeroSSL, Google Trust Services, HARICA or another CA), tested, registered with the CA and put on the proxy
 4. **Clients**: the proxy directory URL and configurations to copy for certbot, acme.sh and Traefik
 
 ### Configuration
-1. Open **ACME**, view **Client settings**
-2. Scroll down to the **ACME Proxy** section
-3. Select an **Upstream CA account** from **Certificate Authorities (CA)** (Let's Encrypt, Actalis, ZeroSSL, custom directory URL, EAB)
-4. Click **Test Connection** to verify connectivity with the upstream CA
-5. Register the upstream account if needed (email + **Register Account**)
-6. UCM automatically registers an account on first proxy request if not already done
+1. Open **Public certificates**, view **ACME Proxy**
+2. Select an **Upstream CA account** from **CA accounts** (Let's Encrypt, Actalis, ZeroSSL, custom directory URL, EAB)
+3. Click **Test Connection** to verify connectivity with the upstream CA
+4. Register the upstream account if needed (email + **Register Account**)
+5. UCM automatically registers an account on first proxy request if not already done
 
 ### Dedicated proxy paths (multi-CA)
 Each external CA account can expose its own ACME proxy endpoint:
 
-1. Open the **Upstream CAs** view
+1. Open the **CA accounts** view
 2. Edit or create a CA account
 3. Enable **Expose via ACME proxy**
 4. Set a unique **Proxy path (slug)**: e.g. \`actalis-production\`, \`letsencrypt-staging\`
@@ -1292,7 +1538,7 @@ certbot certonly \\
   -d subdomain.example.com
 \`\`\`
 
-> 💡 The EAB credentials of the upstream CA account are separate from client EAB: they authenticate UCM with the upstream CA, not your clients with UCM. Set them on that account in **Certificate Authorities (CA)**.
+> 💡 The EAB credentials of the upstream CA account are separate from client EAB: they authenticate UCM with the upstream CA, not your clients with UCM. Set them on that account in **CA accounts**.
 
 > ⚠ Prerequisite: the domain (or a parent domain covering subdomains) must be configured in ACME Domains with a DNS provider. The proxy supports dns-01 only.
 
@@ -1338,176 +1584,6 @@ acme.sh --issue --dns dns_nsupdate --server https://ucm.example.com/acme/proxy/<
 
 > ⚠ Use the listener in the internal network only. Do not publish it on the internet.
 
-## Local ACME Server
-
-### Configuration
-- **Enable/Disable**: Toggle the built-in ACME server
-- **Default CA**: Select which CA signs certificates by default
-- **Terms of Service**: Optional title and Markdown text, served by UCM and linked from the directory
-
-### ACME Directory URL
-\`\`\`
-https://your-server:8443/acme/directory
-\`\`\`
-
-Clients like certbot, acme.sh, or Caddy use this URL to discover the ACME endpoints.
-
-### Local Domains (Multi-CA)
-Map internal domains to specific CAs. This allows different domains to be signed by different CAs.
-
-1. Click **Add Domain**
-2. Enter the domain (e.g., \`internal.corp\` or \`*.dev.local\`)
-3. Select the **Issuing CA**
-4. Enable/disable **Auto-Approve**
-5. Click **Save**
-
-### CA Resolution Order
-When an ACME client requests a certificate, UCM determines the signing CA in this order:
-1. **Local Domain mapping**: Exact match, then parent domain match
-2. **DNS Domain mapping**: The CA configured for the DNS provider
-3. **Global default**: The CA set in ACME server configuration
-4. **First available**: only when nothing above chose a CA, the first CA able to sign (private key, online, not revoked)
-
-A CA chosen by a domain mapping or as the default that cannot sign (deleted, without its private key, offline or revoked) refuses the order: no other CA signs instead.
-
-### EAB Credentials (Server-side)
-When UCM is the ACME server (or proxy), you can require **External Account Binding**: clients must present a pre-issued kid + HMAC key to register an account. Issue and revoke credentials from **ACME → EAB Credentials**.
-
-Each credential can be restricted to the **domains it may request certificates for**:
-- \`*\`: any domain (the default for new and pre-existing credentials)
-- \`*.example.com\`: the domain and all its sub-domains
-- An explicit list of domains
-- An **empty list blocks issuance entirely** for that credential
-
-Restrictions are enforced on new-order and new-authz, on both the built-in ACME server and the proxy. They are only meaningful when **EAB is required**: otherwise clients can simply register without a credential.
-
-Each credential can also be limited to **validation types** (DV, OV, IV, EV, or *No type* for a certificate without a CA/Browser Forum policy), read from the template bound to the ACME profile, else from the CA/Browser Forum mode of the CA, else from the CA's own policy with its CPS when it is a reserved OID, and to **ACME profiles**. **Issuance limits** count the certificates issued to the accounts bound to the credential over a sliding window, from 1 second to 10 years, for every type or one (for example 10 DV every 10 minutes and 5 OV every 5 hours); every limit applies. A type or profile left out refuses new-order with \`unauthorized\`; a limit reached refuses new-order and finalize with \`rateLimited\` and a Retry-After that says when the order may succeed. The list shows each limit with its use (\`3 / 10 in 10 minutes\`). These limits apply to the built-in ACME server only.
-
-### Devices (Apple attestation)
-**ACME → Devices** lets listed Apple devices obtain a certificate for a key their hardware protects (IETF draft *device-attest-01*). Off by default.
-
-1. Choose the issuing CA, and an ACME profile if 90 days of client authentication do not suit, then turn the service on
-2. Add the devices: serial number or UDID exactly as the device shows it, case included, and the name its certificates carry
-3. Put the device directory URL in the ACME certificate payload of your MDM, with the values listed under **Values for the Apple profile** (**Settings**), and the root CA of the TLS certificate of UCM in the same profile
-
-- A device enrolled by User Enrollment, whose attestation holds neither serial number nor UDID, cannot be identified and is refused
-- A device missing from the list learns it only after its attestation is verified; the refusal and its number are in the audit log
-- Two certificates of one device live side by side: neither is revoked by the other
-- Removing or disabling a device refuses its new and open orders and revokes nothing by itself
-
-### Accounts
-View registered ACME client accounts:
-- Account ID and contact email
-- Registration date
-- Number of orders
-
-### History
-Browse the certificates issued through ACME:
-- Common name
-- Status
-- Issuer
-- Expiry date
-- Source
-
-### Requested dates
-An order may carry \`notBefore\` and \`notAfter\` (cert-manager with a \`duration\`, lego \`--not-after\`). The certificate is issued with exactly those dates, or the request is refused as \`malformed\`: a window longer than the profile's validity (15 minutes of clock skew aside), outside the issuing CA's validity, or already past. A window longer than a policy's maximum validity is refused at finalize as \`malformed\` and the order becomes invalid; one ending past a key type horizon is refused as \`badCSR\` and the order stays ready for a CSR with another key. Without them the profile's validity applies.
-
-### Revocation
-A client revokes with its account key or with the certificate's own key, and the certificate it sends must match the stored one byte for byte: a serial number alone is never enough. An account holding valid, unexpired authorizations for every name and IP address of a certificate this ACME server issued may revoke it too, whoever ordered it; authorizations granted by auto-approval do not count. Only an RSA or EC P-256, P-384 or P-521 key can sign an ACME request, so an ML-DSA, EdDSA or Brainpool certificate is revoked with the account that ordered it; UCM says so in the refusal.
-
-## IP Address Certificates (RFC 8738)
-
-The local ACME server can issue certificates for **IP addresses** (IPv4 and IPv6), not only DNS names. This is useful for internal services, appliances, and hosts addressed directly by IP.
-
-### Ordering an IP certificate
-Use the \`ip\` identifier type in the ACME order:
-\`\`\`json
-{
-  "identifiers": [
-    { "type": "ip", "value": "192.0.2.10" },
-    { "type": "ip", "value": "2001:db8::1" }
-  ]
-}
-\`\`\`
-Mixed DNS + IP orders are also supported.
-
-### Validation
-- **HTTP-01** and **TLS-ALPN-01** are the only challenges offered for IP identifiers. **DNS-01 is forbidden** for IPs by RFC 8738.
-- **HTTP-01** connects directly to the IP (IPv6 literals are bracketed, e.g. \`http://[2001:db8::1]/...\`).
-- **TLS-ALPN-01** uses the reverse-DNS form of the IP (\`in-addr.arpa\` / \`ip6.arpa\`) as the SNI hostname.
-
-- **TLS-ALPN-01** requires the validation certificate's SubjectAltName to hold exactly the validated name or IP, nothing else.
-
-### Issued certificate
-The signed certificate contains an **iPAddress** SubjectAltName entry for each validated IP. The CSR may also put one of the order's IP addresses in its common name.
-
-> 💡 Internal addresses (RFC1918, loopback) validate out of the box. UCM's primary deployment model. Cloud-metadata IPs remain blocked.
-
-## Persistent DNS Validation (dns-persist-01)
-
-The local ACME server supports **dns-persist-01** (draft-ietf-acme-dns-persist): validation through a **persistent** TXT record bound to the ACME account, renewals need no DNS writes.
-
-### Setup
-1. Enable it under **ACME → Local ACME → Persistent DNS Validation** (off by default).
-2. Create the record once:
-\`\`\`
-_validation-persist.app.example.com. IN TXT "ca.example.com; accounturi=https://ca.example.com/acme/acct/<id>"
-\`\`\`
-The challenge object advertises the expected \`accounturi\` and \`issuer-domain-names\`.
-
-### Options
-- \`policy=wildcard\`: also authorizes wildcard certificates and subdomains of the validated name (a record on a parent domain covers its children)
-- \`persistUntil=<unix-timestamp>\`: stops new validation attempts after that time
-
-> ⚠️ The record grants issuance capability to the ACME account key for as long as it exists: delete the TXT record to revoke it.
-
-## Using certbot
-
-\`\`\`
-# Register account (Let's Encrypt: default)
-certbot register --agree-tos --email admin@example.com
-
-# Register with custom ACME CA + EAB
-certbot register \\
-  --server 'https://acme.zerossl.com/v2/DV90' \\
-  --eab-kid 'your-key-id' \\
-  --eab-hmac-key 'your-hmac-key' \\
-  --agree-tos --email admin@example.com
-
-# Request certificate with ECDSA key
-certbot certonly --server https://your-server:8443/acme/directory \\
-  --standalone -d myserver.internal.corp \\
-  --key-type ecdsa --elliptic-curve secp256r1
-
-# Renew
-certbot renew --server https://your-server:8443/acme/directory
-\`\`\`
-
-## Using acme.sh
-
-\`\`\`
-# Default (Let's Encrypt)
-acme.sh --issue -d example.com --standalone
-
-# Custom ACME CA with EAB and ECDSA
-acme.sh --issue \\
-  --server 'https://acme-v02.harica.gr/acme/TOKEN/directory' \\
-  --eab-kid 'your-key-id' \\
-  --eab-hmac-key 'your-hmac-key' \\
-  --keylength ec-256 \\
-  -d example.com --standalone
-\`\`\`
-
-> ⚠ For internal ACME, clients must trust the UCM CA. Install the Root CA certificate in the client's trust store.
-
-## Renewal Information (ARI, RFC 9773)
-
-The local ACME server advertises \`renewalInfo\` in its directory and serves a per-certificate **suggested renewal window**.
-
-- Window centered before expiry → renewals spread over time
-- Revoked certificate → window in the past (renew now)
-- Unauthenticated GET on \`/acme/renewalInfo/<certID>\`
-- ACME proxy: the upstream CA's window is relayed with its Retry-After for a certificate issued through the proxy; computed locally when the CA has none or does not answer
 `
   },
 
@@ -1544,7 +1620,8 @@ The client presents a certificate during the TLS handshake. UCM validates the ce
 - **Strongest method**: cryptographic client identity
 - **Required for** \`/simplereenroll\`: the client must present its current certificate
 - **Port 8443**: when UCM terminates TLS, the handshake accepts certificates of the mTLS trusted CA (Settings → Security) and of the CAs below it only; to re-enroll certificates of an EST CA outside that branch, trust a CA above both (v2.252)
-- **Presented certificate**: for \`/simpleenroll\` and \`/serverkeygen\`, a certificate signed by the EST CA must be one it still holds: revoked, superseded or deleted certificates are refused (RFC 7030 §3.3.2). A certificate another CA of this server issued is refused once it or a CA above it is revoked, or once expired (v2.252); one from an authority this server does not hold is left to the TLS layer
+- **Presented certificate**: for \`/simpleenroll\` and \`/serverkeygen\`, a certificate signed by the EST CA must be one it still holds: revoked, superseded or deleted certificates are refused (RFC 7030 §3.3.2). A certificate another CA of this server issued is refused once it or a CA above it is revoked, once it expired, or once its renewal replaced it. The sign-in certificate of a disabled UCM account is refused. One from an authority this server does not hold is left to the TLS layer
+- **Names a certificate may request**: by default a client certificate obtains only the names it already carries, and no key usage it lacks. Choose **Any name** for devices that make their first enrollment with a manufacturer certificate (IDevID): any device certificate can then obtain a certificate for any name. A first enrollment that carries the EST password may ask for any name; a re-enrollment always keeps the names of its certificate
 - **tls-unique linking**: a CSR with a \`challengePassword\` must carry the \`tls-unique\` value of its TLS 1.2 connection to UCM (RFC 7030 §3.5), and is refused with 400 when the value differs or cannot be verified (TLS 1.3, a proxy in front); \`/csrattrs\` does not ask for one. \`ignore_challenge_password\`, set through \`PATCH /api/v2/est/config\`, skips the check for a client that puts a password there (v2.252)
 - **Depends on** proper TLS termination config (reverse proxy must pass \`SSL_CLIENT_CERT\` to UCM)
 
@@ -1609,9 +1686,9 @@ The private key comes as unencrypted PKCS#8 (\`application/pkcs8\`), protected b
 
 ## Endpoints
 
-The detail of an endpoint displays:
-- **Endpoint URLs**: Copy-paste ready URLs for each EST operation
-- **Enrollment Statistics**: total, successful and failed enrollments
+The page displays:
+- **Address**: the default address, one per CA label, and the ready-to-paste URL of each operation
+- **Activity**: certificates issued and requests refused, with the last operation and the last failure
 
 ## Integration Examples
 
@@ -1873,6 +1950,8 @@ In a user's details, administrators see that user's security keys and can disabl
 ### Deleting a User
 Deleting a user revokes the certificates they enrolled for mTLS (reason cessationOfOperation), then deletes them. A certificate the CA cannot revoke does not block the deletion: it stays valid, the warning and the audit log name it, and you revoke it under Certificates. If the deletion fails after some revocations, the message names the certificates already revoked: they stay revoked.
 
+The open approval requests of the user are cancelled; the decided ones stay, under the user's name.
+
 ### API Keys
 Each user can have multiple API keys for programmatic access. API keys inherit the user's permissions, a permission limited to some CAs on those CAs only. See the Account page for managing your own keys.
 
@@ -2035,7 +2114,9 @@ The account then sees only its CAs: lists, searches, counts, the overview, repor
     content: `
 ## Overview
 
-Reads back what UCM itself wrote, without shell access to the host. It is the log that explains a failure no record was ever created for: a SCEP enrolment refused during validation is rejected before a request row exists, so it appears here and nowhere else.
+The **System logs** tab of **Activity**, for administrators; **System Logs** in the search (Ctrl K) opens it too.
+
+Reads back what UCM itself wrote, without shell access to the host. It is the log that explains a failure no record was ever created for: a SCEP enrollment refused during validation is rejected before a request row exists, so it appears here and nowhere else.
 
 Lines are shown newest first, and every filter is applied on the server, so a filter never hides lines that were simply not fetched.
 
@@ -2076,7 +2157,7 @@ How many matching lines to return, from 100 to 5000. The footer says when older 
 
 ## Live logs
 
-Polls every five seconds. It clears the date window, which asks the opposite question, and is the quickest way to watch an enrolment or a renewal as it happens.
+Polls every five seconds. It clears the date window, which asks the opposite question, and is the quickest way to watch an enrollment or a renewal as it happens.
 
 ## Copy
 
@@ -2093,7 +2174,7 @@ Timestamps carry no offset of their own; they are the server's local time, and t
 
 ## Access
 
-Reading this log requires administrator rights. It is deliberately not audited: the audit trail is written to this same log, so recording every read would bury the lines the page exists to surface. The diagnostic bundle in **Settings → About** is audited, being a rare and deliberate act that leaves with a copy of the file.
+Reading this log requires administrator rights. It is deliberately not audited: the audit trail is written to this same log, so recording every read would bury the lines the page exists to surface. The diagnostic bundle in **Settings → Updates and about** is audited, being a rare and deliberate act that leaves with a copy of the file.
 `
   },
 
@@ -2112,7 +2193,7 @@ Each row shows the time (the day too when it is not today), the operation (its t
 - **Action**: the code as the server stores it
 - **IP address** and **Client** (user agent), when they were recorded
 
-When the entry names a certificate or an authority, **Inspect the certificate** (or **View the authority**) opens it in the inspector.
+When the entry names a certificate or an authority, **Inspect the certificate** (or **View the authority**) opens it in the detail panel.
 
 On a phone each entry is a card with the same facts: a tap anywhere on it, or on its arrow, opens the detail.
 
@@ -2166,11 +2247,10 @@ Every audit event is forwarded by default. Unchecking a category (Certificates, 
     content: `
 ## Overview
 
-System-wide configuration organized into tabs. Changes take effect immediately unless noted otherwise.
+System-wide configuration, one section per screen. A change is stored by the Save of its section; leaving with changes pending asks first.
 
 ## General
 
-- **Syslog hostname**: Sent as HOSTNAME in forwarded syslog messages; the machine hostname when empty
 - **Base URL**: Canonical HTTPS URL of the admin interface and API; other hostnames and IPs redirect to it. Password reset e-mails link to it, else to the server FQDN (\`UCM_FQDN\`); with neither, the login page hides Forgot password and the reset is refused
 - **Protocol Base URL**: Base URL written into CDP and OCSP addresses; use http:// to avoid TLS verification loops, or leave empty to use the Base URL
 - **HTTP Protocol Port**: Plain HTTP port that serves CDP and OCSP, and SCEP when its Serve on plain HTTP option is on; 0 disables it, a change needs a restart
@@ -2183,7 +2263,7 @@ System-wide configuration organized into tabs. Changes take effect immediately u
 - **Force Desktop Mode**: Disable responsive mobile layout
 - **Instance theme**: The family and mode of every account that chose none, and of the sign-in page: give a lab server a theme of its own and it is told from production at a glance. Changing it needs the write:settings permission
 
-## SMTP
+## E-mail and alerts
 
 Configure SMTP for email notifications (expiry alerts, user invitations):
 - **SMTP Host** and **Port**
@@ -2210,6 +2290,8 @@ When SMTP is configured, enable automatic certificate expiry alerts:
 - Toggle alerts on/off
 - Select warning thresholds (90d, 60d, 30d, 14d, 7d, 3d, 1d)
 - Run **Check Now** to trigger an immediate scan
+- **CA alert days before expiry**: the CAs have their own days, from 365 to 1. A CA is announced only at the days shorter than its lifetime, and the CAs due together share one message
+- An address the mail server refuses is told again at the next pass. **Check Now** names it
 - **Skip certificates issued over ACME**: leaves out the certificates issued by UCM's ACME server, which their clients renew; off by default
 
 ## Security
@@ -2219,10 +2301,10 @@ When SMTP is configured, enable automatic certificate expiry alerts:
 - Require uppercase, numbers, special characters
 
 ### Session Management
-- Session duration (hours, whatever the activity); the inactivity timeout is under General
+- Sign-out after inactivity (minutes), and session duration (hours, whatever the activity). A duration out of bounds that is already stored is read as the nearest accepted value, or as the default, and the system log names the setting
 
 ### Account Lockout
-- Max login attempts and lockout duration, under General: they lock the account, not the IP address
+- Max login attempts and lockout duration: they lock the account, not the IP address
 
 ### Admin Access Allowlist
 Limit the web interface and the management API to listed IP addresses and CIDR networks; PKI protocols stay reachable from anywhere. See the Security Settings guide.
@@ -2263,9 +2345,11 @@ A new installation creates the master key at its first start (in a container, on
 ## Backup
 
 ### Manual Backup
-Click **Create Backup** to generate a database snapshot. Backups include the certificates, CAs, keys and settings; the audit log and other history tables are not included.
+Click **Create Backup** to generate a database snapshot. It holds the certificates, CAs, the private keys UCM stores, the users and the settings. It does not hold the keys kept in an HSM, which stay in the module, nor the audit log and other history tables. Its password is typed twice: without it, the archive can never be opened.
 
 A manual backup runs on the server: the dialog shows its progress, can cancel it (no archive is kept) and offers the archive for download when it is ready; closing the dialog or reloading the page does not stop it. One manual backup runs at a time on the whole installation.
+
+The archives are kept on this server and are lost with it: download the ones you keep to another place.
 
 ### Scheduled Backup
 Configure automatic backups:
@@ -2274,7 +2358,7 @@ Configure automatic backups:
 - **Key derivation**: Automatic (Argon2id when available, PBKDF2 in FIPS mode), PBKDF2-HMAC-SHA256 or Argon2id. Archives written with Argon2id cannot be restored on an instance in FIPS mode
 
 ### Restore
-Upload a backup file to restore UCM to a previous state.
+**Restore from a file** takes a backup file and puts UCM back in its state. The report says what came back and what is left to do; the rest is folded.
 
 - Backups and restores share one lock: a restore is refused (409) while a backup runs, and a manual backup waits for a running restore
 - In HA mode, a restore from any node first has every node refuse writes (503) and leave the balancer's rotation until it ends; it is refused, naming the node, when a node does not acknowledge within 30 s. The nodes then restart one at a time, and each serves the restored state once restarted
@@ -2286,10 +2370,11 @@ Upload a backup file to restore UCM to a previous state.
 
 > ⚠ Restoring a backup replaces ALL current data.
 
-## Audit
+## Audit and log export
 
 - **Log retention**: Auto-cleanup old logs after N days
 - **Syslog forwarding**: Send events to a remote syslog server over TLS (RFC 5425), TCP or UDP
+- **Syslog hostname**: Sent as HOSTNAME in forwarded syslog messages; the machine hostname when empty
 - **Integrity verification**: Check the hash chain that links every audit entry; the chain is always on, there is nothing to enable
 
 ## Database
@@ -2360,7 +2445,8 @@ Configure HTTP webhooks to notify external systems on events:
 
 ### Supported Events
 - Certificate issued, revoked, renewed, expiring, expired, imported, deleted
-- CA created, updated, deleted
+- CA created, updated, deleted, expiring, expired
+- Automatic renewal failed, deployment failed
 - CSR submitted, approved, rejected
 - Template created, updated
 - ACME preflight, renewal failed, revocation failed
@@ -2385,8 +2471,21 @@ Tokens are stored encrypted and never returned in the UI.
 2. Enter the **URL** (HTTPS recommended; http:// is accepted)
 3. Select the **events** to subscribe to
 4. Choose **authentication type** and provide credentials (optional)
-5. Optionally set a **secret** for HMAC signature verification
-6. Click **Create**
+5. Optionally choose a **CA**: the webhook then receives the events of that CA only, and events tied to no CA are left out
+6. Optionally set a **secret** for HMAC signature verification
+7. Click **Create**
+
+### Custom payload
+When the receiving service expects its own fields, open **Custom payload** at the end of the form and write the JSON body it wants. Empty, the UCM body is sent.
+
+\`\`\`json
+{"title": "UCM: {{event}}", "desp": "{{summary}}", "tags": ["UCM"]}
+\`\`\`
+
+- \`{{event}}\`, \`{{timestamp}}\`, \`{{summary}}\` (one readable sentence, in English), \`{{data}}\` and any field of the event by its path: \`{{data.certificate.common_name}}\`
+- Between quotes a value is escaped and cannot break the body; \`{{data|json}}\`, without quotes, writes a whole JSON value
+- A field the event does not carry is empty, or \`null\` with \`|json\`
+- A template that would not give valid JSON is refused at the save; the test and the retries use the template, and the signature covers the body sent
 
 ### Testing
 Click **Test** to send a sample event to the webhook URL and verify it's reachable.
@@ -2401,7 +2500,7 @@ Opt-in, token-gated **\`/metrics\`** endpoint.
 
 ## Webhook delivery history
 
-Open the history (clock icon) on a webhook to see its deliveries.
+**View deliveries**, in the menu of a webhook, shows its deliveries.
 
 - **pending / delivered / failed** statuses with last HTTP code and error
 - **Retry** a delivery manually
@@ -2416,13 +2515,6 @@ Settings › Scheduler surfaces the background tasks.
 - Covers expiry, CRL, webhook delivery, backups, auto-renewal…
 - **Scheduler process** (v2.251): the tasks run in a process of their own, started with the service and restarted within seconds after a crash or a reload, so a long task delays neither requests nor workers. A warning shows when it has not reported for a while
 
-## Auto-renewal
-The auto-renewal settings drive the renewal scheduler.
-- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrolments with a server-generated key. Devices holding their own key renew through their protocol. Certificates issued by an approved request ("approval") are renewed once that source is ticked; the scheduler asks for a new approval only under a policy that governs renewals
-- **Awaiting approval**: a certificate whose renewal is queued for approval is left to that decision, as long as it can come before the certificate expires
-- **Renewed meanwhile**: a certificate an operator renewed during the batch is not renewed a second time; one deleted during the batch is skipped
-- **Run now**: runs a renewal pass at once and reports the expiring certificates it left alone, counted by reason: not yet in the last third of their lifetime, private key not held by the server, source not selected
-
 ## Scheduled backups
 
 Settings › Backup enables automatic backups.
@@ -2433,20 +2525,20 @@ Settings › Backup enables automatic backups.
 - Backups are **encrypted** with the backup password
 - **High availability**: the archives are stored in PostgreSQL, so every node lists them, with the node that wrote them, and downloads them; retention runs on the leader. They are lost with the database: download the ones you keep out of the cluster, and back PostgreSQL up with its own tools
 
-## Active Directory Connector
+## Updates and about
 
-UCM's own LDAP connection to Active Directory, independent of any LDAP provider configured under SSO. That one is for logging into UCM; this one is used for certificate-related AD lookups and works whether or not SSO is configured at all.
+- **System Information**, **Links & Resources** and the **Support UCM** link to Ko-fi. Administrators also see a dismissible Ko-fi card once per UCM version
+- **Check FIPS readiness** (admin:system): lists what FIPS mode would refuse on this instance (scrypt password hashes, Ed25519 authorities on a module without EdDSA, Argon2id backups, PostgreSQL without TLS, HMAC secrets under 14 bytes...), with a remedy for each. Nothing is changed. In FIPS mode its blockers are also written to the log at each start, one error line each with its remedy, and the service status carries them; UCM starts anyway and refuses each affected operation when it is used
+`
+  },
 
-- **Connectors**: One per directory (forest or domain), listed under Settings → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them, each a link to its editor
-- **Purpose**: Resolves a Kerberos machine or user principal to its AD object, so UCM can derive a certificate subject/SAN the same way a real Windows CA would
-- **Domain Controllers**: One per row, each by its own hostname, without port or scheme, tried in order: lookups fail over to the next one when a DC is down. A bare domain name fails certificate verification, since a domain controller certificate names only its own host
-- **LDAPS**: Toggle to use LDAP over SSL/TLS; **Verify SSL Certificate** validates the DC's certificate (optionally against a custom CA bundle when it isn't publicly trusted)
-- **Base DN** and **Bind DN / Password**: the domain's base DN, with its DC components (\`DC=corp,DC=example\`, which also names the Kerberos realm served) on a domain controller port (389 or 636, not a Global Catalog), and the service account used for lookups; Bind DN and password are both required while the connector is enabled
-- **Test Connection**: Verify connectivity and credentials before saving
-- **Health Check Interval**: Each domain controller is probed with a real bind at this interval; an unreachable one is skipped at enrollment time until it recovers. The verdict shows on the connector's row and against each DC
-- **Disabled connector**: A disabled connector looks nothing up, but its base DN still names the realm of the default profile as a last resort, when no enabled connector, SPN or keytab does
+  // ===================================================================
+  windows: {
+    title: 'Windows',
+    content: `
+## Overview
 
-The Certificate Enrollment Policy URLs to register in Group Policy are the same for every profile and are shown under Settings → Windows Autoenrollment.
+Windows machines and users get their certificates by themselves; UCM reads the directory they belong to, and can have a Microsoft CA sign.
 
 ## Windows Autoenrollment (XCEP/WSTEP)
 
@@ -2527,10 +2619,50 @@ On **Kerberos-authenticated issuance**, UCM embeds the requester's AD SID in the
 
 A certificate template can opt into **Build subject from Active Directory** (Templates → Enrollment): for unattended GPO autoenrollment, the subject and SAN are derived from the requester's AD object via the AD Connector instead of requiring the client to supply one, matching how a real ADCS template is configured for autoenrollment. On the Kerberos endpoints, the subject of such a template and of every machine template (Web Server, VPN, OCSP Signing types) always comes from Active Directory, whatever the request names: a machine template takes the computer's DNS name, is refused to a user account, and a "Build subject from Active Directory" template is refused to a computer. A template without either keeps the subject the client supplies, provided it configures its EKUs, and so does every template on the Username/Password endpoints, which have no directory identity to build one from. On the Kerberos endpoints a request matching no template gets its subject from Active Directory too: a computer's DNS name, a user's only when a template opted in, otherwise it is refused. Independently, **Allow autoenrollment** advertises the template as \`autoEnroll=true\` in Certificate Enrollment Policy so GPO/Kerberos-authenticated clients request it automatically at logon.
 
-## About
+## Active Directory Connector
 
-- **System Information**, **Links & Resources** and the **Support UCM** link to Ko-fi. Administrators also see a dismissible Ko-fi card once per UCM version
-- **Check FIPS readiness** (admin:system): lists what FIPS mode would refuse on this instance (scrypt password hashes, Ed25519 authorities on a module without EdDSA, Argon2id backups, PostgreSQL without TLS, HMAC secrets under 14 bytes...), with a remedy for each. Nothing is changed. In FIPS mode its blockers are also written to the log at each start, one error line each with its remedy, and the service status carries them; UCM starts anyway and refuses each affected operation when it is used
+UCM's own LDAP connection to Active Directory, independent of any LDAP provider configured under SSO. That one is for logging into UCM; this one is used for certificate-related AD lookups and works whether or not SSO is configured at all.
+
+- **Connectors**: One per directory (forest or domain), listed under Enrollment → Windows → Active Directory with its name, its realm, the domain SID that was read and its health. A Windows enrollment profile names the connector that serves its realm; a connector that profiles use cannot be deleted, and the refusal lists them, each a link to its editor
+- **Purpose**: Resolves a Kerberos machine or user principal to its AD object, so UCM can derive a certificate subject/SAN the same way a real Windows CA would
+- **Domain Controllers**: One per row, each by its own hostname, without port or scheme, tried in order: lookups fail over to the next one when a DC is down. A bare domain name fails certificate verification, since a domain controller certificate names only its own host
+- **LDAPS**: Toggle to use LDAP over SSL/TLS; **Verify SSL Certificate** validates the DC's certificate (optionally against a custom CA bundle when it isn't publicly trusted)
+- **Base DN** and **Bind DN / Password**: the domain's base DN, with its DC components (\`DC=corp,DC=example\`, which also names the Kerberos realm served) on a domain controller port (389 or 636, not a Global Catalog), and the service account used for lookups; Bind DN and password are both required while the connector is enabled
+- **Test Connection**: Verify connectivity and credentials before saving
+- **Health Check Interval**: Each domain controller is probed with a real bind at this interval; an unreachable one is skipped at enrollment time until it recovers. The verdict shows on the connector's row and against each DC
+- **Disabled connector**: A disabled connector looks nothing up, but its base DN still names the realm of the default profile as a last resort, when no enabled connector, SPN or keytab does
+
+The Certificate Enrollment Policy URLs to register in Group Policy are the same for every profile and are shown under Enrollment → Windows → Automatic enrollment.
+`
+  },
+
+  // ===================================================================
+  deployment: {
+    title: 'Deployment',
+    content: `
+## Overview
+
+Push certificates and CRLs to the servers that use them, and renew them before they expire.
+
+## Targets
+
+- **SSH/SFTP**: UCM writes the certificate, its chain and its key at the paths of each deployment, then runs its reload command
+- **HTTP API**: UCM sends a request whose body you write; the private key leaves only when the target allows it, over https
+- **Test connection** checks a target without sending anything. The other actions (edit, public key, delete) are in the menu at the end of its row
+- **Deploy a certificate** opens the assistant: certificate, target, paths, first delivery
+
+## History
+
+Each delivery with its target, its date and its result. A failed one gives its cause; **Retry** sends it again. Pending ones are retried by themselves, later and later.
+
+## Auto-renewal
+The auto-renewal settings drive the renewal scheduler.
+- **Sources**: the scheduler renews certificates whose private key the server holds: by default those issued from the form or a signed request ("manual"), and SCEP, ACME and EST enrollments with a server-generated key. Devices holding their own key renew through their protocol. Certificates issued by an approved request ("approval") are renewed once that source is ticked; the scheduler asks for a new approval only under a policy that governs renewals
+- **Awaiting approval**: a certificate whose renewal is queued for approval is left to that decision, as long as it can come before the certificate expires
+- **Renewed meanwhile**: a certificate an operator renewed during the batch is not renewed a second time; one deleted during the batch is skipped
+- **Failure**: one e-mail per failure, to the addresses set here or else to the recipients of the expiry alerts. The certificate stays in **To handle** until it is renewed, replaced, archived or revoked
+- **Previous version**: what becomes of the certificate a renewal replaces. By default it is revoked one hour after every deployment sent the new one and its reload command succeeded. An HTTP target, or a deployment without a reload command, proves nothing: the previous version stays valid until its end. A paused deployment holds the revocation until it is enabled and delivered, or removed
+- **Run now**: runs a renewal pass at once and reports the expiring certificates it left alone, counted by reason: not yet in the last third of their lifetime, private key not held by the server, source not selected
 `
   },
 
@@ -2621,7 +2753,7 @@ Each key carries the scope chosen at creation (**Full Access**, **Read Only**, *
 API keys, even Full Access ones, cannot read or change your profile, preferences, password, 2FA, security keys, mTLS certificates or sessions, nor reach your own account through the user administration actions: these need an interactive session.
 
 ### Instance management and source addresses
-The **Instance management** preset, offered to administrators, gives a key what a console watching several instances needs: \`read:instance\` (\`GET /api/v2/system/instance\`), \`read:settings\`, \`write:backups\` and \`write:updates\`, without \`admin:system\`. **Allowed source addresses** limits a key to IP addresses or CIDR networks: from any other address it is refused (403). Regenerating a key keeps its networks; a key created or regenerated by a limited key never reaches wider than that key, and one that had no networks takes them.
+The **Instance management** preset, offered to administrators, gives a key what a console watching several instances needs: \`read:instance\` (\`GET /api/v2/system/instance\`), \`read:settings\`, \`write:backups\` and \`write:updates\`, without \`admin:system\`. **Allowed source addresses** limits a key to IP addresses or CIDR networks: from any other address it is refused (403). Regenerating a key keeps its networks; a key created or regenerated by a limited key never reaches wider than that key, and one that had no networks takes them. The permissions, the source addresses and the expiry of a key are fixed when it is created: to change them, create another key.
 
 ### Revoking Keys
 **Revoke** on a key in use revokes it at once: requests with it are refused from then on. A revoked or expired key offers **Delete**, which removes it. The table lists the keys in use first, then the expired and revoked ones; it searches by name or prefix, sorts by any column and pages past ten keys.
@@ -2699,7 +2831,10 @@ To migrate from one UCM instance to another:
 2. Install UCM on the destination
 3. **Restore** the backup on the destination
 
-This preserves all data: certificates, CAs, keys, users, settings, and audit logs.
+The certificates, the CAs, the private keys UCM stores, the users and the settings move with the archive. These do not:
+- **The keys kept in an HSM**: connect the same module to the destination
+- **The audit log** and the other histories: the destination starts its own. Export the log you must keep before you remove the source (**Activity**, **Export the log**)
+- **The CRL of a CA whose key UCM does not hold**: upload it again
 `
   },
 
@@ -2756,7 +2891,7 @@ Parse and display certificate details:
 1. Paste a certificate, a fullchain or a PKCS#7 bundle in PEM, or choose a file (DER, PKCS#7, PKCS#12 without a password)
 2. Click **Decode**
 
-Shows: Subject, Issuer, SANs, validity, serial number, key usage, extensions, fingerprints.
+Shows: Subject, Issuer, SANs, validity, serial number, key usage, authority key identifier (with the issuer and serial number of the CA certificate when it carries them), fingerprints.
 
 Every certificate given is read, at most 32. The one decoded is the certificate that issues none of the others; the others are listed under it, its issuance path first (each one's issuer by name, a CA certificate chosen over another of the same name), then the rest in the order given. The list is not verified.
 
@@ -2939,6 +3074,9 @@ Each provider shows a connection status indicator:
 - **Connected**: HSM is reachable and authenticated
 - **Disconnected**: Cannot reach the HSM
 - **Error**: Authentication or configuration issue
+- **Suspended**: The module refused the PIN or the credentials. UCM stops using it at the first refusal, because many modules lock the PIN or erase their keys after a few of them. Edit the provider to give the new PIN, or choose **Retry**, which makes one attempt after a confirmation
+
+**Time limit per call** sets how long UCM waits for the module, 15 seconds by default and 120 at most. Past this time UCM gives the call up, tries again after a pause, and the rest of UCM goes on meanwhile.
 
 ## Key Management
 
@@ -2969,11 +3107,11 @@ The message gives the counts, the number of keys kept because a CA uses them, th
 ### Using HSM Keys
 When creating a CA, select an HSM provider and key instead of generating a software key. The CA's signing operations are performed on the HSM.
 
-An HSM key backs one authority, X.509 or SSH. Creating a CA on an HSM key needs the \`read:hsm\` permission besides \`write:cas\` (\`write:ssh_cas\` for an SSH CA), and a key a CA holds cannot be deleted.
+An HSM key backs one authority, X.509 or SSH. Creating a CA on an HSM key needs the \`read:hsm\` permission besides \`write:cas\` (\`write:ssh_cas\` for an SSH CA), and a key a CA holds cannot be deleted. Deleting the CA leaves its key in the module: delete the key here to destroy it.
 
 \`POST /api/v2/hsm/keys/{id}/sign\` answers \`409\` for a key an X.509 or SSH CA holds, or another row of the same token key: that key signs through its CA only, where a CA in the CA/Browser Forum mode checks first. The refusal is audited.
 
-> ⚠ Keys generated on an HSM cannot be exported. If you lose access to the HSM, you lose the keys.
+> ⚠ Keys generated on an HSM cannot be exported. If you lose access to the HSM, you lose the keys: a backup of UCM does not hold them, so back the module up with its own tools.
 
 > 💡 Use SoftHSM for development and testing before deploying with physical HSMs.
 `
@@ -2988,7 +3126,7 @@ An HSM key backs one authority, X.509 or SSH. Creating a CA on an HSM key needs 
 SSO allows users to authenticate using their organization's Identity Provider (IDP), eliminating the need for separate UCM credentials. UCM supports **SAML 2.0**, **OAuth2/OIDC**, and **LDAP**.
 
 ## Setup wizard
-**Configure**, on a protocol without a provider, opens a wizard in five steps: **Type** (a preset: Microsoft Entra ID, Google, GitHub or another OpenID Connect provider; SAML by metadata URL or by hand; Active Directory, OpenLDAP or another directory), **Exchange** (the values to declare at the provider and to copy from it; the provider is saved disabled), **Trial** (a real sign-in on that saved provider; for LDAP, a read of a named user and their groups), **Roles** (rules from the groups the trial received, the default role and account creation) and **Activation**. Each step saves on **Next**. **Resume setup**, on a disabled provider, reopens the wizard where it stood. Options the wizard does not carry stay in the full form (**Edit**).
+**Configure**, on a protocol without a provider, opens a wizard in five steps: **Type** (a preset: Microsoft Entra ID, Google, GitHub or another OpenID Connect provider; SAML by metadata URL or by hand; Active Directory, OpenLDAP or another directory), **Exchange** (the values to declare at the provider and to copy from it; the provider is saved disabled), **Trial** (a real sign-in on that saved provider; for LDAP, a read of a named user and their groups), **Roles** (rules from the groups the trial received, the default role and account creation) and **Activation**. The button of each step says what it saves. **Resume setup**, on a disabled provider, reopens the wizard where it stood. Options the wizard does not carry stay in the full form (**Edit**).
 
 ## SAML 2.0
 
@@ -3073,7 +3211,7 @@ A login opens the account bound to the IdP identifier: OIDC \`sub\`, SAML persis
 When a provider is deleted, its attachments are kept as orphans and the other providers of each account keep opening it: a provider created again for the same IdP (same issuer, entity ID, or LDAP server and base DN) takes them back at their next sign-in. Otherwise, and for attachments a restore could not place, use **Attach a provider** on each account.
 
 ### Role mapping rules
-- **At least one rule**: a user no rule matches is refused at every SSO sign-in (OIDC, SAML, LDAP), whether the account is new or already exists; a passkey or certificate sign-in is not checked
+- **At least one rule**: a user no rule matches is refused at every SSO sign-in (OIDC, SAML, LDAP), whether the account is new or already exists; a security key or certificate sign-in is not checked
 - **No rule**: every user the provider authenticates can sign in; new accounts get the **Default Role**
 - A rule that gives only a custom role: a new account gets the **Default Role** as its base role (viewer when None)
 - **Default Role: None** with no rule: nobody can sign in through the provider
@@ -3082,7 +3220,7 @@ When a provider is deleted, its attachments are kept as orphans and the other pr
 The **User Provisioning** section opens by itself and shows a warning when the provider has no rule.
 
 ### Diagnosing a refused sign-in
-A sign-in refused because no rule matches, or because the provider has no rule and no default role, is recorded in the **Audit Logs** as a failed login (quick filter **Failed Logins**). The entry gives the group values UCM read (at most 20, each cut at 64 characters) and where they were read: the ID token, UserInfo or both for OIDC, with the reason the ID token was not used; the attributes read for SAML; the group search base or \`memberOf\` for LDAP. When nothing was read through OIDC or SAML, it names the claims or attributes received that look like group lists, never their values: map one of them to \`groups\`. Then add a role mapping rule for one of the values, or set a default role. The refused user sees only the refusal message (no rule matched, or no default role and no role mapping rule), never the group values.
+A sign-in refused because no rule matches, or because the provider has no rule and no default role, is recorded in **Activity** as a failed login (quick filter **Failed Logins**). The entry gives the group values UCM read (at most 20, each cut at 64 characters) and where they were read: the ID token, UserInfo or both for OIDC, with the reason the ID token was not used; the attributes read for SAML; the group search base or \`memberOf\` for LDAP. When nothing was read through OIDC or SAML, it names the claims or attributes received that look like group lists, never their values: map one of them to \`groups\`. Then add a role mapping rule for one of the values, or set a default role. The refused user sees only the refusal message (no rule matched, or no default role and no role mapping rule), never the group values.
 
 ### Testing a sign-in
 **Test sign-in**, beside **Test Connection** on a saved OIDC or SAML provider, enabled or not, opens the IdP in a new window: sign in there with the identity to try. The IdP returns to the same redirect URI or ACS URL as a sign-in, and UCM runs the same checks and the same account decision. The provider screen then shows the identity and groups read, the verdict, the role, the account that would be opened or created and, for a refusal, its reason with the attributes to map to \`groups\`. Nobody is signed in and no account changes; the window only says the test is over. The test uses the saved provider (unsaved changes are announced, not sent); only the administrator who started it reads the result, for 10 minutes. The audit log records it as \`sso_sign_in_test\`, apart from sign-ins.
@@ -3210,7 +3348,7 @@ Behind a reverse proxy, set \`UCM_BEHIND_PROXY=1\` and list the proxy in \`UCM_T
 ## Two-Factor Authentication
 
 ### Enforcement
-Require all users to enable 2FA. Users who haven't set up 2FA will be prompted on their next login. A TOTP app or a registered security key satisfies it, at enrolment and at login. While it is enforced, TOTP can be turned off only if a security key remains, and the last key removed only if TOTP remains. A user whose key became their second factor keeps it when enforcement is lifted.
+Require all users to enable 2FA. Users who haven't set up 2FA will be prompted on their next login. A TOTP app or a registered security key satisfies it, at enrollment and at login. While it is enforced, TOTP can be turned off only if a security key remains, and the last key removed only if TOTP remains. A user whose key became their second factor keeps it when enforcement is lifted.
 
 ### Supported Methods
 - **TOTP**: Time-based one-time passwords (authenticator apps)
@@ -3222,7 +3360,7 @@ Require all users to enable 2FA. Users who haven't set up 2FA will be prompted o
 
 Let users log in with a client certificate instead of a password:
 
-- **Trusted CA**: The CA whose client certificates are accepted at login, and the default issuer when a user generates one. Any CA whose certificate is not revoked can be chosen, keyless or offline included: such a CA issues nothing, so its users upload certificates issued elsewhere (v2.248). It is the only trust anchor of the HTTPS port: a client certificate from its parent or from a sibling CA is refused at the TLS handshake, so trust a root to accept its whole hierarchy (v2.252)
+- **Trusted CA**: The CA whose client certificates are accepted at login, and the default issuer when a user generates one. Any CA whose certificate is not revoked can be chosen, keyless or offline included: such a CA issues nothing, so its users upload certificates issued elsewhere (v2.248). It is the only trust anchor of the HTTPS port: a client certificate from its parent or from a sibling CA is refused at the TLS handshake, so trust a root to accept its whole hierarchy (v2.252). To clear it, choose None and save: a CA named here cannot be deleted
 - **Require client certificate**: The HTTPS port then refuses every connection without a valid client certificate (the web UI, ACME, SCEP and EST clients, the TSA, Windows enrollment CEP/CES with Kerberos or password, the SSH KRL and setup scripts /ssh/krl and /ssh/setup, API keys that present none). The HTTP protocol port (CRL, OCSP, AIA, and SCEP over plain HTTP) stays open. It can be turned on only from an account holding a valid certificate issued by the trusted CA or by a CA under it (the browser must then also send the intermediate certificates)
 - Saved mTLS changes apply without a manual restart: the TLS listener reloads (in a cluster, the nodes restart one after another)
 - **Revoked issuer**: A client certificate issued under a revoked CA, at any level of its chain, opens no session and can be neither enrolled nor imported (v2.252). When that CA or a CA above it becomes revoked or on hold (in UCM, by its issuer's uploaded CRL, or by an import or a parent link that places it in such a chain), the sessions its client certificates had already opened are closed
@@ -3244,7 +3382,7 @@ Certificate policies define the rules and constraints enforced when certificates
 
 ## The list
 
-The policies are listed by priority, the order the server applies them in, and by name between equal priorities, with their scope, operations, priority, approval and state (**Applied** or **Disabled**); the chips filter by state, the search and the operation filter narrow the list. A name opens the policy in the inspector, with its properties, rules and approval; **Edit**, **Disable** or **Enable** ask for write:policies, **Delete Policy…** for delete:policies and a confirmation.
+The policies are listed by priority, the order the server applies them in, and by name between equal priorities, with their scope, operations, priority, approval and state (**Applied** or **Disabled**); the chips filter by state, the search and the operation filter narrow the list. A name opens the policy in the detail panel, with its properties, rules and approval; **Edit**, **Disable** or **Enable** ask for write:policies, **Delete Policy…** for delete:policies and a confirmation.
 
 ## Operations
 
@@ -3257,7 +3395,7 @@ The issue form, CSR signing and bulk signing, and the renewals an operator perfo
 Renewals by an operator, one or in bulk, and by the scheduler. Under a renewal policy that requires approval, the scheduler queues the renewal instead of performing it, and the approval re-signs the key the server holds.
 
 ### Revocation
-Revocations of certificates (one, in bulk, from the user certificates) and of intermediate CAs. Scoped by the issuing CA, the template and the DNS pattern; a CA's revocation is also held by the policies scoped on that CA, since every certificate it issued falls with it. The other rules do not apply. An ACME client cannot wait for a decision: its revocation is refused, and left to the operators. Removing an mTLS enrolment is refused until its certificate is revoked, whoever holds it; administrators bypass.
+Revocations of certificates (one, in bulk, from the user certificates) and of intermediate CAs. Scoped by the issuing CA, the template and the DNS pattern; a CA's revocation is also held by the policies scoped on that CA, since every certificate it issued falls with it. The other rules do not apply. An ACME client cannot wait for a decision: its revocation is refused, and left to the operators. Removing an mTLS enrollment is refused until its certificate is revoked, whoever holds it; administrators bypass.
 
 A policy created before operations existed keeps what it did: an issuance policy stays one, and a renewal or revocation type, never enforced, governs nothing until you choose its operations.
 
@@ -3286,15 +3424,18 @@ The \`allowed_signature_schemes\` rule, set through the API only (the policy for
 
 ### SAN Restrictions
 - **Max SANs**: Limit the number of DNS names in the SAN; IP, e-mail and URI entries are not counted. Over ACME, a DNS name the CN alone carries counts too (RFC 8555 §7.4)
-- **DNS Pattern**: Scopes the policy to the requests whose CN or DNS SANs match, label by label and ignoring case: \`*.company.com\` covers the names under company.com, \`company.com\` covers company.com as well. Other names are not refused: the policy does not apply to them
+- **DNS Pattern**: Scopes the policy to the requests with a CN or DNS SAN that matches (every CN counts when the subject has several), label by label and ignoring case: \`*.company.com\` covers the names under company.com, \`company.com\` covers company.com as well. A wildcard name counts as soon as it can stand for a covered name: \`*.company.com\` also falls under the pattern \`db.company.com\`. Other names are not refused: the policy does not apply to them
+- **Several names**: each DNS name falls under the first policy by priority that covers it, and the strictest approval governs. With one vote for \`*.sandbox.test\` and two for \`*.prod.test\`, a request for bob.sandbox.test and db.prod.test needs two. A policy without a DNS pattern covers every name no policy before it covers
+- **Approvals that do not combine** (two approval groups): a new request is refused, with the names to separate. Request a separate certificate for the names of each policy, or widen the pattern: \`*.example.com\` does not cover example.com, the pattern \`example.com\` covers both. A renewal without a new name is never refused for this: the policy asking for the most votes governs. Nor is a revocation, a hybrid pair, a CA or a certificate that cannot be read included. EST \`simpleenroll\` is a new request, and so is the renewal of an Intune device over SCEP
+- **Other names** (e-mail, UPN, IP, URI, CN in free text, or without a dot beside a DNS alternative name): they fall under the first policy without a DNS pattern, which governs when it asks for more but never refuses the request for them; the approver sees which names the policy does not cover
 
 ## Approval Workflows
 
 When **Require Approval** is enabled, certificate issuance is paused until the required number of approvers from the assigned group have approved the request.
 
 ### Configuration
-- **Approval Group**: Select a user group responsible for approvals. **Anyone allowed to approve (no group)** lets every user holding the approval permission vote; administrators can always vote
-- **Min Approvers**: Number of approvals required, from 1 to 10 (e.g. 2 of 3 group members). It cannot exceed the users who can approve: the active administrators, and the active users holding write:approvals on every CA or on the policy's CA, members of the group when one is chosen. An active policy needing more is refused when saved; when they are exactly as many, it is saved with a warning, since nobody approves their own request. A policy already stored that can no longer be approved (its group emptied since, for instance) shows **Cannot be approved** in the list and the inspector, with the number of users who can approve
+- **Approval Group**: Select a user group responsible for approvals. **Anyone allowed to approve (no group)** lets every user holding the approval permission vote; administrators can always vote. The group cannot be deleted while a policy names it
+- **Min Approvers**: Number of approvals required, from 1 to 10 (e.g. 2 of 3 group members). It cannot exceed the users who can approve: the active administrators, and the active users holding write:approvals on every CA or on the policy's CA, members of the group when one is chosen. An active policy needing more is refused when saved; when they are exactly as many, it is saved with a warning, since nobody approves their own request. A policy already stored that can no longer be approved (its group emptied since, for instance) shows **Cannot be approved** in the list and the detail panel, with the number of users who can approve
 - **Don't require approval for ACME renewals**: for a policy that governs issuance and not renewals. An ACME order is then issued without approval when it renews the newest certificate the same ACME account got from UCM's ACME server for the same names, CA and profile, with the same subject apart from the common name (CN), no added key usage and no dates asked for, while that certificate is valid, not revoked nor on hold, and in the last third of its lifetime or in the renewal window UCM announces for it (ARI, the earlier of the two; about the last 32 days of a 90-day certificate). A client that renews earlier is held, as is a first certificate. Each certificate exempts one order, every other matching policy requiring approval must have the option too, and the rules still apply. The audit log records each order let through (\`acme.order.approval_waived\`) with the policy and the previous certificate. Requests already waiting stay waiting
 - **Notifications**: e-mail when the policy refuses an operation (a rule broken) or holds one for approval. They go to the policy's notification addresses, else to its approvers (the members of its approval group, or every user who may approve). Each held request is reported once, with a link to it; the same refusal repeated, by an ACME client retrying for instance, once per hour. SMTP must be configured
 
@@ -3345,16 +3486,25 @@ Any single rejection immediately stops the request. The certificate will not be 
 The request was not decided within seven days. Expired requests must be re-submitted.
 
 ### Cancelled
-Its requester performed the action directly, or approved another request for the same target: nobody approves their own request, so it is closed without a vote.
+Its requester performed the action directly, or approved another request for the same target: nobody approves their own request, so it is closed without a vote. The open requests of a deleted account are cancelled too.
 
 ## Where requests come from
 Beyond the issue form, a policy that requires approval also queues:
-- **Sign CSR** and **bulk signing** from Operations: the approval performs the signing
+- **Sign CSR** and **bulk signing** from Import and export: the approval performs the signing
+- The creation of an **intermediate CA**, also from **Set up a PKI**, and **cross-signing**: both are issuances of the CA that signs. Nothing exists before the approval, and the key of a new CA is generated at that moment. A root CA signs itself, so no policy holds it
 - **Renew** and **bulk renew**: the approval performs the renewal; a renewal that could not be honoured (revoked certificate, key not held by the server) is refused at once instead of queued
 - **Revoke** (a certificate, in bulk, a user certificate, an intermediate CA) under a revocation policy: the approval revokes with the reason and invalidity date asked for, once checked again (a certificate renewed since the request is not revoked)
 - The **renewal scheduler**, under a renewal policy: it queues the renewal once, and the approval performs it as the scheduler would have
 
 Administrators bypass the queue on every path.
+
+## The names of a request
+The list, the overview, the bell and the e-mail give the main name, the name that brought the policy and how many more: \`bob.sandbox.test, db.prod.test +3\`. The details list every name, CN and alternative names of any type, first those the policy covers, marked. UCM reads them from what will be issued, never from what the request claims. They also give, when the request sets them, the template, the key type, the organization, the extensions and the exemption from the unique subject. When a second certificate goes with the first and you may not read it, they say so without its names.
+
+## What will be issued
+Before the decision, the detail and the decision window describe the certificate as its issuance would build it, the CSR, the type, the template and the options together. An intermediate CA is said first, with its levels and its name limits. OCSP response signing, code signing, time stamping, smart card logon and any usage stand out, as does a certificate whose revocation clients do not check. What UCM adds to every certificate (key identifiers, the addresses and the policy of the CA) is not listed.
+
+A renewal says whether it is identical to the certificate it renews, or what differs. When a template, a policy or the replacement of the CA changes what a waiting request would issue, the detail says what changed, the approvals already given no longer count and their authors may approve again. UCM signs nothing but what the approver read, and an approved request keeps the terms of its decision.
 
 ## Who decides
 
@@ -3366,6 +3516,7 @@ An administrator can always vote. Otherwise a user holding write:approvals, on e
 - Approving a request **already satisfied** closes it on the existing certificate; approving one of several requests for the same target closes the others as approved by you
 - Approving a request whose stored request, certificate or CA **no longer exists** closes it as rejected
 - A queued revocation whose certificate was **revoked directly** is closed as approved (cancelled when its requester revoked it); one whose certificate was **renewed** since is closed as rejected when approved; approved during a certificate hold, it makes the hold final with its reason
+- The approvals of an account **disabled or deleted** no longer count on open requests, even if it is enabled again. Its own open requests wait while it is disabled, and are cancelled when it is deleted. Decided requests stay, under the names of the time
 
 A closure as rejected notifies the webhooks as a rejection does; a closure as approved sends no webhook.
 
@@ -3374,17 +3525,17 @@ A request waits **seven days** for a decision. Past that it is closed as expired
 
 ## The queue
 
-Open requests are grouped by their deadline: **To handle within 48 h** and **Later**, each with its count. A request past its deadline is expired: it moves to **Recently handled** and can no longer be decided. A row gives what the request asks for and its subject, a pill naming its source (CSR, certificate, renewal, revocation, CA, ACME, EST, SCEP, WSTEP), who asked and when, the policy, the authority, and the deadline in short form above its exact date. A subject opens the request in the inspector, with its **Request** and **Log** sections.
+Open requests are grouped by their deadline: **To handle within 48 h** and **Later**, each with its count. A request past its deadline is expired: it moves to **Recently handled** and can no longer be decided. A row gives what the request asks for and its subject, a pill naming its source (CSR, certificate, renewal, revocation, CA, ACME, EST, SCEP, WSTEP), who asked and when, the policy, the authority, and the deadline in short form above its exact date. A subject opens the request in the detail panel, with its **Request** and **Log** sections.
 
 ## Approving a Request
 
-1. Click **Approve…** on its row, or in the inspector
+1. Click **Approve…** on its row, or in the detail panel
 2. Optionally give a reason: it is recorded with the decision
-3. Confirm: what the approval issued opens in its page, a certificate in the inspector of the Certificates page, a CA in the Authorities page
+3. Confirm: what the approval issued opens in its page, a certificate in the detail panel of the Certificates page, a CA in the Authorities page
 
 ## Rejecting a Request
 
-1. Click **Reject…** on its row, or in the inspector
+1. Click **Reject…** on its row, or in the detail panel
 2. Enter a **reason** of at least five characters (required): it is kept in the request's timeline; a rejection writes no audit log entry
 3. Confirm: the request is immediately stopped
 
@@ -3438,9 +3589,11 @@ Once approved, the archived key is released as a **password-protected PKCS#12** 
 
 An approval stands for a limited time, seven days by default. Past it the request reads **Expired** and the key is not released, not even to an administrator: open a new request on the certificate.
 
+A request opens one key: when the certificate is renewed meanwhile, it still gives the key it was made for.
+
 ## The queue
 
-The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**, each with the date its approval expires; closed requests (recovered, expired, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the inspector, with its **Request** and **Log** sections.
+The page lists the requests **to approve** (with dual control on, **to approve by another administrator**), then the keys **to recover**, each with the date its approval expires; closed requests (recovered, expired, rejected, cancelled) are folded under **Recently handled**. A row offers only what the server would accept from you: **Approve…** and **Reject…** with admin:key_recovery, never the approval of your own request while dual control is on; **Recover…** for the requester or an administrator of key recovery. Several requests can be approved or rejected together: each is decided in turn; one message says when all went through, otherwise the outcome lists them one by one. A rejection takes a reason of five characters at least, an approval an optional note; either stays with the decision. A certificate name opens the request in the detail panel, with its **Request** and **Log** sections.
 
 ## Requirements
 
@@ -3513,18 +3666,18 @@ The report includes visual elements: risk gauge bar, status distribution, compli
 
 ## The queue
 
-Scheduled reports are grouped by their next run: **Next run within 24 h**, then **Scheduled**. A row gives the report, its frequency and time in a pill (in your timezone; a weekly or monthly run that would fall on another day for you keeps its UTC time, said), the current figure when the certificate counters hold it (Expiring Certificates) or else its format, its recipients, and the next run in short form above its exact date. The reports without a schedule are folded under **Not scheduled**, each with **Download** and **Schedule…**.
+Scheduled reports are grouped by their next run: **Next run within 24 h**, then **Scheduled**. A row gives the report, its frequency and time in a pill (in your timezone; a weekly or monthly run that would fall on another day for you keeps its UTC time, said), the current figure when the certificate counters hold it (Expiring Certificates) or else its format, its recipients, and the next run in short form above its exact date. The reports without a schedule are folded under **Not scheduled** (unfolded while no report is scheduled), each with **Download** and **Schedule…**.
 
 ## Viewing a report
 
-A report's name opens it in the inspector:
+A report's name opens it in the detail panel:
 - **Report**: its schedule and the current figure: for Expiring Certificates, the counters' figure (the 30-day window of the overview, revoked certificates left out); for the other data reports, **Compute**; the inventory, expiring and revoked reports offer **See these certificates**
 - **Runs**: the server serves no run history; the schedule and the next run are what is known
 - **Preview**: **Generate** builds the report now and shows its rows (the first 200; the download holds them all)
 
 ## Downloading Reports
 
-**Download** on a row, or in the inspector, generates the report now in the format of its schedule: CSV by default, JSON when chosen, PDF for a template. Ticking several rows downloads them one after the other: one message when all went through, otherwise the outcome says which failed.
+**Download** on a row, or in the detail panel, generates the report now in the format of its schedule: CSV by default, JSON when chosen, PDF for a template. Ticking several rows downloads them one after the other: one message when all went through, otherwise the outcome says which failed.
 
 > 💡 CSV reports are easier for non-technical stakeholders. JSON is better for scripts and API integrations.
 
@@ -3537,15 +3690,15 @@ Every data report and every PDF template can be scheduled, each with its own fre
 **Daily**, **Weekly** (choose the day of week) or **Monthly** (choose the day of month). The scheduler runs in UTC: the time is typed in your timezone, as the queue shows it, and converted when saved; a weekly or monthly run whose day the conversion would change is typed in UTC, as the dialog says.
 
 ### Configuration
-1. Click **Schedule a report**, or **Schedule…** on a report folded under **Not scheduled**
+1. Click **Schedule a report**, or **Schedule…** on a report listed under **Not scheduled**
 2. Choose the content, the frequency and its day, the sending time (in your timezone) and, for a data report, the format (CSV or JSON)
 3. Give one or more recipients, separated by commas: without a recipient, nothing is sent
 4. Click **Schedule**
 
-Each scheduled report is attached to the email in its format: CSV or JSON for data reports, PDF for the PDF templates. **Change the schedule…** and **Suspend the schedule** are in the « ⋯ » menu of the inspector; ticking several rows suspends them together, in one update.
+Each scheduled report is attached to the email in its format: CSV or JSON for data reports, PDF for the PDF templates. **Change the schedule…** and **Suspend the schedule** are in the « ⋯ » menu of the detail panel; ticking several rows suspends them together, in one update.
 
 ### Test Send
-Before relying on a schedule, use **Send a test…** in the « ⋯ » menu of a report's inspector to send it to one email address. This verifies that SMTP is configured correctly and the report format meets your needs.
+Before relying on a schedule, use **Send a test…** in the « ⋯ » menu of a report's detail panel to send it to one email address. This verifies that SMTP is configured correctly and the report format meets your needs.
 
 > ⚠ Scheduled reports require SMTP to be configured in **Settings → Email**. Test send will fail if SMTP is not set up.
 
@@ -3604,8 +3757,9 @@ Run an analysis on demand with **Analyse now** in its dock, or let the scheduler
 
 ## Result Statuses
 
-- **In UCM**: The certificate's SHA-256 fingerprint matches a certificate in UCM's inventory
-- **Unknown to UCM**: Found on the network but not in the inventory: a candidate for bringing under management
+- **In inventory**: The certificate's SHA-256 fingerprint matches a certificate in UCM's inventory
+- **Not in inventory**: Found on the network but not in the inventory: a candidate for bringing under management
+- **Previous version**: The server still serves a certificate already renewed in UCM: install the new one there
 - **In error**: The endpoint answered but its TLS handshake or certificate failed (SNI rejected, unreadable certificate). A refused connection, a timeout, a DNS or network failure is not recorded
 
 ### Change Detection
@@ -3613,7 +3767,7 @@ When an endpoint presents a different certificate than the previous scan, the ch
 
 ## Filtering & Export
 
-- **State chips**: All, In UCM, Unknown to UCM, Expiring within 30 days, Expired, In error. The two expiry chips count and list the certificates ending within 30 days or already past their end date, rows in error left out
+- **State chips**: All, In inventory, Not in inventory, Expiring within 30 days, Expired, In error. The two expiry chips count and list the certificates ending within 30 days or already past their end date, rows in error left out
 - **Profile filter**: Restrict results to one scan profile
 - **Export**: Download, as CSV, the found certificates the search, state and analysis filters show
 - **Retry**: Re-scan individual error targets, or **Retry all errors** shown on the current page
@@ -3645,7 +3799,7 @@ UCM integrates with Microsoft Active Directory Certificate Services (AD CS) to s
 
 ## Setting Up a Connection
 
-1. Go to **Settings → Microsoft CA**
+1. Go to **Enrollment → Windows → Microsoft CA**
 2. Click **Add Connection**
 3. Enter the **Connection Name** and **CA Server Hostname**
 4. Optionally enter the **CA Common Name** (the server hostname is used if empty)
@@ -3876,34 +4030,32 @@ sudo ./setup-ssh-ca.sh
 \`\`\`
 
 The script:
-- Detects your OS and init system
-- Backs up sshd_config before any changes
-- Installs the CA public key
-- Adds TrustedUserCAKeys (user CA) or HostCertificate (host CA)
-- Validates the config with \`sshd -t\`
-- Restarts sshd only if validation passes
+- Adds the CA key to the ones sshd already trusts, never replacing one
+- Writes TrustedUserCAKeys (user CA) or HostCertificate (host CA) at the top of \`sshd_config\`, outside any \`Match\` block
+- Checks the result with \`sshd -t\` and \`sshd -T\`, and puts the previous files back with an error when a check fails
+- Reloads sshd
 - Supports \`--dry-run\` to preview changes
 
 ### Manual Setup
 
 #### User CA
 \`\`\`bash
-# Copy the CA public key to the server
-echo "ssh-ed25519 AAAA... user-ca" | sudo tee /etc/ssh/user_ca.pub
+# Add the CA public key to the ones the server trusts
+echo "ssh-ed25519 AAAA... user-ca" | sudo tee -a /etc/ssh/user_ca.pub
 
-# Add to sshd_config
-echo "TrustedUserCAKeys /etc/ssh/user_ca.pub" | sudo tee -a /etc/ssh/sshd_config
+# At the top of sshd_config: at its end, it could fall inside a Match block
+sudo sed -i '1i TrustedUserCAKeys /etc/ssh/user_ca.pub' /etc/ssh/sshd_config
 
-# Restart sshd
-sudo systemctl restart sshd
+# Check, then reload sshd
+sudo sshd -t && sudo systemctl reload sshd
 \`\`\`
 
 #### Host CA
 \`\`\`bash
 # Sign the server's host key
 # Then add to sshd_config:
-echo "HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub" | sudo tee -a /etc/ssh/sshd_config
-sudo systemctl restart sshd
+sudo sed -i '1i HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub' /etc/ssh/sshd_config
+sudo sshd -t && sudo systemctl reload sshd
 \`\`\`
 
 ## Key Revocation Lists (KRL)
@@ -4100,7 +4252,7 @@ It needs \`ssh-keygen\` and \`curl\` or \`wget\`, and runs from a systemd timer,
 
 ## Following a KRL
 
-Open the user CA in **SSH CAs**, tab **Quick Install**, and run the **SSH agent** command on the server as root:
+Open the user CA in **SSH > Authorities**, section **Quick Install**, and run the **SSH agent** command on the server as root:
 
 \`\`\`bash
 curl -fsSL https://ucm.example.com:8443/ssh/setup/<refid>/agent | sudo sh

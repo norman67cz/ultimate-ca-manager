@@ -91,7 +91,7 @@ Lors de l’émission d’un certificat ou de la signature d’une CSR, sélecti
 
 ## Indicateurs d’autoenrollment Windows
 
-Les modèles portent trois indicateurs opt-in utilisés par les protocoles d’autoenrollment Windows (XCEP/WSTEP, configurés par realm dans **Paramètres → Auto-inscription Windows**) :
+Les modèles portent trois indicateurs opt-in utilisés par les protocoles d’autoenrollment Windows (XCEP/WSTEP, configurés par realm dans **Enrôlement → Windows → Auto-inscription**) :
 
 - **Autoriser l’autoenrollment** : Annonce le modèle avec \`autoEnroll=true\` dans la Certificate Enrollment Policy, afin que les clients authentifiés GPO/Kerberos le demandent automatiquement à l’ouverture de session, sans action de l’utilisateur. Désactivé par défaut : comme sur un vrai ADCS, un modèle peut toujours être enrôlé manuellement (MMC « Demander un nouveau certificat », \`certreq\`) sans cet indicateur, puisque Enroll et Autoenroll sont des permissions distinctes.
 - **Construire le sujet depuis Active Directory** : Pour l’autoenrollment GPO sans intervention : dérive le sujet et les SAN du certificat depuis l’objet AD du demandeur (via le connecteur AD) au lieu d’exiger que le client les fournisse. Sur les endpoints Kerberos, un sujet nommé dans la requête est ignoré et les comptes d’ordinateur sont refusés ; les modèles machine prennent toujours le nom DNS de l’ordinateur.
@@ -134,7 +134,7 @@ Un modèle peut ajouter des extensions pour lesquelles UCM n’a aucun réglage.
 - Les extensions qu’UCM pose lui-même (usage de la clé, EKU, noms, identifiants de clé, pointeurs CRL et OCSP, politiques, contraintes de noms, qcStatements...) sont refusées : utilisez leurs propres réglages
 - Un client qui ne reconnaît pas une extension **critique** doit rejeter le certificat (RFC 5280, section 4.2). Laissez-la non critique sauf si toutes les parties utilisatrices la comprennent
 
-L’inspecteur liste ces extensions pour les certificats et les AC dans l’onglet Extensions, chacune avec son OID, son nom s’il est connu, sa criticité et sa valeur ; pour un certificat, un bouton copie la valeur entière.
+Le panneau de détail liste ces extensions pour les certificats et les AC dans l’onglet Extensions, chacune avec son OID, son nom s’il est connu, sa criticité et sa valeur ; pour un certificat, un bouton copie la valeur entière.
 
 ## Copier des modèles
 

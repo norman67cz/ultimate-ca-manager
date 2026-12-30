@@ -61,6 +61,7 @@ NOT_A_ROW = {
     'self', 'cls', 'g', 'request', 'response', 'app', 'current_app',
     'session', 'logger', 'os', 'sys', 'json', 'result', 'results',
     'args', 'kwargs', 'e', 'err', 'exc', 'service', 'client', 'provider_cls',
+    'lane',  # the calls to an HSM, in memory (services/hsm/module_lane.py)
 }
 # complete_external_ca commits the certificate or raises before its caller audits
 COMMITS = {'safe_commit', '_safe_commit', 'commit_or_rollback', 'complete_external_ca'}
@@ -116,6 +117,10 @@ _SCOPE = {'module': None, 'imports': {}, 'aliases': {}, 'defined': set()}
 # caller's commit, which is the order this rule asks for. Followed by name, a homonym
 # deep inside one (a cipher's `.decrypt`) would otherwise make it read as a committing audit.
 STAGES = {'stage_audit_entry'}
+
+# Work of its own, committed batch by batch, each before its entries (services/crl/register.py):
+# "record" is the revocation register there, not an entry about what the caller does next.
+OWN_WORK = {'record_crl_entries', 'record_pending_crls'}
 
 
 def _kind(call):
@@ -565,17 +570,19 @@ def _find_audit_wrappers(parsed):
                 if isinstance(func, ast.Attribute) and func.attr in AUDIT_CALLS:
                     audits_itself.add(key)
                 name = _called_name(func)
+                if isinstance(func, ast.Attribute) and ast.unparse(func.value) == 'db.session':
+                    continue  # the session's own add or flush is no function of ours of that name
                 if name is not None:
                     out.add((_target(func, module, imports[module], aliases[module], defined), name))
         calls[key] = out
 
-    wrappers = set(audits_itself) - {k for k in audits_itself if k[1] in STAGES}
+    wrappers = set(audits_itself) - {k for k in audits_itself if k[1] in STAGES | OWN_WORK}
     changed = True
     while changed:
         changed = False
         names = {n for _m, n in wrappers}
         for key in bodies:
-            if key in wrappers or key[1] in STAGES:
+            if key in wrappers or key[1] in STAGES | OWN_WORK:
                 continue
             if any((target in wrappers) if target is not None else (name in names)
                    for target, name in calls[key]):

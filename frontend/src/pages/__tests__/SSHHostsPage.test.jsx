@@ -3,7 +3,8 @@
  * follow write:ssh; an enrollment token is shown once, with the command that carries it.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react'
+import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react'
+import { pickAction } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 const authState = vi.hoisted(() => ({ permissions: [] }))
@@ -54,6 +55,8 @@ function renderPage(permissions, path = '/ssh/hosts') {
   return render(<MemoryRouter initialEntries={[path]}><SSHHostsPage /></MemoryRouter>)
 }
 
+const rowMenu = () => document.querySelector('tbody [aria-haspopup="menu"]')
+
 describe('SSHHostsPage', () => {
   beforeEach(() => {
     window.localStorage.clear()
@@ -69,7 +72,7 @@ describe('SSHHostsPage', () => {
     expect((await screen.findAllByText('web01.example.com')).length).toBeGreaterThan(0)
     expect(screen.getAllByText('sshHosts.renewalOn').length).toBeGreaterThan(0)
     expect(screen.getAllByText('sshHosts.stateValid').length).toBeGreaterThan(0)
-    expect(screen.queryAllByLabelText(/sshHosts.revokeHost/)).toHaveLength(0)
+    expect(rowMenu()).toBeNull()
     expect(screen.queryAllByText('sshHosts.token.create')).toHaveLength(0)
   })
 
@@ -78,10 +81,10 @@ describe('SSHHostsPage', () => {
     svc.setAutoRenew.mockResolvedValue({ data: { ...HOST, auto_renew: false } })
     renderPage(['read:ssh', 'write:ssh', 'read:ssh_cas'])
     await screen.findAllByText('web01.example.com')
-    fireEvent.click(screen.getAllByLabelText(/sshHosts.revokeHost/)[0])
+    pickAction(rowMenu(), 'sshHosts.revokeHost')
     await waitFor(() => expect(svc.revoke).toHaveBeenCalledWith(7))
     expect(notify.showConfirm).toHaveBeenCalled()
-    fireEvent.click(screen.getAllByLabelText(/sshHosts.pauseRenewal/)[0])
+    pickAction(rowMenu(), 'sshHosts.pauseRenewal')
     await waitFor(() => expect(svc.setAutoRenew).toHaveBeenCalledWith(7, false))
   })
 
@@ -89,7 +92,7 @@ describe('SSHHostsPage', () => {
     notify.showConfirm.mockResolvedValueOnce(false)
     renderPage(['read:ssh', 'write:ssh'])
     await screen.findAllByText('web01.example.com')
-    fireEvent.click(screen.getAllByLabelText(/sshHosts.revokeHost/)[0])
+    pickAction(rowMenu(), 'sshHosts.revokeHost')
     await waitFor(() => expect(notify.showConfirm).toHaveBeenCalled())
     expect(svc.revoke).not.toHaveBeenCalled()
   })
@@ -166,9 +169,15 @@ describe('SSHHostsPage', () => {
     svc.revokeToken.mockResolvedValue({ data: {} })
     renderPage(['read:ssh', 'write:ssh'], '/ssh/hosts?view=tokens')
     expect((await screen.findAllByText('sshHosts.token.state.used')).length).toBeGreaterThan(0)
-    const revokes = screen.getAllByLabelText(/sshHosts.token.revoke/)
-    expect(revokes).toHaveLength(1)
-    fireEvent.click(revokes[0])
+    // The used token has nothing left to revoke: one menu for the two rows
+    expect(document.querySelectorAll('[data-testid="tokens"] [aria-haspopup="menu"], tbody [aria-haspopup="menu"]')).toHaveLength(1)
+    // Refused, the question leaves the token as it was
+    notify.showConfirm.mockResolvedValueOnce(false)
+    pickAction(rowMenu(), 'sshHosts.token.revoke')
+    await waitFor(() => expect(notify.showConfirm).toHaveBeenCalledWith(expect.stringContaining('sshHosts.token.revokeConfirm'), expect.objectContaining({ variant: 'danger' })))
+    await act(async () => {})
+    expect(svc.revokeToken).not.toHaveBeenCalled()
+    pickAction(rowMenu(), 'sshHosts.token.revoke')
     await waitFor(() => expect(svc.revokeToken).toHaveBeenCalledWith(5))
   })
 })

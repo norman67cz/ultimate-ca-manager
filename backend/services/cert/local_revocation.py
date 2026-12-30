@@ -275,6 +275,11 @@ def _in_a_signed_crl(records, ca) -> bool:
     return query.first() is not None
 
 
+def listed_by_external_crl(ca, serial) -> bool:
+    """Whether the external CRL UCM serves for ``ca``'s key lists ``serial``: only a newer one lifts it."""
+    return _listed(_external_crl_cas(ca), serial)
+
+
 def _state(records, ca, copies=(), serial=None) -> str:
     no_rev_avail = bool(copies) and all(row.no_rev_avail for row in copies)
     if (publishes_revocations(ca) or any(r.published is True for r in records)
@@ -385,11 +390,9 @@ def _lock_rows_or_refuse(cert, ids) -> None:
 def _keep_key_refused(cert, rows, records) -> None:
     """A key revoked as compromised stays refused once its records go: kept in compromised_keys."""
     from models import compromised_key
-    from utils.revocation_reasons import normalize_revocation_reason
     from utils.spki_digest import certificate_key_sha256
-    compromised = [r for r in records if normalize_revocation_reason(r.revoke_reason) == 'keyCompromise']
-    revoked_rows = [row for row in rows if row.revoked
-                    and normalize_revocation_reason(row.revoke_reason) == 'keyCompromise']
+    compromised = [r for r in records if compromised_key.exposed(r)]
+    revoked_rows = [row for row in rows if row.revoked and compromised_key.exposed(row)]
     if not compromised and not revoked_rows:
         return
     digests = {r.public_key_sha256 for r in compromised if r.public_key_sha256}

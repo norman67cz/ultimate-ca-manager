@@ -3,6 +3,7 @@ SCEP Service - Simple Certificate Enrollment Protocol orchestration.
 Implements RFC 8894 (SCEP).
 """
 import base64
+import functools
 import hmac
 import json
 import logging
@@ -19,18 +20,22 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import ExtensionOID, NameOID
+from cryptography.x509.oid import ExtensionOID
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.settings import Config
 from fips_mode import FipsRestricted
 from models import CA, Certificate, SCEPRequest, db
 from services.crl_service import CRLService
-from utils.dn_parse import subject_common_name
+from services.settings_registry import effective
+from utils.dn_parse import common_names, most_specific_common_name
 from utils.eku_validation import add_ocsp_nocheck_if_responder
 from utils.leaf_key_usage import constrain_builder_key_usage
 from utils.key_codec import refuse_eddsa_key
 from utils.csr_extensions import csr_extensions, requested_extensions
+from services.ca.ca_signing import IssuerWithdrawn
 from utils.ca_serial_counter import next_ca_serial
+from utils.pending_decision import lock_pending
 from services.cert.unique_subject import SubjectTaken, refuse_taken_subject, successor_holder
 from utils.datetime_utils import CERT_NOT_BEFORE_SKEW, utc_now
 from utils.signing_ca import chain_refusal
@@ -67,11 +72,20 @@ from services.scep.response_builder import (
 )
 
 logger = logging.getLogger(__name__)
+DECIDED_MEANWHILE = 'The request was decided meanwhile; the certificate was not issued'
+
+
+def _reason(error) -> str:
+    """*error* as the audit log tells it: never the SQL of a database that failed."""
+    if isinstance(error, SQLAlchemyError):
+        return 'the database did not record the certificate'
+    return getattr(error, 'audited', None) or str(error)
 
 
 def notify_intune_failure(intune_client, transaction_id, csr_data, description):
-    """Tell Intune a request it validated will not be issued; best effort."""
-    if intune_client is None:
+    """Tell Intune a request it validated will not be issued; best effort, and never while an approver reads it."""
+    from utils.signature_watch import rehearsing
+    if intune_client is None or rehearsing():
         return
     try:
         intune_client.send_failure_notification(
@@ -417,7 +431,7 @@ class SCEPService:
             if isinstance(signing_time, datetime):
                 if signing_time.tzinfo is None:
                     signing_time = signing_time.replace(tzinfo=timezone.utc)
-                skew_minutes = self._config_int('scep_time_skew_minutes', 10, 1, 1440)
+                skew_minutes = effective('scep_time_skew_minutes')
                 time_skew = abs(datetime.now(timezone.utc) - signing_time)
                 if time_skew > timedelta(minutes=skew_minutes):
                     if enforce_signing_time:
@@ -673,9 +687,7 @@ class SCEPService:
                     transaction_id=transaction_id, recipient_nonce=sender_nonce,
                 ), 200
 
-            existing = SCEPRequest.query.filter_by(
-                transaction_id=transaction_id, ca_refid=self.ca_refid
-            ).first()
+            existing = self._stored(transaction_id)
             # A resent renewal already served archived its signer: answer it from
             # the transaction; only an undelivered policy approval re-checks a revocation
             if (renewal and existing and self._same_key_as_existing(existing, csr)
@@ -710,30 +722,12 @@ class SCEPService:
                 ), 200
 
             # ---- 9. Idempotency (scoped to this CA) ----
+            answer_stored = functools.partial(
+                self._answer_stored, csr=csr, renewal=renewal, client_ip=client_ip, sender_nonce=sender_nonce,
+                signer_cert=signer_cert, challenge_password=challenge_pwd,
+                content_encryption_algorithm=response_encryption_algorithm)
             if existing:
-                # The certificate issued for this transaction pairs with one
-                # key only: another key is a new enrollment mislabelled, and
-                # the device could never install what a replay would return.
-                if not self._same_key_as_existing(existing, csr):
-                    logger.warning(
-                        "SCEP: transactionID %s already issued for another key "
-                        "(ca=%s), refusing the replay", transaction_id, self.ca_refid,
-                    )
-                    if renewal:
-                        self._audit_renewal_refusal(
-                            signer_cert, "transactionID already used with a different key", client_ip)
-                    return self._create_error_response(
-                        self.FAIL_BAD_REQUEST,
-                        "transactionID already used with a different key",
-                        transaction_id=transaction_id, recipient_nonce=sender_nonce,
-                    ), 200
-                return self._status_for_existing(
-                    existing,
-                    sender_nonce,
-                    signer_cert,
-                    challenge_pwd,
-                    response_encryption_algorithm,
-                ), 200
+                return answer_stored(existing), 200
 
             # ---- 10. Persist new request ----
             scep_req = SCEPRequest(
@@ -753,18 +747,25 @@ class SCEPService:
 
             # A policy requiring approval holds the request whatever the
             # profile's auto-approval: the approval queue then decides
-            held, gate_error = self._approval_gate(scep_req, csr, renewal)
+            held, gate_error = self._approval_gate(scep_req, csr, renewal, signer_cert if renewal else None)
             if gate_error:
                 if renewal:
                     # The gate rolled the request back already; nothing of it rides the entry's commit
                     db.session.rollback()
                     self._audit_renewal_refusal(signer_cert, gate_error, client_ip)
+                from services.protocol_approval import NOT_COMBINED
+                if gate_error.startswith(NOT_COMBINED):
+                    self._notify_intune_failure(transaction_id, csr_data, gate_error)
                 return self._create_error_response(
-                    self.FAIL_BAD_REQUEST, "Server error evaluating the request",
+                    self.FAIL_BAD_REQUEST,
+                    gate_error if gate_error.startswith(NOT_COMBINED) else "Server error evaluating the request",
                     transaction_id=transaction_id, recipient_nonce=sender_nonce,
                 ), 200
 
             if self.auto_approve and held is None:
+                # Stored with its certificate: a row written now would keep the database during the signature
+                db.session.rollback()
+                scep_req.id = None
                 try:
                     cert_refid = self._auto_approve_request(
                         scep_req, csr,
@@ -772,15 +773,20 @@ class SCEPService:
                     )
                 except Exception as e:
                     db.session.rollback()
+                    if stored := self._stored_meanwhile(transaction_id):
+                        # Sent again during the signature and issued by the other: not a refusal
+                        return answer_stored(stored), 200
                     logger.error(f"SCEP: auto-approve issuance failed: {e}")
                     # This request already passed Intune's ValidateRequest —
                     # Intune expects to hear about a subsequent failure too,
                     # not just silence. Best-effort: a failed notify here
                     # must not mask the real error back to the device.
-                    self._notify_intune_failure(
-                        transaction_id, csr_data, getattr(e, 'public_message', str(e)))
+                    # A database that failed refuses nothing: the device asks again
+                    if not isinstance(e, SQLAlchemyError):
+                        self._notify_intune_failure(
+                            transaction_id, csr_data, getattr(e, 'public_message', str(e)))
                     if renewal:
-                        self._audit_renewal_refusal(signer_cert, getattr(e, 'audited', None) or str(e), client_ip)
+                        self._audit_renewal_refusal(signer_cert, _reason(e), client_ip)
                     # A refusal for the request's content is the device's to read (RFC 8894 §3.2.1.4)
                     from utils.request_names import RequestRejected
                     from utils.no_expiry import NoExpiryTemplate
@@ -791,6 +797,7 @@ class SCEPService:
                         transaction_id=transaction_id, recipient_nonce=sender_nonce,
                     ), 200
 
+                db.session.add(scep_req)
                 scep_req.status = "approved"
                 scep_req.cert_refid = cert_refid
                 scep_req.approved_by = "auto"
@@ -808,9 +815,11 @@ class SCEPService:
                     db.session.flush()
                 except Exception as e:
                     db.session.rollback()
+                    if stored := self._stored_meanwhile(transaction_id):
+                        return answer_stored(stored), 200
                     logger.error(f"SCEP: DB flush failed during auto-approve: {e}")
                     if renewal:
-                        self._audit_renewal_refusal(signer_cert, str(e), client_ip)
+                        self._audit_renewal_refusal(signer_cert, _reason(e), client_ip)
                     return self._create_error_response(
                         self.FAIL_BAD_REQUEST, "Server error persisting request",
                         transaction_id=transaction_id, recipient_nonce=sender_nonce,
@@ -858,8 +867,10 @@ class SCEPService:
                 except Exception as e:
                     db.session.rollback()
                     logger.error(f"SCEP: DB commit failed during auto-approve: {e}")
+                    if isinstance(e, IssuerWithdrawn):
+                        self._notify_intune_failure(transaction_id, csr_data, str(e))
                     if renewal:
-                        self._audit_renewal_refusal(signer_cert, str(e), client_ip)
+                        self._audit_renewal_refusal(signer_cert, _reason(e), client_ip)
                     return self._create_error_response(
                         self.FAIL_BAD_REQUEST, "Server error persisting request",
                         transaction_id=transaction_id, recipient_nonce=sender_nonce,
@@ -1088,6 +1099,11 @@ class SCEPService:
             self._notify_intune_failure(transaction_id, base64.b64decode(scep_req.csr), str(e))
             raise
 
+        # Taken once signed: a rejection or another approval decided during the signature stands
+        scep_req = lock_pending(SCEPRequest, scep_req.id)
+        if scep_req is None or scep_req.status != "pending":
+            db.session.rollback()
+            raise ValueError(DECIDED_MEANWHILE)
         scep_req.status = "approved"
         scep_req.cert_refid = cert_refid
         scep_req.approved_by = approved_by
@@ -1112,6 +1128,10 @@ class SCEPService:
         except SubjectTaken as e:
             self._notify_intune_failure(transaction_id, base64.b64decode(scep_req.csr), str(e))
             raise
+        except IssuerWithdrawn as e:
+            db.session.rollback()
+            self._notify_intune_failure(transaction_id, base64.b64decode(scep_req.csr), str(e))
+            raise
         except Exception as e:
             db.session.rollback()
             logger.error(f"SCEP approve_request: DB commit failed: {e}")
@@ -1132,6 +1152,10 @@ class SCEPService:
             transaction_id=transaction_id, ca_refid=self.ca_refid
         ).first()
         if not scep_req or scep_req.status != "pending":
+            return False
+        scep_req = lock_pending(SCEPRequest, scep_req.id)
+        if scep_req is None or scep_req.status != "pending":
+            db.session.rollback()
             return False
 
         scep_req.status = "rejected"
@@ -1197,11 +1221,16 @@ class SCEPService:
             requested_extensions(csr)  # an empty SAN, an extension that cannot be read
         except RequestRejected as e:
             return str(e)
+        from services.compromised_keys import COMPROMISED_CSR, key_revoked_as_compromised
+        if key_revoked_as_compromised(csr.public_key()):
+            return COMPROMISED_CSR
         _, policy_violations = self._policy_signing_hash(csr)
         if policy_violations:
             return 'Policy violation: ' + '; '.join(policy_violations)
         try:
             refuse_malformed_request(csr.subject, _csr_san_names(csr), renewal_of)
+            if renewal_of is not None:
+                self._issued_ekus(csr, renewal_of)  # none of the usages the certificate carries
         except RequestRejected as e:
             return str(e)
         return None
@@ -1248,7 +1277,7 @@ class SCEPService:
                 )
 
             from services.cert.issued_lookup import (
-                OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, WINDOWS_PROFILE,
+                COMPROMISED_KEY, OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, WINDOWS_PROFILE,
                 protocol_renewal_status,
             )
             row, status = protocol_renewal_status(self.ca, signer_cert)
@@ -1305,6 +1334,7 @@ class SCEPService:
                         EXPIRED: "Renewal: signer certificate is expired",
                         NOT_YET_VALID: "Renewal: signer certificate is not yet valid",
                         SUPERSEDED: "Renewal: signer certificate has been superseded by a newer one",
+                        COMPROMISED_KEY: "Renewal: the key of the signer certificate was revoked as compromised",
                     }.get(status, "Renewal: signer certificate is not recognized"),
                 )
             # UCM policy, not an RFC 8894 rule: a renewal keeps the identity,
@@ -1355,11 +1385,12 @@ class SCEPService:
             return False
         return renewed == signer_cert
 
-    def _approval_gate(self, scep_req, csr, renewal):
+    def _approval_gate(self, scep_req, csr, renewal, renewed=None):
         """``(approval, None)`` when a policy holds the request (it stays
         pending, linked to the approval), ``(None, None)`` otherwise,
         ``(None, error)`` when the policies cannot be read (nothing stored)."""
         from services import protocol_approval
+        from services.approval_names import organization_of
         cn, dns = protocol_approval.csr_names(csr)
         try:
             db.session.flush()
@@ -1368,15 +1399,44 @@ class SCEPService:
                 csr_pem=csr.public_bytes(serialization.Encoding.PEM).decode(),
                 identity=f'transaction {scep_req.transaction_id}',
                 protocol_ref=protocol_approval.make_ref('scep', scep_req.transaction_id, self.ca_refid),
-                renewal=renewal,
+                renewal=renewal, renewed=renewed, subject=csr.subject,
                 extra={'scep_request_id': scep_req.id, 'transaction_id': scep_req.transaction_id,
-                       'profile_id': self.profile_id, 'client_ip': scep_req.client_ip})
+                       'profile_id': self.profile_id, 'client_ip': scep_req.client_ip,
+                       **organization_of(csr.subject)})
         except protocol_approval.ApprovalGateUnavailable as e:
             db.session.rollback()
             return None, str(e)
         if approval is not None:
             logger.info("SCEP: transaction %s held for approval #%s", scep_req.transaction_id, approval.id)
         return approval, None
+
+    def _stored(self, transaction_id):
+        """The request on record for this transaction of this CA, or None."""
+        return SCEPRequest.query.filter_by(transaction_id=transaction_id, ca_refid=self.ca_refid).first()
+
+    def _stored_meanwhile(self, transaction_id):
+        """After an issuance that failed and was undone: the same transaction stored by another request, or None."""
+        try:
+            return self._stored(transaction_id)
+        except SQLAlchemyError as e:  # the first failure is the one to answer
+            db.session.rollback()
+            logger.error("SCEP: transaction %s could not be looked up: %s", transaction_id, e)
+            return None
+
+    def _answer_stored(self, existing, *, csr, renewal, client_ip, sender_nonce, signer_cert, challenge_password,
+                       content_encryption_algorithm):
+        """The answer to a transaction on record. Its certificate pairs with one key only: another key is a
+        new enrollment mislabelled, whose device could never install what a replay would return."""
+        if self._same_key_as_existing(existing, csr):
+            return self._status_for_existing(
+                existing, sender_nonce, signer_cert, challenge_password, content_encryption_algorithm)
+        logger.warning("SCEP: transactionID %s already issued for another key (ca=%s), refusing the replay",
+                       existing.transaction_id, self.ca_refid)
+        transaction_id, refusal = existing.transaction_id, "transactionID already used with a different key"
+        if renewal:
+            self._audit_renewal_refusal(signer_cert, refusal, client_ip)
+        return self._create_error_response(
+            self.FAIL_BAD_REQUEST, refusal, transaction_id=transaction_id, recipient_nonce=sender_nonce)
 
     def _status_for_existing(
         self,
@@ -1445,8 +1505,8 @@ class SCEPService:
         """``(certificate, approval still to mark delivered)`` of a request
         *approval* approved, as EST and WSTEP deliver theirs. One delivered
         is never judged again; otherwise no certificate when its row went
-        away or the certificate it renews was revoked, and the request (with
-        its approval) is then closed."""
+        away or the certificate it renews was revoked or its key compromised,
+        and the request (with its approval) is then closed."""
         from services import protocol_approval
         cert = Certificate.query.filter_by(refid=existing.cert_refid).first() if existing.cert_refid else None
         if protocol_approval.request_data(approval).get('delivered_at'):
@@ -1457,11 +1517,9 @@ class SCEPService:
         if cert is None or not cert.crt:
             reason = protocol_approval.CERTIFICATE_WITHDRAWN
         elif existing.renewal_of:
-            # Only a revocation refuses it: expired or no longer on record still delivers
-            from services.cert.issued_lookup import REVOKED, issued_certificate_status
+            # Expired or no longer on record still delivers
             renewed = x509.load_pem_x509_certificate(base64.b64decode(existing.renewal_of), default_backend())
-            if issued_certificate_status(self.ca, renewed)[1] == REVOKED:
-                reason = protocol_approval.RENEWED_REVOKED
+            reason = protocol_approval.renewal_withdrawal(self.ca, renewed)
         if reason is None:
             return x509.load_pem_x509_certificate(base64.b64decode(cert.crt), default_backend()), approval
         existing.status = "rejected"
@@ -1485,17 +1543,9 @@ class SCEPService:
     def _config_flag(self, key: str) -> bool:
         return str(self._config_value(key) or '').lower() == 'true'
 
-    def _config_int(self, key: str, default: int, lo: int, hi: int) -> int:
-        try:
-            value = int(self._config_value(key))
-        except (TypeError, ValueError):
-            return default
-        return max(lo, min(hi, value))
-
     def _policies_for(self, csr):
         """``(policies, dns names)`` of this CA and profile template for *csr*."""
         from services.policy_service import PolicyEvaluationService
-        cn_attrs = csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         try:
             dns = csr_extensions(csr).get_extension_for_oid(
                 ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value.get_values_for_type(x509.DNSName)
@@ -1503,7 +1553,7 @@ class SCEPService:
             dns = []
         policies = PolicyEvaluationService.applicable_policies(
             self.ca.id, self.template.id if self.template is not None else None,
-            cn_attrs[0].value if cn_attrs else None, list(dns))
+            common_names(csr.subject), list(dns))
         return policies, list(dns)
 
     def _policy_signing_hash(self, csr):
@@ -1511,9 +1561,8 @@ class SCEPService:
         this CA and profile template: key type, hash (#397) and name count."""
         from services.policy_service import PolicyEvaluationService, key_label_for_public_key
         policies, dns = self._policies_for(csr)
-        cn_attrs = csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         context = {'operation': 'issuance', 'ca_id': self.ca.id,
-                   'subject': cn_attrs[0].value if cn_attrs else None}
+                   'subject': most_specific_common_name(csr.subject)}
         from utils.issuance_defaults import template_digest
         digest = template_digest(self.template, self.ca_key)
         sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
@@ -1557,6 +1606,41 @@ class SCEPService:
         refuse_taken_subject(self.ca, issued, own=[row], renews=renews, requester_sid=sid,
                              source='scep')
 
+    def _template_extensions(self) -> dict:
+        """The profile template's ``extensions_template``, {} without one."""
+        raw = self.template.extensions_template if self.template is not None else None
+        try:
+            for _ in range(2):  # tolerate double-encoded JSON
+                if isinstance(raw, str):
+                    raw = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _issued_ekus(self, csr, renewal_of) -> list:
+        """The usages of the certificate: the profile template's when it sets some, else those the CSR
+        asks for, a renewal keeping within its certificate's own (``est_presented.request_usages``)."""
+        from services import est_presented
+        from utils.eku_validation import PROTOCOL_UNBINDABLE_EKU_OIDS, normalize_extra_ekus, to_object_identifiers
+        names = self._template_extensions().get('extended_key_usage')
+        if not (isinstance(names, list) and names):
+            return est_presented.request_usages(est_presented.usages_of(csr), renewal_of)
+        oids, error = normalize_extra_ekus(names)
+        if error:
+            raise ValueError(f"Invalid template EKUs: {error}")
+        # Smartcard Logon is the one purpose a SCEP profile may still
+        # issue, when Intune validates the requester's identity (the
+        # subject and names are then Intune's, not the enrollee's)
+        tolerated = {'1.3.6.1.4.1.311.20.2.2'} if self.intune_client is not None else set()
+        refused = [o for o in oids if o in PROTOCOL_UNBINDABLE_EKU_OIDS and o not in tolerated]
+        if refused:
+            # A binding saved before the rule existed: never issued to a
+            # SCEP enrollee, whatever the template says (same as ACME)
+            logger.warning("SCEP: template EKU(s) %s are not issuable to a SCEP enrollee; dropped", refused)
+        kept = to_object_identifiers([o for o in oids if o not in refused])
+        # Nothing left: the CSR's own wishes do not slip back in
+        return kept or est_presented.request_usages(None, renewal_of)
+
     def _auto_approve_request(
         self,
         scep_req: SCEPRequest,
@@ -1576,11 +1660,14 @@ class SCEPService:
         from utils.ca_signing_window import check_issuer_window
         check_issuer_window(self.ca_cert)
         if renewal_of is not None:
-            # A manual approval may come after the renewed certificate was revoked
-            from services.cert.issued_lookup import REVOKED, WINDOWS_PROFILE, protocol_renewal_status
+            # A manual approval may come after the renewed certificate or its key was revoked
+            from services.cert.issued_lookup import (
+                COMPROMISED_KEY, REVOKED, WINDOWS_PROFILE, protocol_renewal_status)
             status = protocol_renewal_status(self.ca, renewal_of)[1]
             if status == REVOKED:
                 raise SCEPRequestRefused('Signing certificate has been revoked')
+            if status == COMPROMISED_KEY:
+                raise SCEPRequestRefused('The key of the signing certificate was revoked as compromised')
             if status == WINDOWS_PROFILE:
                 from services.windows_profiles import PROTOCOL_RENEWAL_REFUSED
                 raise SCEPRequestRefused(PROTOCOL_RENEWAL_REFUSED)
@@ -1605,22 +1692,12 @@ class SCEPService:
         # Profile template (issue #228): its validity and KU/EKU govern
         # issuance for this endpoint — the operator bound this policy to the
         # profile explicitly. Parsed once here, applied below.
-        tpl_ext = {}
+        tpl_ext = self._template_extensions()
         validity_seconds = int(validity_days) * SECONDS_PER_DAY
         if self.template is not None:
             # The template's exact duration (#477), else its days; never one without expiry (#497)
             from utils.no_expiry import protocol_seconds
             validity_seconds = protocol_seconds(self.template) or validity_seconds
-            raw_ext = self.template.extensions_template
-            try:
-                for _ in range(2):  # tolerate double-encoded JSON
-                    if isinstance(raw_ext, str):
-                        import json as _json
-                        raw_ext = _json.loads(raw_ext)
-                if isinstance(raw_ext, dict):
-                    tpl_ext = raw_ext
-            except (ValueError, TypeError):
-                tpl_ext = {}
 
         validity_seconds = self._policy_validity(csr, validity_seconds)
         # A CA in CA/Browser Forum mode: a configured duration capped under BR 6.3.2, the reserved
@@ -1664,59 +1741,14 @@ class SCEPService:
             .not_valid_after(not_after)
         )
 
-        # Copy SAN / Key Usage / Extended Key Usage from CSR.
-        # CRITICAL: do NOT copy KU/EKU verbatim — a malicious SCEP client can
-        # request keyCertSign/cRLSign or arbitrary EKUs in its CSR. Even
-        # though we hardcode BasicConstraints(ca=False) below, downstream
-        # validators that trust KeyUsage flags (or EKU like 1.3.6.1.5.5.7.3.X)
-        # would accept the issued cert for purposes the operator never
-        # authorised. Whitelist what an end-entity SCEP cert may legitimately
-        # carry.
-        # NB: OCSPSigning and timeStamping are deliberately EXCLUDED. A SCEP
-        # client that only knows the challenge password must not be able to mint
-        # an OCSP delegated-responder cert (which validators trust to sign OCSP
-        # responses for the whole CA) or a trusted timestamping cert.
-        _ALLOWED_EKU_OIDS = {
-            x509.ExtendedKeyUsageOID.SERVER_AUTH,
-            x509.ExtendedKeyUsageOID.CLIENT_AUTH,
-            x509.ExtendedKeyUsageOID.EMAIL_PROTECTION,
-            x509.ExtendedKeyUsageOID.CODE_SIGNING,
-            x509.ExtendedKeyUsageOID.IPSEC_IKE,
-        }
-        # Renewal at par: EKUs the authenticated client's current certificate
-        # already carries stay allowed — silently stripping them (e.g. a
-        # delegated OCSP responder or TSA cert renewing over SCEP) breaks the
-        # service downstream with no error anywhere.
-        if renewal_of is not None:
-            try:
-                old_eku = renewal_of.extensions.get_extension_for_oid(
-                    ExtensionOID.EXTENDED_KEY_USAGE
-                )
-                from utils.eku_validation import PROTOCOL_UNBINDABLE_EKU_OIDS
-                extra = {
-                    oid for oid in set(old_eku.value) - _ALLOWED_EKU_OIDS
-                    # As on the CSR trunk: a delegated responder, a timestamp
-                    # authority, an unrestricted or a logon certificate is
-                    # never renewed by an enrollee over SCEP, whatever the
-                    # previous certificate carried
-                    if oid.dotted_string not in PROTOCOL_UNBINDABLE_EKU_OIDS
-                }
-                if extra:
-                    logger.info(
-                        "SCEP renewal: preserving existing EKUs %s",
-                        [oid.dotted_string for oid in extra],
-                    )
-                    _ALLOWED_EKU_OIDS = _ALLOWED_EKU_OIDS | extra
-            except x509.ExtensionNotFound:
-                pass
+        # SAN, Key Usage and Extended Key Usage come from the CSR, capped: neither a CA bit nor a
+        # usage (OCSPSigning, timeStamping) that the challenge password alone must not give.
         # Template-governed KU/EKU (issue #228): when the serving profile is
         # bound to a template, the template's extensions replace whatever the
         # CSR requested — operator policy wins over enrollee wishes, in both
         # directions (the template may also grant EKUs the generic allowlist
         # would strip, because the operator explicitly configured them).
         tpl_ku_names = tpl_ext.get('key_usage') if isinstance(tpl_ext.get('key_usage'), list) else None
-        tpl_eku_names = (tpl_ext.get('extended_key_usage')
-                         if isinstance(tpl_ext.get('extended_key_usage'), list) else None)
         if tpl_ku_names:
             _ku_flag_map = {
                 'digitalsignature': 'digital_signature',
@@ -1736,32 +1768,10 @@ class SCEPService:
                     flags[attr] = True
             if any(flags.values()):
                 builder = builder.add_extension(x509.KeyUsage(**flags), critical=True)
-        if tpl_eku_names:
-            from utils.eku_validation import normalize_extra_ekus, to_object_identifiers
-            tpl_oids, tpl_err = normalize_extra_ekus(tpl_eku_names)
-            if tpl_err:
-                raise ValueError(f"Invalid template EKUs: {tpl_err}")
-            from utils.eku_validation import PROTOCOL_UNBINDABLE_EKU_OIDS
-            # Smartcard Logon is the one purpose a SCEP profile may still
-            # issue, when Intune validates the requester's identity (the
-            # subject and names are then Intune's, not the enrollee's)
-            tolerated = {'1.3.6.1.4.1.311.20.2.2'} if self.intune_client is not None else set()
-            refused = [o for o in tpl_oids if o in PROTOCOL_UNBINDABLE_EKU_OIDS and o not in tolerated]
-            if refused:
-                # A binding saved before the rule existed: never issued to a
-                # SCEP enrollee, whatever the template says (same as ACME)
-                logger.warning(
-                    "SCEP: template EKU(s) %s are not issuable to a SCEP "
-                    "enrollee; dropped", refused,
-                )
-                tpl_oids = [o for o in tpl_oids if o not in refused]
-            if tpl_oids:
-                tpl_eku_oids = to_object_identifiers(tpl_oids)
-                builder = builder.add_extension(
-                    x509.ExtendedKeyUsage(tpl_eku_oids),
-                    critical=False,
-                )
-                builder = add_ocsp_nocheck_if_responder(builder, tpl_eku_oids)
+        # Never without an ExtendedKeyUsage, usable for anything (RFC 5280 §4.2.1.12)
+        issued_ekus = x509.ExtendedKeyUsage(self._issued_ekus(csr, renewal_of))
+        builder = builder.add_extension(issued_ekus, critical=False)
+        builder = add_ocsp_nocheck_if_responder(builder, list(issued_ekus))
 
         try:
             for ext in csr_extensions(csr):
@@ -1790,29 +1800,6 @@ class SCEPService:
                         decipher_only=bool(ku.decipher_only) if safe_key_agreement else False,
                     )
                     builder = builder.add_extension(safe_ku, critical=True)
-                elif ext.oid == ExtensionOID.EXTENDED_KEY_USAGE:
-                    if tpl_eku_names:
-                        continue  # template governs Extended Key Usage
-                    safe_ekus = [oid for oid in ext.value if oid in _ALLOWED_EKU_OIDS]
-                    if not safe_ekus:
-                        # Every EKU the CSR requested was refused. Emitting no
-                        # ExtendedKeyUsage extension would hand back a certificate
-                        # unrestricted for every purpose (RFC 5280 §4.2.1.12);
-                        # fall back to a server/client device profile instead of
-                        # silently dropping it (same reasoning as sign_csr).
-                        safe_ekus = [
-                            x509.ExtendedKeyUsageOID.SERVER_AUTH,
-                            x509.ExtendedKeyUsageOID.CLIENT_AUTH,
-                        ]
-                        logger.warning(
-                            "SCEP: all CSR-supplied EKUs were refused; issuing "
-                            "with serverAuth+clientAuth instead of an "
-                            "unrestricted certificate"
-                        )
-                    builder = builder.add_extension(
-                        x509.ExtendedKeyUsage(safe_ekus), critical=False
-                    )
-                    builder = add_ocsp_nocheck_if_responder(builder, safe_ekus)
                 # All other extensions (BasicConstraints, NameConstraints,
                 # PolicyConstraints, AuthorityInfoAccess, custom OIDs, ...)
                 # from the CSR are silently dropped — they MUST be set by us
@@ -1820,9 +1807,8 @@ class SCEPService:
         except x509.ExtensionNotFound:
             pass
 
-        # A CSR that asked for neither gets the same defaults as the CSR
-        # trunk: a leaf without Key Usage is unrestricted (RFC 5280
-        # §4.2.1.3) and one without EKU is usable for anything
+        # A CSR without Key Usage gets the default of the CSR trunk: a leaf
+        # without it is unrestricted (RFC 5280 §4.2.1.3)
         present = {e.oid for e in builder._extensions}
         if ExtensionOID.KEY_USAGE not in present:
             builder = builder.add_extension(
@@ -1834,19 +1820,9 @@ class SCEPService:
                 ),
                 critical=True,
             )
-        if ExtensionOID.EXTENDED_KEY_USAGE not in present:
-            builder = builder.add_extension(
-                x509.ExtendedKeyUsage([
-                    x509.ExtendedKeyUsageOID.SERVER_AUTH,
-                    x509.ExtendedKeyUsageOID.CLIENT_AUTH,
-                ]),
-                critical=False,
-            )
         # The CA chain's NameConstraints (RFC 5280 §4.2.1.10), once the EKUs are
         # settled: they decide whether a dotted CN names a host, so a policy or
         # template EKU refusal comes first. renewal_of grants renewal at par.
-        issued_ekus = next(e.value for e in builder._extensions
-                           if e.oid == ExtensionOID.EXTENDED_KEY_USAGE)
         from services.trust_store.constraints_mixin import validate_name_constraints
         from utils.request_names import cert_type_for_ekus, cn_may_name_host
         cert_type = cert_type_for_ekus(issued_ekus)
@@ -1941,6 +1917,15 @@ class SCEPService:
                              locked=False)
         # Same CT policy as every other leaf path (a ValueError here is a
         # refusal the SCEP layer reports as a failure)
+        # Decided meanwhile: no pre-certificate is left in the CT logs (approve_request decides under the lock)
+        stored_id = getattr(scep_req, 'id', None)
+        if stored_id is not None:
+            decided = db.session.query(SCEPRequest.status).filter_by(id=stored_id).scalar() in ('approved', 'rejected')
+        else:  # stored with its certificate: the same request, sent twice, may have been stored by the other
+            decided = db.session.query(SCEPRequest.id).filter_by(
+                transaction_id=getattr(scep_req, 'transaction_id', None), ca_refid=self.ca_refid).first() is not None
+        if decided:
+            raise ValueError(DECIDED_MEANWHILE)
         from utils.ct_client import apply_ct_policy
         cert, _ = apply_ct_policy(cert, self.ca_cert, self.ca_key)
         cert_pem = cert.public_bytes(serialization.Encoding.PEM)
@@ -1961,9 +1946,7 @@ class SCEPService:
         except x509.ExtensionNotFound:
             pass
 
-        # From the subject OBJECT -- see utils.dn_parse.subject_common_name for
-        # why splitting rfc4514_string() picked the WRONG commonName.
-        cn_value = subject_common_name(csr.subject)
+        cn_value = most_specific_common_name(csr.subject)
         if not cn_value and san_dns_list:
             cn_value = san_dns_list[0]
 
@@ -1992,9 +1975,12 @@ class SCEPService:
         if renewal_of is not None:
             # Archived in the same transaction, and claimed once: the scheduler
             # does not renew it again, nor does a concurrent renewal
-            from services.ca.ca_signing import _claim_superseded
+            from services.ca.ca_signing import RenewedRevoked, _claim_superseded, renewal_lost
             live = next((r for r in rows if not r.archived), None)
             if rows and (live is None or not _claim_superseded(live, renewal_of, cert_obj)):
+                db.session.rollback()
+                if isinstance(renewal_lost(rows[0], renewal_of), RenewedRevoked):
+                    raise SCEPRequestRefused('Signing certificate has been revoked')
                 raise ValueError('Signing certificate has been superseded by a newer one')
         cert_obj.subject_holder = successor_holder(None, rows)
         self._staged_issuance = (cert, cert_obj, rows, requester_sid)

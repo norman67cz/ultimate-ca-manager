@@ -31,7 +31,12 @@ STEPS = (
     '200_audit_foreign_resource', '201_read_cas_beside_write_cas', '202_acme_proxy_order_environment',
     '203_acme_renewal_without_approval',
     '204_acme_device_attestation', '205_ca_tag', '206_roles_under_built_in_roles',
-    '207_key_recovery_expiry',
+    '207_key_recovery_expiry', '208_acme_client_account_ids', '209_webhook_payload_template',
+    '210_certificate_most_specific_name', '211_dates_shifted_by_the_server_zone',
+    '212_ca_revocations_shifted_by_the_server_zone', '213_previous_certificate_versions',
+    '214_revocation_register', '215_ca_previous_certificate_issuer', '217_approval_evidence',
+    '218_hsm_provider_failure', '219_failures_that_stay_visible', '220_keys_already_revoked_as_compromised',
+    '221_kept_revocations', '222_crl_number_bigint',
 )
 
 

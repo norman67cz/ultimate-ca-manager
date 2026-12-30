@@ -16,7 +16,8 @@ from models import CA, Certificate, SystemConfig, db
 from models.est_signer_cert import EstSignerCert
 from services import est_key_generator
 from tests.test_acme_pq import needs_openssl_35
-from tests.test_est_rfc7030 import (
+from tests.test_est_rfc7030 import (  # noqa: F401
+    any_names,
     EST_PASSWORD, EST_USER, _basic_auth, _make_csr, _multipart_parts, _post_csr, _set_config,
 )
 from tests.test_est_serverkeygen_cms import (
@@ -38,7 +39,7 @@ def cas(create_ca):
 
 
 @pytest.fixture
-def use(app, cas):
+def use(app, cas, any_names):  # noqa: F811
     with app.app_context():
         previous = {k: getattr(SystemConfig.query.filter_by(key=k).first(), 'value', None)
                     for k in _KEYS}
@@ -346,6 +347,34 @@ def test_serverkeygen_answers_409_when_its_delegate_was_renewed_meanwhile(app, c
     assert b'renewed meanwhile' in r.data
     with app.app_context():
         assert Certificate.query.filter_by(subject_cn='renewed.generator.test').count() == 0
+    _reset(app, ca_id)
+
+
+@pytest.mark.parametrize('certificate', ['generator', 'requested'])
+def test_serverkeygen_answers_409_when_its_ca_is_withdrawn_meanwhile(app, client, use, monkeypatch, certificate):
+    """The cause stays in the log; nothing is stored under the CA."""
+    from services.ca import ca_signing
+    from utils import ca_serial_counter
+    ca_id, ca_cert = use('main')
+    _reset(app, ca_id)
+    transport, _, client_pem = _enrol_transport(client, f'transport-{certificate}.withdrawn.test')
+    if certificate == 'requested':
+        with app.app_context():
+            est_key_generator.key_generator(db.session.get(CA, ca_id), ca_cert)
+    with app.app_context():
+        before = Certificate.query.count()
+
+    def withdrawn(ca):
+        raise ca_signing.IssuerWithdrawn(f"CA '{ca.descr}' is offline: secret reason")
+    monkeypatch.setattr(ca_serial_counter if certificate == 'generator' else ca_signing, 'next_ca_serial',
+                        withdrawn)
+    csr, _ = _make_csr(common_name=f'{certificate}.withdrawn.test',
+                       extra_attributes=((ASYMMETRIC_ID, _ski(transport)),))
+    r = _post_csr(client, 'serverkeygen', csr, client_cert_pem=client_pem)
+    assert r.status_code == 409, r.data
+    assert b'can no longer sign' in r.data and b'secret reason' not in r.data
+    with app.app_context():
+        assert Certificate.query.count() == before
     _reset(app, ca_id)
 
 

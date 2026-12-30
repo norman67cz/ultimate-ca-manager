@@ -7,13 +7,14 @@ from sqlalchemy.orm import selectinload
 from auth.ca_scope import hide_unreadable_related, scope_of
 from auth.unified import require_auth
 from utils.response import success_response
+from utils.san_search import san_search_terms
 from utils.serial_format import serial_search_forms
 from utils.pagination import parse_request_pagination, parse_request_sort
 from models import Certificate, CA, db
 from models.windows_profile import profile_names_of
 from utils.cert_status import (
-    CERTIFICATE_STATUS_FILTERS, expired_condition,
-    issued_certificates, normalize_status_filters, orphan_condition,
+    CERTIFICATE_STATUS_FILTERS, current_condition, expired_condition,
+    issued_certificates, names_serial, normalize_status_filters, orphan_condition,
     revoked_condition, unknown_status_message,
 )
 from services.cert.chain_revocation import chain_revocation_of, sound_expiring_condition, sound_valid_condition
@@ -109,7 +110,14 @@ def list_certificates():
     sort = parse_request_sort(_sort_columns(), ('subject', 'asc'), tiebreak=Certificate.id)
 
     # The same set the counters above the list are computed from, within the caller's CAs
-    query = issued_certificates(scope=scope_of('read:certificates'))
+    query = issued_certificates(scope=scope_of('read:certificates'), versions=True)
+    # An earlier version is listed among the archived, or found by its serial; never beside its record
+    shown = [current_condition()]
+    if 'archived' in status_list:
+        shown.append(Certificate.archived.is_(True))
+    if search:
+        shown.append(names_serial(search))
+    query = query.filter(or_(*shown))
 
     # Eager-load the linked template: to_dict() resolves template_name, and
     # without this the list page would run one extra query per templated cert.
@@ -184,6 +192,7 @@ def list_certificates():
                 Certificate.serial_number.ilike(f'%{safe_search}%', escape='\\'),
                 # A whole serial typed in hex or colon hex, as the UI shows it
                 Certificate.serial_number.in_(serial_search_forms(search)),
+                *san_search_terms(search),
             )
         )
 
@@ -194,13 +203,19 @@ def list_certificates():
 
     # The records of the page in one query: a revocation they make shows as OCSP answers it
     from services.cert.issued_lookup import persisted_revocations_of, show_effective_revocation
+    from services.cert.local_revocation import issuer_publishes, responder_answers
     recorded = persisted_revocations_of(pagination.items)
     profile_names = profile_names_of(pagination.items)
     certs = []
+    # Whether each CA publishes, asked once per CA
+    published = {}
     for cert in pagination.items:
         d = show_effective_revocation(cert.to_dict(windows_profile_names=profile_names), cert, recorded.get(cert.id))
         # Only the revocation of the chain here, walked once per CA; the detail has the whole chain (#479)
         d['chain_status'] = chain_revocation_of(cert.caref)
+        # A valid certificate whose revocation would be published is deleted only once revoked (#450)
+        d['revocation_published'] = issuer_publishes(cert, published)
+        d['ocsp_answers_revocation'] = responder_answers(cert, published)
         compliance = calculate_compliance_score(d)
         d['compliance_score'] = compliance['score']
         d['compliance_grade'] = compliance['grade']

@@ -15,11 +15,14 @@ from cryptography.hazmat.primitives import serialization
 
 from auth.unified import refuse_api_key_on_own_account, require_auth
 from auth.session_reverify import confirm_account_holder
+from utils.json_body import sent_json_object
 from utils.response import success_response, error_response, created_response, no_content_response
 from utils.db_transaction import safe_commit
 from models import db, User, Certificate, CA
 from services.audit_service import AuditService
+from services.ca.ca_signing import IssuerWithdrawn
 from utils.key_codec import load_pem_bytes
+from utils.dn_parse import most_specific_common_name
 from utils.certificate_readability import UnreadableCertificate, require_readable_extensions
 from utils.issuance_defaults import browser_key_type
 from utils.validity import days_rule, requested_seconds
@@ -58,7 +61,9 @@ def create_user_mtls_certificate(user_id):
     if not target_user:
         return error_response('User not found', 404)
 
-    data = request.get_json() or {}
+    data, refused = sent_json_object()
+    if refused:
+        return refused
 
     def holder_refused():
         # A certificate for yourself signs you in alone: prove the holder, as /api/v2/mtls
@@ -99,11 +104,7 @@ def create_user_mtls_certificate(user_id):
         if enrolments_of(cert_obj.serial_number, cert_obj.issuer):
             return error_response('This certificate is already enrolled', 409)
 
-        cn = ''
-        for attr in cert_obj.subject:
-            if attr.oid == cx509.oid.NameOID.COMMON_NAME:
-                cn = attr.value
-                break
+        cn = most_specific_common_name(cert_obj.subject) or ''
 
         cert_name = name or cn or f"Imported {serial[:8]}"
 
@@ -218,6 +219,9 @@ def create_user_mtls_certificate(user_id):
                 username=target_user.username,
                 notices=issue_notices,
             )
+        except IssuerWithdrawn as e:
+            db.session.rollback()
+            return error_response(str(e), 409)
         except ValueError as e:
             logger.warning(f"mTLS cert generation refused for user {user_id}: {e}")
             return error_response(str(e), 400)

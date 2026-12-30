@@ -18,10 +18,10 @@ async function openInInspector(page, cn: string) {
   return panel
 }
 
-// Actions other than Export and Renew sit in the Certificate actions dialog of the heading's « ⋯ »
+// Actions other than Export and Renew sit in the heading's « … » menu
 async function moreAction(page, panel, cn: string, name: string) {
   await panel.getByRole('button', { name: `Other actions for ${cn}` }).click()
-  await page.getByRole('dialog', { name: 'Certificate actions' }).getByRole('button', { name, exact: true }).click()
+  await page.getByTestId('action-menu').getByRole('menuitem', { name, exact: true }).click()
 }
 
 // The inspector writes a serial number as octets in hexadecimal; the API gives it in decimal
@@ -70,7 +70,7 @@ test('a certificate chosen in the search on another page opens in the Certificat
   const cert = await issueCert(api, (await createCA(api)).id)
   await page.goto('/cas')
   // A Ctrl K pressed before the session is checked waits for it; the palette then opens
-  await expect(page.getByRole('heading', { name: 'Certificate Authorities', level: 1 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Authorities', level: 1 })).toBeVisible()
   await page.keyboard.press('Control+k')
   const palette = page.getByTestId('command-palette')
   await palette.getByPlaceholder('Certificate, page or action…').fill(cert.common_name)
@@ -81,22 +81,53 @@ test('a certificate chosen in the search on another page opens in the Certificat
   await expect(page.locator('#inspector')).toHaveCount(1)
 })
 
-test('renewing from the inspector issues a new certificate for the same name', async ({ page, api }) => {
+test('renewing from the inspector, on one screen, issues a new certificate for the same name', async ({ page, api }) => {
   const cert = await issueCert(api, (await createCA(api)).id)
   const panel = await openInInspector(page, cert.common_name)
   await panel.getByRole('button', { name: 'Renew', exact: true }).click()
-  // The issue form in renewal mode: the duration only, then the Review step
-  const dialog = page.getByRole('dialog', { name: 'Renew the certificate' })
-  await dialog.getByRole('button', { name: 'Review the request' }).click()
-  const review = page.getByRole('dialog', { name: 'Review the request' })
-  await review.getByRole('button', { name: 'Renew the certificate' }).click()
+  // One screen: before and after, the duration, one button
+  const dialog = page.getByRole('dialog', { name: `Renew ${cert.common_name}` })
+  await expect(dialog.getByRole('row', { name: /^Expires/ })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Renew the certificate' }).click()
   const result = page.getByRole('dialog', { name: 'Renewal complete' })
   await result.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(result).toBeHidden()
 
-  // A new serial for the same name, the old one superseded or kept beside it
+  // A new serial for the same name
   await expect.poll(async () => (await findCerts(api, cert.common_name))
     .some(c => c.serial_number !== cert.serial_number && !c.revoked)).toBe(true)
+})
+
+test('the old certificate of a renewal stays valid, its revocation planned, cancelled and found by its serial', async ({ page, api }) => {
+  const cert = await issueCert(api, (await createCA(api)).id)
+  const panel = await openInInspector(page, cert.common_name)
+  await panel.getByRole('button', { name: 'Renew', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: `Renew ${cert.common_name}` })
+  // Without a deployment nothing proves the new one is in use: it starts on keeping the old one
+  await expect(dialog.getByLabel('Previous version')).toHaveValue('keep')
+  await expect(dialog.getByTestId('old-certificate-effect')).toContainText('It stays valid until')
+  await dialog.getByLabel('Previous version').selectOption({ label: 'Revoke it after a number of days' })
+  await dialog.getByRole('button', { name: 'Renew the certificate' }).click()
+  const result = page.getByRole('dialog', { name: 'Renewal complete' })
+  await expect(result.getByTestId('result-previous')).toContainText('Will be revoked on')
+  await result.getByRole('button', { name: 'Close', exact: true }).click()
+
+  const [old] = await api.get(`/certificates/${cert.id}/versions`)
+  expect([old.serial_number, old.revoked, old.old_certificate_policy]).toEqual([cert.serial_number, false, 'after_days'])
+  const versions = page.getByTestId('previous-versions')
+  await expect(versions).toContainText('Will be revoked on')
+  await versions.getByRole('button', { name: 'Keep it until its end' }).click()
+  await expect(versions).toContainText('Valid until')
+  expect((await api.get(`/certificates/${cert.id}/versions`))[0].planned_revocation_at).toBeNull()
+
+  // One line for the service in the list; its old serial finds the old certificate
+  const main = page.getByRole('main')
+  await expect(main.getByRole('button', { name: cert.common_name, exact: true })).toHaveCount(1)
+  await main.getByRole('searchbox').fill(serialHex(cert.serial_number))
+  // The row left carries the name of the current one: its mark tells it apart
+  await expect(main.getByText('Replaced', { exact: true })).toBeVisible()
+  await main.getByRole('button', { name: cert.common_name, exact: true }).click()
+  await expect(page.getByTestId('previous-version-notice')).toContainText(`Previous version of ${cert.common_name}`)
 })
 
 test('a certificate revoked from the inspector is listed by the next CRL', async ({ page, api }) => {

@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 
 const mocks = vi.hoisted(() => ({
   previewReissue: vi.fn(), reissueSameKey: vi.fn(), downloadPreviousCertificate: vi.fn(),
   showSuccess: vi.fn(), showError: vi.fn(),
 }))
 
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key) => key }) }))
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key, o) => (key === 'bulk.andMore' ? `${key} ${o.count}` : key) }) }))
 vi.mock('../../../contexts/NotificationContext', () => ({
   useNotification: () => ({ showSuccess: mocks.showSuccess, showError: mocks.showError }),
 }))
@@ -89,6 +90,24 @@ describe('SerialConformitySection', () => {
     await waitFor(() => expect(mocks.reissueSameKey).toHaveBeenCalledWith(7, { acknowledge_aki: true }))
   })
 
+  it('names what cites the old serial, each a link that closes the dialog (#527)', async () => {
+    mocks.previewReissue.mockResolvedValue({ data: { ...PREVIEW.data, aki_serial_bound: 9, aki_serial_bound_items: [
+      { kind: 'cross_certificate', id: 4, name: 'Other root' }, { kind: 'ca', id: 5, name: 'Sub CA' },
+      ...[11, 12, 13, 14].map((id) => ({ kind: 'certificate', id, name: `host${id}.example` }))] } })
+    render(<MemoryRouter><SerialConformitySection ca={ROOT} canWrite onChanged={vi.fn()} /></MemoryRouter>)
+    fireEvent.click(screen.getByText('cas.serial.reissue'))
+    const list = await screen.findByTestId('serial-aki-list')
+    expect([...list.querySelectorAll('li')].map((li) => li.textContent)).toEqual([
+      'Other rootcas.serial.crossCertificate', 'Sub CAcommon.ca', 'host11.example', 'host12.example', 'host13.example'])
+    expect(list).toHaveTextContent('bulk.andMore 3')
+    fireEvent.click(list.querySelector('[data-action="records-more"]'))
+    expect(list.querySelectorAll('li')).toHaveLength(6)
+    expect(screen.getByText('Other root')).toHaveAttribute('href', '/cas?authority=4')
+    expect(screen.getByText('host11.example')).toHaveAttribute('href', '/certificates/11')
+    fireEvent.click(screen.getByText('host11.example'))
+    expect(screen.queryByTestId('serial-reissue-dialog')).toBeNull()
+  })
+
   it('sends an intermediate back to its parent, with no action', () => {
     render(<SerialConformitySection ca={CHILD} canWrite />)
     expect(screen.getByTestId('serial-conformity').textContent).toContain('cas.serial.noticeByParent')
@@ -115,13 +134,5 @@ describe('SerialConformitySection', () => {
   it('says when the certificate cannot be read', () => {
     render(<SerialConformitySection ca={{ id: 9, conformity_issues: [{ code: 'certificate_unreadable' }] }} />)
     expect(screen.getByTestId('certificate-unreadable')).toBeInTheDocument()
-  })
-
-  it('lists the previous certificates for download', async () => {
-    mocks.downloadPreviousCertificate.mockResolvedValue(new Blob(['pem']))
-    const ca = { id: 7, conformity_issues: [], previous_certificates: [{ id: 3, serial_number: '-5', replaced_at: '2026-11-28T10:00:00Z' }] }
-    render(<SerialConformitySection ca={ca} />)
-    fireEvent.click(screen.getByTestId('previous-certificate-3'))
-    await waitFor(() => expect(mocks.downloadPreviousCertificate).toHaveBeenCalledWith(7, 3))
   })
 })

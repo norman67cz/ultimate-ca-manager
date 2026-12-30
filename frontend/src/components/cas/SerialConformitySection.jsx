@@ -1,28 +1,27 @@
 /**
  * A CA certificate whose serial is not positive (RFC 5280 §4.1.2.2) or that cryptography refuses:
- * the notice, the same-key reissue of a root UCM holds the key of, and the certificates it replaced.
+ * the notice, and the same-key reissue of a root UCM holds the key of.
  */
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '../atelier/Icon'
 import { AtelierDialog } from '../atelier/AtelierDialog'
+import { TextLink } from '../atelier/Btn'
+import { RecordList, RecordRow } from '../atelier/Detail'
 import { ValidityDaysHint } from '../atelier/ValidityDaysHint'
 import { validityHintId } from '../../lib/duration'
 import { SideAction } from './SideField'
 import { casService } from '../../services'
 import { useNotification } from '../../contexts/NotificationContext'
-import { downloadBlob, extractData, formatDate } from '../../lib/utils'
-import { sanitizeDownloadName } from '../../lib/filename'
+import { extractData, formatDate } from '../../lib/utils'
 
 export function SerialConformitySection({ ca, canWrite = false, onChanged }) {
   const { t } = useTranslation()
-  const { showError } = useNotification()
   const [open, setOpen] = useState(false)
   const issues = ca?.conformity_issues || []
   const serial = issues.find((i) => i.code === 'serial_non_positive')
   const unreadable = issues.some((i) => i.code === 'certificate_unreadable')
-  const previous = ca?.previous_certificates || []
-  if (!serial && !unreadable && !previous.length) return null
+  if (!serial && !unreadable) return null
 
   const byParent = serial?.action === 'reissue_by_parent'
   // A root the library refuses carries no action: UCM cannot sign from what it cannot read
@@ -30,15 +29,6 @@ export function SerialConformitySection({ ca, canWrite = false, onChanged }) {
   const noKey = sameKey && !ca.has_private_key
   const canReissue = sameKey && !noKey && canWrite
   const advice = byParent ? 'cas.serial.noticeByParent' : noKey ? 'cas.serial.noticeNoKey' : sameKey ? 'cas.serial.noticeRoot' : null
-
-  const download = async (row) => {
-    try {
-      const blob = await casService.downloadPreviousCertificate(ca.id, row.id)
-      downloadBlob(blob, sanitizeDownloadName(ca.name || ca.common_name || 'ca', `-serial-${row.serial_number}.pem`))
-    } catch (err) {
-      showError(err?.message || t('cas.exportFailed'))
-    }
-  }
 
   return (
     <>
@@ -53,21 +43,27 @@ export function SerialConformitySection({ ca, canWrite = false, onChanged }) {
         </p>
       )}
       {unreadable && <p className="notice bad" data-testid="certificate-unreadable"><Icon name="warning" /><span>{t('cas.serial.unreadable')}</span></p>}
-      {previous.length > 0 && (
-        <p className="notice" data-testid="previous-certificates">
-          <Icon name="cert" />
-          <span>
-            {t('cas.serial.previousTitle')}
-            {previous.map((row) => (
-              <SideAction key={row.id} onClick={() => download(row)} data-testid={`previous-certificate-${row.id}`}>
-                {t('cas.serial.previousRow', { serial: row.serial_number, date: formatDate(row.replaced_at, { time: false }) })}
-              </SideAction>
-            ))}
-          </span>
-        </p>
-      )}
       {open && <ReissueDialog ca={ca} onClose={() => setOpen(false)} onChanged={onChanged} />}
     </>
+  )
+}
+
+const BOUND_META = { ca: 'common.ca', cross_certificate: 'cas.serial.crossCertificate' }
+
+/** What names the old serial, each a link to its page; `count` also holds those the server did not name. */
+function BoundList({ items, count, onLeave }) {
+  const { t } = useTranslation()
+  if (!items.length) return null
+  return (
+    <div data-testid="serial-aki-list" style={{ gridColumn: '1 / -1' }}>
+      <RecordList label={t('common.certificates')} step={5}>
+        {items.map((it, i) => (
+          <RecordRow key={i} meta={BOUND_META[it.kind] && t(BOUND_META[it.kind])}
+            title={<TextLink to={it.kind === 'certificate' ? `/certificates/${it.id}` : `/cas?authority=${it.id}`} onClick={onLeave}>{it.name || `#${it.id}`}</TextLink>} />
+        ))}
+      </RecordList>
+      {count > items.length && <p className="muted small">{t('bulk.andMore', { count: count - items.length })}</p>}
+    </div>
   )
 }
 
@@ -155,6 +151,7 @@ function ReissueDialog({ ca, onClose, onChanged }) {
             {bound > 0 && (
               <>
                 <p className="notice warn"><Icon name="warning" /><span>{t('cas.serial.akiWarning', { count: bound })}</span></p>
+                <BoundList items={preview.aki_serial_bound_items || []} count={bound} onLeave={onClose} />
                 <label className="checkbox-line">
                   <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} data-testid="serial-aki-check" />
                   <span>{t('cas.serial.akiConfirm')}</span>

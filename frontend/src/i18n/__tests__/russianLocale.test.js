@@ -114,12 +114,12 @@ describe('locale file guards', () => {
   // of the keys, ukrainian 3.8%). Placeholders carry examples and commands and are left alone.
   const SAME_AS_ENGLISH = new Set([
     // Assistants: protocol and product names
-    "HTTP", "OCSP", "CRL", "Microsoft Intune", "Windows", "iOS/iPadOS", "Intune Windows", "Intune iOS", "MDM", "ktutil addent", "ktutil wkt", "ktutil quit",
+    "HTTP", "OCSP", "OCSP Must-Staple", "CRL", "Microsoft Intune", "Windows", "iOS/iPadOS", "Intune Windows", "Intune iOS", "MDM", "ktutil addent", "ktutil wkt", "ktutil quit",
   // Templates with no word of their own (#491, #492)
   "{{name}} ({{kind}})", "{{label}} #{{id}}", "{{type}}: {{usage}}",
   "ACL", "ACME", "AD", "AES", "API", "AWS CloudHSM", "Active Directory", "Active Directory, OpenLDAP",
   "Atelier", "Aurore", "Sunset", "Métal", "Verre", "Encre", "Phosphore", "Azure AD, Google, GitHub, OIDC", "Azure Key Vault", "Base DN", "Bind DN",
-  "Brainpool (RFC 5639)", "CA/Browser Forum", "CRL/OCSP", "DV", "EV", "IV", "OV", "CSR", "CSR PEM", "CSR-{{id}}", "CT", "Common Criteria EAL 4+",
+  "Brainpool (RFC 5639)", "CA/Browser Forum", "CRL/OCSP", "Certificate Transparency", "DV", "EV", "IV", "OV", "CSR", "CSR PEM", "CSR-{{id}}", "CT", "Common Criteria EAL 4+",
   "DNS", "ECDSA P-256", "ECDSA P-384", "ECDSA P-521", "EST", "ETSI (EN 319 412)", "Ed25519", "Ed448",
   "EdDSA", "Entity ID", "GitHub", "Gmail", "Google Cloud KMS", "Google Workspace", "HSM",
   "HSTS (Strict Transport Security)", "HTML", "HTTP API", "HTTPS", "ID", "ISO 8601", "Intune",
@@ -136,7 +136,7 @@ describe('locale file guards', () => {
   "memberOf (Active Directory)", "permit-X11-forwarding", "permit-agent-forwarding",
   "permit-port-forwarding", "permit-pty", "permit-user-rc", "ssh-certificate",
   "uniqueMember (OpenLDAP groupOfUniqueNames)", "win-acme", "{{action}}: {{name}}", "{{page}}: {{view}}", "{{resource}}: {{actions}}", "{{action}} {{name}}", "{{label}}: {{value}}", "{{zone}}: {{message}}", "{{method}} ({{provider}})", "{{term}}: ", "{{what}}.", ": ", ": {{fields}}.", "{{cas}}, {{certs}}",
-  "DNS: {{value}}", "IP: {{value}}", "URI: {{value}}", "{{what}}: {{subject}}.", "{{name}} (PDF)", "{{count}}", "{{time}} UTC", "Esc", "⚫ GitHub", "🔵 Google",
+  "DNS: {{value}}", "IP: {{value}}", "URI: {{value}}", "CN: {{value}}", "UPN: {{value}}", "{{type}}: {{value}}", "{{what}}: {{subject}}.", "{{name}} (PDF)", "{{count}}", "{{time}} UTC", "Esc", "⚫ GitHub", "🔵 Google",
   "🟦 Microsoft Entra"
   ])
 

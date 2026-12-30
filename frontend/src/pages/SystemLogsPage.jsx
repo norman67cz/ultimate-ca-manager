@@ -1,5 +1,5 @@
 /**
- * Journaux système: the server's own application log, drawn with the mockup's list gabarit as
+ * Journaux système, the second tab of Activity: the server's own application log, drawn with the mockup's list gabarit as
  * the Activity page is (page head, toolbar, applied filters, summary, the journal table, cards on
  * a phone). Every filter is the server's: source, component, level, line count, time window,
  * search and exclusion; the lines are copied as the file wrote them.
@@ -13,6 +13,7 @@ import {
 import { useNotification } from '../contexts'
 import { systemService } from '../services'
 import { extractData } from '../lib/utils'
+import { titleKey } from '../navigation/registry'
 
 const LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
 const LINE_COUNTS = [100, 200, 500, 1000, 2000, 5000]
@@ -34,7 +35,7 @@ const LEVEL_TONE = {
   INFO: { tone: '', icon: 'activity' },
   WARNING: { tone: 'warn', icon: 'warning' },
   ERROR: { tone: 'bad', icon: 'warning' },
-  CRITICAL: { tone: 'bad', icon: 'block' },
+  CRITICAL: { tone: 'bad', icon: 'warning' },
 }
 
 // What was typed, once the typing stopped; the box itself stays on the raw value
@@ -236,7 +237,7 @@ export default function SystemLogsPage() {
         </div>
       </AtelierDialog>
     )}>
-      <PageHead title={t('logs.title')} total={result ? t('logs.unit', { count: matched }) : ''} intent={t('logs.subtitle')} />
+      <PageHead title={t(titleKey('logs'))} />
 
       <Toolbar>
         <SearchField id="log-search" name="logSearch" label={t('logs.searchPlaceholder')} placeholder={t('logs.searchPlaceholder')} value={search} onChange={setSearch} />

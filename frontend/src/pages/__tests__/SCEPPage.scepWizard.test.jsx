@@ -4,7 +4,7 @@
  * read its close makes; the empty list offers it, and each profile's dock opens its values.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -18,7 +18,9 @@ vi.mock('react-i18next', () => ({
 
 const notify = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(), showWarning: vi.fn(), showConfirm: vi.fn().mockResolvedValue(true) }))
 const perms = vi.hoisted(() => ({ write: true }))
-vi.mock('../../contexts', () => ({ useNotification: () => notify, useMobile: () => ({ isMobile: false }) }))
+const mobile = vi.hoisted(() => ({ isMobile: false }))
+vi.mock('../../contexts', () => ({ useNotification: () => notify, useMobile: () => mobile }))
+vi.mock('../../contexts/MobileContext', () => ({ useMobile: () => mobile }))
 vi.mock('../../hooks', async () => {
   const persisted = await vi.importActual('../../hooks/usePersistedState')
   return {
@@ -45,6 +47,7 @@ const setup = vi.hoisted(() => ({ state: { visible: false } }))
 vi.mock('../../components/shell/useSetup', async (actual) => ({ ...(await actual()), useSetup: () => setup.state }))
 
 import SCEPPage from '../SCEPPage'
+import './protocolViews'
 
 const CAS = [{ id: 3, refid: 'ca-3', descr: 'IoT CA', has_private_key: true, is_root: true, key_type: 'RSA 2048' }]
 const PROFILES = [
@@ -55,6 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   localStorage.clear()
   perms.write = true
+  mobile.isMobile = false
   setup.state = { visible: false }
   scep.getConfig.mockResolvedValue({ data: { enabled: true, challenge_validity: 24, challenge_validity_range: [1, 720] } })
   scep.getStats.mockResolvedValue({ data: { pending: 0, approved: 0, rejected: 0, total: 0 } })
@@ -68,16 +72,20 @@ beforeEach(() => {
 
 const at = (path) => render(<MemoryRouter initialEntries={[path]}><SCEPPage /></MemoryRouter>)
 const head = () => document.getElementById('scep-wizard-open')
-const phone = () => document.getElementById('scep-wizard-open-phone')
 
 describe('wizard button needs write:scep and a finished first load', () => {
-  it('is in the head and its phone twin of the profiles, enabled once the page is read', async () => {
+  it('is in the head of the profiles, and in the menu a phone shows instead', async () => {
     at('/scep-config')
     await screen.findByRole('button', { name: 'Routers' })
-    await waitFor(() => expect(head()).not.toBeDisabled())
     expect(head()).toHaveTextContent('scep.wizard.open')
-    expect(phone().closest('.phone-only')).not.toBeNull()
-    expect(phone()).not.toBeDisabled()
+    expect(head()).not.toHaveClass('primary')
+    cleanup()
+    mobile.isMobile = true
+    at('/scep-config')
+    await screen.findAllByText('Routers')
+    expect(head()).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^atelier\.pageActions/ }))
+    expect(screen.getByRole('menuitem', { name: 'scep.wizard.open' })).toBeInTheDocument()
   })
 
   it('is absent without write:scep, and on the other views', async () => {
@@ -85,7 +93,7 @@ describe('wizard button needs write:scep and a finished first load', () => {
     const { unmount } = at('/scep-config')
     await screen.findByRole('button', { name: 'Routers' })
     expect(head()).toBeNull()
-    expect(phone()).toBeNull()
+    expect(screen.queryByRole('button', { name: /^atelier\.pageActions/ })).toBeNull()
     unmount()
     perms.write = true
     at('/scep-config?tab=intune')
@@ -100,26 +108,27 @@ describe('wizard button needs write:scep and a finished first load', () => {
     expect(document.querySelector('.page-head .actions')).toBeNull()
   })
 
-  it('is disabled while the first read runs, and after it failed', async () => {
+  it('waits for the first read, and stays out after it failed', async () => {
     let answer
     scep.getConfig.mockReturnValue(new Promise((resolve, reject) => { answer = { resolve, reject } }))
     at('/scep-config')
-    await waitFor(() => expect(head()).not.toBeNull())
-    expect(head()).toBeDisabled()
-    expect(phone()).toBeDisabled()
+    await screen.findByRole('tab', { name: /^scep\.profiles/ })
+    expect(head()).toBeNull()
     answer.reject(Object.assign(new Error('down'), { status: 500 }))
     await waitFor(() => expect(notify.showError).toHaveBeenCalled())
-    expect(head()).toBeDisabled()
+    expect(head()).toBeNull()
   })
 
-  it('is disabled, with the reason, while the configuration view holds a draft', async () => {
+  it('opens past settings changed and thrown away, which come back as stored', async () => {
     at('/scep-config?tab=config')
     fireEvent.click(await screen.findByRole('checkbox', { name: 'scep.enableScep' }))
     fireEvent.click(screen.getByRole('tab', { name: /^scep\.profiles/ }))
-    await waitFor(() => expect(head()).not.toBeNull())
-    expect(head()).toBeDisabled()
-    expect(head()).toHaveAttribute('aria-describedby', 'scep-wizard-draft')
-    expect(document.getElementById('scep-wizard-draft')).toHaveTextContent('scep.wizard.draftPending')
+    fireEvent.click(within(await screen.findByTestId('leave-form')).getByRole('button', { name: 'settings.leave.discard' }))
+    fireEvent.click(await waitFor(() => { if (!head()) throw new Error('none'); return head() }))
+    fireEvent.click(within(await screen.findByTestId('scep-wizard')).getByRole('button', { name: 'atelier.wizard.close' }))
+    await waitFor(() => expect(screen.queryByTestId('scep-wizard')).toBeNull())
+    fireEvent.click(screen.getByRole('tab', { name: /^common\.settings/ }))
+    expect(await screen.findByRole('checkbox', { name: 'scep.enableScep' })).toBeChecked()
   })
 
   it('is the action of the empty list', async () => {
@@ -131,21 +140,9 @@ describe('wizard button needs write:scep and a finished first load', () => {
     await waitFor(() => expect(document.getElementById('scep-wizard-step-title')).toHaveTextContent('scep.wizard.step_client'))
   })
 
-  it('is disabled in the empty list too while the configuration view holds a draft', async () => {
-    scep.getProfiles.mockResolvedValue({ data: [] })
-    at('/scep-config?tab=config')
-    fireEvent.click(await screen.findByRole('checkbox', { name: 'scep.enableScep' }))
-    fireEvent.click(screen.getByRole('tab', { name: /^scep\.profiles/ }))
-    const block = await waitFor(() => { const b = document.getElementById('empty-scep'); expect(b).not.toBeNull(); return b })
-    const button = within(block).getByRole('button', { name: 'scep.wizard.open' })
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute('aria-describedby', 'scep-wizard-draft')
-    expect(document.getElementById('scep-wizard-draft')).toHaveTextContent('scep.wizard.draftPending')
-  })
-
   it('opens the setup, whose close reads the page again', async () => {
     at('/scep-config')
-    await waitFor(() => expect(head()).not.toBeDisabled())
+    await waitFor(() => expect(head()).not.toBeNull())
     const reads = scep.getStats.mock.calls.length
     fireEvent.click(head())
     const dialog = await screen.findByTestId('scep-wizard')
@@ -163,21 +160,20 @@ describe('profile dock opens the values of that profile', () => {
     fireEvent.click(within(dock).getByRole('button', { name: 'scep.wizard.valuesAction' }))
     const dialog = await screen.findByTestId('scep-wizard')
     await waitFor(() => expect(document.getElementById('scep-wizard-step-title')).toHaveTextContent('scep.wizard.step_values'))
-    expect(within(dialog).getByTestId('scep-wizard-url-device')).toHaveTextContent(`${window.location.origin}/scep/routers/pkiclient.exe`)
+    expect(await within(dialog).findByTestId('scep-wizard-url-device')).toHaveTextContent(`${window.location.origin}/scep/routers/pkiclient.exe`)
     expect(within(dialog).queryByRole('button', { name: 'atelier.wizard.previous' })).toBeNull()
   })
 
-  it('is held, with the reason, while the configuration view holds a draft', async () => {
+  it('warns above the values while the address is one of this machine, until a public one is typed', async () => {
     at('/scep-config?item=1')
-    await screen.findByRole('complementary', { name: /atelier.detailOf/ })
-    fireEvent.click(screen.getByRole('tab', { name: 'common.config' }))
-    fireEvent.click(await screen.findByRole('checkbox', { name: 'scep.enableScep' }))
-    fireEvent.click(screen.getByRole('tab', { name: /^scep\.profiles/ }))
-    fireEvent.click(await screen.findByText('Routers'))
-    const dock = await screen.findByRole('complementary', { name: /atelier.detailOf/ })
-    const values = within(dock).getByRole('button', { name: 'scep.wizard.valuesAction' })
-    expect(values).toBeDisabled()
-    expect(values).toHaveAttribute('aria-describedby', 'scep-wizard-draft')
+    fireEvent.click(await screen.findByRole('button', { name: 'scep.wizard.valuesAction' }))
+    const url = await screen.findByTestId('scep-wizard-url-device')
+    const warning = document.getElementById('scep-wizard-local')
+    expect(warning).toHaveTextContent('scep.wizard.localAddress')
+    expect(warning.compareDocumentPosition(url) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.change(document.getElementById('scep-wizard-base'), { target: { value: 'https://pki.example.com' } })
+    expect(document.getElementById('scep-wizard-local')).toBeNull()
+    expect(screen.getByTestId('scep-wizard-url-device')).toHaveTextContent('https://pki.example.com/scep/routers/pkiclient.exe')
   })
 
   it('is not offered without write:scep', async () => {

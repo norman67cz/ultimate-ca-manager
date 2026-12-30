@@ -23,12 +23,13 @@ from utils.key_codec import load_pem_bytes
 from services.audit_service import AuditService
 from services.key_export_audit import encrypt_key_pem
 from services.cert_service import CertificateService
-from services.approval_gate import PairApprovalConflict, approval_payload, queue_revocation
+from services.approval_gate import approval_payload, queue_revocation
+from services.approval_names import comment_error
 from services.cert.related_pair import revocation_partner
 from services.cert.chain_revocation import chain_revocation_of
 from services.mtls_enrollment import remove_enrolment
 from services.acme.upstream_revocation import (
-    propagate_acme_revocation, revocation_answer, with_related_answer)
+    REVOKED_MESSAGE, propagate_acme_revocation, revocation_answer, with_related_answer)
 from utils.pagination import parse_request_pagination, parse_request_sort
 from utils.days_remaining import days_remaining as compute_days_remaining
 from utils.export_password import validate_export_password
@@ -571,6 +572,11 @@ def revoke_user_certificate(cert_id):
         return error_response('Certificate data not found', 404)
 
     data = request.json or {}
+    if not isinstance(data, dict):
+        return error_response('Request body must be a JSON object', 400)
+    refused = comment_error(data)
+    if refused:
+        return error_response(refused, 400)
     reason = normalize_revocation_reason(data.get('reason', 'unspecified'))
     if reason is None:
         return error_response(invalid_reason_message(data.get('reason')), 400)
@@ -584,8 +590,6 @@ def revoke_user_certificate(cert_id):
                                             comment=data.get('approval_comment'),
                                             auth_certificate_id=auth_cert.id,
                                             partner=partner if partner is not None and revocable(partner, reason) else None)
-    except PairApprovalConflict as e:
-        return error_response(str(e), 409)
     except Exception as e:
         logger.error(f"Policy evaluation failed for revocation of user certificate {cert_id}: {e}",
                      exc_info=True)
@@ -595,12 +599,13 @@ def revoke_user_certificate(cert_id):
                                 message='Certificate revocation submitted for approval')
 
     try:
-        related_acme = []
+        related_acme, previous_outcome = [], []
         cert = CertificateService.revoke_certificate(
             cert_id=cert.id,
             reason=reason,
             username=user.username,
             related_acme=related_acme,
+            previous_outcome=previous_outcome,
         )
 
         # Disable auth certificate
@@ -619,9 +624,16 @@ def revoke_user_certificate(cert_id):
         # After the commit: a failed lookup rolls back, which must not re-enable the enrolment
         acme_outcome, acme_detail = propagate_acme_revocation(cert, reason)
         owner = db.session.get(User, auth_cert.user_id)
+        from services.revocation_publication import as_data, publication_of_certificate, with_publication
+        publication = publication_of_certificate(cert)
+        message = with_publication(REVOKED_MESSAGE, publication, 'Certificate revoked in UCM')
+        from api.v2.certificates.cert_lifecycle import told_beside
+        beside = told_beside(cert.id, previous_outcome)
+        answer = with_related_answer(revocation_answer(acme_outcome, acme_detail, message), related_acme)
         return success_response(
-            data=_build_cert_response(auth_cert, cert, owner),
-            **with_related_answer(revocation_answer(acme_outcome, acme_detail), related_acme))
+            data={**_build_cert_response(auth_cert, cert, owner), 'revocation_publication': as_data(publication),
+                  **beside.fields},
+            **{**answer, 'message': beside.after(answer['message'])})
     except ValueError as e:
         logger.error(f'User certificate revocation validation error: {e}')
         return error_response('Invalid revocation request', 400)

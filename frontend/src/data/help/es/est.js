@@ -7,8 +7,8 @@ export default {
       {
         title: 'Pestañas',
         items: [
-          { label: 'Puntos de inscripción', text: 'El punto por defecto y uno por etiqueta de CA (/.well-known/est/<etiqueta>/), con Autoridad, Autenticación (certificado de cliente, o certificado de cliente o contraseña una vez guardadas las credenciales HTTP Basic) y Estado. Un punto abre su detalle con sus cinco URL y los totales de inscripción' },
-          { label: 'Configuración', text: 'Habilitar EST, CA emisora, validez, cadena en las respuestas, etiquetas de CA y credenciales HTTP Basic, en un formulario con su barra de guardado; una etiqueta repetida bloquea el guardado' },
+          { label: 'Servicio', text: 'La línea de estado da la CA, la dirección para copiar y la última operación; la ficha da la autenticación aceptada (certificado de cliente, o certificado de cliente o contraseña una vez guardadas las credenciales HTTP Basic), la validez, los certificados emitidos y las solicitudes rechazadas, una dirección por etiqueta de CA y, plegada, la dirección de cada operación' },
+          { label: 'Configuración', text: 'Habilitar EST, CA emisora, validez, cadena en las respuestas, etiquetas de CA, credenciales HTTP Basic y los nombres que puede solicitar un certificado, en un formulario con su barra de guardado; una etiqueta repetida bloquea el guardado' },
         ]
       },
       {
@@ -16,9 +16,10 @@ export default {
         items: [
           { label: 'mTLS (TLS mutuo)', text: 'El cliente presenta un certificado durante el handshake TLS, el método de autenticación más fuerte' },
           { label: 'HTTP Basic Auth', text: 'Alternativa con usuario y contraseña cuando mTLS no está disponible. Con allow_empty_username establecido mediante PATCH /api/v2/est/config, un cliente también puede enviar un nombre de usuario vacío con la contraseña (RFC 7030 §3.2.3, v2.252). Un nombre de usuario solo se guarda con contraseña y sin dos puntos (:); déjelo vacío para aceptar solo certificados de cliente. Un nombre de usuario guardado antes sin contraseña muestra un aviso: Basic sigue desactivado hasta que se guarde una contraseña' },
-          { label: 'Certificado presentado', text: 'Para /simpleenroll y /serverkeygen con mTLS, un certificado firmado por la CA de EST debe ser uno que esta aún conserva: los certificados revocados, sustituidos o eliminados se rechazan (RFC 7030 §3.3.2). Un certificado que emitió otra CA de este servidor se rechaza en cuanto él o una CA superior se revoca, o una vez caducado (v2.252); el de una autoridad que este servidor no conserva se deja a la capa TLS' },
+          { label: 'Certificado presentado', text: 'Para /simpleenroll y /serverkeygen con mTLS, un certificado firmado por la CA de EST debe ser uno que esta aún conserva: los certificados revocados, sustituidos o eliminados se rechazan (RFC 7030 §3.3.2). Un certificado que emitió otra CA de este servidor se rechaza en cuanto él o una CA superior se revoca, una vez caducado, o una vez que su renovación lo sustituyó. El certificado de inicio de sesión de una cuenta UCM deshabilitada se rechaza. El de una autoridad que este servidor no conserva se deja a la capa TLS' },
+          { label: 'Nombres que puede solicitar un certificado', text: 'Por defecto, un certificado de cliente solo obtiene los nombres que ya lleva, y ningún uso de clave que no tenga. Elija Cualquier nombre para dispositivos que hacen su primera inscripción con un certificado de fabricante (IDevID): cualquier certificado de dispositivo puede entonces obtener un certificado para cualquier nombre. Una primera inscripción que lleva la contraseña EST puede pedir cualquier nombre; una reinscripción conserva siempre los nombres de su certificado' },
           { label: 'Vinculación tls-unique', text: 'Una CSR con un challengePassword debe llevar el valor tls-unique de su conexión TLS 1.2 con UCM (RFC 7030 §3.5); se rechaza con 400 cuando el valor difiere o no puede verificarse (TLS 1.3, un proxy delante). /csrattrs no lo pide. ignore_challenge_password, establecido mediante PATCH /api/v2/est/config, omite la comprobación para un cliente que pone ahí una contraseña (v2.252)' },
-          { label: 'Claves comprometidas', text: 'Una CSR cuya clave se revocó como comprometida (keyCompromise) se rechaza con 400 (v2.252)' },
+          { label: 'Claves comprometidas', text: 'Una CSR cuya clave se revocó como comprometida se rechaza con 400 (v2.252)' },
         ]
       },
       {
@@ -37,7 +38,7 @@ export default {
       'EST es el sustituto moderno de SCEP: prefiera EST para nuevas implementaciones',
       'Use autenticación mTLS para la máxima seguridad; Basic Auth es una alternativa',
       'El endpoint /simplereenroll requiere que el cliente presente su certificado actual mediante mTLS',
-      'Copie las URL de los endpoints desde el detalle de un punto de inscripción para configurar sus clientes EST',
+      'Copie las direcciones desde la página para configurar sus clientes EST',
     ],
     warnings: [
       'EST requiere HTTPS: el cliente debe confiar en el certificado del servidor UCM o en la CA',
@@ -76,7 +77,8 @@ El cliente presenta un certificado durante el handshake TLS. UCM valida el certi
 - **Método más fuerte**: identidad criptográfica del cliente
 - **Obligatorio para** \`/simplereenroll\`: el cliente debe presentar su certificado actual
 - **Puerto 8443**: cuando UCM termina el TLS, el handshake acepta los certificados de la CA de confianza mTLS (Ajustes → Seguridad) y de las CA situadas por debajo de ella únicamente; para reinscribir certificados de una CA de EST fuera de esa rama, confíe en una CA situada por encima de ambas (v2.252)
-- **Certificado presentado**: para \`/simpleenroll\` y \`/serverkeygen\`, un certificado firmado por la CA de EST debe ser uno que esta aún conserva: los certificados revocados, sustituidos o eliminados se rechazan (RFC 7030 §3.3.2). Un certificado que emitió otra CA de este servidor se rechaza en cuanto él o una CA superior se revoca, o una vez caducado (v2.252); el de una autoridad que este servidor no conserva se deja a la capa TLS
+- **Certificado presentado**: para \`/simpleenroll\` y \`/serverkeygen\`, un certificado firmado por la CA de EST debe ser uno que esta aún conserva: los certificados revocados, sustituidos o eliminados se rechazan (RFC 7030 §3.3.2). Un certificado que emitió otra CA de este servidor se rechaza en cuanto él o una CA superior se revoca, una vez caducado, o una vez que su renovación lo sustituyó. El certificado de inicio de sesión de una cuenta UCM deshabilitada se rechaza. El de una autoridad que este servidor no conserva se deja a la capa TLS
+- **Nombres que puede solicitar un certificado**: por defecto, un certificado de cliente solo obtiene los nombres que ya lleva, y ningún uso de clave que no tenga. Elija **Cualquier nombre** para dispositivos que hacen su primera inscripción con un certificado de fabricante (IDevID): cualquier certificado de dispositivo puede entonces obtener un certificado para cualquier nombre. Una primera inscripción que lleva la contraseña EST puede pedir cualquier nombre; una reinscripción conserva siempre los nombres de su certificado
 - **Vinculación tls-unique**: una CSR con un \`challengePassword\` debe llevar el valor \`tls-unique\` de su conexión TLS 1.2 con UCM (RFC 7030 §3.5), y se rechaza con 400 cuando el valor difiere o no puede verificarse (TLS 1.3, un proxy delante); \`/csrattrs\` no lo pide. \`ignore_challenge_password\`, establecido mediante \`PATCH /api/v2/est/config\`, omite la comprobación para un cliente que pone ahí una contraseña (v2.252)
 - **Depende de** una configuración correcta de la terminación TLS (el proxy inverso debe pasar \`SSL_CLIENT_CERT\` a UCM)
 
@@ -141,9 +143,9 @@ La clave privada llega como PKCS#8 sin cifrar (\`application/pkcs8\`), protegida
 
 ## Puntos de acceso
 
-El detalle de un punto de inscripción muestra:
-- **URL de los endpoints**: URL listas para copiar y pegar para cada operación EST
-- **Estadísticas de inscripción**: inscripciones totales, correctas y fallidas
+La página muestra:
+- **Dirección**: la dirección predeterminada, una por etiqueta de CA y la URL lista para pegar de cada operación
+- **Actividad**: certificados emitidos y solicitudes rechazadas, con la última operación y el último fallo
 
 ## Ejemplos de integración
 

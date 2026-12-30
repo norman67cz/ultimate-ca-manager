@@ -24,14 +24,14 @@ from cryptography.x509.oid import ExtensionOID
 from utils.eku_validation import add_ocsp_nocheck_if_responder
 
 from models import CA, AuditLog, Certificate, SystemConfig, db
+from services.settings_registry import effective
 from utils.datetime_utils import cert_not_before, utc_now
+from utils.dn_parse import common_names
 from utils.key_codec import load_pem_bytes, refuse_eddsa_key
 
 logger = logging.getLogger(__name__)
 
 RESPONDER_KEY_PREFIX = 'ocsp_responder_cert_'
-DEFAULT_RENEW_DAYS = 30
-
 
 from utils.x509_aki import authority_key_identifier_from_issuer
 from utils.cert_issuer import authority_key_identifier_hex
@@ -60,10 +60,7 @@ def _renew_threshold_days(lifetime_days: int) -> int:
     """Days-before-expiry threshold, bounded so short-lived responders don't
     renew immediately after issuance (never earlier than 1/3 of lifetime left).
     """
-    try:
-        configured = int(_get_config('ocsp_responder_renew_days', DEFAULT_RENEW_DAYS))
-    except (TypeError, ValueError):
-        configured = DEFAULT_RENEW_DAYS
+    configured = effective('ocsp_responder_renew_days')
     return max(1, min(configured, max(1, lifetime_days // 3)))
 
 
@@ -139,7 +136,8 @@ def _renew_responder_cert(ca: CA, cert: Certificate):
                                          key_label_for_public_key)
     from utils.issuance_defaults import log_renewal_digest, renewal_digest
     sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
-        PolicyEvaluationService.applicable_policies(ca.id, cert.template_id, cert.subject_cn),
+        PolicyEvaluationService.applicable_policies(ca.id, cert.template_id,
+                                                    common_names(old_cert.subject) or cert.subject_cn),
         ca_key, renewal_digest(old_cert, ca_key), explicit=False,
         key_type=key_label_for_public_key(private_key.public_key()),
         not_after=not_after.date(),

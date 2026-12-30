@@ -39,6 +39,7 @@ vi.mock('../../services/auth-methods.service', () => ({
 }))
 
 import LoginPage from '../LoginPage'
+import { SESSION_LOCKED_PROBLEM } from '../../lib/sessionLock'
 import { apiContract } from '../../test/apiContract.js'
 import { findAlert } from '../../test/filledAlert'
 
@@ -138,8 +139,23 @@ describe('LoginPage 429 banner across methods', () => {
     expect(await findAlert()).toHaveTextContent('auth.page.tooManyWait')
     fireEvent.click(await screen.findByText('auth.page.keyButton'))
     await waitFor(() => expect(s.authenticateWebAuthn).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('no'))
-    expect(screen.getByRole('alert')).not.toHaveTextContent('auth.page.tooManyWait')
+    // An ordinary refusal of the key is said under its button, never in the browser's or the server's words
+    await waitFor(() => expect(document.getElementById('login-key-error')).toHaveTextContent('auth.page.keyRefused'))
+    expect(screen.getByRole('alert')).toBeEmptyDOMElement()
+  })
+
+  it('names a session locked in another tab, any other 401 in the one message of a refused key', async () => {
+    s.authenticateWebAuthn.mockRejectedValueOnce(Object.assign(new Error('Session locked'), { status: 401, data: { type: SESSION_LOCKED_PROBLEM } }))
+    renderLogin()
+    await typeUsername()
+    const key = () => document.getElementById('login-key')
+    fireEvent.click(key())
+    await waitFor(() => expect(document.getElementById('login-key-error')).toHaveTextContent('auth.page.lockedTitle'))
+    // The focus is back on the button the refusal is about
+    await waitFor(() => expect(document.activeElement).toBe(key()))
+    s.authenticateWebAuthn.mockRejectedValueOnce(Object.assign(new Error('Unknown credential'), { status: 401 }))
+    fireEvent.click(key())
+    await waitFor(() => expect(document.getElementById('login-key-error')).toHaveTextContent('auth.page.keyRefused'))
   })
 
   it('drops a password 429 banner when the next attempt reaches the second factor', async () => {

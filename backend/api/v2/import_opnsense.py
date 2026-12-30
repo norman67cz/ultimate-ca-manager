@@ -26,6 +26,7 @@ from utils.safe_requests import create_session
 from utils.ssrf_protection import (
     HostUnresolvable, pin_host, validate_url_not_cloud_metadata, validated_addresses)
 from services.audit_service import AuditService
+from services.import_service import ImportConflict, attach_to_revoke, new_ca_refusal
 from services.ca import cross_certs, parent_confirmation
 from services.cert.issued_lookup import apply_persisted_revocation
 
@@ -112,6 +113,17 @@ def _held_certificate_ref(cert):
     ca = CA.query.filter_by(refid=cert.caref).first() if cert.caref else None
     readable = covers(read_scope_of('read:certificates'), ca.id if ca is not None else None)
     return {'id': cert.id, 'name': cert.descr} if readable else None
+
+
+def _held_message(held, ca_data, label):
+    """The row whose certificate *held* has already, named only within the caller's read:cas scope."""
+    message = (f"CA '{label}' is already held as '{held.descr}' (ID {held.id})"
+               if covers(read_scope_of('read:cas'), held.id) else f"CA '{label}' is already held")
+    code = 'ca_held'
+    if _encoded_private_key(ca_data) and not held.has_private_key:
+        message += "; its private key was not imported, the CA's key import stores it"
+        code = 'ca_held_key_skipped'
+    return _message('held', 'ca', label, code, message, held=_held_ca_ref(held))
 
 
 def _keep_attached_key(ca, entry, name, stats):
@@ -858,6 +870,32 @@ def import_items():
                                                   f"CA '{label}': {unreadable}", {'reason': unreadable}))
                 continue
 
+            # A certificate of a compromised key held here is taken only to be revoked
+            try:
+                left = attach_to_revoke(x509.load_pem_x509_certificate(base64.b64decode(crt)), 'import')
+            except ImportConflict as e:
+                stats['cas_skipped'] += 1
+                if e.held is not None:
+                    attached_refids[ca_refid] = e.held.refid
+                    stats['messages'].append(_held_message(e.held, ca_data, label))
+                else:
+                    stats['messages'].append(_message('refused', 'ca', label, 'cross_certificate_refused',
+                                                      f"CA '{label}': {e}", {'reason': str(e)}))
+                continue
+            if left:
+                target, (row, notes) = left
+                attached_cross.append((target, row))
+                attached_refids[ca_refid] = target.refid
+                stats['cas_cross_attached'] = stats.get('cas_cross_attached', 0) + 1
+                reason = '. '.join(notes)
+                if reason and not row.revoked:  # nothing is left to do for one its issuer has revoked already
+                    stats['messages'].append(_message('note', 'ca', label, 'cross_compromised',
+                                                      f"CA '{label}' attached to '{target.descr}': {reason}",
+                                                      {'target': target.descr, 'reason': reason}))
+                if _keep_attached_key(target, ca_data, label, stats):
+                    keys_stored.append(target)
+                continue
+
             # Before the refid match: a CA imported from the appliance and then renewed keeps its refid
             try:
                 completed = _complete_pending_ca(ca_data, label, crt, username, deferreds)
@@ -898,8 +936,12 @@ def import_items():
                 attached = cross_certs.attach_to_counterpart(crt, 'import')
             except cross_certs.CrossCertError as e:
                 stats['cas_skipped'] += 1
-                stats['messages'].append(_message('refused', 'ca', label, 'cross_certificate_refused',
-                                                  f"CA '{label}': {e.message}", {'reason': e.message}))
+                if e.holder is not None:
+                    attached_refids[ca_refid] = e.holder.refid
+                    stats['messages'].append(_held_message(e.holder, ca_data, label))
+                else:
+                    stats['messages'].append(_message('refused', 'ca', label, 'cross_certificate_refused',
+                                                      f"CA '{label}': {e.message}", {'reason': e.message}))
                 continue
             if attached:
                 attached_cross.append(attached)
@@ -915,14 +957,7 @@ def import_items():
             if held is not None:
                 attached_refids[ca_refid] = held.refid
                 stats['cas_skipped'] += 1
-                # The CA held is named only within the caller's read:cas scope
-                message = (f"CA '{label}' is already held as '{held.descr}' (ID {held.id})"
-                           if covers(read_scope_of('read:cas'), held.id) else f"CA '{label}' is already held")
-                code = 'ca_held'
-                if _encoded_private_key(ca_data) and not held.has_private_key:
-                    message += "; its private key was not imported, the CA's key import stores it"
-                    code = 'ca_held_key_skipped'
-                stats['messages'].append(_message('held', 'ca', label, code, message, held=_held_ca_ref(held)))
+                stats['messages'].append(_held_message(held, ca_data, label))
                 continue
 
             # Check for duplicate by description (same CA, different refid from OPNsense)
@@ -968,7 +1003,13 @@ def import_items():
                 imported_from='opnsense',
                 created_by='import'
             )
-            
+            refused = new_ca_refusal(ca)
+            if refused:
+                stats['cas_skipped'] += 1
+                stats['messages'].append(_message('refused', 'ca', label, 'compromised_key',
+                                                  f"CA '{label}' not imported: {refused}", {'reason': refused}))
+                continue
+
             db.session.add(ca)
             created_cas.append(ca)
             stats['cas_imported'] += 1

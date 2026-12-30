@@ -12,7 +12,7 @@ import { useTranslation } from 'react-i18next'
 import { MemberTransferModal } from '../components'
 import {
   Modal as AtelierModal, Input as FieldInput, Select as FieldSelect, ToggleSwitch as FieldToggle, Textarea as FieldTextarea,
-  Zone, Icon, Btn, PageHead, Toolbar, SearchField, FilterSelect, ListView, Dock, DockBody, Section, RecordList, RecordRow,
+  Zone, ActionMenu, Icon, Btn, PageHead, Toolbar, SearchField, FilterChips, FilterSelect, ListView, Dock, DockBody, Section, RecordList, RecordRow,
   Facts, EmptyBlock, NoMatch, AtelierDialog, PermissionGrid, ScopeCell, CaScopePicker, useClientList, useSortParam,
 } from '../components/atelier'
 import { withScopeState, includedBy, shownScopeState, limitedOf } from '../lib/caScope'
@@ -39,6 +39,8 @@ import { useDockSelection, asId } from '../components/atelier/useDockParam'
 import { WithTip } from '../components/atelier/HelpTip'
 import { hintAsTip } from '../components/atelier/hintRule'
 import { useAccountProof } from '../hooks/useAccountProof'
+import { askDeletion } from '../lib/confirmDeletion'
+import { titleKey } from '../navigation/registry'
 
 const NONE = []
 const USER_SECTIONS = ['profile', 'permissions', 'keys', 'security', 'mtls']
@@ -53,14 +55,14 @@ export default function UsersGroupsPage() {
   const { t, i18n } = useTranslation()
   const locale = i18n?.language || 'en'
   const { user: me } = useAuth()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams] = useSearchParams()
   const { showSuccess, showError, showWarning, showConfirm, showPrompt } = useNotification()
   const askProof = useAccountProof()
   const { canWrite, canDelete, hasPermission } = usePermission()
   const { muteToasts } = useWebSocket()
   
-  // Tab state
-  const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'users')
+  // The tab is the address's (PageTabs)
+  const activeTab = searchParams.get('tab') || 'users'
   
   // groups must be declared before loadFn (loadFn sets them as a side effect)
   const [groups, setGroups] = useState([])
@@ -140,13 +142,6 @@ export default function UsersGroupsPage() {
   const [tenantEdit, setTenantEdit] = useState(null)
   const [tenantSaving, setTenantSaving] = useState(false)
 
-  // Tab change
-  const handleTabChange = (tab) => {
-    setActiveTab(tab)
-    // The new tab's URL carries no open object: the dock closes with it
-    setSearchParams({ tab })
-  }
-
   // ============= USER ACTIONS =============
   
   const handleCreateUser = async (data) => {
@@ -185,11 +180,7 @@ export default function UsersGroupsPage() {
   }
 
   const handleDeleteUser = async (user) => {
-    const confirmed = await showConfirm(t('users.confirmDelete', { name: user.username }), {
-      title: t('users.deleteUser'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
-    })
+    const confirmed = await askDeletion(showConfirm, t, 'user', user.username)
     if (!confirmed) return
     try {
       muteToasts()
@@ -428,11 +419,7 @@ export default function UsersGroupsPage() {
   }
 
   const handleDeleteGroup = async (group) => {
-    const confirmed = await showConfirm(t('groups.confirmDelete', { name: group.name }), {
-      title: t('groups.deleteGroup'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
-    })
+    const confirmed = await askDeletion(showConfirm, t, 'group', group.name)
     if (!confirmed) return
     try {
       muteToasts()
@@ -578,11 +565,8 @@ export default function UsersGroupsPage() {
 
   const handleDeleteUserMtls = async (certId) => {
     if (!selectedUser) return
-    const confirmed = await showConfirm(t('users.mtls.deleteConfirm'), {
-      title: t('common.deleteCertificate'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
-    })
+    const cert = userMtlsCerts.find((c) => c.id === certId)
+    const confirmed = await askDeletion(showConfirm, t, 'clientCertificate', cert?.name || cert?.cert_subject || `#${certId}`)
     if (!confirmed) return
     try {
       const localOnly = localOnlyRevocationWarning(
@@ -648,10 +632,10 @@ export default function UsersGroupsPage() {
     && matches([u.username, u.email, u.full_name, u.role])), [users, roleFilter, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const USER_VIEWS = { active: (u) => u.active, disabled: (u) => !u.active, sso: isSso }
   const views = [
-    { id: '', label: t('common.all'), count: searchedUsers.length },
-    { id: 'active', label: t('users.views.active'), count: searchedUsers.filter(USER_VIEWS.active).length },
-    { id: 'disabled', label: t('users.views.disabled'), count: searchedUsers.filter(USER_VIEWS.disabled).length },
-    { id: 'sso', label: t('users.views.sso'), count: searchedUsers.filter(USER_VIEWS.sso).length },
+    { id: '', label: t('common.all'), count: users.length },
+    { id: 'active', label: t('users.views.active'), count: users.filter(USER_VIEWS.active).length },
+    { id: 'disabled', label: t('users.views.disabled'), count: users.filter(USER_VIEWS.disabled).length },
+    { id: 'sso', label: t('users.views.sso'), count: users.filter(USER_VIEWS.sso).length },
   ]
   const shownUsers = USER_VIEWS[userView] ? searchedUsers.filter(USER_VIEWS[userView]) : searchedUsers
   const shownGroups = useMemo(() => groups.filter((g) => matches([g.name, g.description])), [groups, q]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -710,13 +694,14 @@ export default function UsersGroupsPage() {
 
   const userActions = (u) => (
     <>
-      {canWrite('users') && <Btn icon="settings" write id="user-edit" onClick={() => { setEditingUser(u); setShowUserModal(true) }}>{t('common.edit')}</Btn>}
+      {canWrite('users') && <Btn icon="edit" write id="user-edit" onClick={() => { setEditingUser(u); setShowUserModal(true) }}>{t('common.edit')}</Btn>}
       {canWrite('users') && <Btn icon="key" write id="user-reset" onClick={() => handleResetPassword(u)}>{`${t('users.resetPassword')}…`}</Btn>}
-      {canWrite('users') && !self(u) && (u.active
-        ? <Btn tone="danger" icon="block" id="user-disable" onClick={() => setDisabling(u)}>{t('users.disableEllipsis')}</Btn>
-        : <Btn icon="check" write id="user-enable" onClick={() => handleToggleUser(u)}>{t('users.activate')}</Btn>)}
-      {/* One filled red button in the head, as the mockup: the removal stays a quiet button, red text */}
-      {canDelete('users') && !self(u) && <Btn tone="quiet" write data-danger="" icon="block" id="user-delete" onClick={() => handleDeleteUser(u)}>{t('common.delete')}</Btn>}
+      <ActionMenu label={t('inspector.moreActions', { name: userName(u) })} name={userName(u)} items={self(u) ? [] : [
+        canWrite('users') && (u.active
+          ? { id: 'disable', icon: 'pause', label: t('users.disableEllipsis'), danger: true, write: true, onClick: () => setDisabling(u) }
+          : { id: 'enable', icon: 'play', label: t('users.activate'), write: true, onClick: () => handleToggleUser(u) }),
+        canDelete('users') && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDeleteUser(u) },
+      ]} />
     </>
   )
 
@@ -763,8 +748,9 @@ export default function UsersGroupsPage() {
         section={groupSections.some(([id]) => id === section) ? section : 'overview'} onSection={setSection}
         sectionsLabel={t('atelier.sectionsOf', { name: selectedGroup.name })}
         actions={<>
-          {canWrite('users') && <Btn icon="settings" write id="group-edit" onClick={() => { setEditingGroup(selectedGroup); setShowGroupModal(true) }}>{t('common.edit')}</Btn>}
-          {canDelete('users') && <Btn tone="danger" icon="block" id="group-delete" onClick={() => handleDeleteGroup(selectedGroup)}>{t('common.delete')}</Btn>}
+          {canWrite('users') && <Btn icon="edit" write id="group-edit" onClick={() => { setEditingGroup(selectedGroup); setShowGroupModal(true) }}>{t('common.edit')}</Btn>}
+          <ActionMenu label={t('inspector.moreActions', { name: selectedGroup.name })} name={selectedGroup.name}
+            items={[canDelete('users') && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDeleteGroup(selectedGroup) }]} />
         </>}>
         {(section === 'overview' || !groupSections.some(([id]) => id === section)) && (
           <div className="module-detail">
@@ -820,10 +806,11 @@ export default function UsersGroupsPage() {
     <Toolbar>
       <SearchField id="users-search" name="q" label={t(groupsTab ? 'groups.search' : 'users.search')} placeholder={t(groupsTab ? 'groups.search' : 'users.search')}
         value={query} onChange={setQuery} />
-      {!groupsTab && (
+      {!groupsTab && <>
+        <FilterChips views={views} active={USER_VIEWS[userView] ? userView : ''} onChange={setUserView} label={t('users.filterByState')} />
         <FilterSelect id="users-role" label={t('users.filterByRole')} value={roleFilter} onChange={setRoleFilter}
           options={[{ value: '', label: t('common.allRoles') }, ...Object.entries(ROLE_KEYS).map(([value, key]) => ({ value, label: t(key) }))]} />
-      )}
+      </>}
     </Toolbar>
   )
 
@@ -939,8 +926,8 @@ export default function UsersGroupsPage() {
             )} />
         )}
         {disabling && (
-        <AtelierDialog title={t('users.disableTitle')} subtitle={userName(disabling)} size="narrow" onClose={() => setDisabling(null)} returnTo="user-disable">
-          <div className="notice warn"><Icon name="warning" /><span>{t('users.disableText', { login: disabling.username })}</span></div>
+        <AtelierDialog title={t('users.disableTitle')} subtitle={userName(disabling)} size="narrow" onClose={() => setDisabling(null)}>
+          <div className="notice warn"><Icon name="warning" /><span>{t('users.disableText', { login: disabling.username })} {t('users.disableApprovals')}</span></div>
           <div className="modal-actions">
             <button type="button" className="btn" data-action="close-modal" onClick={() => setDisabling(null)}>{t('common.cancel')}</button>
             <Btn tone="danger" id="user-disable-confirm" onClick={confirmDisable}>{t('users.disableConfirm')}</Btn>
@@ -948,23 +935,14 @@ export default function UsersGroupsPage() {
         </AtelierDialog>
         )}
       </>}>
-        <PageHead title={groupsTab ? t('common.groups') : t('users.title')}
-          total={groupsTab ? t('groups.unit', { count: groups.length }) : t('users.unit', { count: users.length })}
-          intent={groupsTab ? t('groups.intent') : t('users.intent')}
+        <PageHead title={t(titleKey('users', groupsTab ? 'groups' : null))}
           more={[
-            { id: 'users-switch', icon: 'users', label: groupsTab ? t('users.accounts') : t('common.groups'), onClick: () => handleTabChange(groupsTab ? 'users' : 'groups') },
             !groupsTab && { id: 'users-export', icon: 'download', label: t('users.exportList'), disabled: !users.length, onClick: handleExport },
           ]}
-          actions={<>
-            <Btn tone="quiet" icon="users" id="users-switch" onClick={() => handleTabChange(groupsTab ? 'users' : 'groups')}>
-              {groupsTab ? t('users.accounts') : t('common.groups')}
-            </Btn>
-            {!groupsTab && <Btn icon="download" data-action="users-export" disabled={!users.length || undefined} onClick={handleExport}>{t('users.exportList')}</Btn>}
-            {/* The head's main action is named in full; on a phone a short verb, as the mockup's « Émettre », beside the title on one line */}
-            {create && <Btn tone="primary" icon="plus" id="users-new" aria-label={create.label} onClick={create.onClick}>
-              <span className="wide-label">{create.label}</span><span className="phone-label">{t('common.create')}</span>
-            </Btn>}
-          </>} />
+          // Named in full; on a phone a short verb, beside the title on one line
+          actions={create && <Btn tone="primary" icon="plus" id="users-new" aria-label={create.label} onClick={create.onClick}>
+            <span className="wide-label">{create.label}</span><span className="phone-label">{t('common.create')}</span>
+          </Btn>} />
         {groupsTab ? (
           <ListView label={t('common.groups')} caption={t('groups.caption')} icon="users" list={groupList} nameSort="name" loading={loading} toolbar={toolbar}
             title={(g) => g.name} status={() => null} openedId={selectedGroup?.id} onOpen={openGroup}
@@ -975,7 +953,6 @@ export default function UsersGroupsPage() {
             empty={empty} footer={footer} />
         ) : (
           <ListView label={t('users.title')} caption={t('users.caption')} icon="users" list={userList} nameSort="name" loading={loading} toolbar={toolbar}
-            filters={{ views, active: USER_VIEWS[userView] ? userView : '', onChange: setUserView, label: t('users.filterByState') }}
             title={userName} status={(u) => <UserState user={u} />} openedId={selectedUser?.id} onOpen={openUser}
             columns={[
               { id: 'login', label: t('users.login'), cell: (u) => <span className="mono">{u.username}</span>, title: (u) => u.username, kind: 'text', priority: 4, sort: 'login' },

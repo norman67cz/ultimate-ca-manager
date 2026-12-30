@@ -5,16 +5,10 @@
  */
 import { useEffect } from 'react'
 
-// What reads as a write: a primary or danger action, a form submission, or an explicit marker.
-// A primary control that only reads (retry a load, export, close) opts out with data-write="false".
+// What reads as a write: a form submission, or an explicit marker, which Btn puts on a primary or danger
+// action by itself. A control that only reads (retry a load, export, close) opts out with data-write="false".
 export const WRITE_SELECTOR = [
   '[data-write]',
-  '.lv-btn.is-primary',
-  '.lv-btn.is-danger',
-  '.wk-btn.is-primary',
-  '.wk-btn.is-danger',
-  '.shell-btn.is-primary',
-  '.btn-gradient',
   'button[type="submit"]',
   'input[type="submit"]',
 ].join(',')
@@ -25,7 +19,8 @@ const ARIA_MARK = 'data-write-blocked-aria'
 
 const isWrite = (el) => el.matches(WRITE_SELECTOR) && el.getAttribute('data-write') !== 'false'
   && !!el.closest(GUARD_SCOPE) && !el.closest('[data-write-guard="off"]')
-const canDisable = (el) => 'disabled' in el && el.tagName !== 'A'
+// An entry of a menu keeps the focus, which reads why it waits: aria-disabled, its click stopped below
+const canDisable = (el) => 'disabled' in el && el.tagName !== 'A' && !el.matches('[role^="menuitem"]')
 
 function describe(el, noteId, add) {
   const ids = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean).filter(id => id !== noteId)

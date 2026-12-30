@@ -2,7 +2,7 @@ export default {
   helpContent: {
     title: "Journaux système",
     subtitle: "Le journal applicatif du serveur",
-    overview: "Relit ce que UCM a écrit, sans accès shell à l’hôte. C’est le journal qui explique un échec de protocole dont aucun enregistrement n’a été créé : une inscription SCEP refusée à la validation est rejetée avant qu’une ligne de demande existe, et n’apparaît donc qu’ici.",
+    overview: "Le second onglet d’Activité, pour les administrateurs. Relit ce que UCM a écrit, sans accès shell à l’hôte. C’est le journal qui explique un échec de protocole dont aucun enregistrement n’a été créé : une inscription SCEP refusée à la validation est rejetée avant qu’une ligne de demande existe, et n’apparaît donc qu’ici.",
     sections: [
       {
         title: "Sources",
@@ -49,6 +49,8 @@ export default {
     title: "Journaux système",
     content: `
 ## Vue d’ensemble
+
+L’onglet **Journaux système** d’**Activité**, pour les administrateurs ; **Journaux système** dans la recherche (Ctrl K) l’ouvre aussi.
 
 Relit ce qu’UCM a lui-même écrit, sans accès shell à l’hôte. C’est le journal qui explique un échec pour lequel aucun enregistrement n’a jamais été créé : une inscription SCEP refusée à la validation est rejetée avant qu’une ligne de demande existe, elle apparaît donc ici et nulle part ailleurs.
 
@@ -108,7 +110,7 @@ Les horodatages ne portent pas de décalage propre : c’est l’heure locale du
 
 ## Accès
 
-La lecture de ce journal exige des droits d’administrateur. Elle n’est volontairement pas auditée : la piste d’audit s’écrit dans ce même journal, et consigner chaque lecture enfouirait les lignes que la page existe pour mettre en évidence. Le lot de diagnostic de **Paramètres → À propos** est audité, étant un acte rare et délibéré qui repart avec une copie du fichier.
+La lecture de ce journal exige des droits d’administrateur. Elle n’est volontairement pas auditée : la piste d’audit s’écrit dans ce même journal, et consigner chaque lecture enfouirait les lignes que la page existe pour mettre en évidence. Le lot de diagnostic de **Paramètres → Mises à jour et à propos** est audité, étant un acte rare et délibéré qui repart avec une copie du fichier.
 `
   }
 }

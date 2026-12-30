@@ -24,8 +24,9 @@ import { reportSilentFailure } from '../lib/silentFailure'
 import { TYPES, typeOf, typeIcon, presentTypes, effectiveActions, actionLabel } from './activity/activityTypes'
 import { rowTime, eventDate } from './activity/activityDates'
 import { EventDialog } from './activity/EventDialog'
-import { ExportDialog, ActionsDialog, CleanupDialog } from './activity/JournalDialogs'
+import { ExportDialog, CleanupDialog } from './activity/JournalDialogs'
 import { FiltersDialog } from './activity/FiltersDialog'
+import { titleKey } from '../navigation/registry'
 
 const PAGE_SIZES = [10, 25, 50, 100]
 // A journal sorts by its time only, the newest first, by the server, kept in the address
@@ -44,7 +45,7 @@ export default function AuditLogsPage() {
   const locale = i18n.language || 'en'
   const { showError, showSuccess, showWarning } = useNotification()
   const { openEntity } = useInspector()
-  const { canDelete, canWrite, hasPermission } = usePermission()
+  const { canDelete, canWrite, hasPermission, isAdmin } = usePermission()
 
   const [logs, setLogs] = useState([])
   const [total, setTotal] = useState(0)
@@ -376,10 +377,6 @@ export default function AuditLogsPage() {
       {dialog === 'export' && (
         <ExportDialog count={total} onExport={handleExport} onClose={() => setDialog(null)} />
       )}
-      {dialog === 'actions' && (
-        <ActionsDialog canClean={canDelete('audit')} verifying={verifying} onExport={() => setDialog('export')}
-          onVerify={handleVerifyIntegrity} onClean={() => setDialog('cleanup')} onClose={() => setDialog(null)} />
-      )}
       {dialog === 'cleanup' && canDelete('audit') && (
         <CleanupDialog loading={cleanupLoading} onConfirm={handleCleanup} onClose={() => setDialog(null)} />
       )}
@@ -405,11 +402,13 @@ export default function AuditLogsPage() {
           onClose={() => setDialog(null)} />
       )}
     </>}>
-      <PageHead title={t('audit.pageTitle')} total={journalTotal === null ? '' : t('audit.events', { count: journalTotal })} intent={t('audit.intent')}
-        actions={<>
-          <Btn icon="download" data-action="export-events" onClick={() => setDialog('export')}>{t('audit.exportJournal')}</Btn>
-          <IconBtn quiet icon="more" data-action="journal-menu" label={t('audit.moreActions')} onClick={() => setDialog('actions')} />
-        </>} />
+      <PageHead title={t(titleKey('audit'))}
+        more={[
+          { id: 'export', icon: 'download', label: t('audit.exportJournal'), button: { 'data-action': 'export-events' }, onClick: () => setDialog('export') },
+          { id: 'verify', icon: 'shield', label: t('audit.verifyIntegrity'), disabled: verifying, onClick: handleVerifyIntegrity },
+          canDelete('audit') && { id: 'cleanup', icon: 'trash', label: t('audit.cleanupLogsEllipsis'), danger: true, write: true, onClick: () => setDialog('cleanup') },
+        ]}
+        moreNote={t('audit.integrityNote')} />
 
       <Toolbar>
         <SearchField id="event-search" name="eventSearch" label={t('audit.searchLabel')} placeholder={t('audit.searchPlaceholder')} value={search}

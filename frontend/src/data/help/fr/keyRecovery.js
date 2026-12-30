@@ -11,7 +11,7 @@ export default {
           { label: 'Approbation (quatre yeux)', text: 'Un administrateur examine et approuve ; avec le double contrôle activé (par défaut), le demandeur ne peut pas approuver sa propre demande' },
           { label: 'Téléchargement', text: 'Une fois approuvée, la clé est délivrée sous forme d’archive PKCS#12 protégée par mot de passe' },
           { label: 'Expiration (v3.12)', text: 'Une approbation vaut pour la durée fixée dans Paramètres › Sécurité (sept jours par défaut). Passé ce délai, la demande est Expirée et la clé n’est plus délivrée, même à un administrateur : ouvrez une nouvelle demande' },
-          { label: "Certificat remplacé (v2.251)", text: "L’approbation et la récupération répondent 410 sauf si le certificat de la demande est toujours celui sur lequel elle a été ouverte. Une restauration avec remplacement annule les demandes ouvertes sur les certificats qu’elle supprime" },
+          { label: "Certificat remplacé (v2.251)", text: "Une demande ouvre une seule clé : quand le certificat est renouvelé entre-temps, elle donne toujours la clé pour laquelle elle a été faite. Une restauration avec remplacement annule les demandes ouvertes sur les certificats qu’elle supprime" },
         ]
       },
       {
@@ -52,9 +52,11 @@ Une fois approuvée, la clé archivée est délivrée sous forme d’archive **P
 
 Une approbation vaut pour une durée limitée, sept jours par défaut. Passé ce délai, la demande est **Expirée** et la clé n’est plus délivrée, même à un administrateur : ouvrez une nouvelle demande sur le certificat.
 
+Une demande ouvre une seule clé : quand le certificat est renouvelé entre-temps, elle donne toujours la clé pour laquelle elle a été faite.
+
 ## La file
 
-La page donne les demandes **à approuver** (avec le double contrôle, **à approuver par un autre administrateur**), puis les clés **à récupérer**, chacune avec la date d’expiration de son approbation ; les demandes closes (récupérées, expirées, rejetées, annulées) sont repliées sous **Traitées récemment**. Une ligne n’offre que ce que le serveur accepterait de vous : **Approuver…** et **Refuser…** avec admin:key_recovery, jamais l’approbation de votre propre demande tant que le double contrôle est actif ; **Récupérer…** pour le demandeur ou un administrateur de la récupération de clés. Plusieurs demandes peuvent être approuvées ou refusées ensemble : chacune est traitée à son tour ; un seul message dit quand toutes sont passées, sinon le bilan les reprend une par une. Un refus demande un motif de cinq caractères au moins, une approbation une note facultative ; l’un et l’autre restent avec la décision. Le nom d’un certificat ouvre la demande dans l’inspecteur, avec ses sections **Demande** et **Journal**.
+La page donne les demandes **à approuver** (avec le double contrôle, **à approuver par un autre administrateur**), puis les clés **à récupérer**, chacune avec la date d’expiration de son approbation ; les demandes closes (récupérées, expirées, rejetées, annulées) sont repliées sous **Traitées récemment**. Une ligne n’offre que ce que le serveur accepterait de vous : **Approuver…** et **Refuser…** avec admin:key_recovery, jamais l’approbation de votre propre demande tant que le double contrôle est actif ; **Récupérer…** pour le demandeur ou un administrateur de la récupération de clés. Plusieurs demandes peuvent être approuvées ou refusées ensemble : chacune est traitée à son tour ; un seul message dit quand toutes sont passées, sinon le bilan les reprend une par une. Un refus demande un motif de cinq caractères au moins, une approbation une note facultative ; l’un et l’autre restent avec la décision. Le nom d’un certificat ouvre la demande dans le panneau de détail, avec ses sections **Demande** et **Journal**.
 
 ## Prérequis
 

@@ -13,8 +13,10 @@ import fips_mode
 from auth.unified import require_auth
 from models import db
 from services.audit_service import AuditService
+from services.webhook_payload import clean_template
 from services.webhook_service import WebhookEndpoint, WebhookService
 from utils.db_transaction import safe_commit
+from utils.request_fields import BOOL, CHECKED, CHECKED_SECRET, Body, accepts, nullable, text
 from utils.secret_target import keeps_saved_secret, retarget_error
 from utils.datetime_utils import utc_now
 from utils.decorators import require_json_body
@@ -226,6 +228,47 @@ def _validate_custom_headers(headers):
     return True, None
 
 
+def _ca_filter(data, stored=None):
+    """(refid or None, error response) of ``ca_filter``: a CA by its refid or its id. A filter that names
+    no CA would silence the webhook without a word; the one already *stored* is kept."""
+    from models import CA
+    from utils.row_id import row_of
+    wanted = data.get('ca_filter')
+    if isinstance(wanted, str):
+        wanted = wanted.strip()
+    if wanted in (None, '') or wanted == stored:
+        return wanted or None, None
+    ca = None
+    if isinstance(wanted, int) and not isinstance(wanted, bool):
+        ca = row_of(CA, wanted)
+    elif isinstance(wanted, str):
+        ca = CA.query.filter_by(refid=wanted).first()
+    if ca is None:
+        return None, error_response('ca_filter must be the refid or the id of a CA, or null', 400,
+                                    {'field': 'ca_filter'})
+    return ca.refid, None
+
+
+def _payload_template(data):
+    """(template to store, error response) of the request's ``payload_template``."""
+    try:
+        return clean_template(data.get('payload_template')), None
+    except ValueError as e:
+        return None, error_response(str(e), 400, {'field': 'payload_template'})
+
+
+def _audit_payload_template(endpoint):
+    """That the template changed, not its text: it may hold a key of the receiving service."""
+    template = endpoint.payload_template
+    AuditService.log_action(
+        action=f"webhook.payload_template_{'set' if template else 'removed'}",
+        resource_type='webhook',
+        resource_id=str(endpoint.id),
+        resource_name=endpoint.name,
+        details=json.dumps({'characters': len(template or '')}),
+    )
+
+
 @bp.route('/api/v2/webhooks', methods=['GET'])
 @require_auth(['read:settings'])
 def list_webhooks():
@@ -250,9 +293,19 @@ def _name_taken(name, except_id=None):
     return db.session.query(query.exists()).scalar()
 
 
+_WEBHOOK_BODY = Body({
+    'name': text(100), 'url': text(500), 'secret': CHECKED_SECRET, 'events': CHECKED,
+    'ca_filter': CHECKED, 'enabled': BOOL, 'custom_headers': CHECKED_SECRET,
+    'payload_template': CHECKED, 'auth_type': CHECKED, 'auth_token': nullable(text(secret=True)),
+    'auth_username': nullable(text(255)), 'auth_header_name': nullable(text(100)),
+}, read_only=('id', 'last_success', 'last_failure', 'failure_count', 'created_at', 'auth_token_set',
+              'custom_headers_set'))
+
+
 @bp.route('/api/v2/webhooks', methods=['POST'])
 @require_auth(['write:settings'])
 @require_json_body
+@accepts(_WEBHOOK_BODY)
 def create_webhook():
     """Create new webhook endpoint"""
     data = g.json_data
@@ -297,14 +350,23 @@ def create_webhook():
     if auth_err:
         return error_response(auth_err, 400)
 
+    payload_template, err = _payload_template(data)
+    if err:
+        return err
+
+    ca_filter, err = _ca_filter(data)
+    if err:
+        return err
+
     endpoint = WebhookEndpoint(
         name=data['name'],
         url=url,
         secret=encrypt_if_needed(secret_value),
         events=json.dumps(events),
-        ca_filter=data.get('ca_filter'),
+        ca_filter=ca_filter,
         enabled=data.get('enabled', True),
-        custom_headers=json.dumps(custom_headers)
+        custom_headers=json.dumps(custom_headers),
+        payload_template=payload_template,
     )
     _apply_auth_fields(endpoint, auth_fields)
 
@@ -322,18 +384,29 @@ def create_webhook():
             details=json.dumps({'auth_type': endpoint.auth_type}),
         )
 
+    if endpoint.payload_template:
+        _audit_payload_template(endpoint)
+
     return created_response(data=endpoint.to_dict(), message="Webhook created")
 
 
 @bp.route('/api/v2/webhooks/<int:endpoint_id>', methods=['PUT'])
 @require_auth(['write:settings'])
 @require_json_body
+@accepts(_WEBHOOK_BODY)
 def update_webhook(endpoint_id):
     """Update webhook endpoint"""
     endpoint = db.get_or_404(WebhookEndpoint, endpoint_id)
     data = g.json_data
     if 'name' in data and _name_taken(data['name'], endpoint_id):
         return error_response(f"A webhook named {data['name']!r} already exists", 409)
+
+    payload_template, err = _payload_template(data)
+    if err:
+        return err
+    ca_filter, err = _ca_filter(data, endpoint.ca_filter)
+    if err:
+        return err
 
     # The auth token and custom headers are sent; the HMAC secret only signs.
     # Switching authentication off clears the token.
@@ -370,7 +443,7 @@ def update_webhook(endpoint_id):
             return error_response(err, 400)
         endpoint.events = json.dumps(data['events'])
     if 'ca_filter' in data:
-        endpoint.ca_filter = data['ca_filter']
+        endpoint.ca_filter = ca_filter
     if 'enabled' in data:
         endpoint.enabled = data['enabled']
     if 'custom_headers' in data:
@@ -401,6 +474,9 @@ def update_webhook(endpoint_id):
         return error_response(auth_err, 400)
 
     _apply_auth_fields(endpoint, auth_fields)
+    template_changed = 'payload_template' in data and payload_template != endpoint.payload_template
+    if template_changed:
+        endpoint.payload_template = payload_template
     new_auth_type = endpoint.auth_type or 'none'
 
     ok, _err = safe_commit(logger, "Failed to update webhook")
@@ -432,6 +508,9 @@ def update_webhook(endpoint_id):
             resource_name=endpoint.name,
             details=json.dumps({'auth_type': new_auth_type}),
         )
+
+    if template_changed:
+        _audit_payload_template(endpoint)
 
     return success_response(data=endpoint.to_dict(), message="Webhook updated")
 
@@ -557,6 +636,12 @@ def list_events():
                                                'binding on the previous certificate (no key in UCM)',
             'ca.created': 'When a new CA is created',
             'ca.updated': 'When a CA is updated',
+            'certificate.auto_renewal_failed': 'When scheduled auto-renewal fails for a certificate, once until '
+                                               'the certificate is renewed',
+            'deployment.failed': 'When UCM gives up a deployment of a certificate or a CRL to a server',
+            'ca.expiring': 'When a CA passes one of its expiry thresholds (365, 180, 90, 30, 14, 7 and 1 '
+                           'days unless set otherwise), once each',
+            'ca.expired': 'When a CA has expired',
             'csr.submitted': 'When a CSR is submitted',
             'csr.approved': 'When a CSR is approved',
             'csr.rejected': 'When a CSR is rejected',

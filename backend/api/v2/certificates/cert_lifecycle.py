@@ -1,6 +1,7 @@
 """Certificate lifecycle routes (delete, revoke, unhold)"""
 import logging
 from datetime import datetime, timedelta
+from typing import NamedTuple
 from flask import request, g
 from sqlalchemy import func
 from auth.ca_scope import RELATED_OUT_OF_SCOPE, certificate_for, covers_certificate, with_readable_related
@@ -11,8 +12,8 @@ from utils.response import success_response, error_response, no_content_response
 from models import Certificate, CA, db
 from utils.revocation_reasons import normalize_revocation_reason, invalid_reason_message, revocable, HOLD_REASONS
 from services.cert_service import CertificateService
-from services.approval_gate import (PairApprovalConflict, approval_payload, queue_revocation,
-                                    revocation_policy_for)
+from services.approval_names import comment_error
+from services.approval_gate import approval_payload, queue_revocation, revocation_policy_for
 from services.cert.related_pair import revocation_partner, unhold_partner
 from utils.export_options import json_boolean
 from services.deletion_blockers import certificate_deletion_blockers, first_blocker
@@ -62,6 +63,9 @@ def revoke_certificate(cert_id):
     data = request.json
     if not isinstance(data, dict):
         return error_response('Request body must be a JSON object', 400)
+    refused = comment_error(data)
+    if refused:
+        return error_response(refused, 400)
     reason = data.get('reason', 'unspecified') if data else 'unspecified'
     # RFC 5280 reason names only, stored in canonical spelling (#334)
     canonical = normalize_revocation_reason(reason)
@@ -95,11 +99,13 @@ def revoke_certificate(cert_id):
     # The other member of a related pair falls with it unless the request says otherwise
     try:
         revoke_related = json_boolean(data or {}, 'revoke_related', True)
+        revoke_previous = json_boolean(data or {}, 'revoke_previous', True)
     except ValueError as e:
         return error_response(str(e), 400)
     partner = revocation_partner(cert)
     partner_id = partner.id if partner is not None and revocable(partner, reason) else None
-    refusal = _related_choice_refusal(cert, partner_id, revoke_related)
+    refusal = (_related_choice_refusal(cert, partner_id, revoke_related)
+               or _previous_choice_refusal(cert, revoke_previous))
     if refusal:
         return error_response(*refusal)
     # A pair across two CAs falls only when the caller may revoke both
@@ -113,8 +119,6 @@ def revoke_certificate(cert_id):
             g.current_user, cert, reason=reason, invalidity_at=invalidity_at,
             comment=(data or {}).get('approval_comment'),
             partner=partner if revoke_related and partner_id else None)
-    except PairApprovalConflict as e:
-        return error_response(str(e), 409)
     except Exception as e:
         logger.error(f"Policy evaluation failed for revocation of {cert_id}: {e}", exc_info=True)
         return error_response('Policy evaluation failed; the certificate was not revoked', 500)
@@ -127,7 +131,7 @@ def revoke_certificate(cert_id):
 
         # Revoke using service — the service emits a single lifecycle event
         # that the bus fans out to webhook + email + WebSocket subscribers.
-        related_acme = []
+        related_acme, previous_outcome = [], []
         cert = CertificateService.revoke_certificate(
             cert_id=cert_id,
             reason=reason,
@@ -135,20 +139,27 @@ def revoke_certificate(cert_id):
             invalidity_at=invalidity_at,
             revoke_related=revoke_related,
             related_acme=related_acme,
+            revoke_previous=revoke_previous,
+            previous_outcome=previous_outcome,
         )
+        beside = told_beside(cert_id, previous_outcome)
 
         # A cert issued through a Microsoft CA connection: try to propagate the
         # revocation to the Windows CA via the WinRM admin channel if one is
         # configured. Web Enrollment (/certsrv) itself has no revocation
         # endpoint, so without the admin channel the revocation stays local.
         if cert.source == 'msca':
-            return _revoke_msca_on_ca(cert, reason)
+            return _revoke_msca_on_ca(cert, reason, beside)
 
         # Obtained over ACME: only the issuing CA's answer reaches relying parties
         acme_outcome, acme_detail = propagate_acme_revocation(cert, reason)
         cert_dict = with_readable_related(cert, cert.to_dict())
         partner = db.session.get(Certificate, partner_id) if revoke_related and partner_id else None
-        message = REVOKED_MESSAGE
+        from services.revocation_publication import as_data, publication_of_certificate, with_publication
+        publication = publication_of_certificate(cert)
+        cert_dict['revocation_publication'] = as_data(publication)
+        cert_dict.update(beside.fields)
+        message = with_publication(REVOKED_MESSAGE, publication, 'Certificate revoked in UCM')
         if cert.no_rev_avail:
             from services.cert.local_revocation import responder_answers
             message = NO_REV_AVAIL_ANSWERED if responder_answers(cert) else NO_REV_AVAIL_REVOKED
@@ -157,16 +168,32 @@ def revoke_certificate(cert_id):
         elif partner is not None:
             # This one stays revoked; the other member's failure is said, not hidden
             cert_dict['related_not_revoked'] = partner_id
-            message = (f'Certificate revoked; its related certificate #{partner_id} was not '
-                       'revoked, revoke it separately')
-        answer = revocation_answer(acme_outcome, acme_detail, message)
-        return success_response(data=cert_dict, **with_related_answer(answer, related_acme))
+            message = with_publication('Certificate revoked', publication, 'Certificate revoked in UCM').rstrip('.')
+            message += f'. Its related certificate #{partner_id} was not revoked, revoke it separately'
+        answer = with_related_answer(revocation_answer(acme_outcome, acme_detail, message), related_acme)
+        return success_response(data=cert_dict, **{**answer, 'message': beside.after(answer['message'])})
     except ValueError as e:
         logger.error(f"Certificate revocation validation error: {e}")
         return error_response('Validation failed', 400)
     except Exception as e:
         logger.error(f"Failed to revoke certificate: {e}")
         return error_response('Failed to revoke certificate', 500)
+
+
+class Beside(NamedTuple):
+    """What a revocation answers beside its certificate: the previous versions, and what stays valid on its key."""
+    fields: dict
+    text: str
+
+    def after(self, message):
+        return f"{message.rstrip('.')}{self.text}" if self.text else message
+
+
+def told_beside(cert_id, previous_outcome) -> Beside:
+    from services.cert import same_key, versions
+    fields, left = versions.outcome_fields(previous_outcome), same_key.still_valid([cert_id])
+    return Beside({**fields, 'same_key_certificates': left or None},
+                  versions.outcome_sentence(fields) + same_key.sentence(left))
 
 
 # RFC 9608 §2: what a revocation of a noRevAvail certificate reaches (#477)
@@ -182,6 +209,18 @@ def _related_choice_refusal(cert, partner_id, revoke_related):
     approved revocation takes the pair with it, so such a request is refused, not queued."""
     if revoke_related or not partner_id:
         return None
+    return _whole_revocation_refusal(cert, 'both certificates of a related pair', 'revoke_related')
+
+
+def _previous_choice_refusal(cert, revoke_previous):
+    """The same for the earlier certificates of a renewed one."""
+    from services.cert.versions import live_versions
+    if revoke_previous or not live_versions(cert.id):
+        return None
+    return _whole_revocation_refusal(cert, 'its earlier certificates with it', 'revoke_previous')
+
+
+def _whole_revocation_refusal(cert, what, option):
     if getattr(getattr(g, 'current_user', None), 'role', None) == 'admin':
         return None
     try:
@@ -191,11 +230,43 @@ def _related_choice_refusal(cert, partner_id, revoke_related):
         return 'Policy evaluation failed; the certificate was not revoked', 500
     if policy is None:
         return None
-    return (f'Policy "{policy.name}" requires approval, which revokes both certificates of a '
-            'related pair; request it with revoke_related left on', 400)
+    return (f'Policy "{policy.name}" requires approval, which revokes {what}; '
+            f'request it with {option} left on', 400)
 
 
-def _revoke_msca_on_ca(cert, reason):
+@bp.route('/api/v2/certificates/<int:cert_id>/versions', methods=['GET'])
+@require_auth(['read:certificates'], ca_scoped=True)
+def list_certificate_versions(cert_id):
+    """The earlier certificates of a certificate renewed in place, latest first"""
+    from services.cert.versions import describe, versions_of
+    cert = certificate_for(cert_id, 'read:certificates')
+    return success_response(data=[describe(v) for v in versions_of(cert.id)
+                                  if covers_certificate(v, 'read:certificates')])
+
+
+@bp.route('/api/v2/certificates/<int:cert_id>/planned-revocation', methods=['DELETE'])
+@require_auth(['write:certificates'], ca_scoped=True)
+def cancel_planned_revocation(cert_id):
+    """Keep an earlier certificate until its end instead of revoking it when planned"""
+    from services.cert.versions import cancel_planned_revocation as cancel, describe
+    from utils.db_transaction import safe_commit
+    certificate_for(cert_id, 'write:certificates')
+    if not cancel(cert_id):
+        db.session.rollback()
+        return error_response('No revocation is planned for this certificate', 409)
+    ok, err = safe_commit(logger, 'Failed to cancel the planned revocation')
+    if not ok:
+        return err
+    cert = db.session.get(Certificate, cert_id)
+    data, name = describe(cert), cert.descr or cert.refid
+    AuditService.log_action(
+        action='certificate_planned_revocation_cancelled', resource_type='certificate', resource_id=str(cert_id),
+        resource_name=name, success=True,
+        details=f'Planned revocation cancelled: serial {data["serial_number"]} stays valid until its end')
+    return success_response(data=data, message='Planned revocation cancelled')
+
+
+def _revoke_msca_on_ca(cert, reason, beside):
     """After a local msca revocation, propagate to the Windows CA if possible.
 
     The propagation itself is shared with the bulk route
@@ -208,13 +279,13 @@ def _revoke_msca_on_ca(cert, reason):
 
     # Snapshotted before the propagation audits: that call commits the
     # session, which expires this instance (the bus/audit rule).
-    cert_dict = with_readable_related(cert, cert.to_dict())
+    cert_dict = {**with_readable_related(cert, cert.to_dict()), **beside.fields}
     outcome, detail = propagate_revocation(cert, reason)
 
     if outcome == CHANNEL_FAILED:
         return success_response(
             data=cert_dict,
-            message=(
+            message=beside.after(
                 'Certificate revoked in UCM, but propagating the revocation to '
                 f'the Windows CA failed: {detail}. Revoke it on the CA manually.'
             ),
@@ -224,7 +295,7 @@ def _revoke_msca_on_ca(cert, reason):
     if outcome != PROPAGATED:
         return success_response(
             data=cert_dict,
-            message=(
+            message=beside.after(
                 'Certificate revoked in UCM only, no Microsoft CA admin channel '
                 'is configured, so the Windows CA was not notified. Enable the '
                 'WinRM admin channel on the connection, or revoke it on the CA.'
@@ -234,7 +305,7 @@ def _revoke_msca_on_ca(cert, reason):
 
     return success_response(
         data=cert_dict,
-        message='Certificate revoked in UCM and on the Microsoft CA',
+        message=beside.after('Certificate revoked in UCM and on the Microsoft CA'),
         meta={'msca_ca_revoked': True}
     )
 
@@ -336,10 +407,14 @@ def unhold_certificate(cert_id):
         if partner is not None and not covers_certificate(partner, 'write:certificates'):
             return error_response(RELATED_OUT_OF_SCOPE, 403)
         members = [cert] + ([partner] if partner is not None else [])
+        # And the earlier certificates put on hold with either
+        from services.cert.versions import held_with
+        members += [v for m in members for v in held_with(m)]
         cas = {m.id: (CA.query.filter_by(refid=m.caref).first() if m.caref else None)
                for m in members}
         # Only a suspension lifts: a final revocation recorded for the serial stays
         from services.cert.issued_lookup import persisted_revocation
+        from services.cert.local_revocation import listed_by_external_crl
         from services.cert.serial_resolution import resolve_record_serial
         serials = {m.id: resolve_record_serial(m) for m in members}
         for member in members:
@@ -347,6 +422,10 @@ def unhold_certificate(cert_id):
             record = persisted_revocation(ca, serial) if ca is not None and serial is not None else None
             if record is not None and record.revoke_reason not in HOLD_REASONS:
                 return _revoked_for_good(member, record.revoke_reason)
+            if ca is not None and serial is not None and listed_by_external_crl(ca, serial):
+                return error_response(
+                    f'Certificate "{member.descr or member.refid}" is on hold in the CRL uploaded for its CA: '
+                    'upload a newer CRL that no longer lists it to lift the hold', 409)
 
         # Each hold as it stands, before the removeFromCRL staging below
         helds = {m.id: ({field: getattr(m, field)

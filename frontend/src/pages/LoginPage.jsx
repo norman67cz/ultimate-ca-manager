@@ -9,7 +9,7 @@
  * signed in again. While the server holds it locked, the screen offers that account's own
  * unlock methods together (password, client certificate, passkey) and nothing else opens it.
  */
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { Fragment, useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, Link, useSearchParams } from 'react-router'
 import { useAuth, useNotification } from '../contexts'
@@ -55,6 +55,13 @@ async function fetchServerLock(username) {
 }
 
 const isLockedRefusal = (error) => error?.status === 401 && error?.data?.type === SESSION_LOCKED_PROBLEM
+
+// A name as typed, held to a line or two of the card; cut between characters, never inside one
+const NAME_MAX = 40
+const shortName = (name) => {
+  const chars = [...name]
+  return chars.length > NAME_MAX ? `${chars.slice(0, NAME_MAX - 1).join('')}…` : name
+}
 
 const initialsOf = (name) => (name || '?').trim().split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase()
 
@@ -113,7 +120,11 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
   // One message for the attempt refused, shown in the card; field errors beside their field
-  const [formError, setFormError] = useState('')
+  const [formError, setFormErrorText] = useState('')
+  // The security key's own refusal, under its button: { name } tried, or the { text } of an outage
+  const [keyError, setKeyError] = useState(null)
+  // One refusal on screen: each attempt that sets or clears the form's clears the key's
+  const setFormError = (text) => { setKeyError(null); setFormErrorText(text) }
   const [fieldErrors, setFieldErrors] = useState({})
   const [emailConfigured, setEmailConfigured] = useState(false)
   // The field to focus once the form is enabled again (after a refusal or a switch of account)
@@ -409,14 +420,19 @@ export default function LoginPage() {
       setLoading(false)
       // A security key is touched again by the user: no attempt is made for them
       if (noteRefusal(error, 'webauthn', false)) return
-      const ceremonyError = webAuthnErrorKey(error)
-      if (ceremonyError) {
-        showInfo(t(ceremonyError))
-      } else {
-        setFormError(error.message || t('auth.invalidCredentials'))
-      }
+      // One message for every refusal, the browser's or the server's: its cause would tell whether the account
+      // exists or holds a key. An outage (no answer, 5xx) keeps its own words.
+      // A session locked in another tab is this browser's own state: it is named too.
+      if (isLockedRefusal(error)) { setKeyError({ text: t('auth.page.lockedTitle') }); return }
+      const down = error?.status === 0 || error?.status >= 500
+      setKeyError(down && error.message ? { text: error.message } : { name: username.trim() })
     }
   }, [username, login, navigate, showSuccess, showInfo, t]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The button was off during the attempt, so the focus fell to the page: back to it, its refusal read under it
+  useEffect(() => {
+    if (keyError && document.activeElement === document.body) document.getElementById('login-key')?.focus()
+  }, [keyError])
 
   // The server's 429: its Retry-After counted down on screen, the sign-in held until it ends
   const noteRateLimit = (error) => {
@@ -632,7 +648,7 @@ export default function LoginPage() {
       if (ceremonyError) {
         showInfo(t(ceremonyError))
       } else {
-        setFormError(t('auth.page.unlockPasskeyRefused'))
+        setFormError(t('auth.page.unlockPasskeyRefused', { username: shortName((lockedRef.current?.username || username || '').trim()) }))
       }
     } finally {
       setLoading(false)
@@ -848,14 +864,24 @@ export default function LoginPage() {
   const ssoOnly = Boolean(locked) && lockedVia === 'sso' && redirectProviders.length > 0
 
   // The mockup's `.btn.auth-alt`: icon, then the door and its detail on two lines
-  const alt = (key, icon, label, detail, onClick) => (
-    <button key={key} type="button" className="btn auth-alt" id={`login-${key}`} onClick={onClick} disabled={loading}>
+  const alt = (key, icon, label, detail, onClick, describedById) => (
+    <button key={key} type="button" className="btn auth-alt" id={`login-${key}`} onClick={onClick} disabled={loading} aria-describedby={describedById}>
       <Icon name={icon} />
       <span>{label}<small>{detail}</small></span>
     </button>
   )
-  const keyButton = alt('key', 'chip', t('auth.page.keyButton'),
-    loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : t('auth.page.keyDetail'), () => attemptWebAuthn())
+  const keyAccount = shortName(username.trim())
+  const keyDetail = keyAccount ? t('auth.page.keyDetail', { username: keyAccount }) : t('auth.page.keyDetailEmpty')
+  // The refusal's live region is always there, empty and hidden until there is one, as #login-error
+  const keyButton = (
+    <Fragment key="key">
+      {alt('key', 'chip', t('auth.page.keyButton'),
+        loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : keyDetail, () => attemptWebAuthn(), keyError ? 'login-key-error' : undefined)}
+      <div className="form-error" id="login-key-error" aria-live="assertive" aria-atomic="true">
+        {keyError ? <><Icon name="warning" /><span>{keyError.text || t('auth.page.keyRefused', { username: shortName(keyError.name) })}</span></> : null}
+      </div>
+    </Fragment>
+  )
   const mtlsButton = alt('mtls', 'key', t('auth.page.mtlsButton'), t('auth.page.mtlsDetail', { username: globalMethods?.mtls_user || '' }), handleMTLSLogin)
   const ssoButtons = redirectProviders.map(p => alt(`sso-${p.id}`, 'users',
     locked ? t('auth.page.resumeSso') : t('auth.page.ssoButton'),
@@ -868,7 +894,7 @@ export default function LoginPage() {
   const heldMethods = held ? serverLock.methods || [] : []
   const unlockCertButton = alt('unlock-cert', 'key', t('auth.page.unlockCertificate'), t('auth.page.unlockCertificateDetail'), handleUnlockCertificate)
   const unlockKeyButton = alt('unlock-key', 'chip', t('auth.page.unlockPasskey'),
-    loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : t('auth.page.unlockPasskeyDetail'), handleUnlockPasskey)
+    loading && statusMessage === t('auth.touchSecurityKey') ? statusMessage : t('auth.page.unlockPasskeyDetail', { username: keyAccount }), handleUnlockPasskey)
 
   let alternatives
   if (held) {

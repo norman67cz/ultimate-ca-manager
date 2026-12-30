@@ -6,6 +6,7 @@
     {"kind": "approval_pending", "template": "/approvals?request={id}", "route": "/approvals", "tab": null, "param": "request"},
     {"kind": "scep_request_pending", "template": "/scep-config?tab=requests&request={id}", "route": "/scep-config", "tab": "requests", "param": "request"},
     {"kind": "key_recovery_pending", "template": "/key-recovery?request={id}", "route": "/key-recovery", "tab": null, "param": "request"},
+    {"kind": "revocation_unpublished", "template": "/crl-ocsp?ca={id}", "route": "/crl-ocsp", "tab": null, "param": "ca"},
     {"kind": "crl_due", "template": "/crl-ocsp?ca={id}", "route": "/crl-ocsp", "tab": null, "param": "ca"},
     {"kind": "crl_missing", "template": "/crl-ocsp?ca={id}", "route": "/crl-ocsp", "tab": null, "param": "ca"},
     {"kind": "crl_refused", "template": "/crl-ocsp?ca={id}", "route": "/crl-ocsp", "tab": null, "param": "ca"},
@@ -16,6 +17,13 @@
     {"kind": "ca_expiring", "template": "/cas/{id}", "route": "/cas", "tab": null, "param": null},
     {"kind": "deploy_binding_left_behind", "template": "/certificates/{certificate_id}?binding={id}", "route": "/certificates", "tab": null, "param": null},
     {"kind": "https_binding_left_behind", "template": "/settings?tab=https", "route": "/settings", "tab": "https", "param": null},
-    {"kind": "truststore_expiring", "template": "/truststore/{id}", "route": "/truststore", "tab": null, "param": null}
+    {"kind": "truststore_expiring", "template": "/truststore/{id}", "route": "/truststore", "tab": null, "param": null},
+    {"kind": "hsm_provider_suspended", "template": "/hsm?item={id}", "route": "/hsm", "tab": null, "param": "item"},
+    {"kind": "hsm_provider_failing", "template": "/hsm?item={id}", "route": "/hsm", "tab": null, "param": "item"},
+    {"kind": "auto_renewal_failed", "template": "/certificates/{id}", "route": "/certificates", "tab": null, "param": null},
+    {"kind": "acme_client_order_failed", "template": "/acme?tab=letsencryptorders&order={id}", "route": "/acme", "tab": "letsencryptorders", "param": "order"},
+    {"kind": "deploy_failed", "template": "/certificates/{id}", "route": "/certificates", "tab": null, "param": null},
+    {"kind": "crl_deploy_failed", "template": "/crl-ocsp?ca={id}", "route": "/crl-ocsp", "tab": null, "param": "ca"},
+    {"kind": "alert_email_failing", "template": "/settings?tab=email", "route": "/settings", "tab": "email", "param": null}
   ]
 }

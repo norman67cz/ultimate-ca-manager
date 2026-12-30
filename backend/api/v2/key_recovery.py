@@ -46,6 +46,8 @@ from models.key_recovery import (
 )
 from utils.pagination import parse_request_pagination, parse_request_sort, rank_of
 from services.audit_service import AuditService
+from services.cert.versions import certificate_digest, versions_of
+from services.settings_registry import effective
 
 logger = logging.getLogger(__name__)
 
@@ -97,19 +99,11 @@ def _dual_control_enabled():
 
 
 APPROVAL_HOURS_KEY = 'key_recovery_approval_hours'
-APPROVAL_HOURS_DEFAULT = 168
-APPROVAL_HOURS_MIN, APPROVAL_HOURS_MAX = 1, 720
 
 
 def approval_hours():
-    """How long a new approval stands; the default for a stored value out of bounds or unreadable."""
-    from utils.config_snapshot import config_row
-    row = config_row(APPROVAL_HOURS_KEY)
-    try:
-        hours = int(row.value)
-    except (AttributeError, TypeError, ValueError):
-        return APPROVAL_HOURS_DEFAULT
-    return hours if APPROVAL_HOURS_MIN <= hours <= APPROVAL_HOURS_MAX else APPROVAL_HOURS_DEFAULT
+    """How long a new approval stands, always within its bounds."""
+    return effective(APPROVAL_HOURS_KEY)
 
 
 def _audit(action, req, *, success=True, extra=None):
@@ -139,11 +133,15 @@ def _seen(req, perm) -> bool:
 
 
 def _requested_certificate(req):
-    """The certificate a request names, or None once its number belongs to another one."""
-    cert = db.session.get(Certificate, req.cert_id)
+    """The certificate a request was opened on, read now, or None once it is gone. A request opens one
+    key: a record renewed since holds another, and its earlier certificate is looked up by digest."""
+    cert = db.session.get(Certificate, req.cert_id, populate_existing=True)
     if cert is None or cert.refid != req.cert_refid:
         return None
-    return cert
+    if req.cert_sha256:
+        return next((c for c in (cert, *versions_of(cert.id)) if certificate_digest(c.crt) == req.cert_sha256), None)
+    # A request older than the digest stands while the certificate was not renewed since
+    return None if cert.renewed_at and cert.renewed_at > req.requested_at else cert
 
 
 @bp.route('/api/v2/certificates/<int:cert_id>/key-recovery', methods=['POST'])
@@ -170,6 +168,7 @@ def request_key_recovery(cert_id):
         cert_id=cert.id,
         cert_refid=cert.refid,
         cert_cn=cert.subject_cn or cert.descr,
+        cert_sha256=certificate_digest(cert.crt),
         reason=reason,
         status=STATUS_PENDING,
         requested_by=_username(),
@@ -358,6 +357,13 @@ def recover_key(rid):
     # Every way out but the returned bundle gives the claim back: a claim stands only for a key handed out
     settled = False
     try:
+        # Read again after the claim: a renewal committed meanwhile puts another key in the record
+        cert = _requested_certificate(req)
+        if cert is None or not cert.prv:
+            _give_back(rid)
+            settled = True
+            _audit('key_recovery.recover_failed', req, success=False)
+            return error_response('The certificate or its archived key no longer exists', 410)
         try:
             cert_obj = x509.load_pem_x509_certificate(base64.b64decode(cert.crt), default_backend())
             key_pem = load_pem_bytes(cert.prv, context=f"certificate {cert.id}")

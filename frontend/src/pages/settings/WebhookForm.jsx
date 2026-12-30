@@ -1,8 +1,9 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Btn, Icon, Pill } from '../../components/atelier'
-import { Input, SecretInput, Select, ToggleSwitch, Notice } from '../../components/atelier/Form'
+import { Fold, Input, SecretInput, Select, Textarea, ToggleSwitch, Notice } from '../../components/atelier/Form'
 import { FieldError } from '../../components/atelier/SettingsView'
+import { caLabel } from '../../lib/caScope'
 import { changedTargets, secretRequiredForTarget } from '../../lib/secretTarget'
 import { useInFlight } from '../../hooks/useInFlight'
 
@@ -16,9 +17,13 @@ const WEBHOOK_EVENTS = [
   'certificate.imported',
   'certificate.deleted',
   'certificate.binding_left_behind',
+  'certificate.auto_renewal_failed',
+  'deployment.failed',
   'ca.created',
   'ca.updated',
   'ca.deleted',
+  'ca.expiring',
+  'ca.expired',
   'csr.submitted',
   'csr.approved',
   'csr.rejected',
@@ -44,9 +49,13 @@ export const WEBHOOK_EVENT_LABEL_KEYS = {
   'certificate.imported': 'webhooks.eventLabels.certificateImported',
   'certificate.deleted': 'webhooks.eventLabels.certificateDeleted',
   'certificate.binding_left_behind': 'webhooks.eventLabels.certificateBindingLeftBehind',
+  'certificate.auto_renewal_failed': 'webhooks.eventLabels.certificateAutoRenewalFailed',
+  'deployment.failed': 'webhooks.eventLabels.deploymentFailed',
   'ca.created': 'webhooks.eventLabels.caCreated',
   'ca.updated': 'webhooks.eventLabels.caUpdated',
   'ca.deleted': 'webhooks.eventLabels.caDeleted',
+  'ca.expiring': 'webhooks.eventLabels.caExpiring',
+  'ca.expired': 'webhooks.eventLabels.caExpired',
   'csr.submitted': 'webhooks.eventLabels.csrSubmitted',
   'csr.approved': 'webhooks.eventLabels.csrApproved',
   'csr.rejected': 'webhooks.eventLabels.csrRejected',
@@ -75,6 +84,14 @@ const AUTH_TYPE_OPTIONS = [
 
 const TOKEN_MAX_BYTES = 8192
 
+// Literal template syntax: a {{ }} inside a locale string would be interpolated
+const PAYLOAD_VARIABLES = '{{event}} {{timestamp}} {{summary}} {{data}} {{data.certificate.common_name}}'
+const PAYLOAD_EXAMPLE = `{
+  "title": "UCM: {{event}}",
+  "message": "{{summary}}",
+  "tags": ["UCM"]
+}`
+
 function byteLength(str) {
   return new TextEncoder().encode(str).length
 }
@@ -92,7 +109,14 @@ function maskToken(token) {
   return token.slice(0, 3) + '•••' + token.slice(-3)
 }
 
-export default function WebhookForm({ webhook, onSave, onCancel }) {
+/** The name of the CA a webhook is limited to: its refid until *cas* is read, and when no CA has it any more. */
+export const webhookCaName = (t, cas, refid) => {
+  const ca = cas?.find((c) => c.refid === refid)
+  if (ca) return caLabel(ca)
+  return cas ? t('webhooks.caFilterUnknown', { refid }) : refid
+}
+
+export default function WebhookForm({ webhook, cas = null, onSave, onCancel }) {
   const { t } = useTranslation()
   const isEditing = Boolean(webhook)
   const [saving, runSave] = useInFlight()
@@ -111,10 +135,22 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
     auth_token_set: webhook?.auth_token_set || false,
     auth_token_cleared: false, // tracks explicit "clear" action
     drop_custom_headers: false,
+    payload_template: webhook?.payload_template || '',
   })
 
   const [validationErrors, setValidationErrors] = useState({})
   const [previewRevealed, setPreviewRevealed] = useState(false)
+
+  // A refused template is shown even when its group was folded again (Fold opens on `invalid`)
+  const payloadError = validationErrors.payload_template
+  useEffect(() => {
+    if (validationErrors.payload_template) document.getElementById('webhook-payload')?.dispatchEvent(new Event('invalid'))
+  }, [validationErrors])
+
+  const insertPayloadExample = () => {
+    handleChange('payload_template', PAYLOAD_EXAMPLE)
+    document.getElementById('webhook-payload')?.focus()
+  }
 
   const handleChange = (field, value) => {
     setFormData(prev => ({ ...prev, [field]: value }))
@@ -131,7 +167,7 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
       auth_token: '',
       auth_token_cleared: false,
     }))
-    setValidationErrors({})
+    setValidationErrors(prev => Object.fromEntries(Object.entries(prev).filter(([field]) => !field.startsWith('auth_'))))
     setPreviewRevealed(false)
   }
 
@@ -216,7 +252,7 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
     const { auth_token_set: _ignored, auth_token_cleared, auth_token, auth_username, auth_header_name,
       drop_custom_headers, ...rest } = formData
 
-    const payload = { ...rest }
+    const payload = { ...rest, payload_template: rest.payload_template.trim() ? rest.payload_template : null }
     if (drop_custom_headers && urlMoved) payload.custom_headers = {}
 
     // auth_token: cleared → null, new value → include, otherwise omit (preserve)
@@ -240,7 +276,11 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
       payload.auth_header_name = null
     }
 
-    runSave(() => onSave(payload))
+    // The page answers with the messages of the fields the server refused, by field
+    runSave(async () => {
+      const refused = await onSave(payload)
+      if (refused) setValidationErrors(refused)
+    })
   }
 
   // Preview logic: compute outgoing header from current form state
@@ -318,6 +358,9 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
       error={tokenError} hint={showTokenByteCount ? `${tokenBytes} / ${TOKEN_MAX_BYTES} bytes` : undefined} />
   )
 
+  const refids = [...new Set([...(cas || []).map((ca) => ca.refid), webhook?.ca_filter].filter(Boolean))]
+  const caOptions = [{ value: '', label: t('webhooks.caFilterAll') }, ...refids.map((refid) => ({ value: refid, label: webhookCaName(t, cas, refid) }))]
+
   // The mockup's dialog form: the endpoint, its authentication and its events in `.form-fields`, then the actions
   return (
     <form onSubmit={handleSubmit}>
@@ -338,8 +381,8 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
             {headersMustGo && <FieldError id="err-webhook-headers" message={t('webhooks.customHeadersFollowUrl')} />}
           </div>
         )}
-        <Input id="webhook-ca-filter" full label={t('webhooks.caFilter')} value={formData.ca_filter} onChange={e => handleChange('ca_filter', e.target.value)}
-          placeholder={t('webhooks.caFilterPlaceholder')} />
+        <Select id="webhook-ca-filter" full label={t('webhooks.caFilter')} value={formData.ca_filter} onChange={(v) => handleChange('ca_filter', v)}
+          hint={t('webhooks.caFilterHint')} options={caOptions} />
 
         {/* Authentication */}
         <fieldset className="field full">
@@ -399,6 +442,15 @@ export default function WebhookForm({ webhook, onSave, onCancel }) {
         </fieldset>
 
         <ToggleSwitch checked={formData.enabled} onChange={(val) => handleChange('enabled', val)} label={t('webhooks.enableOnCreate')} />
+
+        <Fold id="webhook-payload-group" title={t('webhooks.payload.title')} defaultOpen={Boolean(webhook?.payload_template)}>
+          <Textarea id="webhook-payload" mono rows={8} spellCheck={false} label={t('webhooks.payload.label')}
+            value={formData.payload_template} onChange={e => handleChange('payload_template', e.target.value)} error={payloadError}
+            hint={<>{t('webhooks.payload.hint')}{' '}{t('webhooks.payload.valueHint', { example: '{{data|json}}' })}{' '}{t('webhooks.payload.variables')}{' '}<span className="mono">{PAYLOAD_VARIABLES}</span></>}
+            after={!formData.payload_template && (
+              <button type="button" className="text-link" onClick={insertPayloadExample}>{t('webhooks.payload.insertExample')}</button>
+            )} />
+        </Fold>
       </div>
 
       <div className="modal-actions">

@@ -8,12 +8,14 @@ from fips_mode import FipsRestricted
 from utils.encryption import SecretUnreadable
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
+from utils.request_fields import BOOL, Body, Field, accepts, nullable, number, text, whole_number
 from utils.protocol_url import get_protocol_base_url
 from utils.trusted_proxy import client_ip
 from models import db, CA, AuditLog
 from models.crl import CRLMetadata
 from services.crl_service import CRLService
 from services.crl import CRLSigningKeyMismatch
+from services.crl.numbering import CRLNumbersExhausted
 from services.audit_service import AuditService
 from services.cabf import CabfRefused, revocation as cabf_revocation
 from datetime import timedelta
@@ -73,9 +75,16 @@ def list_crls():
     )).all() if ca_ids else []
     delta_map = {d.ca_id: d for d in deltas}
     
+    # Read from the serials each CRL lists: a CRL in date can still miss a revocation
+    from services.crl.content import cas_to_publish
+    from services.crl.failures import signing_blocks
+    behind = cas_to_publish()
+    blocks = signing_blocks([crl.ca for crl in crls if crl.ca])
     result = []
     for crl in crls:
         data = crl.to_dict()
+        data['unlisted_revocations'] = behind.get(crl.ca_id, (0, None))[0]
+        data['signing_block'] = blocks.get(crl.ca_id)
         if crl.ca:
             data['caref'] = crl.ca.refid
             data['next_publish'] = _next_publish(crl.ca, crl)
@@ -100,6 +109,10 @@ def get_crl(ca_id):
     
     data = crl.to_dict(include_crl_data=True)
     data['caref'] = ca.refid
+    from services.crl.content import missing_from_served_crl
+    from services.crl.failures import signing_block
+    data['unlisted_revocations'] = len(missing_from_served_crl(ca))
+    data['signing_block'] = signing_block(ca)
     data['next_publish'] = _next_publish(ca, crl)
     return success_response(data=data)
 
@@ -152,21 +165,38 @@ def regenerate_crl(ca_id):
             data=data,
             message='CRL regenerated successfully'
         )
-    except FipsRestricted:
+    except FipsRestricted as e:
+        _audit_not_signed(ca_id, e)
         raise  # the app handler answers 400 with the FIPS problem type
-    except CRLSigningKeyMismatch as e:
+    except (CRLSigningKeyMismatch, CRLNumbersExhausted) as e:
+        _audit_not_signed(ca_id, e)
         return error_response(str(e), 409)
     except SecretUnreadable as e:
         # The message names the secret, never its value: the operator knows what to restore
         logger.error(f'Failed to regenerate CRL: {e}')
+        _audit_not_signed(ca_id, e)
         return error_response(str(e), 500)
     except Exception as e:
         logger.error(f'Failed to regenerate CRL: {e}')
-        return error_response("Failed to regenerate CRL", 500)
+        return error_response(_audit_not_signed(ca_id, e), 500)
+
+
+def _audit_not_signed(ca_id, exc, what='CRL'):
+    """The failure audited with its cause; returns the message for the caller, without the
+    exception's text (an OS error carries server paths)."""
+    from services.crl.failures import failure_cause
+    from services.revocation_publication import crl_failure_message
+    db.session.rollback()
+    ca = db.session.get(CA, ca_id)
+    message = crl_failure_message(ca)
+    AuditService.log_ca('crl_generation_failed', ca,
+                        f'{what} of {ca.descr} not signed ({failure_cause(ca, exc)}): {message}', success=False)
+    return message
 
 
 @bp.route('/api/v2/crl/<int:ca_id>/auto-regen', methods=['POST'])
 @require_auth(['write:crl'])
+@accepts(Body({'enabled': BOOL}))
 def toggle_auto_regen(ca_id):
     """Enable/disable automatic CRL regeneration for a CA"""
     ca = db.session.get(CA, ca_id)
@@ -268,7 +298,7 @@ def regenerate_delta_crl(ca_id):
             data['caref'] = ca.refid
         
         return success_response(data=data, message='Delta CRL generated successfully')
-    except CRLSigningKeyMismatch as e:
+    except (CRLSigningKeyMismatch, CRLNumbersExhausted) as e:
         return error_response(str(e), 409)
     except ValueError as e:
         logger.warning(f'Delta CRL generation rejected for CA {ca_id}: {e}')
@@ -282,6 +312,7 @@ def regenerate_delta_crl(ca_id):
         return error_response('Delta CRL generation failed', 400)
     except Exception as e:
         logger.error(f'Failed to generate delta CRL: {e}')
+        _audit_not_signed(ca_id, e, 'Delta CRL')
         return error_response("Failed to generate delta CRL", 500)
 
 
@@ -306,6 +337,11 @@ def get_crl_config(ca_id):
 
 @bp.route('/api/v2/crl/<int:ca_id>/config', methods=['POST'])
 @require_auth(['write:crl'])
+@accepts(Body({
+    'validity_days': number(1, 1825),  # 5 years: an offline root may not sign every year (#236)
+    'publish_interval_hours': Field('a whole number from 1 to 8760, or null',
+                                    lambda v: v is None or v == '' or number(0, 8760).fits(v)),
+    'digest': nullable(text())}))
 def configure_crl(ca_id):
     """Configure full CRL schedule for a CA (#207).
 
@@ -321,23 +357,11 @@ def configure_crl(ca_id):
 
     try:
         if 'validity_days' in data:
-            validity = int(data['validity_days'])
-            # Cap raised to 5 years for offline root CAs (#236): an offline
-            # root may be unable or unwilling to re-sign CRLs yearly. Online
-            # CAs should stay well below 365.
-            if validity < 1 or validity > 1825:
-                return error_response('validity_days must be between 1 and 1825', 400)
-            ca.crl_validity_days = validity
+            ca.crl_validity_days = whole_number(data['validity_days'])
 
         if 'publish_interval_hours' in data:
-            if data['publish_interval_hours'] in (None, '', 0):
-                ca.crl_publish_interval_hours = None
-            else:
-                interval = int(data['publish_interval_hours'])
-                if interval < 1 or interval > 8760:
-                    return error_response(
-                        'publish_interval_hours must be between 1 and 8760', 400)
-                ca.crl_publish_interval_hours = interval
+            # null, an empty text and 0 leave the CRL to its own validity
+            ca.crl_publish_interval_hours = whole_number(data['publish_interval_hours'] or 0) or None
 
         if 'digest' in data:
             digest = str(data['digest'] or '').lower().strip()
@@ -418,6 +442,7 @@ def configure_crl(ca_id):
 
 @bp.route('/api/v2/crl/<int:ca_id>/delta-config', methods=['POST'])
 @require_auth(['write:crl'])
+@accepts(Body({'enabled': BOOL, 'interval': number(1, 168)}))
 def configure_delta_crl(ca_id):
     """Configure delta CRL settings for a CA"""
     ca = db.session.get(CA, ca_id)
@@ -432,10 +457,7 @@ def configure_delta_crl(ca_id):
         if 'enabled' in data:
             ca.delta_crl_enabled = bool(data['enabled'])
         if 'interval' in data:
-            interval = int(data['interval'])
-            if interval < 1 or interval > 168:  # 1h to 7 days
-                return error_response('Interval must be between 1 and 168 hours', 400)
-            ca.delta_crl_interval = interval
+            ca.delta_crl_interval = whole_number(data['interval'])
         
         username = getattr(g, 'user', {}).get('username', 'admin') if hasattr(g, 'user') else 'admin'
         ok, err = safe_commit(logger, 'Failed to update delta CRL settings')

@@ -17,6 +17,8 @@ DURATIONS = ROOT / 'scripts' / 'ci' / 'test-durations.txt'
 # Not gated on the variable, but code whose PostgreSQL branch must be exercised too
 ALSO_ON_PG = ('tests/test_discovery_recovery_ha.py', 'tests/test_health_ha.py',
               'tests/test_migration_runner_isolation.py')
+# These read the workflow: they name the variable and run nothing under it
+NAMES_THE_VARIABLE = (pathlib.Path(__file__).name, 'test_optional_backends.py')
 
 
 def _step_patterns():
@@ -41,7 +43,7 @@ def test_pg_gated_tests_run_in_the_pg_application_step():
     assert patterns
     tests = ROOT / 'backend' / 'tests'
     gated = [f'tests/{f.name}' for f in sorted(tests.glob('test_*.py'))
-             if f.name != pathlib.Path(__file__).name and 'UCM_TEST_APP_PG_URL' in f.read_text()]
+             if f.name not in NAMES_THE_VARIABLE and 'UCM_TEST_APP_PG_URL' in f.read_text()]
     missing = [f for f in [*gated, *ALSO_ON_PG] if not any(fnmatch.fnmatch(f, p) for p in patterns)]
     assert not missing, missing
 
@@ -126,10 +128,12 @@ def _job_shards(name):
 
 
 def test_the_fault_scenarios_are_their_own_jobs_and_nothing_else():
-    """Every test_package_leftover_retry_*.py, a fifteenth one included, once in the fault
-    jobs and never in test-backend; the two jobs together are the whole suite, once each."""
-    scenarios = sorted(f'tests/{f.name}' for f in (ROOT / 'backend' / 'tests').glob('test_package_leftover_retry_*.py'))
-    assert len(scenarios) >= 14
+    """Every test_package_leftover_retry_*.py, a fifteenth one included, and the long file of the
+    same script, once in the fault jobs and never in test-backend; the two jobs together are the
+    whole suite, once each."""
+    retries = [f'tests/{f.name}' for f in (ROOT / 'backend' / 'tests').glob('test_package_leftover_retry_*.py')]
+    assert len(retries) >= 14
+    scenarios = sorted([*retries, 'tests/test_package_leftover_archive.py'])
     faults = [f for part in _job_shards(FAULTS) for f in part]
     backend = [f for part in _job_shards('test-backend') for f in part]
     assert sorted(faults) == scenarios

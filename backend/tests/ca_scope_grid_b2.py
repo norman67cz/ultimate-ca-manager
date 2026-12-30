@@ -52,10 +52,13 @@ B2_GRID = {
     ('GET', '/api/v2/cas/<int:ca_id>/cabf-preflight'): SCOPED,
     ('PATCH', '/api/v2/cas/<int:ca_id>'): GLOBAL_ONLY,
     ('DELETE', '/api/v2/cas/<int:ca_id>'): GLOBAL_ONLY,
+    ('GET', '/api/v2/cas/kept-revocations'): GLOBAL_ONLY,
     # delete:cas is never limited; delete:certificates must cover every CA of the tree (#490)
     ('GET', '/api/v2/cas/<int:ca_id>/delete-tree'): SCOPED,
     ('POST', '/api/v2/cas/<int:ca_id>/delete-tree'): SCOPED,
     ('POST', '/api/v2/cas/<int:ca_id>/revoke'): GLOBAL_ONLY,
+    ('GET', '/api/v2/cas/<int:ca_id>/key-certificates'): SCOPED,
+    ('POST', '/api/v2/cas/<int:ca_id>/key-certificates/revoke'): GLOBAL_ONLY,
     ('POST', '/api/v2/cas/<int:ca_id>/offline'): GLOBAL_ONLY,
     ('POST', '/api/v2/cas/<int:ca_id>/restore'): GLOBAL_ONLY,
     # cas/export.py
@@ -67,6 +70,7 @@ B2_GRID = {
     ('GET', '/api/v2/cas/<int:ca_id>/csr'): SCOPED,
     ('POST', '/api/v2/cas/<int:ca_id>/certificate'): GLOBAL_ONLY,
     ('POST', '/api/v2/cas/<int:ca_id>/crl'): GLOBAL_ONLY,
+    ('GET', '/api/v2/cas/<int:ca_id>/crl/missing'): GLOBAL_ONLY,
     ('POST', '/api/v2/cas/<int:ca_id>/renew-csr'): GLOBAL_ONLY,
     # cas/import_.py
     ('POST', '/api/v2/cas/import'): GLOBAL_ONLY,

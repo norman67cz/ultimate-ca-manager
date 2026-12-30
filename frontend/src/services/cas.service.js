@@ -48,6 +48,12 @@ export const casService = {
       revocationReason ? { confirm, revocation_reason: revocationReason } : { confirm })
   },
 
+  // How many final revocations the deletion of these CAs keeps for their return
+  async keptRevocations(ids) {
+    const res = await apiClient.get(`/cas/kept-revocations?ids=${ids.join(',')}`)
+    return (res?.data ?? res)?.kept_revocations || 0
+  },
+
   // What turning the CA/Browser Forum mode on would break (#483); changes nothing
   async cabfPreflight(id) {
     return apiClient.get(`/cas/${id}/cabf-preflight`)
@@ -143,8 +149,10 @@ export const casService = {
    */
   // Revoke an intermediate CA from its parent (#343): RFC 5280 reason name,
   // optional invalidity date (ISO 8601)
-  async revoke(id, { reason = 'unspecified', invalidityDate = null } = {}) {
+  /** certificates: SHA-256 fingerprints of the others of its key; undefined leaves the server's rule */
+  async revoke(id, { reason = 'unspecified', invalidityDate = null, certificates } = {}) {
     const body = { reason }
+    if (certificates) body.certificates = certificates
     if (invalidityDate) body.invalidity_date = invalidityDate
     return apiClient.post(`/cas/${id}/revoke`, body)
   },
@@ -229,6 +237,20 @@ export const casService = {
     return apiClient.get(`/cas/${id}/previous-certificates/${rowId}`, { responseType: 'blob' })
   },
 
+  // The other certificates of the CA's key: replaced ones, cross-certificates, copies held as another CA
+  async getKeyCertificates(id) {
+    return apiClient.get(`/cas/${id}/key-certificates`)
+  },
+
+  /** @param {{certificates: string[], reason: string}} body - SHA-256 fingerprints */
+  async revokeKeyCertificates(id, body) {
+    return apiClient.post(`/cas/${id}/key-certificates/revoke`, body)
+  },
+
+  async revokeCrossCertificate(id, crossId, { reason } = {}) {
+    return apiClient.post(`/cas/${id}/cross-certificates/${crossId}/revoke`, { reason })
+  },
+
   async renewCsr(id, { digest } = {}) {
     return apiClient.post(`/cas/${id}/renew-csr`, digest ? { digest } : {})
   },
@@ -237,14 +259,21 @@ export const casService = {
    * Install an externally-generated CRL on a key-less/offline CA (#302).
    * - pass { pemContent } for pasted PEM
    * - pass { file } for an uploaded file (PEM or DER)
+   * - confirmMissing: the fingerprint of the revocations the CRL lacks (409), to install it without them
    */
-  async uploadCrl(id, { pemContent, file } = {}) {
+  async uploadCrl(id, { pemContent, file, confirmMissing } = {}) {
     if (file) {
       const fd = new FormData()
       fd.append('file', file)
+      if (confirmMissing) fd.append('confirm_missing', confirmMissing)
       return apiClient.upload(`/cas/${id}/crl`, fd)
     }
-    return apiClient.post(`/cas/${id}/crl`, { pem_content: pemContent })
+    return apiClient.post(`/cas/${id}/crl`, { pem_content: pemContent, ...(confirmMissing ? { confirm_missing: confirmMissing } : {}) })
+  },
+
+  /** The revocations the CRL served lacks, as CSV: what to revoke where the key is kept. all: every one the next CRL must carry. */
+  async missingRevocations(id, { all = false } = {}) {
+    return apiClient.get(`/cas/${id}/crl/missing?format=csv${all ? '&all=true' : ''}`, { responseType: 'blob' })
   },
 
   // Bulk operations

@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction, panelActions } from '../../test/moreActions'
 import { MemoryRouter, useLocation } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -61,6 +62,7 @@ vi.mock('../../services', () => ({
 }))
 
 import UsersGroupsPage from '../UsersGroupsPage'
+import { PageTabsContext } from '../../components/atelier/pageTabsSlot'
 import { apiContract } from '../../test/apiContract.js'
 
 const ME = { id: 1, username: 'admin', full_name: 'Administrateur', email: 'admin@example.com', role: 'admin', active: true,
@@ -76,7 +78,9 @@ const DETAIL = apiContract('groups_detail')
 const GROUP = { ...DETAIL, id: 3, name: 'pki-ops', description: 'Exploitation', member_count: 1, permissions: ['read:audit'],
   members: [{ ...DETAIL.members[0], id: 1, group_id: 3, user_id: 2, username: 'c.durand', email: 'c@example.com', full_name: 'Chloé Durand' }] }
 
-const page = (route = '/users') => render(<MemoryRouter initialEntries={[route]}><UsersGroupsPage /></MemoryRouter>)
+// The tabs the shell gives the page (AppShell)
+const TABS = { label: 'tabs', current: 'users', tabs: [{ id: 'users', labelKey: 'common.users', to: '/users' }, { id: 'groups', labelKey: 'common.groups', to: '/users?tab=groups' }] }
+const page = (route = '/users') => render(<MemoryRouter initialEntries={[route]}><PageTabsContext.Provider value={TABS}><UsersGroupsPage /></PageTabsContext.Provider></MemoryRouter>)
 const dockOf = (container) => container.querySelector('aside#inspector')
 
 beforeEach(() => {
@@ -101,8 +105,7 @@ describe('the account list', () => {
   it('draws the mockup columns and the state chips, SSO included', async () => {
     const { container } = page()
     await screen.findByRole('button', { name: 'Chloé Durand' })
-    expect(container.querySelector('h1#main-title')).toHaveTextContent('users.title')
-    expect(container.querySelector('.page-head .total')).toHaveTextContent('users.unit {"count":3}')
+    expect(container.querySelector('h1#main-title')).toHaveTextContent('shell.moduleLabel.users')
     expect(screen.getAllByRole('columnheader').map((h) => h.textContent))
       .toEqual(['atelier.name', 'users.login', 'users.email', 'users.source', 'common.role', 'atelier.state', 'users.lastSeen', 'common.actions'])
     const chips = within(screen.getByRole('group', { name: 'users.filterByState' })).getAllByRole('button').map((b) => b.textContent)
@@ -111,6 +114,15 @@ describe('the account list', () => {
     expect(screen.getByRole('button', { name: 'Chloé Durand' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Administrateur' })).toBeNull()
     expect(container.querySelector('footer.table-footer')).toHaveTextContent('users.range {"shown":1,"count":3}')
+  })
+
+  it('counts the whole list in the chips, whatever the search', async () => {
+    page()
+    await screen.findByRole('button', { name: 'Chloé Durand' })
+    fireEvent.change(screen.getByRole('searchbox', { name: 'users.search' }), { target: { value: 'chlo' } })
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Administrateur' })).toBeNull())
+    expect(within(screen.getByRole('group', { name: 'users.filterByState' })).getAllByRole('button').map((b) => b.textContent))
+      .toEqual(['common.all3', 'users.views.active2', 'users.views.disabled1', 'users.views.sso1'])
   })
 
   it('reads no list of roles it would not show', async () => {
@@ -215,23 +227,19 @@ describe('the account list', () => {
     expect(create.querySelector('.phone-label')).toHaveTextContent(/^common\.create$/)
   })
 
-  // A phone hides the head's secondary buttons (the mockup's rule): its « ⋯ » menu gives them back
-  it("gives the head's secondary actions a « ⋯ » menu, as the journal's", async () => {
+  // A phone hides the head's secondary buttons: its « … » menu gives them back
+  it("gives the head's secondary actions to the « … » menu of a phone", async () => {
+    phone.on = true
     page()
     await screen.findByRole('button', { name: 'Chloé Durand' })
-    const more = document.querySelector('.page-head .page-more')
-    expect(more).not.toBeNull()
-    fireEvent.click(within(more).getByRole('button', { name: 'common.moreActions' }))
-    const items = within(more).getAllByRole('menuitem').map((b) => b.textContent)
-    expect(items).toEqual(['common.groups', 'users.exportList'])
-    fireEvent.click(within(more).getByRole('menuitem', { name: 'common.groups' }))
-    expect(await screen.findByRole('heading', { level: 1, name: 'common.groups' })).toBeInTheDocument()
+    fireEvent.click(document.querySelector('.page-head [data-action="page-more"]'))
+    expect(screen.getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['users.exportList'])
   })
 
   it('exports the whole list, a formula-like cell neutralised', async () => {
     page()
     await screen.findByRole('button', { name: 'Chloé Durand' })
-    fireEvent.click(screen.getByRole('button', { name: 'users.exportList' }))
+    pickAction(document.querySelector('.page-head [data-action="page-more"]'), 'users.exportList')
     expect(m.download).toHaveBeenCalledTimes(1)
     const [blob, name] = m.download.mock.calls[0]
     expect(name).toBe('users.csv')
@@ -250,9 +258,9 @@ describe('the account dock', () => {
     expect(within(dock).getAllByRole('tab').map((x) => x.textContent))
       .toEqual(['users.tabs.profile', 'users.tabs.permissions', 'users.apiKeys.title', 'common.security', 'users.mtls.title'])
     expect(within(dock).getByText('users.sourceSso {"providers":"users.authSource.oauth2 sso.example.com"}')).toBeTruthy()
-    for (const name of ['common.edit', 'users.resetPassword…', 'users.disableEllipsis', 'common.delete']) {
-      expect(within(dock).getByRole('button', { name })).toBeTruthy()
-    }
+    for (const name of ['common.edit', 'users.resetPassword…']) expect(within(dock).getByRole('button', { name })).toBeTruthy()
+    fireEvent.click(within(dock).getByRole('button', { name: /^inspector\.moreActions/ }))
+    expect(panelActions(dock)).toEqual(['disable', 'delete'])
     expect(within(dock).queryByText('users.selfNotice')).toBeNull()
     expect(within(dock).getByText('users.roleDesc.operator')).toBeTruthy()
   })
@@ -262,19 +270,18 @@ describe('the account dock', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Administrateur' }))
     const dock = dockOf(container)
     expect(within(dock).getByText('users.selfNotice')).toBeTruthy()
-    expect(within(dock).queryByRole('button', { name: 'users.disableEllipsis' })).toBeNull()
-    expect(within(dock).queryByRole('button', { name: 'common.delete' })).toBeNull()
+    expect(panelActions(dock)).toEqual([])
   })
 
   it('disables an account only after the confirmation, and not when cancelled', async () => {
     const { container } = page()
     fireEvent.click(await screen.findByRole('button', { name: 'Chloé Durand' }))
-    fireEvent.click(within(dockOf(container)).getByRole('button', { name: 'users.disableEllipsis' }))
+    pickAction(within(dockOf(container)).getByRole('button', { name: /^inspector\.moreActions/ }), 'users.disableEllipsis')
     const dialog = screen.getByRole('dialog', { name: 'users.disableTitle' })
     expect(dialog).toHaveTextContent('users.disableText {"login":"c.durand"}')
     fireEvent.click(within(dialog).getByRole('button', { name: 'common.cancel' }))
     expect(m.update).not.toHaveBeenCalled()
-    fireEvent.click(within(dockOf(container)).getByRole('button', { name: 'users.disableEllipsis' }))
+    pickAction(within(dockOf(container)).getByRole('button', { name: /^inspector\.moreActions/ }), 'users.disableEllipsis')
     fireEvent.click(within(screen.getByRole('dialog', { name: 'users.disableTitle' })).getByRole('button', { name: 'users.disableConfirm' }))
     await waitFor(() => expect(m.update).toHaveBeenCalledWith(2, { active: false }))
   })
@@ -282,7 +289,7 @@ describe('the account dock', () => {
   it('enables a disabled account at once', async () => {
     const { container } = page()
     fireEvent.click(await screen.findByRole('button', { name: 'ancien' }))
-    fireEvent.click(within(dockOf(container)).getByRole('button', { name: 'users.activate' }))
+    pickAction(within(dockOf(container)).getByRole('button', { name: /^inspector\.moreActions/ }), 'users.activate')
     await waitFor(() => expect(m.update).toHaveBeenCalledWith(3, { active: true }))
   })
 
@@ -316,9 +323,10 @@ describe('the account dock', () => {
     const { container } = page()
     fireEvent.click(await screen.findByRole('button', { name: 'Chloé Durand' }))
     const dock = dockOf(container)
-    for (const name of ['common.edit', 'users.resetPassword…', 'users.disableEllipsis', 'common.delete', 'users.sso.attach']) {
+    for (const name of ['common.edit', 'users.resetPassword…', 'users.sso.attach']) {
       expect(within(dock).queryByRole('button', { name })).toBeNull()
     }
+    expect(panelActions(dock)).toEqual([])
     expect(within(dock).queryByRole('tab', { name: 'users.mtls.title' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'users.createUser' })).toBeNull()
   })
@@ -335,15 +343,15 @@ describe('the account dock', () => {
 })
 
 describe('the groups view', () => {
-  it('opens from the head, lists the groups and their members', async () => {
+  it('opens from its tab, lists the groups and their members', async () => {
     const { container } = page()
     await screen.findByRole('button', { name: 'Chloé Durand' })
-    fireEvent.click(screen.getByRole('button', { name: 'common.groups' }))
+    fireEvent.click(screen.getByRole('link', { name: 'common.groups' }))
     fireEvent.click(await screen.findByRole('button', { name: 'pki-ops' }))
     await waitFor(() => expect(m.groupById).toHaveBeenCalledWith(3))
     fireEvent.click(within(dockOf(container)).getByRole('tab', { name: 'groups.members' }))
     expect(await within(dockOf(container)).findByText('c.durand')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'users.accounts' }))
+    fireEvent.click(screen.getByRole('link', { name: 'common.users' }))
     expect(await screen.findByRole('button', { name: 'Chloé Durand' })).toBeTruthy()
   })
 
@@ -454,7 +462,7 @@ describe('the account and group dialogs', () => {
     m.create.mockResolvedValue({})
     page()
     await screen.findByRole('button', { name: 'Chloé Durand' })
-    fireEvent.click(screen.getByRole('button', { name: 'common.groups' }))
+    fireEvent.click(screen.getByRole('link', { name: 'common.groups' }))
     await screen.findByRole('button', { name: 'pki-ops' })
     fireEvent.click(screen.getByRole('button', { name: 'groups.createGroup' }))
     const dialog = await waitFor(() => { const d = document.querySelector('dialog'); expect(d).toBeTruthy(); return d })
@@ -480,7 +488,7 @@ describe('the account and group dialogs', () => {
 describe('the open account or group in the URL', () => {
   let where
   function Where() { const l = useLocation(); where = l.pathname + l.search; return null }
-  const at = (url) => render(<MemoryRouter initialEntries={[url]}><UsersGroupsPage /><Where /></MemoryRouter>)
+  const at = (url) => render(<MemoryRouter initialEntries={[url]}><PageTabsContext.Provider value={TABS}><UsersGroupsPage /></PageTabsContext.Provider><Where /></MemoryRouter>)
 
   it('opens the account of a palette result (?selected=) and writes it as item', async () => {
     const { container } = at('/users?selected=2')
@@ -495,8 +503,8 @@ describe('the open account or group in the URL', () => {
     await waitFor(() => expect(dockOf(container)).toBeTruthy())
     expect(within(dockOf(container)).getByRole('tab', { name: 'groups.members' })).toHaveAttribute('aria-selected', 'true')
     await waitFor(() => expect(m.groupById).toHaveBeenCalledWith(3))
-    fireEvent.click(screen.getByRole('button', { name: 'users.accounts' }))
-    await waitFor(() => expect(where).toBe('/users?tab=users'))
+    fireEvent.click(screen.getByRole('link', { name: 'common.users' }))
+    await waitFor(() => expect(where).toBe('/users'))
     expect(dockOf(container)).toBeNull()
   })
 })

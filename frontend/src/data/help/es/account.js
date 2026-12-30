@@ -11,7 +11,7 @@ export default {
           { label: 'Acciones propias', text: 'El nombre y el correo se editan en su sitio: el estado de guardado, en la cabecera de la página, encima del formulario (al pie de la página en un teléfono), indica lo que se ha cambiado y no se ha guardado, Deshacer los cambios restablece los valores guardados y Guardar los envía (Intro en un campo también); Crear Clave abre el formulario de claves' },
           { label: 'Enlaces', text: 'Un enlace a /account?tab=security o /account?tab=api-keys abre la página en ese marco' },
           { label: 'Edición conservada', text: 'Un cambio de perfil aún no guardado se marca como Modificado en el índice, se conserva en esta pestaña al salir de la página y reaparece al volver; Deshacer los cambios lo olvida' },
-          { label: 'Preferencias', text: 'Cerrar el inspector al navegar: los objetos abiertos en el inspector se cierran al ir a otra página. Desactivado por defecto: permanecen abiertos, igual que sus pestañas. La elección se conserva en este navegador' },
+          { label: 'Preferencias', text: 'Cerrar el panel de detalle al navegar: los certificados que se mantienen abiertos en el panel de detalle se cierran al ir a otra página. Desactivado por defecto: permanecen abiertos, igual que sus pestañas. La elección se conserva en este navegador' },
         ],
       },
       {
@@ -41,6 +41,7 @@ export default {
           { label: 'Revocar', text: 'Invalidar de inmediato una clave API y todas las claves que creó' },
           { label: 'Gestión de instancia', text: 'Ajuste para una consola que supervisa varias instancias: lee el estado de la instancia y los ajustes, inicia una copia de seguridad o una actualización, nada más. Solo para administradores' },
           { label: 'Direcciones de origen permitidas', text: 'Direcciones IP o redes CIDR desde las que puede usarse la clave; desde cualquier otra dirección la clave se rechaza (403) y su último uso no se actualiza. Una clave creada o regenerada por una clave limitada queda dentro de sus redes. Vacío: cualquier dirección' },
+          { label: 'Fijado al crear', text: 'Los permisos, las direcciones de origen y la caducidad de una clave quedan fijados al crearla: para cambiarlos, cree otra clave' },
           { label: 'Usuarios desactivados', text: 'Las claves API de un usuario desactivado se rechazan aunque la propia clave siga siendo válida' },
           { label: 'Solo sesión interactiva', text: 'Las claves API, incluso las de Acceso completo, no pueden leer ni cambiar el perfil, las preferencias, la contraseña, el 2FA, las llaves de seguridad, los certificados mTLS ni las sesiones, ni alcanzar la propia cuenta mediante las acciones de administración de usuarios: iniciar sesión de forma interactiva' },
         ]
@@ -149,7 +150,7 @@ Cada clave lleva el alcance elegido al crearla (**Acceso completo**, **Solo lect
 Las claves API, incluso las de Acceso completo, no pueden leer ni cambiar el perfil, las preferencias, la contraseña, el 2FA, las llaves de seguridad, los certificados mTLS ni las sesiones, ni alcanzar la propia cuenta mediante las acciones de administración de usuarios: estas requieren una sesión interactiva.
 
 ### Gestión de instancia y direcciones de origen
-El ajuste **Gestión de instancia**, ofrecido a los administradores, da a una clave lo que necesita una consola que supervisa varias instancias: \`read:instance\` (\`GET /api/v2/system/instance\`), \`read:settings\`, \`write:backups\` y \`write:updates\`, sin \`admin:system\`. **Direcciones de origen permitidas** limita una clave a direcciones IP o redes CIDR: desde cualquier otra dirección se rechaza (403). Regenerar una clave conserva sus redes; una clave creada o regenerada por una clave limitada nunca llega más lejos que esta, y la que no tenía redes recibe las suyas.
+El ajuste **Gestión de instancia**, ofrecido a los administradores, da a una clave lo que necesita una consola que supervisa varias instancias: \`read:instance\` (\`GET /api/v2/system/instance\`), \`read:settings\`, \`write:backups\` y \`write:updates\`, sin \`admin:system\`. **Direcciones de origen permitidas** limita una clave a direcciones IP o redes CIDR: desde cualquier otra dirección se rechaza (403). Regenerar una clave conserva sus redes; una clave creada o regenerada por una clave limitada nunca llega más lejos que esta, y la que no tenía redes recibe las suyas. Los permisos, las direcciones de origen y la caducidad de una clave quedan fijados al crearla: para cambiarlos, cree otra clave.
 
 ### Revocar claves
 **Revocar** en una clave en uso la revoca de inmediato: las solicitudes con ella se rechazan desde ese momento. Una clave revocada o caducada ofrece **Eliminar**, que la borra. La tabla muestra primero las claves en uso y después las caducadas y revocadas; se busca por nombre o prefijo, se ordena por cualquier columna y se pagina a partir de diez claves.

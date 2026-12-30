@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, NamedTuple, Optional, Tuple
 
 from cryptography import x509
+from utils.dn_parse import common_names, most_specific_common_name
 from utils.csr_extensions import requested_extensions
 from utils.request_names import (RequestRejected, cn_implied_names, cn_may_name_host,
                                  cn_without_name_notice, refuse_malformed_request,
@@ -420,6 +421,23 @@ def _filter_csr_ekus(eku_oids, cert_type, allow_sensitive_ekus, renewal_of=None)
     return kept, dropped
 
 
+def request_ekus(asked, cert_type, renewal_of=None) -> list:
+    """The EKUs a protocol request gets under *cert_type*: those *asked* once capped, else (None)
+    the type's profile and what *renewal_of* carries."""
+    from utils.eku_validation import merge_eku_lists
+    if asked is not None:
+        return _filter_csr_ekus(asked, cert_type, False, renewal_of=renewal_of)[0]
+    return merge_eku_lists(_default_ekus_for_cert_type(cert_type), [
+        oid for oid in _prior_ekus(renewal_of)
+        if oid not in _LEAF_FORBIDDEN_EKU_OIDS and oid not in (_ANY_EKU_OID, _SMARTCARD_LOGON_OID)])
+
+
+def grantable_ekus(held, cert_type) -> list:
+    """Those of *held* a protocol request of *cert_type* may get."""
+    return [oid for oid in held if oid in _CERT_TYPE_ALLOWED_EKUS[cert_type]
+            and oid not in _LEAF_FORBIDDEN_EKU_OIDS]
+
+
 def _capped_basic_constraints(csr_constraints, ca_cert):
     """Clamp a sub-CA's pathLenConstraint to what the parent CA permits.
 
@@ -668,14 +686,16 @@ class CSROperationsMixin:
         san_upn: Optional[List[str]] = None,
         related_certificate: Optional[x509.Certificate] = None,
         related_private_key=None,
+        private_key=None,
     ) -> Tuple[bytes, bytes]:
-        """Generate a Certificate Signing Request. With *related_certificate* (A) and
+        """Generate a Certificate Signing Request, for a new key unless *private_key* is given. With *related_certificate* (A) and
         its *related_private_key*, the request carries an RFC 9763 relatedCertRequest."""
         # Generate private key
         # No database here: callers that know a CA, template or policy pass the resolved key
         from utils import issuance_defaults, key_algorithms
-        private_key = KeyOperationsMixin.generate_private_key(
-            key_type or key_algorithms.get(issuance_defaults.BASELINE_ISSUE_KEY).trust_store_id)
+        if private_key is None:
+            private_key = KeyOperationsMixin.generate_private_key(
+                key_type or key_algorithms.get(issuance_defaults.BASELINE_ISSUE_KEY).trust_store_id)
 
         # Build CSR
         builder = x509.CertificateSigningRequestBuilder()
@@ -878,6 +898,8 @@ class CSROperationsMixin:
         key_err = validate_enrollment_csr(csr)
         if key_err:
             raise RequestRejected(f"CSR public key rejected: {key_err}")
+        from services.compromised_keys import refuse_compromised_csr
+        refuse_compromised_csr(csr)
         # A CA in CA/Browser Forum mode reads the key as the CSR encodes it (an RSA-PSS key, BR 7.1.3.1)
         check_request = getattr(ca_private_key, 'cabf_check_request', None)
         if check_request is not None:
@@ -907,14 +929,12 @@ class CSROperationsMixin:
         policies = []
         window_refused = count_refused = False
         if policy_scope is not None:
-            cn_attrs = subject.get_attributes_for_oid(NameOID.COMMON_NAME)
             policies = PolicyEvaluationService.applicable_policies(
                 policy_scope.get('ca_id'), policy_scope.get('template_id'),
-                cn_attrs[0].value if cn_attrs else None,
+                common_names(subject),
                 [n.value for n in (effective_sans or []) if isinstance(n, x509.DNSName)])
         policy_context = {'operation': 'issuance', 'ca_id': (policy_scope or {}).get('ca_id'),
-                          'subject': next((a.value for a in subject.get_attributes_for_oid(
-                              NameOID.COMMON_NAME)), None)}
+                          'subject': most_specific_common_name(subject)}
         sign_hash, violations = PolicyEvaluationService.checked_signing_hash(
             policies, ca_private_key, digest,
             explicit=bool((policy_scope or {}).get('digest_explicit', policy_scope is None)),
@@ -922,11 +942,12 @@ class CSROperationsMixin:
             pq_hybrid=related_a is not None)
         duration = (int(validity_seconds) if validity_seconds is not None
                     else int(validity_days) * SECONDS_PER_DAY)
+        now = utc_now()  # one clock for the duration judged and both ends: the span is exact
         if not_after is not None:
             # A requested notAfter is issued as asked: its duration is what the policies judge,
             # less the skew UCM's own certificates carry beyond their duration
             duration = max(1, math.ceil(
-                (not_after - (not_before or utc_now()) - CERT_NOT_BEFORE_SKEW).total_seconds()))
+                (not_after - (not_before or now) - CERT_NOT_BEFORE_SKEW).total_seconds()))
         if policy_scope is not None:
             # Name count, validity ceiling and key horizons, for the protocols as for the form
             # Every SAN dNSName, plus each requested subject name the SAN does not already carry
@@ -967,7 +988,6 @@ class CSROperationsMixin:
         builder = builder.issuer_name(ca_cert.subject)
         builder = builder.public_key(csr.public_key())
         builder = builder.serial_number(x509.random_serial_number())
-        now = utc_now()  # one clock for both ends: the span is exact
         start = not_before or cert_not_before(now)
         if not_after is not None and clamp_not_after(not_after, ca_cert) != not_after:
             raise ValueError('The requested notAfter is later than the issuing CA certificate expires')
@@ -1199,7 +1219,6 @@ class CSROperationsMixin:
                 )
                 builder = add_ocsp_nocheck_if_responder(builder, merged)
         elif not csr_has_eku:
-            base_eku = _default_ekus_for_cert_type(cert_type)
             # Renewal at par applies to a CSR that requests nothing as well:
             # the type's default profile is not necessarily what the
             # certificate being renewed carries (an EST device_cert enrolment
@@ -1212,14 +1231,7 @@ class CSROperationsMixin:
             # through _filter_csr_ekus: an all-blocked prior set on an
             # unprofiled type would hit its empty-kept fallback and raise,
             # turning a renewal into a hard failure.
-            prior_kept = [
-                oid for oid in _prior_ekus(renewal_of)
-                if oid not in _LEAF_FORBIDDEN_EKU_OIDS
-                and oid not in (_ANY_EKU_OID, _SMARTCARD_LOGON_OID)
-            ]
-            if prior_kept:
-                base_eku = merge_eku_lists(base_eku, prior_kept)
-            merged = merge_eku_lists(base_eku, extra_oids)
+            merged = merge_eku_lists(request_ekus(None, cert_type, renewal_of), extra_oids)
             if merged:
                 builder = builder.add_extension(
                     x509.ExtendedKeyUsage(merged),

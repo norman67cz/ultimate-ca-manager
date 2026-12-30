@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { panelActions, pickPanelAction } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -48,6 +49,7 @@ vi.mock('../../components/shell/useSetup', async (actual) => ({ ...(await actual
 
 import { renderAtUrl } from '../../test/dockUrl'
 import SCEPPage from '../SCEPPage'
+import './protocolViews'
 import { paletteViews } from '../../navigation/registry'
 
 const PROFILES = [
@@ -95,15 +97,17 @@ describe('the SCEP profiles', () => {
     at('/scep-config')
     fireEvent.click(await screen.findByRole('button', { name: 'Équipements réseau' }))
     const d = await dock()
-    fireEvent.click(within(d).getByRole('button', { name: 'scep.disable' }))
+    pickPanelAction(d, 'scep.disable')
+    expect(document.activeElement).toBe(d.querySelector('.dock-heading [aria-haspopup="menu"]'))
     await waitFor(() => expect(scep.updateProfile).toHaveBeenCalledWith(1, { enabled: false }))
-    expect(await within(d).findByRole('button', { name: 'scep.enable' })).toBeInTheDocument()
+    fireEvent.click(d.querySelector('.dock-heading [aria-haspopup="menu"]'))
+    expect(await within(d).findByRole('menuitem', { name: 'scep.enable' })).toBeInTheDocument()
   })
 
   it('asks before regenerating, then shows the new challenge once even when the clipboard fails', async () => {
     at('/scep-config')
     fireEvent.click(await screen.findByRole('button', { name: 'Équipements réseau' }))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'scep.rotate' }))
+    pickPanelAction(await dock(), 'scep.rotate')
     const ask = await screen.findByRole('dialog', { name: 'scep.rotateTitle' })
     expect(ask).toHaveTextContent('scep.rotateWarning')
     expect(scep.regenerateProfileChallenge).not.toHaveBeenCalled()
@@ -119,7 +123,7 @@ describe('the SCEP profiles', () => {
   it('says copied only when the clipboard took the value, and keeps a failed rotation out of the dialog', async () => {
     at('/scep-config')
     fireEvent.click(await screen.findByRole('button', { name: 'Équipements réseau' }))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'scep.rotate' }))
+    pickPanelAction(await dock(), 'scep.rotate')
     fireEvent.click(within(await screen.findByRole('dialog', { name: 'scep.rotateTitle' })).getByRole('button', { name: 'scep.regenerate' }))
     const shown = await screen.findByRole('dialog', { name: 'scep.newChallengeTitle' })
     fireEvent.click(within(shown).getByRole('button', { name: 'common.copy' }))
@@ -128,7 +132,7 @@ describe('the SCEP profiles', () => {
     fireEvent.click(within(shown).getByRole('button', { name: 'common.close' }))
     // The server refuses: its reason, and no value to show
     scep.regenerateProfileChallenge.mockRejectedValue(new Error('CA offline'))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'scep.rotate' }))
+    pickPanelAction(await dock(), 'scep.rotate')
     fireEvent.click(within(await screen.findByRole('dialog', { name: 'scep.rotateTitle' })).getByRole('button', { name: 'scep.regenerate' }))
     await waitFor(() => expect(notify.showError).toHaveBeenCalledWith('CA offline'))
     expect(screen.queryByRole('dialog', { name: 'scep.newChallengeTitle' })).toBeNull()
@@ -139,15 +143,15 @@ describe('the SCEP profiles', () => {
     vi.stubGlobal('confirm', browserConfirm)
     at('/scep-config')
     fireEvent.click(await screen.findByRole('button', { name: 'Équipements réseau' }))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'scep.rotate' }))
+    pickPanelAction(await dock(), 'scep.rotate')
     fireEvent.click(within(await screen.findByRole('dialog', { name: 'scep.rotateTitle' })).getByRole('button', { name: 'common.cancel' }))
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'scep.rotateTitle' })).toBeNull())
     expect(scep.regenerateProfileChallenge).not.toHaveBeenCalled()
     notify.showConfirm.mockResolvedValueOnce(false)
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'common.delete' }))
+    pickPanelAction(await dock(), 'common.delete')
     await waitFor(() => expect(notify.showConfirm).toHaveBeenCalled())
     expect(scep.deleteProfile).not.toHaveBeenCalled()
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'common.delete' }))
+    pickPanelAction(await dock(), 'common.delete')
     await waitFor(() => expect(scep.deleteProfile).toHaveBeenCalledWith(1))
     expect(browserConfirm).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
@@ -156,12 +160,12 @@ describe('the SCEP profiles', () => {
   it('offers no rotation for an Intune profile and no action without write:scep', async () => {
     at('/scep-config')
     fireEvent.click(await screen.findByRole('button', { name: 'Postes nomades' }))
-    expect(within(await dock()).queryByRole('button', { name: 'scep.rotate' })).toBeNull()
+    expect(panelActions(await dock())).toEqual(['toggle', 'delete'])
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
     perms.write = false
     fireEvent.click(screen.getByRole('button', { name: 'Équipements réseau' }))
     const d = await dock()
-    expect(within(d).queryByRole('button', { name: 'scep.disable' })).toBeNull()
-    expect(within(d).queryByRole('button', { name: 'scep.rotate' })).toBeNull()
+    expect(panelActions(d)).toEqual([])
     expect(screen.queryByRole('button', { name: 'scep.newProfile' })).toBeNull()
   })
 })
@@ -172,9 +176,9 @@ describe('no SCEP profile yet', () => {
     const { unmount } = at('/scep-config')
     const block = await waitFor(() => { const b = document.getElementById('empty-scep'); expect(b).not.toBeNull(); return b })
     expect(within(block).getByRole('heading', { level: 3 })).toHaveTextContent('scep.noProfiles')
-    // Secondary in the block: the head's button above is the primary one
-    expect(within(block).getByRole('button', { name: 'scep.wizard.open' })).not.toHaveClass('primary')
-    expect(document.getElementById('scep-new')).toHaveClass('primary')
+    // The one thing to do: no table, no state line, no button in the head
+    expect(within(block).getByRole('button', { name: 'scep.wizard.open' })).toHaveClass('primary')
+    expect(document.querySelector('table, .toolbar, .protocol-status, .page-head .actions')).toBeNull()
     unmount()
     setup.state = { visible: true, complete: false }
     at('/scep-config')
@@ -184,14 +188,52 @@ describe('no SCEP profile yet', () => {
   })
 })
 
+const TERMS = {
+  digest: 'd1', kind: 'leaf', cert_type: 'code_signing', subject: 'CN=device-9', key_type: 'EC-P256', signature_algorithm: 'sha256_rsa',
+  key_usage: [], key_usage_as_usual: true, extensions: [], critical: [], validity_seconds: 365 * 86400,
+  extended_key_usage: [{ oid: '1.3.6.1.5.5.7.3.3', name: 'codeSigning', sensitive: true }],
+}
+
 describe('the SCEP requests', () => {
   it('filters by state on the server and approves a pending request', async () => {
+    let answer
+    scep.getRequest.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
     at('/scep-config?tab=requests')
     fireEvent.click(await screen.findByRole('button', { name: 'device-9' }))
     fireEvent.click(within(screen.getByRole('group', { name: 'scep.filterByState' })).getByRole('button', { name: /common.pending/ }))
     await waitFor(() => expect(scep.getRequests.mock.calls.at(-1)[0]).toMatchObject({ status: ['pending'], page: 1 }))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'scep.approve' }))
-    await waitFor(() => expect(scep.approveRequest).toHaveBeenCalledWith(9))
+    // What it issues is read first, then sent back
+    const approve = within(await dock()).getByRole('button', { name: 'scep.approve' })
+    expect(approve).toBeDisabled()
+    await waitFor(() => expect(answer).toBeTypeOf('function'))
+    answer({ data: { ...REQUEST, terms: TERMS, terms_error: null } })
+    await waitFor(() => expect(approve).toBeEnabled())
+    expect(within(await dock()).getByTestId('scep-terms')).toHaveTextContent('approvals.terms.usage.codeSigning')
+    fireEvent.click(approve)
+    await waitFor(() => expect(scep.approveRequest).toHaveBeenCalledWith(9, 'd1'))
+  })
+
+  it('says that a request is a renewal, and why it cannot be told', async () => {
+    scep.getRequests.mockResolvedValue({ data: [{ ...REQUEST, renewal: true }], meta: { total: 1 } })
+    scep.getRequest.mockResolvedValue({ data: { ...REQUEST, terms: null, terms_error: 'The CA is offline' } })
+    at('/scep-config?tab=requests')
+    fireEvent.click(await screen.findByRole('button', { name: 'device-9' }))
+    expect(await within(await dock()).findByTestId('terms-error')).toHaveTextContent('The CA is offline')
+    expect(await dock()).toHaveTextContent('approvals.requestType.renewal')
+  })
+
+  it('reads again a request whose terms changed meanwhile', async () => {
+    scep.getRequest.mockResolvedValueOnce({ data: { ...REQUEST, terms: TERMS } }).mockResolvedValue({ data: { ...REQUEST, terms: { ...TERMS, digest: 'd2' } } })
+    scep.approveRequest.mockRejectedValueOnce(Object.assign(new Error('changed'), { data: { type: 'urn:ucm:problem:approval-terms-changed' } }))
+    at('/scep-config?tab=requests')
+    fireEvent.click(await screen.findByRole('button', { name: 'device-9' }))
+    const approve = within(await dock()).getByRole('button', { name: 'scep.approve' })
+    await waitFor(() => expect(approve).toBeEnabled())
+    fireEvent.click(approve)
+    await waitFor(() => expect(scep.getRequest).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(approve).toBeEnabled())
+    fireEvent.click(approve)
+    await waitFor(() => expect(scep.approveRequest).toHaveBeenLastCalledWith(9, 'd2'))
   })
 
   it('rejects with the typed reason', async () => {
@@ -224,7 +266,7 @@ describe('the Intune registrations', () => {
     scep.deleteIntuneApp.mockRejectedValue(new Error('Cannot delete: used by 2 SCEP profile(s): Windows, iOS'))
     at('/scep-config?tab=intune')
     fireEvent.click(await screen.findByRole('button', { name: 'Corp Intune' }))
-    fireEvent.click(within(await dock()).getByRole('button', { name: 'common.delete' }))
+    pickPanelAction(await dock(), 'common.delete')
     await waitFor(() => expect(scep.deleteIntuneApp).toHaveBeenCalledWith(7))
     expect(notify.showError).toHaveBeenCalledWith('Cannot delete: used by 2 SCEP profile(s): Windows, iOS')
     expect(notify.showConfirm).toHaveBeenCalledWith('scep.intuneAppDeleteConfirm {"name":"Corp Intune"}', expect.anything())
@@ -233,11 +275,10 @@ describe('the Intune registrations', () => {
 
 describe('the SCEP views', () => {
   it('shows its views as tabs, the profiles and requests counted, the former tab names kept', async () => {
-    at('/scep-config?tab=challenge')
+    at('/scep-config')
     const list = await screen.findByRole('tablist', { name: 'protocols.view' })
     const tabs = within(list).getAllByRole('tab')
-    expect(tabs.map((b) => b.id)).toEqual(['scep-view-tab-profiles', 'scep-view-tab-requests', 'scep-view-tab-challenges', 'scep-view-tab-intune', 'scep-view-tab-config'])
-    expect(within(list).getByRole('tab', { name: /^scep\.views\.challenges/ })).toHaveAttribute('aria-selected', 'true')
+    expect(tabs.map((b) => b.id)).toEqual(['scep-view-tab-profiles', 'scep-view-tab-requests', 'scep-view-tab-intune', 'scep-view-tab-config'])
     await waitFor(() => expect(tabs[0]).toHaveTextContent('scep.profiles2'))
     expect(tabs[1]).toHaveTextContent('scep.requests3')
     // The palette offers each view past the first, at its address
@@ -247,7 +288,7 @@ describe('the SCEP views', () => {
 
   it('a tab opens its view and keeps it in the address', async () => {
     const r = renderAtUrl(<SCEPPage />, '/scep-config')
-    fireEvent.click(await screen.findByRole('tab', { name: /^common\.config/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /^common\.settings/ }))
     await waitFor(() => expect(r.where()).toBe('/scep-config?tab=config'))
     expect(await screen.findByRole('navigation', { name: /protocols\.sectionsOf/ })).toBeInTheDocument()
   })

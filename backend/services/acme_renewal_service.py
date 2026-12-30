@@ -17,7 +17,7 @@ from models.acme_models import AcmeClientOrder
 from models.compromised_key import remember_if_compromised
 from services.acme import dns_providers
 from services.acme.acme_client_service import AcmeClientService
-from services.acme.compromised_keys import refuse_compromised_csr
+from services.compromised_keys import refuse_compromised_csr, refuse_compromised_renewal
 from services.acme.dns_selfcheck import dns_propagation_timeout, wait_for_challenges
 from services.acme.http01 import wait_for_http01
 from services.acme import client_certificates
@@ -29,7 +29,7 @@ from services.audit.staging import stage_audit_entry
 from services.audit_service import AuditService
 from services.cert_service import CertificateService
 from services.webhook_service import emit_acme_renewal_failed, emit_acme_revocation_failed
-from utils.revocation_reasons import reason_code
+from utils.revocation_reasons import HOLD_REASONS, reason_code
 from utils.spki_digest import certificate_key_sha256
 from utils.acme_debug import acme_log
 from utils.datetime_utils import utc_now
@@ -40,8 +40,6 @@ from utils.db_transaction import commit_or_rollback
 
 logger = logging.getLogger(__name__)
 
-# Default: renew 30 days before expiry
-DEFAULT_RENEWAL_DAYS = 30
 # From this many failures on, an order is still renewed, once a day
 MAX_RENEWAL_FAILURES = AcmeClientOrder.RENEWAL_FAILURES_BEFORE_DAILY
 DAILY_RETRY = timedelta(days=1)
@@ -188,43 +186,20 @@ def _replaced_snapshot(certificate):
                            revoke_reason=holder.revoke_reason if holder is not None else None)
 
 
-def _record_replaced_serial(replaced):
-    """Revocation record of the replaced serial, when its issuer is a CA held here."""
-    ca = CA.query.filter_by(refid=replaced.caref).first() if replaced.caref else None
-    if ca is None:
-        return  # an external CA publishes its own revocations
-    from utils.ca_pointer_extensions import carries_no_rev_avail
-    from cryptography import x509
-    if carries_no_rev_avail(x509.load_pem_x509_certificate(replaced.pem)):
-        return  # RFC 9608: no CRL ever lists it
-    now = utc_now()
-    from utils.serial_format import canonical_serial
-    row = RevokedSerial.query.filter_by(caref=ca.refid, serial_number=canonical_serial(replaced.serial)).first()
-    fresh = row is None
-    if fresh:
-        row = RevokedSerial(caref=ca.refid, serial_number=replaced.serial)
-        db.session.add(row)
-    from services.cert.issued_lookup import record_reason_replaceable
-    # A final revocation already recorded keeps its reason and date
-    if fresh or record_reason_replaceable(row, 'superseded'):
-        row.revoked_at = now
-        row.revoke_reason = 'superseded'
-    row.valid_to = replaced.valid_to or now + timedelta(days=365)
-    row.certificate_id = replaced.id
-    # The row now holds the new key: the digest comes from the replaced certificate
-    row.public_key_sha256 = certificate_key_sha256(base64.b64encode(replaced.pem))
-    from services.cert.local_revocation import note_publication
-    note_publication(row, ca, fresh)
-    commit_or_rollback(logger, f"Revocation record of serial {replaced.serial} not saved")
-
-
-def _revoke_replaced_certificate(acme_client, replaced, in_place, order=None):
+def _revoke_replaced_certificate(acme_client, replaced, in_place, order=None, requester=None):
     """Best-effort local and upstream revocation after successful renewal.
 
-    Renewed in place, the row holds the new certificate: only the old serial is recorded,
-    and the CA is sent the old certificate as it was before the renewal. A revocation the CA
-    does not confirm is kept on ``order`` and sent again by the next passes.
+    Renewed in place, the replaced certificate is a row of its own whose fate the renewal chose:
+    due now or left to the scheduled pass, by the ordinary service and the CA told by it. A
+    revocation the CA does not confirm is kept on ``order`` and sent again by the next passes.
+    What a policy submits to approval is not revoked for *requester* (None: the schedule).
     """
+    if in_place and not replaced.revoked:
+        from services.cert import versions
+        version = versions.holding(replaced.id, replaced.serial)
+        if version is not None and version.planned_revocation_at is not None:
+            versions.revoke_due(version.id, username='system')
+        return
     try:
         revoke_setting = SystemConfig.query.filter_by(
             key='acme.revoke_on_renewal'
@@ -234,12 +209,13 @@ def _revoke_replaced_certificate(acme_client, replaced, in_place, order=None):
         return
     if not revoke_setting or revoke_setting.value != 'true':
         return
+    if requester is not None and _held_for(requester, replaced):
+        logger.info("Certificate %s (serial %s) replaced, not revoked: a policy requires approval",
+                    replaced.id, replaced.serial)
+        return
 
     try:
-        if in_place:
-            _record_replaced_serial(replaced)
-            logger.info(f"Revoked superseded certificate {replaced.id} (serial {replaced.serial})")
-        elif not replaced.revoked:  # a revoked row keeps the revocation it has
+        if not replaced.revoked:  # a revoked row keeps the revocation it has
             CertificateService.revoke_certificate(
                 cert_id=replaced.id,
                 reason='superseded',
@@ -268,6 +244,18 @@ def _revoke_replaced_certificate(acme_client, replaced, in_place, order=None):
         _owe_upstream_revocation(order, {
             'serial': replaced.serial, 'certificate': replaced.pem.decode(), 'reason': reason,
             'not_after': not_after.isoformat()}, error)
+
+
+def _held_for(requester, replaced) -> bool:
+    """Whether *requester* leaves the replaced certificate to an approval: never one revoked for good, whose
+    CA is only told; one whose row is gone cannot be judged, and only an administrator revokes it."""
+    from services.approval_gate import renewal_choice
+    if replaced.revoked and replaced.revoke_reason not in HOLD_REASONS:
+        return False
+    row = db.session.get(Certificate, replaced.id)
+    if row is None:
+        return getattr(requester, 'role', None) != 'admin'
+    return renewal_choice(requester, row)[1] is not None
 
 
 _ACME_ERROR = 'urn:ietf:params:acme:error:'
@@ -433,12 +421,8 @@ def _retry_order_revocations(order, now) -> int:
 
 def _configured_renewal_days():
     """``acme.client.renewal_days`` (1 to 60), the default when unset or invalid."""
-    row = SystemConfig.query.filter_by(key='acme.client.renewal_days').first()
-    try:
-        days = int(row.value) if row else DEFAULT_RENEWAL_DAYS
-    except (TypeError, ValueError):
-        return DEFAULT_RENEWAL_DAYS
-    return min(60, max(1, days))
+    from services.settings_registry import effective
+    return effective('acme.client.renewal_days')
 
 
 def _attempt_allowed(order, now):
@@ -482,6 +466,30 @@ def _pass_outcome(failed, daily):
     if daily:
         parts.append(f'{daily} order(s) retried once a day after {MAX_RENEWAL_FAILURES} failures')
     return {'status': 'warning', 'reason': '; '.join(parts)}
+
+
+def _tell_slowed_renewals(rows):
+    """One e-mail for the orders that just reached MAX_RENEWAL_FAILURES; never raises."""
+    from services.email_service import EmailService
+    from services.notification.listing import listing_message
+    from services.notification.recipients import alert_recipients
+    from services.notification._constants import ACME_RENEWAL_FAILED as kind
+    try:
+        recipients = alert_recipients(kind)
+        if not recipients:
+            return
+        html, text = listing_message(
+            'Public Certificate Renewal Failed', rows, f'Each failed {MAX_RENEWAL_FAILURES} times. UCM now tries once '
+            'a day: fix the cause, then retry from the Overview.')
+        subject = (f'UCM Alert: renewal failed - {rows[0][0]}' if len(rows) == 1
+                   else f'UCM Alert: {len(rows)} public certificate renewals failed')
+        sent, message = EmailService.send_email(
+            recipients=recipients, subject=subject, body_html=html, body_text=text, notification_type=kind)
+        if not sent:
+            logger.error("Failed ACME renewals not told by e-mail: %s", message)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Failed ACME renewals not told by e-mail")
 
 
 def scheduled_acme_renewal():
@@ -532,7 +540,7 @@ def scheduled_acme_renewal():
         
         logger.info(f"Found {len(orders_to_renew)} certificate(s) to renew")
         
-        failed = 0
+        failed, slowed = 0, []
         for order in orders_to_renew:
             order_id = order.id
             lease = OrderLease.take(order_id)
@@ -547,12 +555,17 @@ def scheduled_acme_renewal():
             except Exception as e:
                 logger.error(f"Failed to renew order {order_id}: {e}")
                 failed += 1
-                record_renewal_failure(order, e)
+                was_daily = order_id in daily_ids
+                message = record_renewal_failure(order, e)
                 if order.renewal_retry_daily:
                     daily_ids.add(order_id)
+                    if not was_daily:
+                        slowed.append((order.primary_domain, [message], f'/acme?tab=letsencryptorders&order={order_id}'))
             finally:
                 lease.release()
         
+        if slowed:
+            _tell_slowed_renewals(slowed)
         logger.info("ACME auto-renewal check completed")
         return _pass_outcome(failed, len(daily_ids))
         
@@ -561,11 +574,13 @@ def scheduled_acme_renewal():
         return {'status': 'failed', 'reason': str(e)}
 
 
-def renew_certificate(order, lease=None) -> tuple:
+def renew_certificate(order, lease=None, requester=None) -> tuple:
     """Renew one order into the certificate row it names: ``(success, message)``.
 
     ``lease`` is the caller's lease on the order; without one the renewal takes its own,
     and raises RenewalInProgress while another renewal or finalization holds the order.
+    ``requester`` is the user who renews, None for the schedule: ``renewal_choice`` judges by them
+    whether the replaced certificate may be revoked.
     """
     own_lease = lease is None
     if own_lease:
@@ -573,13 +588,13 @@ def renew_certificate(order, lease=None) -> tuple:
         if lease is None:
             raise RenewalInProgress(BUSY)
     try:
-        return _renew(order, lease)
+        return _renew(order, lease, requester)
     finally:
         if own_lease:
             lease.release()
 
 
-def _renew(order, lease) -> tuple:
+def _renew(order, lease, requester=None) -> tuple:
     logger.info(f"Renewing certificate for {order.primary_domain} (order {order.id})")
     
     # Save the old certificate for RFC 9773 `replaces` and optional revocation.
@@ -593,6 +608,8 @@ def _renew(order, lease) -> tuple:
     # Before the CA is asked: a renewal in place overwrites the revoked row and its key
     if old_certificate is not None and remember_if_compromised(old_certificate):
         commit_or_rollback(logger, f"Compromised key of certificate {old_certificate.id} not saved")
+    if old_certificate is not None:
+        refuse_compromised_renewal(old_certificate)
     if order.key_source == 'csr' and order.csr_pem:
         _refuse_compromised_order_csr(order)
     if (order.key_source == 'csr' and order.csr_pem and old_certificate is not None
@@ -607,9 +624,9 @@ def _renew(order, lease) -> tuple:
     # The resolved account, not the old order's column: legacy rows have none.
     account_id = getattr(acme_client.account, 'id', None)
 
-    cert_id = _resume_kept_order(acme_client, order, account_id, lease)
+    cert_id = _resume_kept_order(acme_client, order, account_id, lease, requester)
     if cert_id is None:
-        cert_id = _renew_with_new_order(acme_client, order, account_id, old_certificate, lease)
+        cert_id = _renew_with_new_order(acme_client, order, account_id, old_certificate, lease, requester)
 
     logger.info(
         f"Successfully renewed certificate for {order.primary_domain} (certificate ID: {cert_id})"
@@ -619,7 +636,8 @@ def _renew(order, lease) -> tuple:
 
     # Revoke the replaced certificate locally and upstream when enabled.
     if replaced is not None:
-        _revoke_replaced_certificate(acme_client, replaced, in_place=cert_id == old_certificate_id, order=order)
+        _revoke_replaced_certificate(acme_client, replaced, in_place=cert_id == old_certificate_id, order=order,
+                                     requester=requester)
 
     return True, f"Successfully renewed (certificate ID: {cert_id})"
 
@@ -666,7 +684,7 @@ def _drop_kept_order(kept):
         raise RuntimeError(f"Could not remove the stale renewal order {kept.id}")
 
 
-def _resume_kept_order(acme_client, order, account_id, lease):
+def _resume_kept_order(acme_client, order, account_id, lease, requester=None):
     """Finish the order an interrupted renewal left at the CA: the certificate id, or None
     when there is none to finish (one the CA no longer completes is removed)."""
     kept = _kept_renewal_order(order, account_id)
@@ -676,7 +694,7 @@ def _resume_kept_order(acme_client, order, account_id, lease):
     _key, key_error = acme_client.held_finalize_key(kept)
     if state == 'ready' or (state in ('processing', 'valid') and key_error is None):
         logger.info("Renewal of order %s resumes order %s (%s at the CA)", order.id, kept.id, state)
-        ok, message, cert_id = acme_client.finalize_order(kept, renews=order, lease=lease)
+        ok, message, cert_id = acme_client.finalize_order(kept, renews=order, lease=lease, requester=requester)
         if message == LEASE_LOST:
             raise RenewalInProgress(LEASE_LOST)
         if not ok and message == KEY_MISMATCH:
@@ -694,7 +712,7 @@ def _resume_kept_order(acme_client, order, account_id, lease):
     return None
 
 
-def _renew_with_new_order(acme_client, order, account_id, old_certificate, lease):
+def _renew_with_new_order(acme_client, order, account_id, old_certificate, lease, requester=None):
     """A renewal through an order of its own (or a pending HTTP-01 one): the certificate id."""
     challenge_type = order.challenge_type or 'dns-01'
     # HTTP-01 and TLS-ALPN-01 proofs are served by UCM itself; only DNS-01 needs a provider.
@@ -894,7 +912,8 @@ def _renew_with_new_order(acme_client, order, account_id, old_certificate, lease
             raise Exception(f"Order not ready after polling (status: {status})")
 
         # Writes the certificate into the renewed row and folds new_order into ``order``
-        success_fin, message_fin, cert_id = acme_client.finalize_order(new_order, renews=order, lease=lease)
+        success_fin, message_fin, cert_id = acme_client.finalize_order(
+            new_order, renews=order, lease=lease, requester=requester)
 
         if message_fin == LEASE_LOST:
             raise RenewalInProgress(LEASE_LOST)

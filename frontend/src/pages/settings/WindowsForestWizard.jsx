@@ -305,7 +305,7 @@ export default function WindowsForestWizard({ cas = [], hasPermission, resume = 
           hint={spnLocked ? t(`${P}hostShared`) : t(`${P}hostHint`, { spn: spnOf(host || 'ucm.example.com', spnService) })}
           error={host && hostProblem ? t(`${P}hostProblem.${hostProblem}`) : undefined} />
         {spnLocked && (
-          <p className="field full small"><Link className="text-link" to="/settings?tab=xcepWstep">{t(`${P}hostSharedLink`)}</Link></p>
+          <p className="field full small"><Link className="text-link" to="/windows">{t(`${P}hostSharedLink`)}</Link></p>
         )}
         {savedSpn && savedSpn.service !== 'HTTP' && (
           <div className="field full"><Notice tone="warn" role="status">{t(`${P}spnNotHttp`, { spn: settings.kerberos_spn })}</Notice></div>
@@ -759,13 +759,22 @@ export default function WindowsForestWizard({ cas = [], hasPermission, resume = 
   // untested draft creates the connector, a write for the write guard
   const verdict = step === 1 && connVerdict ? (
     <TestVerdict message={connVerdict.message} busy={busy} continueWrite={connVerdict.kind === 'values'} onFix={() => setConnVerdict(null)} onContinue={forceConnector}>
-      {connVerdict.kind === 'existing' && <>{' '}<Link className="text-link" to="/settings?tab=adConnector">{t(`${P}connectorFixLink`)}</Link></>}
+      {connVerdict.kind === 'existing' && <>{' '}<Link className="text-link" to="/windows?tab=adConnector">{t(`${P}connectorFixLink`)}</Link></>}
     </TestVerdict>
   ) : null
 
   const stepLabels = [t(`${P}stepSettings`), t(`${P}stepConnector`), t(`${P}stepProfile`), t(`${P}stepKeytab`), t(`${P}stepStations`)]
   const bodies = [renderSettings, renderConnector, renderProfile, renderKeytab, renderStations]
   const nexts = [nextSettings, nextConnector, nextProfile, nextKeytab]
+  // The settings step writes only what is not on yet
+  const settingsMove = settings && ((!settings.xcep_enabled && xcepOn) || ('wstep_enabled' in settings && !settings.wstep_enabled && wstepOn && canWstep)
+    || (!settings.kerberos_enabled && kerberosOn) || (!spnLocked && !sameSpn(settings.kerberos_spn, host, spnService)))
+  const nextAct = [
+    settingsMove ? 'saveSettings' : undefined,
+    creating ? (createdConnector ? 'saveTest' : 'createTest') : canWriteConnectors ? 'test' : undefined,
+    profile ? 'saveProfile' : 'createProfile',
+    keytabFile ? 'uploadKeytab' : undefined,
+  ][step]
   const nextDisabled = (step === 0 && (!settings || libraryMissing))
     || (step === 1 && !choosable)
     || (step === 3 && (!profile || foreign.length > 0))
@@ -775,7 +784,7 @@ export default function WindowsForestWizard({ cas = [], hasPermission, resume = 
       busy={busy} onGo={go} onClose={close} titleId="forest-wizard-step-title" intro={t(`${P}intro${step}`)}
       carried={carried.lines.length > 0 && carried.lines.map((line) => <span key={line} style={{ display: 'block' }}>{line}</span>)}
       carriedTone={carried.tone} error={error} errorId="forest-wizard-error" problem={verdict} problemKeys={[connVerdict]}
-      problemTestId="forest-wizard-problem" onPrevious={() => go(step - 1)} onNext={nexts[step]} nextId="forest-wizard-next"
+      problemTestId="forest-wizard-problem" onPrevious={() => go(step - 1)} onNext={nexts[step]} nextAct={nextAct} nextId="forest-wizard-next"
       nextDisabled={nextDisabled} onFinish={() => { onResume?.({ step: 0, connectorId: null, profileId: null }); onClose?.() }} finishId="forest-wizard-finish">
       {bodies[step]()}
     </WizardDialog>

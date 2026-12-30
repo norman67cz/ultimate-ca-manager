@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Input, SecretInput, Select, Textarea, ToggleSwitch, Modal } from '../../components/atelier/Form'
-import { Btn, Pill, ListView, Dock, DockBody, Section, Facts, EmptyBlock, useClientList, useSortParam } from '../../components/atelier'
+import { ActionMenu, Btn, Pill, ListView, Dock, DockBody, Section, Facts, EmptyBlock, useClientList, useSortParam } from '../../components/atelier'
 import { useDockId } from '../../components/atelier/useDockParam'
 import { SlotDock } from '../protocols/dockSlot'
 import { copyRow, fact } from '../../components/atelier/facts'
@@ -48,7 +48,8 @@ export default function CaAccountsManager({
   onDeactivate,
   onSetDefault,
   onRegister,
-  createSignal = 0,
+  creating = false,
+  onCreating,
 }) {
   const { t } = useTranslation()
   const [showForm, setShowForm] = useState(false)
@@ -89,6 +90,7 @@ export default function CaAccountsManager({
 
   const closeForm = () => {
     setShowForm(false)
+    onCreating?.(false)
     setEditingId(null)
     setForm(EMPTY_FORM)
   }
@@ -126,8 +128,8 @@ export default function CaAccountsManager({
     }
   }
 
-  // The page head's Ajouter une AC opens the form
-  useEffect(() => { if (createSignal) openCreate() }, [createSignal])
+  // The page head's button opens the form
+  useEffect(() => { if (creating) openCreate() }, [creating])
 
   const open = accounts.find((a) => a.id === openId)
   // The API sends every upstream CA: sorted and paged here, the sort kept in the address
@@ -145,16 +147,18 @@ export default function CaAccountsManager({
   const shown = sections.some(([id]) => id === section) ? section : 'overview'
 
   const dock = open && (
-    <Dock label={t('atelier.detailOf', { name: t('acme.certificateAuthorities') })} tabsLabel={t('atelier.openItem')} activeKey={open.id}
+    <Dock label={t('atelier.detailOf', { name: t('acme.clientAccounts') })} tabsLabel={t('atelier.openItem')} activeKey={open.id}
       tabs={[{ key: open.id, title: open.label, icon: 'server' }]} onClose={() => setOpenId(null)}>
       <DockBody icon="server" title={open.label} badge={pill(open)} section={shown} onSection={setSection}
         sectionsLabel={t('atelier.sectionsOf', { name: open.label })} sections={sections}
         actions={canWrite && <>
           {!open.is_registered && <Btn icon="key" write onClick={() => onRegister(open.id, open.email)}>{t('acme.registerAccount')}</Btn>}
-          {!open.is_default && <Btn icon="check" write onClick={() => onSetDefault(open.id)}>{t('acme.setDefault')}</Btn>}
-          <Btn icon="settings" write onClick={() => openEdit(open)}>{t('common.edit')}</Btn>
-          {canDelete && open.is_registered && onDeactivate && <Btn tone="danger" icon="block" onClick={() => onDeactivate(open.id)}>{t('common.deactivate')}</Btn>}
-          {canDelete && <Btn icon="close" onClick={() => onDelete(open.id)}>{t('common.delete')}</Btn>}
+          <Btn icon="edit" write onClick={() => openEdit(open)}>{t('common.edit')}</Btn>
+          <ActionMenu label={t('inspector.moreActions', { name: open.label })} name={open.label} items={[
+            !open.is_default && { id: 'default', icon: 'check', label: t('acme.setDefault'), write: true, onClick: () => onSetDefault(open.id) },
+            canDelete && open.is_registered && onDeactivate && { id: 'deactivate', icon: 'pause', label: t('common.deactivate'), danger: true, write: true, onClick: () => onDeactivate(open.id) },
+            canDelete && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => onDelete(open.id) },
+          ]} />
         </>}>
         {shown === 'overview' && (
           <div className="module-detail">
@@ -192,7 +196,7 @@ export default function CaAccountsManager({
 
   return (
     <>
-      <ListView label={t('acme.certificateAuthorities')} caption={t('acme.upstreamCaption')} icon="server" list={list} nameSort="name"
+      <ListView label={t('acme.clientAccounts')} caption={t('acme.upstreamCaption')} icon="server" list={list} nameSort="name" blank={!accounts.length}
         title={(a) => a.label} status={pill} openedId={openId} onOpen={(a) => { if (a.id !== openId) setSection('overview'); setOpenId(a.id) }}
         columns={[
           // The directory takes the room left and gives it back first, its whole URL in its title

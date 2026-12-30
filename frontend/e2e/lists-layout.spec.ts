@@ -44,8 +44,8 @@ test.describe('desktop', () => {
     const frame = await zone.locator('.table-container').boundingBox()
     const foot = await footer.boundingBox()
     expect(frame && foot).toBeTruthy()
-    // The mockup's 38 px footer under its 1 px rule, as on Users
-    expect(Math.round(foot!.height)).toBe(39)
+    // One line of controls under its rule
+    expect(Math.round(foot!.height)).toBe(40)
     expect(Math.abs(foot!.y + foot!.height - (frame!.y + frame!.height))).toBeLessThanOrEqual(1)
     await footer.getByRole('button', { name: 'Next page' }).click()
     await expect(footer).toContainText('2 /')
@@ -84,18 +84,32 @@ test.describe('phone', () => {
   })
 
   // `api` signs the page in
-  test('a toolbar of a search field and one icon button keeps them on one line', async ({ page, api }) => {
+  test('a toolbar of a search field and one icon button keeps them on one line, or the button beside the state pills', async ({ page, api }) => {
+    await feedAcme(page)
+    await seedOnce('lists-layout-crl', () => createCA(api))
     for (const path of ['/acme', '/crl-ocsp']) {
       await page.goto(path)
       const toolbar = page.locator('.atl .page-content .toolbar').first()
       await expect(toolbar.locator('.search')).toBeVisible()
-      const field = (await toolbar.locator('.search').boundingBox())!
-      const button = (await toolbar.locator('> .icon-btn').boundingBox())!
+      // Read at once, the list there: the pills take the line under the search, and the button ends theirs
+      await page.waitForLoadState('networkidle')
+      const { field, button } = await toolbar.evaluate((el) => {
+        const box = (e: Element) => { const { x, y, width, height } = e.getBoundingClientRect(); return { x, y, width, height } }
+        return { field: box(el.querySelector('.state-chips') || el.querySelector('.search')!), button: box(el.querySelector(':scope > .icon-btn')!) }
+      })
       expect(button.y, path).toBeLessThan(field.y + field.height)
       expect(button.x + button.width, path).toBeLessThanOrEqual(390)
     }
   })
 })
+
+/** One ACME account and one certificate, fed to the page alone: an empty ACME list shows no toolbar. */
+const feedAcme = async (page) => {
+  const listed = (path: string, row: object) => page.route((url) => url.pathname === path, (route) => route.request().method() !== 'GET' ? route.continue()
+    : route.fulfill({ json: { data: [{ id: 1, created_at: new Date().toISOString(), ...row }], meta: { total: 1, page: 1, per_page: 100, cas: [] } } }))
+  await listed('/api/v2/acme/accounts', { account_id: 'e2e-account', contact: ['mailto:ops@example.com'], status: 'valid', orders_count: 0, key_type: 'EC-P256' })
+  await listed('/api/v2/acme/history', { common_name: 'www.example.com', source: 'acme', issuer: 'E2E CA', valid_to: new Date(Date.now() + 864e5 * 60).toISOString(), order: {} })
+}
 
 // Wide windows: a list's search field stops at 540 px, its filters follow it, its tools sit at the right edge
 const SEARCH_MAX = 540
@@ -106,6 +120,7 @@ for (const width of [1280, 1600, 1920, 2560]) {
     test.setTimeout(120_000)
     // A CA name that widens the CA filter to its cap, whatever the other files left
     await seedOnce('lists-layout-long-ca', () => createCA(api, { commonName: 'A certification authority named at length for the filter' }))
+    await feedAcme(page)
     await page.setViewportSize({ width, height: 1000 })
     let tooled = 0
     for (const path of LISTS) {
@@ -135,7 +150,8 @@ for (const width of [1280, 1600, 1920, 2560]) {
       if (!full) {
         expect(m.search.width, `${path}: field of ${m.search.width} px`).toBeLessThan(SEARCH_MAX)
         expect(m.search.width, `${path}: field of ${m.search.width} px`).toBeGreaterThanOrEqual(m.floor)
-        expect(m.firstTool && m.beforeTools ? m.firstTool.x - m.beforeTools.right : Infinity,
+        // A toolbar without tools is filled to its right edge
+        expect(m.firstTool && m.beforeTools ? m.firstTool.x - m.beforeTools.right : m.right - m.last.right,
           `${path}: field of ${m.search.width} px with room left before the tools`).toBeLessThanOrEqual(8 + 3 + 1)
       }
       // what follows the field that is not a tool (a filter, a switch of view) starts a gap after it, two past an empty status
@@ -153,7 +169,7 @@ for (const width of [1280, 1600, 1920, 2560]) {
   })
 }
 
-// At 820 px the field takes the room the toolbar leaves, between its 170 px floor and the 540 px cap. That room
+// At 876 px (the menu folded) the field takes the room the toolbar leaves, between its 170 px floor and the 540 px cap. That room
 // follows the data: the source filter is as wide as its longest option (« Approval workflow » once another file
 // approved an issuance), so each case pins the sources and the tags the server lists, the long CA name loaded
 const SEARCH_FLOOR = 170
@@ -163,7 +179,7 @@ for (const [name, sources, roomy, tag] of [
   // A CA with a tag adds a fourth filter (#499)
   ['the filter by CA tag', [], false, 'Production'],
 ] as const) {
-  test(`at 820px the search of a list keeps the room its toolbar leaves, under 540 px, with ${name}`, async ({ page, api }) => {
+  test(`at 876px the search of a list keeps the room its toolbar leaves, under 540 px, with ${name}`, async ({ page, api }) => {
     await seedOnce('lists-layout-long-ca', () => createCA(api, { commonName: 'A certification authority named at length for the filter' }))
     await page.route((url) => url.pathname === '/api/v2/certificates/stats', async (route) => {
       const response = await route.fetch()
@@ -178,7 +194,7 @@ for (const [name, sources, roomy, tag] of [
       body.data = body.data.map((ca, i) => ({ ...ca, effective_tag: i ? null : tag }))
       return route.fulfill({ response, json: body })
     })
-    await page.setViewportSize({ width: 820, height: 1000 })
+    await page.setViewportSize({ width: 876, height: 1000 })
     const stats = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v2/certificates/stats')
     await page.goto('/certificates')
     await stats  // « All sources » is there before the stats: wait for them, not for the option count alone

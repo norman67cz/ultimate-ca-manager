@@ -1,17 +1,23 @@
 /**
- * Bell items, derived from what the API returns: the work queue (critical items and
- * approvals; needs read:dashboard) and notable journal events (needs read:audit).
+ * Bell items, derived from what the API returns: the work queue (critical items and approvals
+ * the account can settle; needs read:dashboard) and notable journal events (needs read:audit).
  * A source the user has no right on is not asked and shows nothing, not an error.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { dashboardService } from '../../services/dashboard.service'
+import { overviewService } from '../../services/overview.service'
+import { actsOn } from '../../lib/overviewQueue'
 import auditService from '../../services/audit.service'
 import { useWebSocket } from '../../hooks/useWebSocket'
 import { getPreferences, subscribePreferences, persistPreference } from '../../stores/userPreferencesStore'
 
-export const BELL_KINDS = ['acme_order_failed', 'acme_client_renewal_failed', 'approval_pending', 'crl_due',
+export const BELL_KINDS = ['acme_order_failed', 'acme_client_renewal_failed', 'approval_pending', 'revocation_unpublished', 'crl_due',
   'crl_missing', 'crl_refused', 'manual_renewal_due', 'auto_renewal_blocked', 'ca_expiring', 'deploy_binding_left_behind',
-  'https_binding_left_behind', 'truststore_expiring']
+  'https_binding_left_behind', 'truststore_expiring', 'hsm_provider_suspended', 'hsm_provider_failing',
+  'auto_renewal_failed', 'acme_client_order_failed', 'deploy_failed', 'crl_deploy_failed', 'alert_email_failing']
+// Told whatever their tier: alerts that reach nobody are not told anywhere else
+const ANY_TIER = ['approval_pending', 'alert_email_failing']
+// A new failure of the same object is a new line to read
+const keyId = (i) => (i.kind === 'alert_email_failing' ? `${i.reason}:${i.label}` : /deploy_failed$/.test(i.kind) ? `${i.id}:${i.due_at}` : i.id)
 // Journal events worth a notification: a revoked session, a failed backup or restore.
 // Failures are asked for on their own so successful runs cannot push them out of the page.
 export const SESSION_ACTIONS = ['session_revoke', 'session_revoke_all']
@@ -24,13 +30,14 @@ const REFRESH_DELAY_MS = 1500
 
 const keyOf = (prefix, id) => `${prefix}:${id}`.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 120)
 
-export function queueItems(data) {
+export function queueItems(data, acts = () => true) {
   const rows = Array.isArray(data?.items) ? data.items : []
   return rows
-    .filter(i => i && (i.tier === 'critical' || i.kind === 'approval_pending'))
+    .filter(i => i && BELL_KINDS.includes(i.kind) && acts(i.kind) && (i.tier === 'critical' || ANY_TIER.includes(i.kind)))
     .map(i => ({
-      key: keyOf(i.kind, i.id), source: 'queue', kind: i.kind, tier: i.tier, id: i.id, title: i.label || '',
-      at: i.due_at || null, href: typeof i.href_hint === 'string' && i.href_hint.startsWith('/') ? i.href_hint : null,
+      key: keyOf(i.kind, keyId(i)), source: 'queue', kind: i.kind, tier: i.tier, id: i.id, title: i.label || '', canPublish: i.can_publish !== false,
+      request: i.request || null, cause: i.cause, count: i.count, targets: i.targets, reason: i.reason, deliveries: i.deliveries,
+      at: i.kind === 'alert_email_failing' ? null : i.request?.created_at || i.due_at || null, href: typeof i.href_hint === 'string' && i.href_hint.startsWith('/') ? i.href_hint : null,
     }))
 }
 
@@ -76,10 +83,12 @@ export function useNotifications(can) {
   const [parts, setParts] = useState({ queue: [], audit: [], failures: [] })
   const marks = useReadMarks()
   const alive = useRef(true)
+  const rights = useRef(can)
+  rights.current = can
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opening) => {
     const [q, a, f] = await Promise.allSettled([
-      canQueue ? dashboardService.getQueue(BELL_KINDS) : Promise.resolve(null),
+      canQueue ? overviewService.getQueue(undefined, { reuse: opening === true }) : Promise.resolve(null),
       canAudit ? auditService.getLogs({ action: SESSION_ACTIONS, per_page: 20 }) : Promise.resolve(null),
       canAudit ? failedRuns() : Promise.resolve(null),
     ])
@@ -91,7 +100,7 @@ export function useNotifications(can) {
       return status === 401 || status === 403 ? [] : prev
     }
     setParts(p => ({
-      queue: next(q, p.queue, v => queueItems(v.data ?? v)),
+      queue: next(q, p.queue, v => queueItems(v.data ?? v, actsOn(rights.current))),
       audit: next(a, p.audit, v => auditItems(v.data ?? v)),
       failures: next(f, p.failures, v => v),
     }))
@@ -99,14 +108,15 @@ export function useNotifications(can) {
 
   useEffect(() => {
     alive.current = true
-    refresh()
+    // The first read joins the one the side menu and the overview make as the page opens
+    refresh(true)
     return () => { alive.current = false }
   }, [refresh])
 
   // Real-time events refresh the list once the burst has passed
   useEffect(() => {
     if (!lastEvent) return undefined
-    const timer = setTimeout(refresh, REFRESH_DELAY_MS)
+    const timer = setTimeout(() => refresh(), REFRESH_DELAY_MS)
     return () => clearTimeout(timer)
   }, [lastEvent, refresh])
 

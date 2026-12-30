@@ -9,10 +9,12 @@ import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
 import { Icon } from '../atelier/Icon'
 import { formatDate } from '../../lib/utils'
+import { requestTitle, requestedLine } from '../../lib/approvalNaming'
+import { queueCause } from '../../lib/overviewQueue'
 import { cabfRefusalOf, findingLabel } from '../../lib/cabf'
 import { serverMs } from '../../lib/serverTime'
 import { getAppTimezone } from '../../stores/timezoneStore'
-import { acmeService, crlService, settingsService } from '../../services'
+import { acmeService, crlService, deployService, settingsService } from '../../services'
 import { useDisclosure, moveFocus } from './useDisclosure'
 import { useNotifications } from './notifications'
 import { guardProps, useWriteGuard } from './health'
@@ -20,23 +22,25 @@ import { guardProps, useWriteGuard } from './health'
 // The mockup's icons: warning for ACME, crl, approve, archive for a backup, users for a session; the nearest for the rest
 const KIND_ICON = {
   acme_order_failed: 'warning', acme_client_renewal_failed: 'warning', approval_pending: 'approve',
-  crl_due: 'crl', crl_missing: 'crl', crl_refused: 'crl', manual_renewal_due: 'refresh', auto_renewal_blocked: 'refresh',
+  revocation_unpublished: 'crl', crl_due: 'crl', crl_missing: 'crl', crl_refused: 'crl', manual_renewal_due: 'refresh', auto_renewal_blocked: 'refresh',
   ca_expiring: 'shield', deploy_binding_left_behind: 'server', https_binding_left_behind: 'server',
   truststore_expiring: 'anchor', system_backup: 'archive', system_restore: 'archive',
-  session_revoke: 'users', session_revoke_all: 'users',
+  hsm_provider_suspended: 'chip', hsm_provider_failing: 'chip',
+  session_revoke: 'users', session_revoke_all: 'users', auto_renewal_failed: 'refresh', acme_client_order_failed: 'warning',
+  deploy_failed: 'server', crl_deploy_failed: 'server', alert_email_failing: 'send',
 }
 // The panel follows the bar, as the mockup's notifPanel(): AppShell gives it this place
 export const NOTIF_SLOT = 'notif-slot'
 // Tones of the mockup: approvals in the accent, CRLs and sessions a warning, failures and the rest by their tier
 const toneOf = (item) => item.kind === 'approval_pending' ? 'accent'
-  : item.kind.startsWith('session_') || item.kind.startsWith('crl_') ? 'warn'
+  : item.kind.startsWith('session_') || (item.kind.startsWith('crl_') && item.kind !== 'crl_deploy_failed') ? 'warn'
     : item.tier === 'critical' ? 'bad' : 'warn'
 
-// A CRL line is named after its authority, as the mockup's "CRL de <autorité>"
-const titleOf = (item, t) => (item.kind.startsWith('crl_') && item.title ? t('shell.bell.crlTitle', { name: item.title }) : item.title)
+// A CRL line is named after its authority, an approval as on its page (what, on what)
+const titleOf = (item, t) => (item.request ? requestTitle(item.request, t) : item.kind.startsWith('crl_') && item.title ? t('shell.bell.crlTitle', { name: item.title }) : item.title)
 
 // Behind the full-screen panel of a phone, the rest of the shell leaves the tab order and the reading
-const COVERED = '.shell-app .skip, .masthead .brand, .masthead .mobile-nav, .masthead .main-nav, .global-tools > :not(.notif-button), .shell-main, .shell-app .statusbar'
+const COVERED = '.shell-app .skip, #menu-button, .masthead .brand, .masthead .search-command, .global-tools > :not(.notif-button), .shell-main'
 const PHONE = '(max-width: 800px)'
 
 // A future due date (a CRL to publish) is shown at the time of reading
@@ -49,16 +53,20 @@ const dayKey = (ms, timeZone) => Number(new Intl.DateTimeFormat('en-CA', { timeZ
   .format(ms).replace(/\D/g, ''))
 
 function useMailState(canSettings) {
-  const [enabled, setEnabled] = useState(null)
+  const [state, setState] = useState(null)
   useEffect(() => {
     if (!canSettings) return undefined
     let alive = true
     settingsService.getExpiryAlerts()
-      .then(res => { if (alive) setEnabled(!!(res?.data ?? res)?.enabled) })
+      .then(res => {
+        const { enabled, delivery } = (res?.data ?? res) || {}
+        // Enabled alerts leave only through a mail server ready to send
+        if (alive) setState(!enabled ? 'mailOff' : delivery === 'ready' ? 'mailOn' : 'mailNoServer')
+      })
       .catch(() => {})
     return () => { alive = false }
   }, [canSettings])
-  return enabled
+  return state
 }
 
 export function NotificationBell({ can }) {
@@ -73,6 +81,8 @@ export function NotificationBell({ can }) {
   const titleRef = useRef(null)
   const canSettings = !!can?.hasPermission?.('read:settings')
   const mail = useMailState(canSettings && open)
+  // The list already says it: the foot keeps its link alone
+  const mailSaid = mail === 'mailNoServer' && items.some((item) => item.kind === 'alert_email_failing' && item.reason === 'no_server') ? null : mail
   const focusables = () => [...(panelRef.current?.querySelectorAll('a, button:not([disabled])') || [])]
 
   useEffect(() => {
@@ -144,7 +154,11 @@ export function NotificationBell({ can }) {
       return { icon: 'refresh', label: t('shell.bell.retry'), aria: t('shell.bell.retryLabel', { name: item.title }),
         run: () => acmeService.renewOrder(item.id), done: t('overview.queue.retried') }
     }
-    if ((item.kind === 'crl_due' || item.kind === 'crl_missing') && can?.hasPermission?.('write:crl')) {
+    if (item.deliveries?.length && can?.hasPermission?.('write:deploy')) {
+      return { icon: 'refresh', label: t('shell.bell.retry'), aria: t('shell.bell.retryDeployLabel', { name: item.title }),
+        run: async () => { for (const id of item.deliveries) await deployService.retryDelivery(id) }, done: t('overview.queue.redeployed', { name: item.title }) }
+    }
+    if (['revocation_unpublished', 'crl_due', 'crl_missing'].includes(item.kind) && item.canPublish && can?.hasPermission?.('write:crl')) {
       return { icon: 'send', label: t('shell.bell.publish'), aria: t('shell.bell.publishLabel', { name: item.title }),
         run: () => crlService.regenerate(item.id), done: t('notifications.crlRegenerated', { name: item.title }) }
     }
@@ -207,7 +221,7 @@ export function NotificationBell({ can }) {
                 const tone = toneOf(item)
                 const title = titleOf(item, t)
                 const name = title || kindLabel(item)
-                const detail = item.detail || t(`overview.cause.${item.kind}`, { defaultValue: '' })
+                const detail = item.request ? requestedLine(item.request, t) : item.detail || queueCause(item, t)
                 const action = actionOf(item)
                 return (
                   <li key={item.key} className={`notif-item${item.unread ? ' unread' : ''}`} data-notif={item.key}>
@@ -231,14 +245,14 @@ export function NotificationBell({ can }) {
                         )}
                         {item.href && (
                           <Link to={item.href} className="btn" data-notif-open={item.key}
-                            aria-label={`${t('shell.bell.open')}: ${name}`}
+                            aria-label={t('table.filterChip', { label: t('shell.bell.open'), value: name })}
                             onClick={() => { markRead(item.key); close() }}>
                             <Icon name="right" />{t('shell.bell.open')}
                           </Link>
                         )}
                         {item.unread && (
                           <button type="button" className="btn quiet" data-notif-read={item.key}
-                            aria-label={`${t('shell.bell.markRead')}: ${name}`}
+                            aria-label={t('table.filterChip', { label: t('shell.bell.markRead'), value: name })}
                             onClick={() => readOne(item.key)}>
                             {t('shell.bell.markRead')}
                           </button>
@@ -255,9 +269,9 @@ export function NotificationBell({ can }) {
       <p className="sr-only" role="status">{said}</p>
       {canSettings && (
         <footer className="notif-foot">
-          <Icon name="send" />
+          <Icon name={mailSaid === 'mailNoServer' ? 'warning' : 'send'} />
           <p>
-            {mail === null ? null : <>{mail ? t('shell.bell.mailOn') : t('shell.bell.mailOff')} </>}
+            {mailSaid && <>{t(`shell.bell.${mailSaid}`)} </>}
             <Link className="text-link" to="/settings?tab=email" data-notif-settings="" onClick={() => close()}>{t('shell.bell.mailSettings')}</Link>
           </p>
         </footer>

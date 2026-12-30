@@ -4,7 +4,8 @@
  * offered only with their right.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within, configure } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within, configure, act } from '@testing-library/react'
+import { pickAction } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 configure({ asyncUtilTimeout: 5000 })
@@ -17,6 +18,8 @@ vi.mock('react-i18next', () => ({ useTranslation: () => stable.i18n, Trans: ({ c
 import { frI18n } from '../../components/work/__tests__/frI18n'
 stable.i18n = frI18n
 
+const phone = vi.hoisted(() => ({ on: false }))
+vi.mock('../../contexts/MobileContext', () => ({ useMobile: () => ({ isMobile: phone.on }) }))
 const openEntity = vi.fn()
 vi.mock('../../contexts', () => ({
   useNotification: () => stable.notify,
@@ -46,7 +49,9 @@ const renderPage = () => render(<MemoryRouter><ReportsPage /></MemoryRouter>)
 const group = (name) => screen.getByRole('heading', { level: 2, name: new RegExp(`^${name}`) }).closest('section')
 
 beforeEach(() => {
+  phone.on = false
   vi.clearAllMocks()
+  sessionStorage.clear()
   setAppTimezone('UTC')
   stable.perms = ALL
   certs.getStats.mockResolvedValue({ data: { total: 282, expiring: 8, expired: 3, revoked: 4 } })
@@ -64,16 +69,22 @@ beforeEach(() => {
 })
 
 describe('ReportsPage queue', () => {
-  it('heads the page with the scheduled count, the intent and Schedule a report', async () => {
+  it('heads the page with Schedule a report, without a count nor a sentence', async () => {
     const { container } = renderPage()
-    expect(await screen.findByText('2 rapports planifiés')).toBeInTheDocument()
+    await screen.findByText('Certificats expirants')
+    expect(container.querySelector('.page-head .total, .page-head p')).toBeNull()
     expect(screen.getByText('Cochez plusieurs rapports pour les télécharger ensemble ; les chiffres suivent l’inventaire, comme la vue d’ensemble.')).toBeInTheDocument()
     expect(container.querySelector('.page-head .actions #report-pdf')).toHaveTextContent('Composer un PDF…')
-    // The mockup's phone head keeps the primary button only: the composer is in the head's « ⋯ » menu, as the journal's actions
-    expect(container.querySelector('.page-head .page-more [data-more="report-pdf"]')).toHaveTextContent('Composer un PDF…')
+    expect(container.querySelector('.page-head [aria-haspopup="menu"]')).toBeNull()
     expect(container.querySelector('.work-view > .phone-only')).toBeNull()
-    expect(screen.getByText('Inventaires et échéances planifiés.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Planifier un rapport' })).toHaveClass('btn', 'primary')
+  })
+
+  it('keeps the composer in the head\'s « … » menu on a phone, whose head shows the primary button only', async () => {
+    phone.on = true
+    renderPage()
+    pickAction(await screen.findByRole('button', { name: /^Autres actions de la page/ }), 'Composer un PDF…')
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
   })
 
   it('groups the scheduled reports by next run; the frequency is the pill', async () => {
@@ -114,6 +125,40 @@ describe('ReportsPage queue', () => {
     expect(screen.getByRole('button', { name: 'Planifier Résumé d’audit' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Télécharger Résumé d’audit' }))
     await waitFor(() => expect(api.download).toHaveBeenCalledWith('audit_summary', 'csv', 30))
+  })
+
+  describe('with no report scheduled', () => {
+    const toggle = () => screen.findByRole('button', { name: /^Non planifiés/ })
+    const reload = () => act(async () => { window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'report' } })) })
+    const scheduled = () => api.getSchedule.mockResolvedValue({ data: { audit_summary: { enabled: true, frequency: 'daily', time: '06:00', recipients: ['a@example.com'], format: 'csv' } } })
+    beforeEach(() => api.getSchedule.mockResolvedValue({ data: {} }))
+
+    it('unfolds the reports, each at hand', async () => {
+      renderPage()
+      expect(await toggle()).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByRole('button', { name: 'Planifier Résumé d’audit' })).toBeVisible()
+    })
+
+    it('keeps them folded once the reader folded them, over a refresh and a return to the page', async () => {
+      const { unmount } = renderPage()
+      fireEvent.click(await toggle())
+      expect(await toggle()).toHaveAttribute('aria-expanded', 'false')
+      await reload()
+      expect(api.getSchedule).toHaveBeenCalledTimes(2)
+      expect(await toggle()).toHaveAttribute('aria-expanded', 'false')
+      unmount()
+      renderPage()
+      expect(await toggle()).toHaveAttribute('aria-expanded', 'false')
+    })
+
+    it('does not fold the list under the reader who schedules the first report from it', async () => {
+      renderPage()
+      await toggle()
+      scheduled()
+      await reload()
+      await waitFor(() => expect(document.querySelectorAll('.work-group .work-row')).toHaveLength(1))
+      expect(await toggle()).toHaveAttribute('aria-expanded', 'true')
+    })
   })
 
   it('downloads a report in its schedule format', async () => {

@@ -10,9 +10,9 @@ test('a key requested, approved by another administrator, then recovered', async
   await page.getByRole('main').getByRole('searchbox').fill(cert.common_name)
   await page.getByRole('main').getByRole('button', { name: cert.common_name, exact: true }).click()
   const panel = page.locator('#inspector')
-  // Every action but Export and Renew is in the Certificate actions dialog of the heading's « ⋯ »
+  // Every action but Export and Renew is in the heading's « … » menu
   await panel.getByRole('button', { name: `Other actions for ${cert.common_name}` }).click()
-  await page.getByRole('dialog', { name: 'Certificate actions' }).getByRole('button', { name: 'Recover key' }).click()
+  await page.getByTestId('action-menu').getByRole('menuitem', { name: 'Recover key' }).click()
   const ask = page.getByRole('dialog')
   await ask.getByLabel('Reason').fill(reason)
   await ask.getByRole('button', { name: 'Submit request' }).click()
@@ -35,7 +35,8 @@ test('a key requested, approved by another administrator, then recovered', async
   // The requester downloads the key, before the deadline its row shows
   await page.goto('/key-recovery')
   const row = page.getByRole('listitem').filter({ hasText: cert.common_name })
-  await expect(row).toContainText('Expires in 6 d')
+  // A day begun counts, as in every list
+  await expect(row).toContainText('Expires in 7 d')
   await page.getByRole('button', { name: `Recover the key of ${cert.common_name}` }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('PKCS#12 password').fill('Recover-pass-123')

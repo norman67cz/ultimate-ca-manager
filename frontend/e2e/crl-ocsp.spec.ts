@@ -7,7 +7,7 @@ const isCrlRequest = (request, ca) => request.method() === 'GET'
   && new URL(request.url()).pathname === crlPath(ca)
 
 const openCa = async (page, ca, hasCRL) => {
-  await page.goto('/crl-ocsp')
+  await expect(() => page.goto('/crl-ocsp')).toPass({ timeout: 15000 })
   await page.getByRole('searchbox').fill(ca.common_name)
   // The action exists before the detail GET has settled. With an existing CRL that
   // response adds Download beside it, which can move the target during a click.
@@ -92,7 +92,7 @@ test('a certificate revoked on screen is counted by the CRL regenerated on scree
   await page.getByRole('main').getByRole('button', { name: cert.common_name, exact: true }).click()
   const inspector = page.locator('#inspector')
   await inspector.getByRole('button', { name: `Other actions for ${cert.common_name}` }).click()
-  await page.getByRole('dialog', { name: 'Certificate actions' }).getByRole('button', { name: 'Revoke the certificate…', exact: true }).click()
+  await page.getByTestId('action-menu').getByRole('menuitem', { name: 'Revoke the certificate…', exact: true }).click()
   const revoke = page.getByRole('dialog', { name: 'Revoke this certificate?' })
   await revoke.getByRole('button', { name: 'Revoke', exact: true }).click()
   await expect(revoke).toBeHidden()

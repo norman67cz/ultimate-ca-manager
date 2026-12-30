@@ -7,6 +7,7 @@ from models.acme_models import AcmeClientOrder, DnsProvider
 from models.acme_client_account import AcmeClientAccount
 from auth.unified import require_auth
 from utils.pagination import parse_request_pagination, parse_request_sort, rank_of
+from utils.cert_status import current_condition
 from utils.response import success_response, error_response
 from utils.datetime_utils import utc_isoformat
 
@@ -102,6 +103,9 @@ def list_acme_orders():
     if domain:
         query = query.filter(AcmeOrder.identifiers.contains(domain))
 
+    # Per state whatever the state asked for: the filter's counters
+    states = dict(db.session.query(AcmeOrder.status, db.func.count()).filter(
+        *([AcmeOrder.identifiers.contains(domain)] if domain else [])).group_by(AcmeOrder.status).all())
     total = query.count()
     orders = (query.order_by(*sort.clauses)
               .offset((page - 1) * per_page).limit(per_page).all())
@@ -110,7 +114,7 @@ def list_acme_orders():
 
     return success_response(data={
         'items': data,
-        'meta': {'page': page, 'per_page': per_page, 'total': total},
+        'meta': {'page': page, 'per_page': per_page, 'total': total, 'states': states},
     })
 
 
@@ -296,7 +300,7 @@ def get_acme_history():
     Query params:
         page: Page number (default: 1)
         per_page: Items per page (default: 50, max: 100)
-        source: Filter by source ('acme', 'acme_client', 'letsencrypt', or 'all')
+        source: Filter by source ('acme', 'acme_client', 'letsencrypt', 'external' for both of the client's, or 'all')
         status: 'valid' or 'revoked' (repeatable)
         ca: issuer name as listed in meta.cas
         search: common name, serial number or issuer contains
@@ -312,7 +316,7 @@ def get_acme_history():
     # ``letsencrypt`` is retained for legacy rows. New certificates from any
     # external ACME CA (Actalis, Let's Encrypt, ZeroSSL, ...) use acme_client.
     external_sources = ['acme_client', 'letsencrypt']
-    valid_sources = ['all', 'acme', *external_sources]
+    valid_sources = ['all', 'external', 'acme', *external_sources]
     if source_filter not in valid_sources:
         source_filter = 'all'
 
@@ -320,8 +324,12 @@ def get_acme_history():
         query = Certificate.query.filter(
             Certificate.source.in_(['acme', *external_sources])
         )
+    elif source_filter == 'external':
+        query = Certificate.query.filter(Certificate.source.in_(external_sources))
     else:
         query = Certificate.query.filter_by(source=source_filter)
+
+    query = query.filter(current_condition())
 
     # Issuer names as the list shows them, over the source filter alone, so the
     # CA choices cover every page and a chosen name selects exactly its rows

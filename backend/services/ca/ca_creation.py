@@ -6,6 +6,7 @@ import base64
 import logging
 import uuid
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 from cryptography import x509
@@ -21,11 +22,12 @@ from utils.ca_serial_counter import next_ca_serial
 from models.hsm import HsmKey, HsmProvider
 from services.audit_service import AuditService
 from services.trust_store import TrustStoreService
+from utils import signature_watch
 from utils.cert_issuer import authority_key_identifier_hex, cas_by_ski, is_self_signed, self_signed_first
 from utils.key_type import weak_ca_key_refusal
 from utils.datetime_utils import to_naive_utc, utc_isoformat, utc_now
 from utils.serial_format import serial_to_int
-from .helpers import save_ca_files, save_ca_key_file
+from .helpers import drop_partial_certificate, save_ca_files, save_ca_key_file
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +105,13 @@ def _planned_certification(hsm_key_id, hsm_provider_id):
     return None
 
 
-def _discard_generated_hsm_key(key_id):
+def _discard_generated_hsm_key(key_id, named):
     from services.hsm import HsmService
     try:
         db.session.rollback()
+        if db.session.get(HsmKey, key_id) is None:  # generated in the CA's own transaction, now undone
+            HsmService.drop_unrecorded_key(db.session.get(HsmProvider, named.provider_id), named)
+            return
         # Its CA's commit may have gone through unseen, or another request may have bound it
         if CA.query.filter_by(hsm_key_id=key_id).first():
             logger.warning("HSM key %s is held by a CA: kept", key_id)
@@ -122,11 +127,13 @@ def _discarding_new_hsm_key(hsm_provider_id, hsm_key):
     """A key generated for a CA does not outlive that CA's failed creation; the id is read
     up front, since a failed flush leaves the row unreadable. Only for a key made here."""
     key_id = hsm_key.id if hsm_provider_id and hsm_key is not None else None
+    named = SimpleNamespace(provider_id=hsm_provider_id, key_identifier=hsm_key.key_identifier,
+                            label=hsm_key.label) if key_id is not None else None
     try:
         yield
-    except Exception:
+    except BaseException:  # NotAsRead included: refused at its signature
         if key_id is not None:
-            _discard_generated_hsm_key(key_id)
+            _discard_generated_hsm_key(key_id, named)
         raise
 
 
@@ -194,6 +201,7 @@ class CACreationMixin:
         hsm_key_id: Optional[int],
         hsm_key_label: Optional[str],
         hsm_key_algorithm: Optional[str],
+        keep_transaction: bool = False,
     ):
         """Resolve the CA signing key: local generation, existing HSM key, or
         new HSM key.
@@ -221,8 +229,8 @@ class CACreationMixin:
             return private_key, key_pem, None
 
         if hsm_key_id:
-            # The key row stays locked to the CA's commit: concurrent X.509 and SSH bindings serialise
-            hsm_key = key_binding.lock_key(hsm_key_id)
+            # Checked again under the lock of the key row once the module has signed (key_binding.take_key)
+            hsm_key = db.session.get(HsmKey, hsm_key_id)
             if not hsm_key:
                 raise ValueError(f"HSM key {hsm_key_id} not found")
             # A new CA never binds a token only one node reaches in HA, nor a key an X.509 or SSH CA holds
@@ -236,11 +244,18 @@ class CACreationMixin:
                     "are all required to generate a new HSM key"
                 )
             key_binding.refuse_node_local_in_ha(db.session.get(HsmProvider, hsm_provider_id))
+            if signature_watch.rehearsing():
+                # A reading makes no key on the device: one of the same kind, forgotten at once, stands for it
+                from utils import key_algorithms
+                alg = key_algorithms.get(hsm_key_algorithm)
+                return TrustStoreService.generate_private_key(
+                    (alg.trust_store_id if alg is not None else None) or hsm_key_algorithm), None, None
             hsm_key = HsmService.generate_key(
                 provider_id=hsm_provider_id,
                 label=hsm_key_label,
                 algorithm=hsm_key_algorithm,
                 purpose='signing',
+                **({'keep_transaction': True} if keep_transaction else {}),
             )
 
         with _discarding_new_hsm_key(hsm_provider_id, hsm_key):
@@ -314,6 +329,7 @@ class CACreationMixin:
         cabf_validation_type: Optional[str] = None,
         no_expiry: bool = False,
         tag: Optional[str] = None,
+        keep_transaction: bool = False,
     ) -> CA:
         """
         Create an internal Certificate Authority.
@@ -338,6 +354,8 @@ class CACreationMixin:
             cabf_mode: CA/Browser Forum mode (#483); a root in it has its own certificate
                 checked, a TLS subordinate of a CA in it is in it (services.cabf.activation)
             cabf_validation_type: dv, ov, iv or ev, DV when the mode is on and none is given
+            keep_transaction: the caller holds a lock (an approval request): nothing is committed
+                before the CA itself
 
         Returns:
             CA model instance
@@ -466,10 +484,13 @@ class CACreationMixin:
 
         # Resolve signing key - local generation, existing HSM key, or new HSM key
         private_key, key_pem, hsm_key = CACreationMixin._resolve_signing_key(
-            key_type, hsm_provider_id, hsm_key_id, hsm_key_label, hsm_key_algorithm
+            key_type, hsm_provider_id, hsm_key_id, hsm_key_label, hsm_key_algorithm, keep_transaction
         )
         with _discarding_new_hsm_key(hsm_provider_id, hsm_key):
             use_hsm = hsm_key is not None
+            if use_hsm:  # an existing key: a root would sign its own certificate with it
+                from services.compromised_keys import refuse_compromised_key
+                refuse_compromised_key(private_key.public_key())
             if not caref:
                 private_key = bind_signature_scheme(private_key, signature_scheme)
             if cabf_root:
@@ -477,9 +498,6 @@ class CACreationMixin:
                 from services.cabf import gate_root_key
                 private_key = gate_root_key(private_key, descr)
             subject = TrustStoreService.build_subject(dn)
-            if caref:
-                next_ca_serial(parent_ca)
-
             # A root's new HSM key may sign with a provider-bound hash
             _refuse_on_violations(PolicyEvaluationService.checked_signing_hash(
                 policies, issuer_private_key or private_key, digest,
@@ -526,6 +544,11 @@ class CACreationMixin:
 
             # Parse certificate for details
             cert = x509.load_pem_x509_certificate(cert_pem, default_backend())
+            if hsm_key_id:
+                from services.hsm import key_binding
+                key_binding.take_key(hsm_key_id, cert.public_key())
+            if caref:  # counted in the commit that stores the CA
+                next_ca_serial(parent_ca)
             cabf_on = cabf_activation.mode_of_new_ca(parent, cabf_mode, cert)
 
             # Encrypt private key if encryption is enabled (local keys only)
@@ -623,10 +646,15 @@ class CACreationMixin:
 
         # Audit log
         hsm_note = f' (HSM key: {hsm_key.label})' if hsm_key else ''
-        AuditService.log_ca('ca_created', ca, f'Created CA: {descr}{hsm_note}')
+        signed_by = f'CA: {parent.id} ({parent.descr})' if parent is not None else 'self-signed'
+        AuditService.log_ca('ca_created', ca, f'Created CA: {descr}{hsm_note}, {signed_by}, serial: {ca.serial_number}')
 
-        # Save certificate to file
-        save_ca_files(ca, cert_pem, key_pem)
+        # Mirrors of the row, already committed: the CA exists, the reconciliation writes them again
+        try:
+            save_ca_files(ca, cert_pem, key_pem)
+        except Exception as e:
+            logger.warning("CA %s created, its files not written: the next reconciliation writes them: %s", ca.id, e)
+            drop_partial_certificate(ca)
 
         return ca
 
@@ -766,7 +794,8 @@ class CACreationMixin:
             key_type, hsm_provider_id, hsm_key_id, hsm_key_label, hsm_key_algorithm
         )
         with _discarding_new_hsm_key(hsm_provider_id, hsm_key):
-
+            from services.compromised_keys import refuse_compromised_key
+            refuse_compromised_key(private_key.public_key())
             _refuse_on_violations(PolicyEvaluationService.enforce_rules(
                 policies, key_type=key_label_for_public_key(private_key.public_key()),
                 context=rule_context)[0])
@@ -778,6 +807,9 @@ class CACreationMixin:
                 digest=digest or _key_default_digest(private_key),
                 path_length=path_length, key_usage=key_usage,
             )
+            if hsm_key_id:
+                from services.hsm import key_binding
+                key_binding.take_key(hsm_key_id, private_key.public_key())
 
             ca = CA(
                 refid=str(uuid.uuid4()),
@@ -866,7 +898,8 @@ class CACreationMixin:
         from services.import_service import (
             CADeletedDuringImport, CAKeyChanged, CAOffline, CertificateAlreadyHeld, CrossCertificateImport,
             LaterCertificateHeld, holds_certificate, holds_later_certificate, later_certificate_held_message,
-            lock_ca_row, refused_as_cross_certificate)
+            leave_former_revocation, lock_ca_row, refuse_compromised_ca_key, refused_as_cross_certificate,
+            stored_certificate, wants_another_key)
         from utils.ca_profile import validate_ca_certificate
         from utils.key_match import certificate_matches_private_key
 
@@ -902,6 +935,9 @@ class CACreationMixin:
             raise CAOffline()
         if (ca.prv, ca.hsm_key_id) != decided_on:
             raise CAKeyChanged()
+        # The key that comes along proves nothing about a CA whose own key is not here
+        if arriving_prv and wants_another_key(ca, cert):
+            raise ValueError("Certificate public key does not match this CA's certificate")
         was_pending = ca.is_pending
         if deferred is not None:
             deferred.was_pending = was_pending
@@ -918,6 +954,7 @@ class CACreationMixin:
         # Never rolled back to an earlier certificate of its key, as the smart import never awaits one
         if refuse_earlier and holds_later_certificate(ca, cert, replace_cross=replace_cross):
             raise LaterCertificateHeld(later_certificate_held_message(ca))
+        refuse_compromised_ca_key(cert)
 
         # 2. CA constraints (same rules as CA import)
         ca_warning = validate_ca_certificate(cert)
@@ -996,6 +1033,9 @@ class CACreationMixin:
             ca.prv = arriving_prv
         if before_install is not None:
             before_install(ca)
+        from services.ca import previous_certs
+        previous_certs.keep(ca, cert, previous_certs.CSR_RENEWAL if ca.csr else previous_certs.REINSTALLED, username)
+        former = stored_certificate(ca)
         ca.crt = base64.b64encode(cert_pem).decode('utf-8')
         ca.subject = cert_subject
         ca.issuer = cert.issuer.rfc4514_string()
@@ -1012,20 +1052,21 @@ class CACreationMixin:
             cabf_activation.flow_down_linked([ca])
         else:  # a key that came with the certificate (had_key False) publishes as one imported alone
             cabf_activation.key_arrived(ca, had_key)
-        # A certificate the issuer's served external CRL already revoked for good arrives revoked (#494)
-        revoked_by_crl = False
-        if not ca.revoked:
-            from services.crl.external import revoke_from_served_crl
-            revoked_by_crl = revoke_from_served_crl(ca)
+        # A certificate its issuer already revoked, by its register or its served external CRL (#494), arrives revoked
+        from services.ca.ca_operations import CAOperationsMixin
+        leave_former_revocation(ca, cert, former)
+        recorded = ca.persisted_revocation() is not None
+        arrives_revoked = CAOperationsMixin.apply_persisted_revocation(ca)
+        revoked_by = 'already revoked by its issuer' if recorded else "revoked by the issuer's external CRL"
 
-        chained_here, issuer_name, crl_reason = bool(ca.caref), cert.issuer.rfc4514_string(), ca.revoke_reason
+        chained_here, issuer_name, revoke_reason = bool(ca.caref), cert.issuer.rfc4514_string(), ca.revoke_reason
 
         def installed_text(chained_later=False):
             return (
                 f'External certificate installed (issuer: {issuer_name}, '
                 f'chained: {chained_here or chained_later}, renewal: {not was_pending}'
                 + (f", superseded serial: {superseded['serial']}" if superseded else '')
-                + (f", revoked by the issuer's external CRL: {crl_reason}" if revoked_by_crl else '')
+                + (f", {revoked_by}: {revoke_reason}" if arrives_revoked else '')
                 + ')'
             )
         installed = installed_text()
@@ -1102,6 +1143,8 @@ class CACreationMixin:
 
         decided_on = (ca.prv, ca.hsm_key_id, ca.crt)
         private_key = get_ca_signing_key(ca, allow_revoked=True)  # a CSR issues nothing
+        from services.compromised_keys import COMPROMISED_CA, refuse_compromised_key
+        refuse_compromised_key(private_key.public_key(), COMPROMISED_CA)
 
         subject = None
         key_usage = None

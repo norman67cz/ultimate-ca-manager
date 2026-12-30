@@ -6,11 +6,12 @@ Supports Azure Key Vault Premium (HSM-backed keys) and Standard tiers.
 """
 
 import logging
+import re
 from typing import Dict, List, Optional, Any
 
 from services.hsm.base_provider import (
-    BaseHsmProvider, HsmKeyInfo,
-    HsmConnectionError, HsmOperationError, HsmKeyExistsError, HsmKeyNotFoundError, HsmConfigError
+    REMOTE_CALLS, BaseHsmProvider, HsmKeyInfo,
+    HsmConnectionError, HsmCredentialsRefused, HsmOperationError, HsmKeyExistsError, HsmKeyNotFoundError, HsmConfigError
 )
 
 from utils.key_algorithms import label_for_curve_name
@@ -34,7 +35,8 @@ try:
     from azure.keyvault.keys import KeyClient, KeyType, KeyCurveName
     from azure.keyvault.keys.crypto import CryptographyClient, SignatureAlgorithm
     from azure.identity import DefaultAzureCredential, ClientSecretCredential
-    from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
+    from azure.core.exceptions import (AzureError, ClientAuthenticationError, ResourceExistsError,
+                                       ResourceNotFoundError)
     AZURE_AVAILABLE = True
     
     # Algorithm mappings (only defined if azure is available)
@@ -61,6 +63,24 @@ except ImportError:
     pass
 
 
+# Entra ID: application unknown, disabled or without a service principal, secret wrong or expired
+_REFUSED = re.compile(r'Authentication failed: (AADSTS(700016|7000112|7000229|7000215|7000222)\b'
+                      r'|(invalid_client|unauthorized_client)$)')
+
+
+def _secret_refused(error) -> bool:
+    """Whether Entra ID answered that it refuses this application or its secret. azure-identity raises the
+    same class for whatever kept it from asking, then with the failure as its cause."""
+    return (isinstance(error, ClientAuthenticationError) and error.__cause__ is None
+            and bool(_REFUSED.match(error.message or '')))
+
+
+def _token_refused(error) -> bool:
+    """Whether the vault itself answered 401 to the token. A 403 is a missing right, or its firewall."""
+    return (getattr(error, 'status_code', None) == 401
+            and getattr(getattr(error, 'error', None), 'code', None) == 'Unauthorized')
+
+
 class AzureKeyVaultProvider(BaseHsmProvider):
     """
     Azure Key Vault HSM Provider
@@ -74,6 +94,9 @@ class AzureKeyVaultProvider(BaseHsmProvider):
     """
     
     ECDSA_SIGNATURE_FORMAT = 'raw'
+    NATIVE_CALLS = False  # azure-core speaks through requests, over sockets gevent patches
+    PARALLEL_CALLS = REMOTE_CALLS
+    COUNTS_REFUSALS = False
 
     def __init__(self, config: Dict[str, Any]):
         if not AZURE_AVAILABLE:
@@ -135,6 +158,9 @@ class AzureKeyVaultProvider(BaseHsmProvider):
             
         except AzureError as e:
             self._connected = False
+            # The listing above is the login. A managed identity has no secret to refuse
+            if _token_refused(e) or (not self.use_managed_identity and _secret_refused(e)):
+                raise HsmCredentialsRefused('Azure Key Vault refused the credentials') from e
             raise HsmConnectionError(f"Azure Key Vault connection failed: {str(e)}")
         except Exception as e:
             self._connected = False
@@ -171,7 +197,8 @@ class AzureKeyVaultProvider(BaseHsmProvider):
         except HsmConnectionError as e:
             return {
                 'success': False,
-                'message': str(e)
+                'message': str(e),
+                'cause': e.cause,
             }
         except Exception as e:
             return {

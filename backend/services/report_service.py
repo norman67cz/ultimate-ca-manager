@@ -13,6 +13,7 @@ from models import db, Certificate, CA, User, AuditLog, SystemConfig
 from services.email_service import EmailService
 from utils.config_cas import config_compare_and_set
 import logging
+from utils.cert_status import current_condition
 from utils.datetime_utils import utc_now, utc_isoformat
 from utils.days_remaining import days_remaining as compute_days_remaining
 from utils.validity import is_no_expiry
@@ -131,7 +132,7 @@ class ReportService:
     @classmethod
     def _generate_certificate_inventory(cls, params: dict, where=(), ca_where=()) -> dict:
         """Generate certificate inventory report"""
-        certs = Certificate.query.filter(*where).all()
+        certs = Certificate.query.filter(current_condition(), *where).all()
         
         items = []
         stats = {'total': 0, 'valid': 0, 'expired': 0, 'revoked': 0, 'expiring': 0}
@@ -174,6 +175,7 @@ class ReportService:
             Certificate.valid_to <= threshold,
             Certificate.valid_to > now,
             Certificate.revoked == False,
+            current_condition(),
             *where,
         ).order_by(Certificate.valid_to).all()
         
@@ -256,7 +258,7 @@ class ReportService:
         from sqlalchemy import func
         cert_counts = dict(
             db.session.query(Certificate.caref, func.count(Certificate.id))
-            .filter(*where)
+            .filter(current_condition(), *where)
             .group_by(Certificate.caref)
             .all()
         )
@@ -352,6 +354,7 @@ class ReportService:
         total_active = Certificate.query.filter(
             Certificate.revoked == False,
             Certificate.valid_to > utc_now(),
+            current_condition(),
             *where,
         ).count()
         
@@ -387,6 +390,7 @@ class ReportService:
             Certificate.valid_to <= threshold,
             Certificate.valid_to > now,
             Certificate.revoked == False,
+            current_condition(),
             *where,
         ).count()
         
@@ -533,11 +537,26 @@ def schedulable_reports() -> list:
             + ['executive_pdf'])
 
 
+def is_pdf_report(report_key: str) -> bool:
+    """Whether a schedule key is a PDF template, not a data report."""
+    return report_key == 'executive_pdf' or report_key.startswith('pdf_')
+
+
+def report_formats(report_key: str) -> tuple:
+    """The formats one schedule key's report can be sent in."""
+    return ('pdf',) if is_pdf_report(report_key) else tuple(ReportService.ATTACHMENT_TYPES)
+
+
+def sent_format(report_key: str, value) -> str:
+    """The format send_report attaches for a stored ``value``: PDF for a template, else CSV unless it is one."""
+    return 'pdf' if is_pdf_report(report_key) else ReportService.attachment_format(value)
+
+
 def send_report(report_key: str, recipients: list, fmt: str = 'csv') -> bool:
     """Send one schedule key's report: a PDF template or a data report in ``fmt``."""
     if report_key == 'executive_pdf':
         return ReportService.send_scheduled_pdf_report(recipients, 'executive')
-    if report_key.startswith('pdf_'):
+    if is_pdf_report(report_key):
         return ReportService.send_scheduled_pdf_report(recipients, report_key[len('pdf_'):])
     return ReportService.send_scheduled_report(report_key, recipients, {'days': 30, 'format': fmt})
 

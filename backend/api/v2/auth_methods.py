@@ -381,7 +381,7 @@ def login_password():
                 'csrf_token': csrf_token,
                 'user': {'id': user.id, 'username': user.username}
             },
-            message='2FA enrolment required'
+            message='2FA enrollment required'
         )
 
     # No 2FA - create full session
@@ -820,7 +820,7 @@ def webauthn_verify():
 
     Returns session cookie + user info
     """
-    refused = refuse_sign_in_while_locked('Passkey')
+    refused = refuse_sign_in_while_locked('Security key')
     if refused:
         return refused
 

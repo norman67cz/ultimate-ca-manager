@@ -17,6 +17,7 @@ from compliance_profiles import is_valid as is_valid_profile
 from utils.port_zero import strip_port_zero_from_stored
 from utils.signing_hash import SIGNATURE_SCHEMES
 from models.acme_models import AcmeAccount
+from models.compromised_key import kept_by_the_caller
 from services.file_regen_service import (
     advance_generation, insert_file_writes_suspended, keep_named_paths, record_removal_candidates,
     removals_listed, unwritable_dirs,
@@ -34,6 +35,7 @@ from .section_store import SectionStore, section_kind, section_length
 from .restore.apply import (apply_columns, apply_section, escape_nul_in_archive,
                             refuse_containers_in_columns,
                             relink_references)
+from .restore import newer_here
 from .restore.names import rename_clashing_rows
 from .restore.orders import keep_newer_orders
 from .restore.sso_providers import (name_blank_providers, refuse_archived_shared_types,
@@ -43,11 +45,15 @@ from .restore.conflict import conflict_from_integrity_error, is_value_too_long
 from .restore.replace import plan_replacement, remove_after_writes, remove_before_writes
 from utils import ssh_serials as SSHSerials
 from .restore.setting_refs import deferred_keys, prune_doomed_settings, restore_setting_references
+from .restore.revocations import (
+    align_restored_cas, keep_final_revocations, keep_ssh_revocations, read_uploaded_crls_again,
+)
 from .restore.settings import restore_encrypted_settings
 from .restore_rbac import (
     detach_archived_builtin_children, fold_archived_read_cas, restore_nested_webauthn, upgrade_archived_permissions,
 )
 from .restore.tsa_signer import upgrade_archived_tsa_signer
+from .restore.uploaded_crls import published_numbers, restore_uploaded_crls, settle_suspensions
 from .restore.windows_profiles import link_restored_connectors, upgrade_archived_windows_profiles
 
 logger = logging.getLogger(__name__)
@@ -75,14 +81,88 @@ def _merged_publication(here, rs_data):
 
 
 def _kept_revocation(service, here):
-    """In a merge, the revocation a certificate or CA row holds here, final or suspension, which
-    only a graver archive replaces (lifting a hold is an act of its own); None otherwise.
+    """The revocation a certificate or CA row holds here, which only a graver archive replaces: a final
+    one in either mode, a suspension in a merge (lifting a hold is an act of its own); None otherwise.
     A lift in progress (removeFromCRL) is no revocation to keep."""
-    if (not getattr(service, '_merging', False) or here is None or not here.revoked
-            or here.revoke_reason == 'removeFromCRL'):
+    from utils.revocation_reasons import HOLD_REASONS
+    if here is None or not here.revoked or here.revoke_reason == 'removeFromCRL':
+        return None
+    if here.revoke_reason in HOLD_REASONS and not getattr(service, '_merging', False):
         return None
     return SimpleNamespace(revoked=True, revoked_at=here.revoked_at,
                            revoke_reason=here.revoke_reason, invalidity_at=here.invalidity_at)
+
+
+def _earlier_version(cert, cert_data, archived_refids):
+    """The earlier version of the record *cert* that holds the certificate the archive writes on it, or None."""
+    from utils.serial_format import canonical_serial
+    serial = cert_data.get('serial_number')
+    version = serial and Certificate.query.filter(
+        Certificate.version_of_id == cert.id, Certificate.caref == cert_data.get('caref'),
+        Certificate.serial_number == canonical_serial(serial)).first()
+    return version if version and version.refid not in archived_refids else None
+
+
+def _renewed_since(cert, cert_data) -> bool:
+    """Whether the record holds another certificate than the archive's, renewed here after it."""
+    from utils.serial_format import canonical_serial
+    if not cert.crt or cert.renewed_at is None or not cert_data.get('serial_number') \
+            or canonical_serial(cert.serial_number) == canonical_serial(cert_data['serial_number']):
+        return False
+    archived = _archived_datetime(f"certificate {cert_data.get('refid')}", 'renewed_at', cert_data.get('renewed_at'))
+    return archived is None or archived < cert.renewed_at
+
+
+def _certificate_kept(cert, cert_data) -> str:
+    """Why a merge leaves the record on the certificate and key it holds, no renewal saying so; '' otherwise."""
+    where = f"certificate {cert_data.get('refid')}"
+    renewed = _archived_datetime(where, 'renewed_at', cert_data.get('renewed_at'))
+    later = True if renewed is not None and cert.renewed_at is not None and renewed > cert.renewed_at else None
+    return newer_here.kept_because(cert, cert_data, _archived_datetime(
+        where, 'valid_from', cert_data.get('valid_from')), later)
+
+
+def _planned(cert):
+    """``(policy, date)`` of a planned revocation of an earlier certificate, None when nothing is planned."""
+    from services.cert.versions import KEEP
+    if cert.version_of_id is None or cert.revoked or (
+            cert.planned_revocation_at is None and cert.old_certificate_policy in (None, KEEP)):
+        return None
+    return cert.old_certificate_policy, cert.planned_revocation_at
+
+
+def _give_back_serial(cert, cert_data, archived_refids):
+    """An archive older than a renewal made here puts the record back on a certificate this instance
+    holds as its earlier version: that row goes, what named it names ``cert``, and the row removed is
+    returned for its revocation."""
+    from models import SystemConfig
+    from models.key_recovery import KeyRecoveryRequest
+    from models.policy import ApprovalRequest
+    from models.revoked_serial import RevokedSerial
+    version = _earlier_version(cert, cert_data, archived_refids)
+    if version is None:
+        return None
+    RevokedSerial.query.filter_by(certificate_id=version.id).update({'certificate_id': cert.id}, synchronize_session='fetch')
+    ApprovalRequest.query.filter_by(certificate_id=version.id).update({'certificate_id': cert.id}, synchronize_session='fetch')
+    KeyRecoveryRequest.query.filter_by(cert_id=version.id, cert_refid=version.refid).update(
+        {'cert_id': cert.id, 'cert_refid': cert.refid}, synchronize_session='fetch')
+    SystemConfig.query.filter_by(key=f'cert_scts_{version.id}').delete(synchronize_session='fetch')
+    db.session.delete(version)
+    db.session.flush()
+    return version
+
+
+def _keep_replaced_certificate(ca, archived_pem) -> None:
+    """In a merge, the certificate a CA holds here that the archive's replaces is kept among its previous ones."""
+    from cryptography import x509
+    from services.ca import previous_certs
+    if not ca.crt or not archived_pem:
+        return
+    try:
+        archived = x509.load_pem_x509_certificate(archived_pem.encode())
+    except ValueError:
+        return
+    previous_certs.keep(ca, archived, previous_certs.RESTORED)
 
 
 def _archived_datetime(where: str, column: str, value: Any):
@@ -200,7 +280,7 @@ def _release_pems(certificates) -> None:
 
 RESTORED_SECTIONS = set(GENERIC_SECTIONS) | {
     'users', 'certificate_authorities', 'certificates', 'revoked_serials',
-    'crl_number_counters', 'acme_accounts', 'acme_eab_credentials', 'configuration', 'groups',
+    'crl_number_counters', 'uploaded_crls', 'kept_revocations', 'acme_accounts', 'acme_eab_credentials', 'configuration', 'groups',
     'custom_roles', 'certificate_templates', 'trusted_certificates',
     'sso_providers', 'hsm_providers', 'hsm_keys', 'api_keys', 'smtp_config',
     'notification_config', 'certificate_policies', 'auth_certificates',
@@ -559,6 +639,8 @@ class RestoreCoreMixin:
             'https_server': 0,
             'revoked_serials': 0,
             'crl_number_counters': 0,
+            'uploaded_crls': 0,
+            'kept_revocation_records': 0,
             'sections_not_restored': not_restored,
             'sections_carried': carried,
             'renamed': renamed,
@@ -604,7 +686,8 @@ class RestoreCoreMixin:
 
         aligned = []
         try:
-            with single_transaction(results), insert_file_writes_suspended():
+            with single_transaction(results), insert_file_writes_suspended(), kept_by_the_caller():
+                published = published_numbers()
                 # Every file the rows have now; what they still name afterwards is struck out
                 generation = advance_generation() if carried else None
                 if generation is not None:
@@ -621,6 +704,10 @@ class RestoreCoreMixin:
                     # Removed before the writes, so what they free is free
                     replacement = plan_replacement(backup_data, plan, pruned, displaced=displaced,
                                                    renamed_here=renamed_here)
+                # A final revocation made since the archive outlives the restore (RFC 5280 §3.3)
+                results['kept_revocations'] = keep_final_revocations(backup_data, replacement)
+                results['kept_ssh_revocations'] = keep_ssh_revocations(backup_data, replacement)
+                if replacement is not None:
                     prune_doomed_settings(replacement, plan, deferred_keys(
                         backup_data.get('configuration') if isinstance(
                             backup_data.get('configuration'), dict) else {}))
@@ -639,7 +726,8 @@ class RestoreCoreMixin:
                 results['repairs'] = {**archive_repairs, **replay_repairs(backup_data, plan)}
                 db.session.flush()
                 # The rows written take the revocation their CA records, as the hourly pass does
-                aligned = self._align_restored_revocations(plan) + self._align_kept_revocations()
+                aligned = (self._align_restored_revocations(plan) + self._align_kept_revocations()
+                           + align_restored_cas(backup_data))
                 results['revoked_from_records'] = len(aligned)
                 if plan.written.get('acme_client_orders'):
                     results['acme_client_orders_repaired'] = results['repairs'].get(
@@ -650,6 +738,12 @@ class RestoreCoreMixin:
 
                 if replacement is not None:
                     results.update(remove_after_writes(replacement).report())
+                    read_uploaded_crls_again()
+                # Last: what read the CRLs before is in no cache if the restore rolls back
+                results['uploaded_crls'] = restore_uploaded_crls(
+                    backup_data.get('uploaded_crls') or [], plan, published)
+                aligned.extend(settle_suspensions())
+                # Preserve authenticated foreign_resource mark proofs captured before replacement.
                 object_ids.restore_mark_proofs(audit_mark_proof)
                 # On the final rows: an authority a replacement removes after the writes holds nothing
                 db.session.flush()
@@ -676,6 +770,10 @@ class RestoreCoreMixin:
                 # another account; the sessions they guard are revoked after any restore
                 from models.second_factor_failure import SecondFactorFailure
                 db.session.execute(db.delete(SecondFactorFailure))
+                # An archive older than the register brings revoked rows whose keys it does not list
+                from utils.compromised_backfill import keep_revoked_keys
+                db.session.flush()
+                keep_revoked_keys(db.session.connection())
                 # Before the warnings are reported: a keytab it cannot serve is one of them
                 keytab_published = self._publish_restored_keytab(backup_data, plan)
                 results['left_out'] = list(plan.left_out)
@@ -870,6 +968,7 @@ class RestoreCoreMixin:
         self._restore_certificates(backup_data, results, master_key, plan)
         self._restore_revoked_serials(backup_data, results, plan)
         self._restore_crl_number_counters(backup_data, results)
+        self._restore_kept_revocations(backup_data, results)
         self._restore_acme_accounts(backup_data, results)
         self._restore_acme_eab_credentials(backup_data, results, plan)
         self._restore_settings(backup_data, results)
@@ -979,11 +1078,16 @@ class RestoreCoreMixin:
             # would otherwise lock every account out of the instance.
             carried_hash = user_data.get('password_hash')
             previous_hash = existing.password_hash
+            votes_void_before = existing.approvals_void_before
 
             apply_columns(existing, 'users', user_data, plan)
 
             if not carried_hash:
                 existing.password_hash = previous_hash
+            # In a merge, votes voided here (account disabled, role changed) never count again
+            if getattr(self, '_merging', False) and votes_void_before is not None and (
+                    existing.approvals_void_before is None or existing.approvals_void_before < votes_void_before):
+                existing.approvals_void_before = votes_void_before
             # Out of the local e-mail index until its identity rows are back (_settle_local_emails)
             existing.has_sso_identity = True
             if legacy and 'auth_source' in user_data:
@@ -1220,7 +1324,8 @@ class RestoreCoreMixin:
         the one row of the database nobody wants half-written, and the repair
         is not reached when a later section refuses the archive.
         """
-        from models.revoked_serial import RevokedSerial
+        from models.revoked_serial import NO_KNOWN_EXPIRY, RevokedSerial
+        from services.crl.content import NOT_FINAL
         from utils.serial_format import canonical_serial
         from .restore.plan import RestorePlan
         from .restore_extended import reindex_reference_targets
@@ -1274,7 +1379,7 @@ class RestoreCoreMixin:
             taken = plan.rank('revoked_serials', (caref, str(serial)), rs_data, [r.id for r in here])
             existing = next((r for r in here if r.id == taken), None)
             valid_to = _archived_datetime(
-                where, 'valid_to', rs_data.get('valid_to')) or utc_now()
+                where, 'valid_to', rs_data.get('valid_to')) or NO_KNOWN_EXPIRY
             revoked_at = _archived_datetime(
                 where, 'revoked_at', rs_data.get('revoked_at'))
             invalidity_at = _archived_datetime(
@@ -1285,13 +1390,14 @@ class RestoreCoreMixin:
                 archived = SimpleNamespace(revoke_reason=rs_data.get('revoke_reason'),
                                            revoked_at=revoked_at or existing.revoked_at,
                                            invalidity_at=invalidity_at)
-                # A merge keeps the graver of the two, between equals the earlier
-                if not (getattr(self, '_merging', False)
+                # The graver of the two stays, between equals the earlier; a replacement keeps no suspension
+                if not ((getattr(self, '_merging', False) or existing.revoke_reason not in NOT_FINAL)
                         and _revocation_key(existing) <= _revocation_key(archived)):
                     existing.revoked_at = archived.revoked_at
                     existing.revoke_reason = archived.revoke_reason
                     existing.invalidity_at = archived.invalidity_at
-                existing.valid_to = valid_to
+                if valid_to != NO_KNOWN_EXPIRY:
+                    existing.valid_to = valid_to
                 existing.certificate_id = certificate_id
                 # An archive older than the column says nothing of the key
                 existing.public_key_sha256 = rs_data.get('public_key_sha256') or existing.public_key_sha256
@@ -1316,6 +1422,7 @@ class RestoreCoreMixin:
     def _restore_crl_number_counters(self, backup_data: Dict, results: Dict) -> None:
         """Each issuer's CRL number, never lowered: the higher of here and the archive."""
         from models.crl import CRLNumberCounter
+        from services.crl.numbering import MAX_CRL_NUMBER
         for position, row in enumerate(backup_data.get('crl_number_counters') or []):
             tick(1)   # every row announced by expect_rows is counted, written or left out
             issuer_key, number = row.get('issuer_key'), row.get('last_number')
@@ -1324,12 +1431,30 @@ class RestoreCoreMixin:
                 raise BackupSchemaError(
                     f"Invalid backup: CRL number counter {position} is malformed. "
                     "Nothing has been changed.")
+            if not 0 <= number <= MAX_CRL_NUMBER:
+                raise BackupSchemaError(
+                    f"Invalid backup: CRL number counter {position} holds {number}, outside 0 to "
+                    f"{MAX_CRL_NUMBER}. Nothing has been changed.")
             counter = CRLNumberCounter.query.filter_by(issuer_key=issuer_key).first()
             if counter is None:
                 db.session.add(CRLNumberCounter(issuer_key=issuer_key, last_number=number))
             elif number > (counter.last_number or 0):
                 counter.last_number = number
             results['crl_number_counters'] += 1
+
+    def _restore_kept_revocations(self, backup_data: Dict, results: Dict) -> None:
+        """The revocations of CAs deleted since, here or on the source; a CA that is here takes its own."""
+        from services.crl.kept import restore_kept, take_back_all
+        rows = backup_data.get('kept_revocations') or []
+        for position, row in enumerate(rows):
+            tick(1)
+            if not all(isinstance(row.get(name), str) and row[name]
+                       for name in ('issuer_key', 'serial_number', 'revoked_at', 'valid_to')):
+                raise BackupSchemaError(
+                    f"Invalid backup: kept revocation {position} is malformed. Nothing has been changed.")
+        results['kept_revocation_records'] = restore_kept(rows)
+        db.session.flush()
+        take_back_all()
 
     def _restore_cas(self, backup_data: Dict, results: Dict, master_key: bytes,
                      plan=None) -> None:
@@ -1348,10 +1473,15 @@ class RestoreCoreMixin:
         plan = plan if plan is not None else RestorePlan.build(backup_data)
         from .restore_extended import _refuse_a_taken_key
         taken = {}
+        merging = getattr(self, '_merging', False)
+        replaced = {row.get('fingerprint_sha256') for row in backup_data.get('ca_previous_certificates') or []}
         object_ids.prepare(plan, 'certificate_authorities')
 
         for ca_data in backup_data.get('certificate_authorities', []):
             ca = CA.query.filter_by(refid=ca_data['refid']).first()
+            if ca is not None and merging and self._keep_newer_ca(ca, ca_data, replaced, results, plan):
+                continue
+            custody = newer_here.custody_kept(ca, ca_data) if ca is not None and merging else None
 
             # Decrypt private key if encrypted
             prv_pem = None
@@ -1364,7 +1494,13 @@ class RestoreCoreMixin:
                 prv_b64 = encrypt_private_key(prv_b64)
 
             # Read before apply_columns writes the archive's revocation columns
-            here_revocation = _kept_revocation(self, ca)
+            other = ca is not None and not newer_here.same_certificate(ca, ca_data)
+            here_revocation = None if other else _kept_revocation(self, ca)
+            if ca is not None and merging:
+                _keep_replaced_certificate(ca, ca_data.get('certificate_pem'))
+            if other:
+                # Of the certificate leaving, for an archive whose CA rows say nothing of revocation
+                ca.revoked, ca.revoked_at, ca.revoke_reason, ca.invalidity_at = False, None, None, None
             was_in_mode = bool(ca is not None and ca.cabf_mode)
             if ca is None:
                 # descr and crt are NOT NULL; both are overwritten below
@@ -1391,12 +1527,38 @@ class RestoreCoreMixin:
             ca.serial_number = ca_data.get('serial_number') or ca.serial_number
             ca.ski = ca_data.get('ski') or ca.ski
             self._apply_ca_fields(ca, ca_data)
+            if custody is not None:
+                for column, value in custody.items():
+                    setattr(ca, column, value)
+                plan.keep('certificate_authorities', ca, custody)
+                if ca_data.get('hsm_key_id') is None:
+                    results.setdefault('kept_certificates', []).append(f'{ca.descr} (its key: the backup has none)')
             self._apply_ca_revocation(ca, ca_data, here_revocation)
             _refuse_a_taken_key(ca, taken)
             if bool(ca.cabf_mode) != was_in_mode:
                 results.setdefault('cabf_mode_restored', []).append(ca)
             results['cas'] += 1
+        if merging:
+            # The archive may hold the certificate just replaced among its previous ones: found, not written twice
+            db.session.flush()
+            plan.refresh(['ca_previous_certificates'])
         _refuse_mode_beside_older_nodes(results.get('cabf_mode_restored') or ())
+
+    def _keep_newer_ca(self, ca, ca_data, replaced, results, plan) -> bool:
+        """In a merge, leave the CA as it is when the archive has no certificate for it, or an older one."""
+        where = f"CA {ca_data['refid']}"
+        kept = newer_here.kept_because(
+            ca, ca_data, _archived_datetime(where, 'valid_from', ca_data.get('valid_from')),
+            newer_here.archive_replaces(ca, ca_data, replaced))
+        if not kept:
+            return False
+        tick(1)
+        object_ids.record(plan, 'certificate_authorities', ca_data, ca)
+        plan.keep('certificate_authorities', ca, SECTIONS['certificate_authorities'].references)
+        newer_here.revoke_previous(ca, ca_data, _archived_datetime(where, 'revoked_at', ca_data.get('revoked_at')),
+                                   _revocation_key)
+        results.setdefault('kept_certificates', []).append(f'{ca.descr} (serial {ca.serial_number}, {kept})')
+        return True
 
     def _restore_certificates(self, backup_data: Dict, results: Dict, master_key: bytes,
                               plan=None) -> None:
@@ -1411,9 +1573,20 @@ class RestoreCoreMixin:
 
         written = []
         kept_revocations = self.__dict__.setdefault('_kept_revocations', [])
+        archived_refids = {row.get('refid') for row in backup_data.get('certificates', [])}
         object_ids.prepare(plan, 'certificates')
         for cert_data in backup_data.get('certificates', []):
             cert = Certificate.query.filter_by(refid=cert_data['refid']).first()
+            if cert is not None and getattr(self, '_merging', False):
+                version = _earlier_version(cert, cert_data, archived_refids)
+                kept = (f"the backup's {cert_data['serial_number']} stays an earlier certificate" if version is not None
+                        else f"the backup's {cert_data['serial_number']} was not restored" if _renewed_since(cert, cert_data)
+                        else _certificate_kept(cert, cert_data))
+                if kept:
+                    self._keep_newer_certificate(cert, version, cert_data, kept, results, plan)
+                    continue
+            planned_here = cert and (cert.version_of_id, _planned(cert), cert.old_certificate_policy,
+                                     cert.planned_revocation_at)
 
             # Decrypt private key if encrypted
             prv_pem = None
@@ -1428,9 +1601,14 @@ class RestoreCoreMixin:
                 from security.encryption import encrypt_private_key
                 prv_b64 = encrypt_private_key(prv_b64)
 
-            here_state = None if cert is None else SimpleNamespace(
-                revoked=cert.revoked, revoked_at=cert.revoked_at,
-                revoke_reason=cert.revoke_reason, invalidity_at=cert.invalidity_at)
+            # The certificate the archive writes: the record's here, or an earlier one of it
+            held = cert and (_give_back_serial(cert, cert_data, archived_refids) or cert)
+            # A revocation belongs to its serial: one made on another certificate of the record says nothing here
+            if held is not None and held.revoked and not newer_here.same_certificate(held, cert_data):
+                held = None
+            here_state = None if held is None else SimpleNamespace(
+                revoked=held.revoked, revoked_at=held.revoked_at,
+                revoke_reason=held.revoke_reason, invalidity_at=held.invalidity_at)
             if cert is None:
                 # descr is NOT NULL; overwritten by apply_columns below
                 cert = Certificate(id=object_ids.take(plan, 'certificates', cert_data, Certificate),
@@ -1456,6 +1634,9 @@ class RestoreCoreMixin:
                 )
             if prv_b64:
                 cert.prv = prv_b64
+            elif cert.prv and getattr(self, '_merging', False):
+                results.setdefault('kept_certificates', []).append(
+                    f'{cert.descr or cert.subject} (its key: the backup has none)')
             where = f"certificate {cert_data.get('refid')}"
             here_revocation = _kept_revocation(self, here_state)
             cert.revoked = bool(cert_data.get('revoked', False))
@@ -1470,6 +1651,14 @@ class RestoreCoreMixin:
                     setattr(cert, field, value)
                 kept_revocations.append(cert)
             cert.archived = bool(cert_data.get('archived', False))
+            if planned_here and planned_here[0] is not None and getattr(self, '_merging', False):
+                # What was decided here of an earlier certificate, a cancellation included, stands
+                cert.old_certificate_policy, cert.planned_revocation_at = planned_here[2:]
+            planned = _planned(cert)
+            if planned is not None and planned != (planned_here and planned_here[1]):
+                when = f'on {planned[1]:%Y-%m-%d}' if planned[1] else 'after its replacement is deployed'
+                results.setdefault('planned_revocations', []).append(
+                    f'{cert.descr or cert.subject} (serial {cert.serial_number}, {when})')
             written.append(cert)
             results['certificates'] += 1
             if len(written) % PEM_RELEASE_ROWS == 0:
@@ -1477,6 +1666,26 @@ class RestoreCoreMixin:
         db.session.flush()
         _release_pems(written[-(len(written) % PEM_RELEASE_ROWS or PEM_RELEASE_ROWS):])
         plan.written.setdefault('certificates', set()).update(cert.id for cert in written)
+
+    def _keep_newer_certificate(self, cert, version, cert_data, kept, results, plan) -> None:
+        """In a merge, the record keeps the certificate it got since the archive, and its key (*kept*: why);
+        *version*, the archive's one held here as an earlier certificate, takes only a graver revocation."""
+        tick(1)
+        object_ids.record(plan, 'certificates', cert_data, cert)
+        plan.keep('certificates', cert, SECTIONS['certificates'].references)
+        where = f"certificate {cert_data.get('refid')}"
+        if version is not None:
+            plan.earlier_versions[cert.refid] = version
+            archived = SimpleNamespace(
+                revoked=True, revoked_at=_archived_datetime(where, 'revoked_at', cert_data.get('revoked_at')),
+                revoke_reason=cert_data.get('revoke_reason'),
+                invalidity_at=_archived_datetime(where, 'invalidity_at', cert_data.get('invalidity_at')))
+            if cert_data.get('revoked') and (not version.revoked or _revocation_key(archived) < _revocation_key(version)):
+                for field, value in vars(archived).items():
+                    setattr(version, field, value)
+            plan.written.setdefault('certificates', set()).add(version.id)
+        results.setdefault('kept_certificates', []).append(
+            f'{cert.descr or cert.subject} (serial {cert.serial_number}, {kept})')
 
     def _restore_acme_accounts(self, backup_data: Dict, results: Dict) -> None:
         """Restore ACME accounts from backup data (RFC 8555)"""

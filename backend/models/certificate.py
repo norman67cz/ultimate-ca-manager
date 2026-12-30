@@ -24,6 +24,9 @@ class Certificate(db.Model):
         db.Index('ix_certificates_caref_subject_cn', 'caref', 'subject_cn'),
         # The list's validation type filter (upgrade step 187)
         db.Index('ix_certificates_validation_type', 'validation_type'),
+        # Partial: nearly every row is NULL there, and a full index draws SQLite away from the dates' (step 213)
+        db.Index('ix_certificates_version_of_id', 'version_of_id',
+                 sqlite_where=text('version_of_id IS NOT NULL'), postgresql_where=text('version_of_id IS NOT NULL')),
         # An id is never handed out again (upgrade step 197): audit entries keep naming it
         {'sqlite_autoincrement': True},
     )
@@ -123,6 +126,14 @@ class Certificate(db.Model):
     # 'acme-device:<digest>', 'sid:<SID>', 'user:<id>', or 'cert:<refid>' of the certificate this one renews
     subject_holder = db.Column(db.String(100), nullable=True, index=True)
     
+    # An earlier certificate of a record renewed in place (upgrade step 213): the record that replaced it,
+    # when, what its renewal decided for it, and when every deployment had reloaded its replacement
+    version_of_id = db.Column(db.Integer, nullable=True)
+    replaced_at = db.Column(db.DateTime, nullable=True)
+    old_certificate_policy = db.Column(db.String(20), nullable=True)
+    planned_revocation_at = db.Column(db.DateTime, nullable=True)
+    replacement_deployed_at = db.Column(db.DateTime, nullable=True)
+
     # Relationships
     ca = db.relationship("CA", back_populates="certificates")
     template = db.relationship("CertificateTemplate", foreign_keys=[template_id])
@@ -479,6 +490,12 @@ class Certificate(db.Model):
             "created_at": utc_isoformat(self.created_at),
             "renewed_at": utc_isoformat(self.renewed_at),
             "renewed_times": self.renewed_times or 0,
+            # An earlier certificate of the record version_of_id, and what its renewal decided for it
+            "version_of_id": self.version_of_id,
+            "replaced_at": utc_isoformat(self.replaced_at),
+            "old_certificate_policy": self.old_certificate_policy,
+            "planned_revocation_at": utc_isoformat(self.planned_revocation_at),
+            "replacement_deployed_at": utc_isoformat(self.replacement_deployed_at),
             "created_by": self.created_by,
             "source": self.source or 'manual',
             "has_private_key": self.has_private_key,
@@ -593,7 +610,7 @@ def _clear_crt_facts(target):
 @event.listens_for(Certificate.crt, 'set')
 def _key_fields_follow_crt(target, value, oldvalue, initiator):
     # Every issuance path sets crt; key_algo, key_bits, sig_hash (sorting, compliance), validation_type,
-    # subject_key (subject uniqueness) and the AKI/SKI columns (ACME ARI, chain lookups) follow it
+    # subject_cn, subject_key (subject uniqueness) and the AKI/SKI columns (ACME ARI, chain lookups) follow it
     if not value:
         _clear_crt_facts(target)
         return
@@ -614,6 +631,12 @@ def _key_fields_follow_crt(target, value, oldvalue, initiator):
     except Exception:
         pass
     target.sig_hash = sig_hash_for_certificate(cert)
+    try:
+        # The name of the lists and the overview, read as common_name reads it; one that is no CN of it stays
+        from utils.dn_parse import certificate_name_over
+        target.subject_cn = certificate_name_over(target.subject_cn, cert.subject)
+    except Exception:
+        pass  # a certificate is stored even when its subject cannot be read
     try:
         from utils.qc_statements import certificate_validation_type
         target.validation_type = certificate_validation_type(cert)

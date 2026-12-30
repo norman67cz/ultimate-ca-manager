@@ -9,12 +9,18 @@ from flask import Blueprint, request, g
 from auth.unified import require_auth
 from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.db_transaction import safe_commit
+from utils.pending_decision import lock_pending
 from utils.json_body import optional_json_text
+from utils.signature_watch import NotAsRead
 from utils.secret_target import SECRET_TARGET_MESSAGE, keeps_saved_secret, retarget_error
 from utils.encryption import SecretUnreadable, decrypt_required
 from models import db, SCEPRequest, SystemConfig, CA
 from models.scep import auto_approve_blocked
 from services.audit_service import AuditService
+from services.settings_registry import SETTINGS, effective, stored_id
+from utils.request_fields import (
+    BOOL, OPTIONAL_ID, Body, accepts, nullable, text, whole_number)
+from services.protocol_activity import protocol_activity
 from services.policy_service import PolicyViolation
 from services.ad_connector.renewal_identity import RenewalAccountGone, RenewalIdentityUnresolved
 from datetime import datetime, timedelta, timezone
@@ -43,14 +49,15 @@ def set_config(key, value):
 
 
 # Challenge validity bounds in hours (1 hour .. 30 days); the UI reads them from GET.
-CHALLENGE_VALIDITY_HOURS = (1, 720)
+# Beyond 30 days it is no one-time enrollment secret any more
+CHALLENGE_VALIDITY_HOURS = (SETTINGS['scep_challenge_validity'].minimum, SETTINGS['scep_challenge_validity'].maximum)
 
 
 def _saved_scep_ca_id():
     """The numeric id of the saved SCEP CA; older installs may hold its refid."""
     value = get_config('scep_ca_id', '') or ''
     if value.isdigit():
-        return int(value) or None
+        return stored_id(value)
     ca = CA.query.filter_by(refid=value).first() if value else None
     return ca.id if ca else None
 
@@ -76,7 +83,8 @@ def _default_auto_approve_refusal(data):
     if ca is None or not auto_approve_blocked(True, False, bool(get_config(f'scep_challenge_{ca_id}'))):
         return None
     return error_response(
-        f'Auto-approval needs a challenge for the CA {ca.descr}: generate one under Challenges first.',
+        f'Auto-approval needs a challenge for the CA {ca.descr}: generate one under '
+        'SCEP and MDM > Settings > Server Settings first.',
         400, details={'reason': CHALLENGE_REQUIRED, 'field': 'auto_approve', 'ca_id': ca_id})
 
 
@@ -106,19 +114,21 @@ def get_scep_config():
     """Get SCEP configuration from database"""
     from services.scep.scep_service import _scep_allow_no_challenge
     ca_id = _saved_scep_ca_id()
+    ca = db.session.get(CA, ca_id) if ca_id else None
     auto_approve = get_config('scep_auto_approve', 'false') == 'true'
     return success_response(data={
         'enabled': get_config('scep_enabled', 'true') == 'true',
         'ca_id': ca_id,
+        'ca_name': ca and (ca.descr or ca.common_name),
         'auto_approve': auto_approve,
         # Saved before the check (or restored): every new enrollment is refused, shown not rewritten
         'auto_approve_blocked': bool(ca_id) and auto_approve_blocked(
             auto_approve, False, bool(get_config(f'scep_challenge_{ca_id}'))),
         'no_challenge_allowed': _scep_allow_no_challenge(),
-        'challenge_validity': int(get_config('scep_challenge_validity', '24')),
+        'challenge_validity': effective('scep_challenge_validity'),
         'challenge_validity_range': list(CHALLENGE_VALIDITY_HOURS),
         'enforce_signing_time': get_config('scep_enforce_signing_time', 'false') == 'true',
-        'time_skew_minutes': int(get_config('scep_time_skew_minutes', '10') or 10),
+        'time_skew_minutes': effective('scep_time_skew_minutes'),
         'getcacert_chain': get_config('scep_getcacert_chain', 'false') == 'true',
         'plain_http': get_config('scep_plain_http', 'false') == 'true',
     })
@@ -126,6 +136,11 @@ def get_scep_config():
 
 @bp.route('/api/v2/scep/config', methods=['PATCH'])
 @require_auth(['write:scep'])
+@accepts(Body({
+    **{key: BOOL for key in ('enabled', 'auto_approve', 'enforce_signing_time', 'getcacert_chain', 'plain_http')},
+    'ca_id': OPTIONAL_ID, 'challenge_validity': SETTINGS['scep_challenge_validity'].written_as(),
+    'time_skew_minutes': SETTINGS['scep_time_skew_minutes'].written_as(),
+}, read_only=('ca_name', 'auto_approve_blocked', 'no_challenge_allowed', 'challenge_validity_range')))
 def update_scep_config():
     """Update SCEP configuration in database"""
     data = request.json or {}
@@ -156,26 +171,12 @@ def update_scep_config():
     if 'auto_approve' in data:
         set_config('scep_auto_approve', 'true' if data['auto_approve'] else 'false')
     if 'challenge_validity' in data:
-        # Anything beyond 30 days defeats the point of a one-time enrollment secret.
-        low, high = CHALLENGE_VALIDITY_HOURS
-        try:
-            cv = int(data['challenge_validity'])
-        except (TypeError, ValueError):
-            return error_response('challenge_validity must be an integer (hours)', 400)
-        if cv < low or cv > high:
-            return error_response(f'challenge_validity must be between {low} and {high} hours', 400)
-        set_config('scep_challenge_validity', str(cv))
+        set_config('scep_challenge_validity', str(whole_number(data['challenge_validity'])))
     if 'enforce_signing_time' in data:
         set_config('scep_enforce_signing_time',
                    'true' if data['enforce_signing_time'] else 'false')
     if 'time_skew_minutes' in data:
-        try:
-            skew = int(data['time_skew_minutes'])
-        except (TypeError, ValueError):
-            return error_response('time_skew_minutes must be an integer', 400)
-        if skew < 1 or skew > 1440:
-            return error_response('time_skew_minutes must be between 1 and 1440', 400)
-        set_config('scep_time_skew_minutes', str(skew))
+        set_config('scep_time_skew_minutes', str(whole_number(data['time_skew_minutes'])))
     if 'getcacert_chain' in data:
         set_config('scep_getcacert_chain',
                    'true' if data['getcacert_chain'] else 'false')
@@ -231,17 +232,48 @@ def list_scep_requests():
 
     query = query.order_by(*sort.clauses)
     result = paginate(query, page, per_page)
-    return success_response(data=[req.to_dict() for req in result['items']], meta=result['meta'])
+    return success_response(data=_as_shown(result['items']), meta=result['meta'])
 
 
 @bp.route('/api/v2/scep/requests/<int:request_id>', methods=['GET'])
 @require_auth(['read:scep'])
 def get_scep_request(request_id):
-    """One SCEP request, whatever its age (the list holds only the latest)."""
+    """One SCEP request, whatever its age (the list holds only the latest), with the terms of the certificate
+    approving it would issue while it waits; one a policy holds has them on its approval request."""
     scep_req = db.session.get(SCEPRequest, request_id)
     if not scep_req:
         return error_response('Request not found', 404)
-    return success_response(data=scep_req.to_dict())
+    outcome = _terms_read(request_id) if _held_by_policy(scep_req) is None else None
+    scep_req = db.session.get(SCEPRequest, request_id)
+    if scep_req is None:
+        return error_response('Request not found', 404)
+    return success_response(data={**_as_shown([scep_req])[0], 'terms': outcome.terms if outcome else None,
+                                  'terms_error': outcome.error if outcome else None})
+
+
+def _terms_read(request_id):
+    """What approving the request would issue now (``services.approval_terms``), None once decided."""
+    from services import approval_terms
+
+    def issue():
+        scep_req = db.session.get(SCEPRequest, request_id)
+        try:
+            _issuing_service(scep_req).approve_request(scep_req.transaction_id, 'reading')
+        except (LookupError, RenewalAccountGone) as e:
+            raise ValueError(str(e)) from e
+    scep_req = db.session.get(SCEPRequest, request_id)
+    if scep_req is None or scep_req.status != 'pending':
+        return None
+    return approval_terms.rehearse_issuance(
+        f'SCEP request {request_id}', lambda: CA.query.filter_by(refid=scep_req.ca_refid).first(), issue, given_key=True)
+
+
+def _as_shown(rows):
+    """*rows* serialized with every name they ask for and, while one is held, the policy that holds it."""
+    from services.approval_names import request_names
+    from services.scep.approval import holding_approvals
+    held = holding_approvals(rows)
+    return [{**row.to_dict(), 'names': request_names(row.csr), 'held_by': held.get(row.id)} for row in rows]
 
 
 def _issuing_service(scep_req):
@@ -286,7 +318,7 @@ def _vote_on_held(approval, vote):
 
 def _close_refused(request_id, username, reason):
     # Read again after the rollback: the request may be gone or decided meanwhile
-    scep_req = db.session.get(SCEPRequest, request_id)
+    scep_req = lock_pending(SCEPRequest, request_id)
     if scep_req is None:
         return error_response('SCEP request not found', 404)
     if scep_req.status != 'pending':
@@ -308,7 +340,8 @@ def _close_refused(request_id, username, reason):
 @bp.route('/api/v2/scep/<int:request_id>/approve', methods=['POST'])
 @require_auth(['write:scep'])
 def approve_scep_request(request_id):
-    """Approve SCEP request"""
+    """Approve SCEP request. ``terms_digest`` (optional): the terms the approver read, empty when they could
+    not be told; the CA signs nothing but what its reading here gives"""
     scep_req = db.session.get(SCEPRequest, request_id)
     if not scep_req:
         return error_response('Request not found', 404)
@@ -325,16 +358,39 @@ def approve_scep_request(request_id):
     comment, refused = optional_json_text('comment')
     if refused:
         return refused
+    as_read, refused = optional_json_text('terms_digest', absent=None)
+    if refused:
+        return refused
     held = _held_by_policy(scep_req)
     if held is not None:
         from api.v2.policies import approve_approval_request
-        return _vote_on_held(held, lambda: approve_approval_request(held.id, comment or None))
+        return _vote_on_held(held, lambda: approve_approval_request(held.id, comment or None, as_read))
+    from services.protocol_approval import directory_asked
+    # As for an approval, the directory answers before the request is held
+    with directory_asked(None, lambda: _terms_read(request_id)) as outcome:
+        return _issue_as_read(request_id, username, outcome, as_read)
+
+
+def _issue_as_read(request_id, username, outcome, as_read):
+    from api.v2.policies import refused_as_not_read, terms_changed
+    from services import approval_terms
+    outcome = outcome or approval_terms.Outcome()
+    if as_read is not None and outcome.digest and as_read != outcome.digest:
+        return terms_changed([])
+    scep_req = db.session.get(SCEPRequest, request_id)
+    if scep_req is None or scep_req.status != 'pending':
+        return error_response('SCEP request is no longer pending', 400)
     # Approving means issuing: the client polls for the certificate, and a
     # request flipped to "approved" without one stayed PENDING for it forever
     try:
-        cert_refid = _issuing_service(scep_req).approve_request(
-            scep_req.transaction_id, username,
-        )
+        with approval_terms.signing_only(outcome):
+            cert_refid = _issuing_service(scep_req).approve_request(
+                scep_req.transaction_id, username,
+            )
+    except NotAsRead as e:
+        db.session.rollback()
+        return refused_as_not_read(outcome, e.certificate, 'scep_request', request_id, f'SCEP request {request_id}',
+                                   'scep_approve', username)
     except LookupError as e:
         # The profile or template the request was made under is gone
         db.session.rollback()
@@ -363,11 +419,15 @@ def approve_scep_request(request_id):
         if isinstance(e, CabfRefused):
             # Each violation, as the direct routes name them (#483)
             return error_response(str(e), 409, details=e.as_details(), problem_type=CABF_PROBLEM)
+        from services import compromised_keys
+        if isinstance(e, compromised_keys.CompromisedKey):
+            return error_response(compromised_keys.told(e), 409, details=compromised_keys.named(e),
+                                  problem_type=compromised_keys.PROBLEM_TYPE)
         return error_response(str(e), 409)
     except Exception as e:
         logger.error(f"SCEP approve: issuance failed for request {request_id}: {e}", exc_info=True)
         db.session.rollback()
-        return error_response('Failed to issue the certificate for this request', 500)
+        return error_response(outcome.error or 'Failed to issue the certificate for this request', 500)
     if not cert_refid:
         db.session.rollback()
         return error_response('Failed to issue the certificate for this request', 500)
@@ -422,6 +482,9 @@ def reject_scep_request(request_id):
         from api.v2.policies import reject_approval_request
         return _vote_on_held(held, lambda: reject_approval_request(held.id, reason))
 
+    scep_req = lock_pending(SCEPRequest, request_id)
+    if scep_req is None or scep_req.status != 'pending':
+        return error_response('SCEP request is no longer pending', 409)
     scep_req.status = 'rejected'
     scep_req.rejection_reason = reason
     scep_req.approved_by = username
@@ -459,15 +522,13 @@ def get_scep_stats():
         'total': total,
         'pending': pending,
         'approved': approved,
-        'rejected': rejected
+        'rejected': rejected,
+        **protocol_activity('scep'),
     })
 
 
 def _challenge_validity_hours():
-    try:
-        return int(get_config('scep_challenge_validity', '24'))
-    except (TypeError, ValueError):
-        return 24
+    return effective('scep_challenge_validity')
 
 
 def _parse_stamp(raw):
@@ -706,9 +767,6 @@ def _validate_profile_payload(data, *, partial=False, profile_id=None):
                     + ('' if intune_on else ' (Smartcard Logon requires Intune validation)')
                 )
 
-    if 'ra_enabled' in data and not isinstance(data['ra_enabled'], bool):
-        return False, 'ra_enabled must be true or false'
-
     saved = db.session.get(ScepProfile, profile_id) if profile_id else None
     bound = saved.intune_app if saved is not None else None
     if bound is not None and 'intune_app_id' not in data and _moves_bound_secret(data, bound):
@@ -935,8 +993,21 @@ def list_scep_profiles():
     return success_response(data=data)
 
 
+_PROFILE_BODY = Body({
+    'name': text(), 'url_slug': nullable(text()), 'description': nullable(text()), 'enabled': BOOL,
+    'ca_id': OPTIONAL_ID, 'ca_refid': nullable(text()), 'template_id': OPTIONAL_ID, 'auto_approve': BOOL,
+    'challenge_password': nullable(text(secret=True)), 'intune_enabled': BOOL, 'intune_app_id': OPTIONAL_ID,
+    'intune_tenant_id': nullable(text()), 'intune_client_id': nullable(text()),
+    'intune_client_secret': nullable(text(secret=True)), 'ra_enabled': BOOL,
+}, read_only=(
+    'id', 'challenge_set', 'challenge_generated_at', 'enrollment_blocked', 'intune_app_name',
+    'intune_client_secret_set', 'intune_last_test_at', 'intune_last_test_result', 'created_at', 'created_by',
+    'updated_at', 'updated_by', 'ra_certificate', 'previous_ra_certificate', 'ca_name', 'template_name'))
+
+
 @bp.route('/api/v2/scep/profiles', methods=['POST'])
 @require_auth(['write:scep'])
+@accepts(_PROFILE_BODY)
 def create_scep_profile():
     """Create a SCEP profile served at /scep/<url_slug>/pkiclient.exe."""
     from models import ScepProfile
@@ -1035,6 +1106,7 @@ def _patched_intune_app(data, profile, dry_run=False):
 
 @bp.route('/api/v2/scep/profiles/<int:profile_id>', methods=['PUT', 'PATCH'])
 @require_auth(['write:scep'])
+@accepts(_PROFILE_BODY)
 def update_scep_profile(profile_id):
     from models import ScepProfile
     profile = db.session.get(ScepProfile, profile_id)
@@ -1167,8 +1239,16 @@ def _intune_app_payload(data, existing=None):
     return {'name': name[:100], 'tenant_id': tenant[:255], 'client_id': client[:255]}, None
 
 
+_INTUNE_APP_BODY = Body({
+    'name': text(), 'tenant_id': text(), 'client_id': text(), 'client_secret': nullable(text(secret=True)),
+}, read_only=(
+    'id', 'client_secret_set', 'last_test_at', 'last_test_result', 'profile_count', 'profile_names',
+    'created_at', 'created_by', 'updated_at', 'updated_by'))
+
+
 @bp.route('/api/v2/scep/intune-apps', methods=['POST'])
 @require_auth(['write:scep'])
+@accepts(_INTUNE_APP_BODY)
 def create_intune_app():
     from models import IntuneApp
     from utils.encryption import encrypt_value
@@ -1199,6 +1279,7 @@ def create_intune_app():
 
 @bp.route('/api/v2/scep/intune-apps/<int:app_id>', methods=['PUT', 'PATCH'])
 @require_auth(['write:scep'])
+@accepts(_INTUNE_APP_BODY)
 def update_intune_app(app_id):
     from models import IntuneApp
     from utils.encryption import encrypt_value

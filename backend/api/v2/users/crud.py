@@ -11,6 +11,7 @@ from auth.session_reverify import check_session_password
 from auth.session_start import keep_own_session
 from auth.twofa_enforcement import lock_user
 from auth.last_admin import is_last_active_admin, locked_user, reread_under_lock
+from utils.request_fields import BOOL, CHECKED, CHECKED_SECRET, OPTIONAL_ID, Body, accepts, nullable, text
 from utils.response import success_response, error_response, created_response
 from auth.permissions import BUILTIN_ROLES
 from utils.db_transaction import safe_commit
@@ -19,22 +20,14 @@ from sqlalchemy.exc import IntegrityError
 from models import db, User
 from models.user import local_email_holder, local_email_taken
 from services.audit_service import AuditService
+from services.audit.changes import changes, user_state
 from services.deletion_blockers import parse_bulk_ids
 
 logger = logging.getLogger(__name__)
 
 
-def _pending_approvals_count(user_id):
-    """Number of pending approval requests owned by this user (blocks hard delete)."""
-    try:
-        from models import ApprovalRequest
-        from services.approval_gate import expire_stale_requests
-        expire_stale_requests()
-        return ApprovalRequest.query.filter_by(
-            requester_id=user_id, status='pending'
-        ).count()
-    except Exception:
-        return 0
+def _cancelled_text(count):
+    return f', {count} open approval request(s) cancelled' if count else ''
 
 
 def _numbers(certificate_ids):
@@ -137,11 +130,14 @@ def _delete_withdrawn_certificates(certificate_ids, username):
 def _purge_user_dependencies(user_id):
     """Clean up all FK dependencies before hard-deleting a user.
 
-    Critical pending approvals must be checked by the caller first
-    (see _pending_approvals_count). Closed approvals are removed here.
-    Returns the number of invalidated sessions for audit detail.
+    Its approval requests stay, under its name; those still open are cancelled.
+    Returns ``(invalidated sessions, cancelled requests)`` for the audit detail.
     """
     from models.user import UserSession
+    from services.approval_evidence import release_account
+    actor = getattr(g, 'current_user', None)
+    user = db.session.get(User, user_id)
+    cancelled = release_account(user, getattr(actor, 'username', 'system'), getattr(actor, 'id', None)) if user else 0
     sessions_deleted = UserSession.query.filter_by(user_id=user_id).delete()
 
     # WebAuthn credentials + challenges
@@ -187,16 +183,6 @@ def _purge_user_dependencies(user_id):
     except Exception as e:
         logger.debug(f"GroupMember cleanup skipped for user {user_id}: {e}")
 
-    # Closed approval requests (pending ones block deletion upstream)
-    try:
-        from models import ApprovalRequest
-        ApprovalRequest.query.filter(
-            ApprovalRequest.requester_id == user_id,
-            ApprovalRequest.status != 'pending',
-        ).delete(synchronize_session=False)
-    except Exception as e:
-        logger.debug(f"ApprovalRequest cleanup skipped for user {user_id}: {e}")
-
     # Key recovery requests keep their history; the account ids go (ON DELETE SET NULL,
     # which SQLite does not enforce here)
     try:
@@ -216,7 +202,7 @@ def _purge_user_dependencies(user_id):
     except Exception as e:
         logger.debug(f"HsmProvider cleanup skipped for user {user_id}: {e}")
 
-    return sessions_deleted
+    return sessions_deleted, cancelled
 
 
 @bp.route('/api/v2/users', methods=['GET'])
@@ -268,8 +254,20 @@ def list_users():
     )
 
 
+_ACCOUNT_FIELDS = {
+    'username': text(80), 'email': nullable(text(255)), 'password': nullable(text(secret=True)),
+    'full_name': nullable(text(255)), 'role': CHECKED, 'custom_role_id': OPTIONAL_ID, 'active': BOOL,
+}
+# What User.to_dict adds; the attachments and the second factor have their own routes
+_ACCOUNT_READ_ONLY = (
+    'id', 'custom_role_source', 'custom_role_name', 'totp_enabled', 'two_factor_enabled', 'webauthn_2fa',
+    'force_password_change', 'created_at', 'last_login', 'login_count', 'failed_logins', 'auth_source',
+    'sso_identities')
+
+
 @bp.route('/api/v2/users', methods=['POST'])
 @require_auth(['write:users'])
+@accepts(Body(_ACCOUNT_FIELDS))
 def create_user():
     """
     Create new user (admin only)
@@ -280,8 +278,7 @@ def create_user():
         "email": "john@example.com",
         "password": "SecurePass123!",
         "full_name": "John Doe",
-        "role": "operator",
-        "permissions": {...}
+        "role": "operator"
     }
     """
     # SECURITY: Only admins can create users
@@ -385,8 +382,31 @@ def get_user(user_id):
     return success_response(data=user.to_dict())
 
 
+def _audit_update(user, before, password_changed):
+    """A role and a state have the entry of their own route; the other fields, one of theirs."""
+    after = user_state(user)
+
+    def part(*fields):
+        kept = [{f: state[f] for f in fields} for state in (before, after)]
+        return changes(*kept) if kept[0] != kept[1] else None
+    others = part('email', 'full name', '2FA exemption')
+    told = [('role_change', part('role', 'custom role')),
+            ('user_activate' if after['active'] else 'user_deactivate', part('active'))]
+    if others or password_changed or not any(text for _action, text in told):
+        told.append(('user_update', '; '.join(filter(None, (others, password_changed and 'password changed')))
+                     or 'no change'))
+    for action, said in told:
+        if said:
+            AuditService.log_action(action=action, resource_type='user', resource_id=str(user.id),
+                                    resource_name=user.username, details=f'Updated user: {user.username}; {said}')
+
+
 @bp.route('/api/v2/users/<int:user_id>', methods=['PUT'])
 @require_auth(['write:users'])
+@accepts(Body({
+    **{key: field for key, field in _ACCOUNT_FIELDS.items() if key != 'username'}, 'totp_exempt': BOOL,
+    'current_password': CHECKED_SECRET, 'old_password': CHECKED_SECRET,
+}, read_only=(*_ACCOUNT_READ_ONLY, 'username')))
 def update_user(user_id):
     """
     Update existing user
@@ -428,6 +448,7 @@ def update_user(user_id):
             return refused
 
     # Update fields
+    before = user_state(user)
     old_email = user.email
     moved_own = (g.current_user.id == user_id and 'email' in data
                  and (data['email'] or None) != (old_email or None))
@@ -531,14 +552,7 @@ def update_user(user_id):
         from api.v2.account.profile import record_email_change
         record_email_change(user, old_email, user.email)
 
-    AuditService.log_action(
-        action='user_update',
-        resource_type='user',
-        resource_id=str(user_id),
-        resource_name=user.username,
-        details=f'Updated user: {user.username}',
-        success=True
-    )
+    _audit_update(user, before, password_changed)
     # Committed and audited: a renewal that fails answers that (SessionNotKept)
     if password_changed:
         keep_own_session(user)
@@ -574,14 +588,6 @@ def delete_user(user_id):
     if is_last_active_admin(user):
         return error_response('Cannot delete the last active admin', 409)
 
-    # Block if the user still owns pending approval requests
-    pending = _pending_approvals_count(user_id)
-    if pending > 0:
-        return error_response(
-            f'Cannot delete: user has {pending} pending approval request(s). '
-            'Resolve them first.', 409
-        )
-
     username = user.username
     upstream = []
     revoked, unrevoked, kept, refusal = _withdraw_enrolled_certificates(
@@ -602,7 +608,7 @@ def delete_user(user_id):
         if user is None:
             db.session.rollback()
             return error_response('User not found', 404)
-        sessions_deleted = _purge_user_dependencies(user_id)
+        sessions_deleted, cancelled = _purge_user_dependencies(user_id)
         db.session.delete(user)
         db.session.commit()
     except Exception as e:
@@ -615,7 +621,7 @@ def delete_user(user_id):
     if sessions_deleted > 0:
         logger.info(f"Invalidated {sessions_deleted} sessions for deleted user {username}")
 
-    details = f'Deleted user: {username} ({sessions_deleted} sessions invalidated)'
+    details = f'Deleted user: {username} ({sessions_deleted} sessions invalidated{_cancelled_text(cancelled)})'
     if unrevoked:
         details += f'; mTLS certificates not revoked: {_unrevoked_text(unrevoked)}'
     AuditService.log_action(
@@ -666,7 +672,7 @@ def bulk_delete_users():
         return ids_error
 
     results = {'success': [], 'failed': [], 'unrevoked': []}
-    total_sessions_invalidated = 0
+    total_sessions_invalidated = total_cancelled = 0
 
     for user_id in ids:
         if g.current_user.id == user_id:
@@ -678,9 +684,6 @@ def bulk_delete_users():
             continue
         if is_last_active_admin(user):
             results['failed'].append({'id': user_id, 'error': 'Cannot delete the last active admin'})
-            continue
-        if _pending_approvals_count(user_id) > 0:
-            results['failed'].append({'id': user_id, 'error': 'User has pending approval requests'})
             continue
 
         upstream = []
@@ -700,7 +703,7 @@ def bulk_delete_users():
                 results['failed'].append({'id': user_id, 'error': 'Cannot delete the last active admin'
                                           + _revoked_note(revoked, kept)})
                 continue
-            sessions_deleted = _purge_user_dependencies(user_id)
+            sessions_deleted, cancelled = _purge_user_dependencies(user_id)
             db.session.delete(user)
         except Exception as e:
             db.session.rollback()
@@ -712,6 +715,7 @@ def bulk_delete_users():
             results['failed'].append({'id': user_id, 'error': 'Deletion failed' + _revoked_note(revoked, kept)})
             continue
         total_sessions_invalidated += sessions_deleted
+        total_cancelled += cancelled
         if kept:
             logger.warning(f"User {user_id} deleted, revoked certificate(s) {_numbers(kept)} not deleted")
         results['success'].append(user_id)
@@ -719,7 +723,7 @@ def bulk_delete_users():
         if unrevoked:
             results['unrevoked'].append({'user_id': user_id, 'certificates': unrevoked})
 
-    details = f'Bulk deleted {len(results["success"])} users ({total_sessions_invalidated} sessions invalidated)'
+    details = f'Bulk deleted {len(results["success"])} users ({total_sessions_invalidated} sessions invalidated{_cancelled_text(total_cancelled)})'
     left_valid = [c for entry in results['unrevoked'] for c in entry['certificates']]
     if left_valid:
         details += f'; mTLS certificates not revoked: {_unrevoked_text(left_valid)}'

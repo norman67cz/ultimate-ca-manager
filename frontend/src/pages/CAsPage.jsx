@@ -8,7 +8,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams, useParams, useNavigate } from 'react-router'
 import {
-  Zone, PageHead, Btn, IconBtn, Icon, StateFilters, Toolbar, SearchField, EmptyBlock, LoadError, LoadCause, SkeletonCards, AtelierDialog, BatchBar,
+  Zone, PageHead, Btn, Icon, Toolbar, SearchField, FilterChips, EmptyBlock, LoadError, LoadCause, SkeletonCards, AtelierDialog, BatchBar,
 } from '../components/atelier'
 import { SmartImportModal } from '../components/SmartImport'
 import { casService, crlService } from '../services'
@@ -36,6 +36,8 @@ import { soleImported } from '../lib/importResult'
 import { useOpenEntity } from '../hooks/useOpenEntity'
 import { buildForest, filterCAs, viewCounts, chainNeedsAttention, nameOfCA, layoutRoots } from './cas/caTree'
 import { useSetup, setupPending, openSetupAction } from '../components/shell/useSetup'
+import { titleKey } from '../navigation/registry'
+import { showWarnings } from '../lib/notices'
 
 const VIEW_MODES = ['tree', 'list']
 // 'org' and 'columns' are views the tree replaced: a stored choice of them opens the tree
@@ -93,8 +95,6 @@ export default function CAsPage() {
   const [pkiResume, setPkiResume] = useState({})
   const [showImportModal, setShowImportModal] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
-  // On a phone the mockup hides the head's secondary buttons: they stay one tap away under « ⋯ »
-  const [pageMenu, setPageMenu] = useState(false)
   const [issueCA, setIssueCA] = useState(null)
   const [ocsp, setOcsp] = useState(null)
   const sideRef = useRef(null)
@@ -246,7 +246,7 @@ export default function CAsPage() {
     if (!confirmed) return
     try {
       const res = await casService.convertToCross(finding.ca_id)
-      for (const w of res?.data?.warnings || []) showWarning(w)
+      showWarnings(res?.data?.warnings || [], showWarning)
       showSuccess(t('crossCerts.converted'))
       loadCAs()
     } catch (error) {
@@ -330,7 +330,7 @@ export default function CAsPage() {
     <BatchBar count={t('table.selectedCount', { count: pickedCAs.length })} onClear={() => setPicked(new Set())}>
       <Btn icon="download" data-action="bulk-export" onClick={exportPicked}>{t('operations.exportPem')}</Btn>
       {hasPermission('delete:cas') && (
-        <Btn tone="danger" icon="close" data-action="bulk-delete" onClick={() => bulk.ask('delete', pickedCAs)}>{t('common.delete')}</Btn>
+        <Btn tone="danger" icon="trash" data-action="bulk-delete" onClick={() => bulk.ask('delete', pickedCAs)}>{t('common.delete')}</Btn>
       )}
     </BatchBar>
   )
@@ -361,6 +361,8 @@ export default function CAsPage() {
 
   // The PKI setup works on the list: it opens once the first read is done and succeeded
   const listReady = loaded && !loading && !loadError
+  // Its buttons stay on while the list is read again, or a press landing there would be lost
+  const setupReady = loaded && !loadError
   const openCreate = (seed = null) => {
     setCreateSeed((prev) => ({ n: prev.n + 1, ...(seed || {}) }))
     setCreateOpen(true)
@@ -399,7 +401,7 @@ export default function CAsPage() {
       <div className="scroll-view" id="view-scroll">
         <div className="panel">
           <CAsEmpty onCreate={canWriteCAs ? () => openCreate() : undefined} onSetup={canSetupPki ? () => setPkiOpen(true) : undefined}
-            setupReady={listReady} />
+            setupReady={setupReady} />
         </div>
       </div>
     )
@@ -450,23 +452,6 @@ export default function CAsPage() {
   return (
     <Zone testId="cas-page" after={(
       <>
-        {pageMenu && (
-          <AtelierDialog title={t('cas.pageActions')} size="narrow" onClose={() => setPageMenu(false)} testId="cas-page-menu">
-            <div className="columns-list">
-              <button type="button" className="btn" onClick={() => { setPageMenu(false); setHelpOpen(true) }}><Icon name="help" />{t('cas.help.title')}</button>
-              {canImport && (
-                <button type="button" className="btn" data-write="" onClick={() => { setPageMenu(false); setShowImportModal(true) }}><Icon name="upload" />{t('common.import')}</button>
-              )}
-              {canSetupPki && (
-                <button type="button" className="btn" data-write="" data-action="setup-pki" disabled={!listReady || undefined}
-                  onClick={() => { setPageMenu(false); setPkiOpen(true) }}><Icon name="layers" />{t('cas.pkiWizard.open')}</button>
-              )}
-              {chainRepair && (
-                <button type="button" className="btn" onClick={() => { setPageMenu(false); setRepairOpen(true) }}><Icon name="link" />{t('dashboard.chainRepair')}</button>
-              )}
-            </div>
-          </AtelierDialog>
-        )}
         {bulk.dialogs}
         {helpOpen && (
           <AtelierDialog title={t('cas.help.title')} size="narrow" onClose={() => setHelpOpen(false)} testId="cas-help">
@@ -477,29 +462,14 @@ export default function CAsPage() {
       </>
     )}>
       <PageHead
-        title={t('common.cas')}
-        total={loaded && !loadError ? t('cas.total', { count: cas.length }) : ''}
-        intent={t('cas.intent')}
-        actions={(
-          <>
-            {chainRepair && !repairNeeded && (
-              <Btn tone="quiet" icon="link" aria-expanded={repairOpen} onClick={() => setRepairOpen((v) => !v)}>{t('dashboard.chainRepair')}</Btn>
-            )}
-            <Btn icon="help" data-action="ca-help" onClick={() => setHelpOpen(true)}>{t('cas.help.title')}</Btn>
-            {isMobile && (
-              <IconBtn icon="more" quiet label={t('cas.pageActions')} id="ca-page-menu" aria-haspopup="dialog" onClick={() => setPageMenu(true)} />
-            )}
-            {canWriteCAs && (
-              <>
-                {canImport && <Btn tone="quiet" icon="upload" write data-action="import" onClick={() => setShowImportModal(true)}>{t('common.import')}</Btn>}
-                {canSetupPki && (
-                  <Btn icon="layers" write data-action="setup-pki" disabled={!listReady || undefined} onClick={() => setPkiOpen(true)}>{t('cas.pkiWizard.open')}</Btn>
-                )}
-                <Btn tone="primary" icon="plus" data-action="create-ca" onClick={() => openCreate()}>{t('common.createCA')}</Btn>
-              </>
-            )}
-          </>
-        )}
+        title={t(titleKey('cas'))}
+        more={[
+          canSetupPki && { id: 'setup-pki', icon: 'layers', label: t('cas.pkiWizard.open'), write: true, group: 'use', disabled: !setupReady, button: { 'data-action': 'setup-pki' }, onClick: () => setPkiOpen(true) },
+          canImport && { id: 'import', icon: 'upload', label: t('common.import'), write: true, group: 'use', onClick: () => setShowImportModal(true) },
+          { id: 'help', icon: 'help', label: t('cas.help.title'), onClick: () => setHelpOpen(true) },
+          chainRepair && !repairNeeded && { id: 'chain-repair', icon: 'link', label: t('dashboard.chainRepair'), onClick: () => setRepairOpen((v) => !v) },
+        ]}
+        actions={canWriteCAs && <Btn tone="primary" icon="plus" data-action="create-ca" onClick={() => openCreate()}>{t('common.createCA')}</Btn>}
       />
       {showRepair && (
         <ChainRepairBar data={chainRepair} running={repairRunning} onRun={runChainRepair} canRunRepair={canWriteCAs} t={t} locale={i18n?.language}
@@ -509,10 +479,10 @@ export default function CAsPage() {
       )}
       {cas.length > 0 && (
         <>
-          <StateFilters views={views} active={activeView} onChange={setView} label={t('cas.viewsLabel')} />
           <Toolbar>
             <SearchField id="ca-search" name="caSearch" label={t('cas.searchLabel')} placeholder={t('cas.searchPlaceholder')}
               value={searchQuery} onChange={setSearchQuery} />
+            <FilterChips views={views} active={activeView} onChange={setView} label={t('cas.viewsLabel')} />
             <CATagFilter id="ca-tag-filter" label={t('cas.tag.filter')} allLabel={t('cas.tag.all')} tags={tags} value={activeTag} onChange={setTag} />
             <div className="segmented" role="group" aria-label={t('cas.viewMode')}>
               {VIEW_MODES.map((mode) => (

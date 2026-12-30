@@ -10,13 +10,18 @@ re-signed, so exports made from the previous certificate keep working.
 import datetime
 import json
 import logging
+from html import escape as html_escape
 
 from sqlalchemy import func
 from sqlalchemy.orm.exc import ObjectDeletedError
 
-from models import db, Certificate, CA, SystemConfig
+from fips_mode import FipsRestricted
+from models import db, Certificate, SystemConfig
+from services import auto_renewal_failures
+from services.cert import versions
 from services.cert.renewal import (RenewalError, SERIAL_UNSET, check_renewable,
                                   renew_certificate_in_place)
+from services.settings_registry import SETTINGS
 from utils.datetime_utils import to_naive_utc, utc_now
 
 logger = logging.getLogger(__name__)
@@ -79,10 +84,7 @@ class AutoRenewalService:
 
         days = stored.get('auto_renewal_days')
         if days:
-            try:
-                config['days_before_expiry'] = int(days.value)
-            except (TypeError, ValueError):
-                logger.warning("Setting auto_renewal_days is not an integer; ignored")
+            config['days_before_expiry'] = SETTINGS['auto_renewal_days'].read(days.value)
 
         sources = stored.get('auto_renewal_sources')
         if sources:
@@ -203,10 +205,11 @@ class AutoRenewalService:
         return to_naive_utc(cert.valid_to) <= to_naive_utc(utc_now()) + window
 
     @staticmethod
-    def renew_certificate(cert: Certificate, regenerate_crl: bool = True, known_serial=SERIAL_UNSET) -> tuple:
+    def renew_certificate(cert: Certificate, regenerate_crl: bool = True, known_serial=SERIAL_UNSET,
+                          revoked=None) -> tuple:
         """Renew one certificate in place for the scheduler: ``(True, id)``,
         ``(None, message)`` when the row is gone or another request overtook the renewal,
-        else ``(False, message)``."""
+        else ``(False, message)``. *revoked* receives the replaced certificates revoked with it."""
         # Read before the call: a rollback expires the instance
         try:
             cert_id, common_name = cert.id, cert.common_name
@@ -227,12 +230,19 @@ class AutoRenewalService:
             logger.warning(f"Auto-renewal of cert {cert_id} refused: {e.message}")
             AutoRenewalService._log_failure(cert_id, common_name, e.message)
             return False, e.message
+        except FipsRestricted as e:  # a compromised key, what the CA/Browser Forum mode refuses: said as such
+            db.session.rollback()
+            logger.warning(f"Auto-renewal of cert {cert_id} refused: {e}")
+            AutoRenewalService._log_failure(cert_id, common_name, str(e))
+            return False, str(e)
         except Exception as e:
             db.session.rollback()
             logger.error(f"Auto-renewal of cert {cert_id} failed: {e}", exc_info=True)
             AutoRenewalService._log_failure(cert_id, common_name, 'Renewal failed')
             return False, 'Renewal failed'
 
+        if revoked is not None:
+            revoked += outcome['revoked_versions']
         logger.info(f"Auto-renewed cert {cert_id} ({common_name})")
         for notice in outcome.get('notices') or []:
             logger.info(f"Auto-renewed cert {cert_id}: {notice}")
@@ -330,8 +340,8 @@ class AutoRenewalService:
         # otherwise come back as not yet due
         stats = {'renewed': 0, 'failed': 0, 'skipped': 0, 'queued': 0, 'errors': [],
                  'waiting': AutoRenewalService.waiting_certificates(config)}
-        # Renewed rows: the CRL of the CA each names by then is published once, after the batch
-        renewed_ids = []
+        # Replaced certificates revoked at once: the CRL of each CA is published once, after the batch
+        revoked_ids = []
 
         # A renewal an operator queued for approval is a human decision the
         # scheduler does not pre-empt, as long as that decision (or the
@@ -400,17 +410,15 @@ class AutoRenewalService:
                     continue
                 logger.warning(f"Auto-renewal of cert {cert_id} refused: {e}")
                 AutoRenewalService._log_failure(cert_id, common_name, str(e))
-                stats['failed'] += 1
-                stats['errors'].append({'cert_id': cert_id, 'common_name': common_name, 'error': str(e)})
+                AutoRenewalService._count_failure(stats, cert_id, listed_serial, common_name, str(e))
                 continue
             except Exception as e:
                 db.session.rollback()
                 logger.error(f"Auto-renewal policy evaluation failed for cert {cert_id}: {e}",
                              exc_info=True)
                 AutoRenewalService._log_failure(cert_id, common_name, 'Policy evaluation failed')
-                stats['failed'] += 1
-                stats['errors'].append({'cert_id': cert_id, 'common_name': common_name,
-                                        'error': 'Policy evaluation failed'})
+                AutoRenewalService._count_failure(stats, cert_id, listed_serial, common_name,
+                                                  'Policy evaluation failed')
                 continue
             if held == 'declined':
                 logger.info(f"Auto-renewal skipped cert {cert_id}: its renewal was rejected")
@@ -423,59 +431,43 @@ class AutoRenewalService:
                 continue
 
             partner_id = partner.id if partner is not None else None
-            success, result = AutoRenewalService.renew_certificate(cert, regenerate_crl=False, known_serial=listed_serial)
+            success, result = AutoRenewalService.renew_certificate(cert, regenerate_crl=False,
+                                                                   known_serial=listed_serial, revoked=revoked_ids)
 
             if success:
                 stats['renewed'] += 1
-                renewed_ids += [cert_id] + ([partner_id] if partner_id else [])
                 if partner_id is not None:
                     done_with_pair[partner_id] = 'renewed'
             elif success is None:
                 stats['skipped'] += 1
             else:
-                stats['failed'] += 1
-                stats['errors'].append({
-                    'cert_id': cert_id,
-                    'common_name': common_name,
-                    'error': result
-                })
+                AutoRenewalService._count_failure(stats, cert_id, listed_serial, common_name, result)
 
-        # The renewal links a row to the CA that really signed it, and that record may have
-        # been merged into another one since: the CRL to publish is the one the row names now
-        from services.cert.renewal import current_issuer
-        issuers = [current_issuer(row_id) for row_id in renewed_ids]
-        AutoRenewalService._publish_crls(carefs={issuer[1] for issuer in issuers if issuer})
+        versions.publish_crls(revoked_ids, AUTO_RENEWAL_ACTOR)
         logger.info(f"Auto-renewal complete: {stats['renewed']} renewed, {stats['failed']} failed")
 
         # Send notifications if configured
         if config.get('notify_on_renewal') and stats['renewed'] > 0:
             AutoRenewalService._send_renewal_notification(stats)
 
-        if config.get('notify_on_failure') and stats['failed'] > 0:
-            AutoRenewalService._send_failure_notification(stats)
+        auto_renewal_failures.prune({e['cert_id'] for e in stats['errors']})
+        if config.get('notify_on_failure') and stats['errors']:
+            # Once per failure, not per pass: the overview keeps it until the renewal
+            errors = auto_renewal_failures.not_mailed(stats['errors'])
+            if errors and AutoRenewalService._send_failure_notification({'failed': len(errors), 'errors': errors}):
+                auto_renewal_failures.mailed(errors)
 
         return stats
 
     @staticmethod
-    def _publish_crls(carefs) -> None:
-        """Generate the CRL of each CA named in ``carefs`` that publishes a
-        CDP; one failure does not stop the others."""
-        from services.crl import CRLService
-        for refid in sorted(carefs or ()):
-            try:
-                ca = CA.query.filter_by(refid=refid).first()
-                if ca is None or not ca.cdp_enabled:
-                    continue
-                CRLService.generate_crl(ca.id, username=AUTO_RENEWAL_ACTOR)
-            except Exception as e:
-                db.session.rollback()
-                logger.error(f"CRL of CA {refid} not published after auto-renewal: {e}", exc_info=True)
+    def _count_failure(stats, cert_id, serial, common_name, error):
+        stats['failed'] += 1
+        stats['errors'].append({'cert_id': cert_id, 'common_name': common_name, 'error': error})
+        auto_renewal_failures.record(cert_id, serial, error)
 
     @staticmethod
     def _send_renewal_notification(stats: dict):
         """Send notification about successful renewals"""
-        from services.email_service import EmailService
-
         recipients = SystemConfig.query.filter_by(key='auto_renewal_notify_emails').first()
         if not recipients:
             return
@@ -484,45 +476,45 @@ class AutoRenewalService:
         if emails is None:
             return
 
-        for email in emails:
-            try:
-                EmailService.send_email(
-                    to=email,
-                    subject=f'UCM: {stats["renewed"]} certificates auto-renewed',
-                    body=f'The following {stats["renewed"]} certificates were automatically renewed.',
-                    html=f'<p>The following {stats["renewed"]} certificates were automatically renewed.</p>'
-                )
-            except Exception as e:
-                logger.error(f"Failed to send renewal notification: {e}")
+        text = f'{stats["renewed"]} certificates were automatically renewed.'
+        AutoRenewalService._mail_each(emails, f'UCM: {stats["renewed"]} certificates auto-renewed', text, f'<p>{text}</p>')
 
     @staticmethod
-    def _send_failure_notification(stats: dict):
-        """Send notification about failed renewals"""
+    def _mail_each(emails, subject, text, html) -> bool:
+        """One mail per address: one refused does not stop the others, and each not sent leaves a line in the log.
+        True once anyone was served."""
         from services.email_service import EmailService
+        served = False
+        for email in emails:
+            try:
+                sent, message = EmailService.send_email(
+                    recipients=[email], subject=subject, body_html=html, body_text=text, notification_type='auto_renewal')
+            except Exception as e:
+                sent, message = False, e
+            served = served or bool(sent)
+            if not sent:
+                logger.error(f"Auto-renewal report not sent: {message}")
+        return served
 
-        recipients = SystemConfig.query.filter_by(key='auto_renewal_notify_emails').first()
-        if not recipients:
-            return
-
-        emails = _json_list('auto_renewal_notify_emails', recipients.value)
-        if emails is None:
-            return
-
+    @staticmethod
+    def _send_failure_notification(stats: dict) -> bool:
+        """Tell the failed renewals to the addresses of the settings, else to those of the expiry
+        alerts; True once anyone was served."""
+        from services.notification.recipients import alert_recipients
+        stored = SystemConfig.query.filter_by(key='auto_renewal_notify_emails').first()
+        emails = (_json_list('auto_renewal_notify_emails', stored.value) if stored else None) or alert_recipients(
+            'auto_renewal')
         error_list = '\n'.join([
             f"- {e['common_name']} (ID: {e['cert_id']}): {e['error']}"
             for e in stats.get('errors', [])
         ])
 
-        for email in emails:
-            try:
-                EmailService.send_email(
-                    to=email,
-                    subject=f'UCM: {stats["failed"]} certificate renewals FAILED',
-                    body=f'The following certificate renewals failed:\n\n{error_list}',
-                    html=f'<p>The following certificate renewals failed:</p><pre>{error_list}</pre>'
-                )
-            except Exception as e:
-                logger.error(f"Failed to send failure notification: {e}")
+        lead = 'The following certificate renewals failed:'
+        after = ('UCM tries again on every pass and sends this message once per failure. '
+                 'The Overview lists the certificates until they are renewed.')
+        return AutoRenewalService._mail_each(
+            emails, f'UCM: {stats["failed"]} certificate renewals FAILED', f'{lead}\n\n{error_list}\n\n{after}',
+            f'<p>{lead}</p><pre>{html_escape(error_list)}</pre><p>{after}</p>')
 
 
 # Scheduler task function

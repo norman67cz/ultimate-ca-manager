@@ -32,9 +32,9 @@ test('discovery: the Expired view lists a found certificate past its end date, t
     expect(foundId, 'the scan recorded the expired certificate').toBeTruthy()
 
     await page.goto('/discovery?tab=discovered')
-    const expired = page.locator('.views [data-status="expired"]')
+    const expired = page.locator('.state-chips [data-status="expired"]')
     await expect(expired).toBeVisible()
-    await expect.poll(() => count(expired.locator('.counter').textContent())).toBeGreaterThanOrEqual(1)
+    await expect.poll(() => count(expired.locator('.chip-count').textContent())).toBeGreaterThanOrEqual(1)
     const listed = page.waitForRequest((r) => r.url().includes('/api/v2/discovery?') && r.url().includes('expiry=expired'))
     await expired.click()
     await listed
@@ -44,9 +44,9 @@ test('discovery: the Expired view lists a found certificate past its end date, t
     await page.locator('#found-export').click()
     await exported
 
-    await page.locator('.views [data-status="expiring"]').click()
-    await expect(page.locator('.views [data-status="expiring"]')).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByText(EXPIRED_CN)).toHaveCount(0)
+    // Past its end date, it is not among those about to expire
+    const soon = await api.get(`/discovery?search=${EXPIRED_CN}&expiry=expiring`)
+    expect(soon.items.map((c: { id: number }) => c.id)).not.toContain(foundId)
   } finally {
     if (foundId) await api.del(`/discovery/${foundId}`)
     await new Promise((done) => server.close(done))
@@ -83,6 +83,10 @@ test('overview: the Revocations per day card counts a revocation on its UTC day'
   const today = new Date().toISOString().slice(0, 10)
   await page.goto('/')
   const card = page.getByRole('region', { name: 'Revocations per day' })
+  // A statistic: folded until asked for
+  const unfold = page.locator('#card-unfold-revocations')
+  await expect(unfold.or(card)).toBeVisible()
+  if (await unfold.count()) await unfold.click()
   const revoked = card.getByRole('link', { name: 'Revoked certificates' })
   await expect(revoked).toBeVisible()
   // A card loading above moves the others between press and release: every card has loaded first

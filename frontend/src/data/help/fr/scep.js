@@ -7,12 +7,11 @@ export default {
       {
         title: 'Onglets',
         items: [
+          { label: 'Profils', text: 'La page s’ouvre sur les profils, sous une ligne qui dit si SCEP répond, l’AC et l’adresse du profil par défaut et la dernière opération. Un nom ouvre son détail avec Activer ou Désactiver, Régénérer le mot de passe… (la nouvelle valeur est affichée une seule fois, à copier avant de fermer), Modifier et Supprimer. Tant que rien n’est configuré, la page propose l’assistant SCEP à la place d’une liste vide' },
+          { label: 'Profil par défaut', text: 'L’adresse sans nom de profil, /scep/pkiclient.exe, servie par l’AC choisie dans les paramètres. Son détail contient le mot de passe de défi de cette AC : Afficher, Copier, Régénérer, et l’exemple Cisco IOS' },
           { label: 'Requêtes', text: 'Requêtes d’inscription SCEP en attente, approuvées et rejetées, filtrées par les puces d’état, recherchées et paginées par le serveur ; une requête ouvre son détail avec Approuver et Rejeter' },
-          { label: 'Configuration', text: 'Paramètres du serveur SCEP dans un formulaire avec sa barre d’enregistrement : sélection d’AC, approbation automatique, validité du mot de passe de défi (une valeur hors des bornes du serveur est refusée avant l’enregistrement)' },
-          { label: 'Profils', text: 'La page s’ouvre sur les profils : puces par état (Tous, Actifs, Désactivés, Intune), puis Autorité, Modèle, Intune et État. Un nom ouvre son détail avec Activer ou Désactiver, Régénérer le mot de passe… (la nouvelle valeur est affichée une seule fois, à copier avant de fermer), Modifier et Supprimer' },
           { label: 'Inscriptions d’application Intune', text: 'Inscriptions d’application Entra (ID de locataire, ID client, secret client) partagées par les profils qui valident les challenges Intune ; un secret vide à l’édition conserve l’actuel, Tester la connexion demande un jeton et découvre le service sans consommer de challenge, et une app encore utilisée par un profil ne peut pas être supprimée' },
-          { label: 'Défis des autorités', text: 'Le mot de passe de défi du point d’enrôlement de chaque AC, dans son détail avec Copier et Régénérer' },
-          { label: 'Détails de connexion', text: 'À la fin de la configuration : l’URL SCEP, les opérations prises en charge et l’exemple Cisco IOS' },
+          { label: 'Paramètres', text: 'Paramètres du serveur SCEP dans un formulaire avec sa barre d’enregistrement : sélection d’AC, approbation automatique, validité du mot de passe de défi (une valeur hors des bornes du serveur est refusée avant l’enregistrement)' },
         ]
       },
       {
@@ -35,10 +34,10 @@ export default {
           { label: 'Challenge par profil', text: 'Chaque profil a son propre mot de passe de défi, stocké chiffré, avec la même fenêtre d’expiration que le challenge global' },
           { label: 'Endpoint par défaut', text: 'L’endpoint /scep/pkiclient.exe sans segment continue de servir la configuration globale' },
           { label: 'Validation Microsoft Intune', text: 'Un profil peut se valider face au challenge SCEP propre à Intune par appareil au lieu d’un mot de passe statique : choisissez une inscription d’application dans l’onglet Inscriptions d’application Intune (permissions SCEP challenge validation + Application.Read.All), l’approbation automatique reste obligatoire ; à la mise à niveau, chaque profil existant reçoit une app nommée d’après lui, dédupliquée par locataire et client' },
-          { label: 'Approbation manuelle', text: 'Une requête arrivée via un profil est approuvée avec le template de ce profil (validité, usages de clé), exactement comme l’approbation automatique l’émettrait' },
+          { label: 'Approbation manuelle', text: 'Une requête arrivée via un profil est approuvée avec le template de ce profil (validité, usages de clé), exactement comme l’approbation automatique l’émettrait. Avant l’approbation, le détail montre tout ce qui sera émis ; UCM ne signe rien d’autre' },
           { label: 'Usages interdits aux enrôlés', text: 'Un template lié à un profil ne peut pas porter la signature OCSP, l’horodatage, « any purpose » ou Smartcard Logon, et un renouvellement SCEP ne les reporte jamais ; Smartcard Logon est autorisé quand le profil se valide face à Intune, qui se porte garant de l’identité' },
           { label: 'Certificat RA', text: 'Désactivé par défaut. Activé, le profil a son propre certificat d’autorité d’enregistrement, émis par son AC à l’enregistrement du profil : RSA-3072, digitalSignature et keyEncipherment, l’EKU Certificate Request Agent, 365 jours, remplacé avec une nouvelle clé 30 jours avant sa fin. GetCACert le sert avec la chaîne d’AC jusqu’à la racine, les clients chiffrent leurs requêtes pour lui et il signe les réponses. Windows en a besoin quand le profil Intune désigne l’AC racine ; les appareils Apple ne sont pas encore testés avec. Renouveler le certificat RA le remplace aussitôt, le précédent déchiffrant encore jusqu’à son expiration ; un second renouvellement révoque celui d’avant. Sa clé privée n’est jamais exportée ni utilisée pour un autre rôle. En haute disponibilité, il s’active une fois tous les nœuds en 3.7' },
-          { label: 'Assistant SCEP', text: 'L’assistant SCEP (en tête des profils) branche Microsoft Intune, un autre MDM ou un équipement réseau en étapes : l’inscription d’application Entra pour Intune (créée, puis testée), le profil (son AC, son modèle et son mot de passe de défi, généré ou saisi), puis les valeurs à reporter : l’URL de chaque plateforme (Windows sans /pkiclient.exe), le Root Certificate avec son empreinte SHA-1, les usages de clé et la durée du modèle, les certificats de confiance à télécharger en .cer, l’extrait Cisco IOS pour un équipement. Chaque étape enregistre au Suivant : fermer garde ce qui est enregistré et la réouverture le reprend tant que la page reste ouverte. Valeurs à reporter, dans le détail d’un profil, les affiche de nouveau' },
+          { label: 'Assistant SCEP', text: 'L’assistant SCEP (en tête des profils) branche Microsoft Intune, un autre MDM ou un équipement réseau en étapes : l’inscription d’application Entra pour Intune (créée, puis testée), le profil (son AC, son modèle et son mot de passe de défi, généré ou saisi), puis les valeurs à reporter : l’URL de chaque plateforme (Windows sans /pkiclient.exe), le Root Certificate avec son empreinte SHA-1, les usages de clé et la durée du modèle, les certificats de confiance à télécharger en .cer, l’extrait Cisco IOS pour un équipement. Le bouton de chaque étape dit ce qu’il enregistre : fermer garde ce qui est enregistré et la réouverture le reprend tant que la page reste ouverte. Valeurs à reporter, dans le détail d’un profil, les affiche de nouveau' },
         ]
       },
     ],
@@ -66,6 +65,8 @@ Voir toutes les requêtes d’inscription SCEP :
 - **En attente** : En attente d’approbation manuelle (si l’approbation automatique est désactivée)
 - **Approuvées** : Émises avec succès
 - **Rejetées** : Refusées par un administrateur
+
+Le détail d’une demande liste tous les noms qu’elle demande et, tant qu’une politique la retient, cette politique et les noms qu’elle couvre.
 
 ### Configuration
 Configurer le serveur SCEP :
@@ -100,15 +101,12 @@ Désactivé par défaut. Activé, le profil reçoit son propre certificat d’au
 - **Mode CA/Browser Forum** : le certificat RA n’est pas un profil de certificat des Baseline Requirements (BR 7.1.2) ; il ne s’active donc pas sur un profil dont l’AC est dans le mode, et le contrôle préalable nomme un profil qui l’a déjà ; SCEP sans RA continue de servir
 
 ### Mots de passe de défi
-La vue **Défis des autorités** affiche les mots de passe de défi. Les appareils doivent inclure un mot de passe de défi valide dans leur requête d’inscription pour s’authentifier.
+Le mot de passe de défi d’un profil est dans son détail ; celui du profil par défaut, propre à chaque AC, est dans le détail de **Profil par défaut** et sous son AC dans les **Paramètres**. Les appareils doivent inclure un mot de passe de défi valide dans leur requête d’inscription pour s’authentifier.
 
-- **Voir le mot de passe** : Afficher le défi actuel pour une AC
+- **Voir le mot de passe** : Afficher le défi actuel du profil par défaut
 - **Régénérer** : Créer un nouveau mot de passe de défi (invalide l’ancien pour les nouvelles inscriptions)
 
 Un renouvellement (RenewalReq) signé par un certificat émis par le même endpoint (profil ou global) est authentifié par ce certificat : son mot de passe de défi n’est pas vérifié, donc un secret régénéré n’empêche pas les appareils enrôlés de renouveler (RFC 8894 §2.4). Un certificat émis ailleurs, par un autre profil, ACME, EST ou l’interface, a toujours besoin du défi de l’endpoint. Un appareil EC envoie quand même un mot de passe, qui sert de clé au chiffrement de sa réponse.
-
-### Informations
-Affiche l’URL du point de terminaison SCEP et les instructions d’intégration.
 
 ## Flux d’inscription SCEP
 

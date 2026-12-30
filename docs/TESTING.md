@@ -199,16 +199,16 @@ One file per domain under `frontend/e2e/`; every test creates its own objects th
 | File | Covers |
 |------|--------|
 | `auth.spec.ts` | Password sign-in, refused password, sign-out, a session ended by the server, French and dark mode kept across a reload |
-| `navigation.spec.ts` | Every route of `src/navigation/registry.js` (detail routes with a created object) opens with a heading, no error screen and no console error; the legacy URLs; the Modules menu |
+| `navigation.spec.ts` | Every route of `src/navigation/registry.js` (detail routes with a created object) opens with a heading, no error screen and no console error; the legacy URLs; the side menu |
 | `overview.spec.ts` | The overview cards load; a queue entry opens the object it names |
 | `cas.spec.ts` | A root then an intermediate created on screen, seen in the hierarchy |
-| `certificates.spec.ts` | Issue, inspector detail, renew, revoke (the next CRL lists the serial), PEM export |
+| `certificates.spec.ts` | Issue, the detail panel, renew, revoke (the next CRL lists the serial), PEM export |
 | `csrs.spec.ts`, `templates.spec.ts`, `crl-ocsp.spec.ts` | CSR import and signing, template creation, CRL generation and OCSP switch |
 | `protocols.spec.ts` | ACME, SCEP and EST settings saved and read back |
 | `truststore.spec.ts` | A managed CA added to the trust store, the certificate decoder |
 | `users.spec.ts` | An operator neither sees nor opens the administration pages (sent back to the overview); users, groups and custom roles created on screen |
 | `settings.spec.ts`, `audit.spec.ts` | A general setting saved and read back; an action of the test found in the audit log |
-| `key-recovery.spec.ts`, `account.spec.ts` | Key recovery with dual control; password change and TOTP enrolment |
+| `key-recovery.spec.ts`, `account.spec.ts` | Key recovery with dual control; password change and TOTP enrollment |
 | `backup-restore.spec.ts` | A backup created then restored on screen, with its report; runs alone, after the others, since a restore replaces the database |
 
 The configuration is `frontend/playwright.config.ts`: Chromium only, no retry (a flaky test is fixed, not replayed), traces and screenshots kept on failure, English forced. A test marked `test.fail()` documents a known product defect, with its reason on the same line; it turns red once the defect is fixed, so the mark is removed then.

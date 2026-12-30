@@ -3,10 +3,11 @@ Certificate Import Service - Unified parsing for CA and Certificate imports
 """
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 import re
 import base64
 from datetime import datetime, timezone
+from utils.dn_parse import most_specific_common_name
 from utils.cert_issuer import cas_by_ski, is_self_signed
 from utils.foreign_algorithms import describe_public_key, spki_der
 from fips_mode import FipsRestricted
@@ -16,6 +17,7 @@ from utils.key_codec import MalformedKey, load_private_key_any, private_key_to_p
 from utils.pkcs12_import import refuse_pkcs12_import
 from utils.certificate_readability import (UnreadableCertificate, load_certificate, raise_if_not_der,  # noqa: F401  # re-exported for the routes
                                             require_readable_extensions)
+from services import compromised_keys
 from services.smart_import.parser import PasswordNotTried, inspected_key, open_pkcs12
 
 
@@ -202,7 +204,7 @@ def extract_cert_info(cert):
         pass
     
     return {
-        'cn': get_name_attr(subject, NameOID.COMMON_NAME),
+        'cn': most_specific_common_name(subject) or '',
         'org': get_name_attr(subject, NameOID.ORGANIZATION_NAME),
         'country': get_name_attr(subject, NameOID.COUNTRY_NAME),
         'subject': subject.rfc4514_string(),
@@ -254,6 +256,9 @@ class CrossCertificateImport(AmbiguousImportTarget):
 class ImportConflict(ValueError):
     """The record cannot be updated from the imported certificate; nothing was changed."""
     code = None
+    status = 409
+    problem_type = None
+    held = None  # the CA that has this very certificate already
 
     @property
     def details(self):
@@ -283,6 +288,72 @@ class CAOffline(ImportConflict):
 class CAChangedMeanwhile(ImportConflict):
     """The CA's key, certificate, pending state or renewal request changed between a decision and its lock (#504)."""
     code = 'ca_changed'
+
+
+class CAKeyDiffers(ImportConflict):
+    """The certificate has another key than the CA's: installed only when the caller asks to replace the key."""
+    code = 'ca_key_differs'
+
+    def __init__(self, ca):
+        super().__init__(
+            f'CA "{ca.descr}" (ID {ca.id}) has the subject of this certificate but another key; replacing it would '
+            'leave what this CA signed without its key, so nothing was changed. Use Smart Import to add the '
+            'certificate as a second CA, or send replace_key=true to replace its key')
+        self._ca_id = ca.id
+
+    @property
+    def details(self):
+        return {'code': self.code, 'ca_id': self._ca_id}
+
+
+class KeyReplacementForbidden(ImportConflict):
+    """The caller asked to replace the key of a CA that has one or issued, without the right to delete a CA."""
+    status = 403
+
+
+class CAKeyCompromised(ImportConflict):
+    """The key of the certificate was revoked as compromised: no CA takes another certificate of it."""
+    code = 'ca_key_compromised'
+    problem_type = compromised_keys.PROBLEM_TYPE
+
+    def __init__(self, refusal):
+        super().__init__(compromised_keys.told(refusal))
+        self._named = compromised_keys.named(refusal) or {}
+
+    @property
+    def details(self):
+        return {**self._named, 'code': self.code}
+
+
+def refuse_compromised_ca_key(cert):
+    """CAKeyCompromised when *cert*, not itself revoked, is a new certificate of a compromised key."""
+    try:
+        compromised_keys.refuse_compromised_certificate(cert, compromised_keys.COMPROMISED_CA)
+    except compromised_keys.CompromisedKey as e:
+        raise CAKeyCompromised(e) from e
+
+
+def new_ca_refusal(ca):
+    """For a bulk import: marks the new record *ca* revoked when its issuer revoked its certificate (#343);
+    otherwise why it is not created, its key being compromised, '' when it can be."""
+    from services.ca_service import CAService
+    if CAService.apply_persisted_revocation(ca):
+        return ''
+    try:
+        refuse_compromised_ca_key(x509.load_pem_x509_certificate(base64.b64decode(ca.crt)))
+    except CAKeyCompromised as e:
+        return str(e)
+    return ''
+
+
+def leave_former_revocation(ca, cert, former):
+    """*ca* takes *cert* in place of *former* (its certificate, None when it held none that reads): revocation
+    is per certificate (RFC 5280 §3.3), named by its issuer and number (§4.1.2.2), so another one is not
+    revoked; the old one stays on its issuer's CRL. ``apply_persisted_revocation`` then says whether the
+    issuer revoked the new one. No commit."""
+    if former is not None and (former.issuer, former.serial_number) != (cert.issuer, cert.serial_number):
+        ca.revoked = False
+        ca.revoked_at = ca.revoke_reason = ca.invalidity_at = None
 
 
 class CertificateAlreadyHeld(Exception):
@@ -361,14 +432,20 @@ def _record_identity(record):
     return stored_cert, None
 
 
-def stored_certificate_serial(record):
-    """The serial number of the certificate a record holds, or None."""
+def stored_certificate(record):
+    """The certificate a record holds, None when it holds none that reads."""
     if not record.crt:
         return None
     try:
-        return x509.load_pem_x509_certificate(base64.b64decode(record.crt), default_backend()).serial_number
+        return x509.load_pem_x509_certificate(base64.b64decode(record.crt), default_backend())
     except Exception:
         return None
+
+
+def stored_certificate_serial(record):
+    """The serial number of the certificate a record holds, or None."""
+    held = stored_certificate(record)
+    return None if held is None else held.serial_number
 
 
 def path_length_of(cert):
@@ -438,20 +515,57 @@ def lock_ca_row(ca_id):
     return CA.query.filter_by(id=ca_id).with_for_update().populate_existing().one_or_none()
 
 
+def _certifies_another_key(ca, cert):
+    """Whether *ca* holds a certificate of another key than *cert*'s."""
+    stored = stored_certificate(ca)
+    return stored is not None and _spki_of(stored) != _spki_of(cert)
+
+
+def wants_another_key(ca, cert):
+    """Whether *cert* has neither the key of the certificate *ca* holds nor that of its outstanding request."""
+    return _certifies_another_key(ca, cert) and _awaited_spki(ca) != _spki_of(cert)
+
+
+def _refuse_key_replacement(ca, cert, replace_key, may_delete):
+    """Whether *cert* gives *ca* another key. CAKeyDiffers unless *replace_key*; KeyReplacementForbidden
+    without *may_delete* (delete:cas) when the CA has its key here or issued something."""
+    from models import CA, Certificate
+    if not _certifies_another_key(ca, cert):
+        return False
+    if not replace_key:
+        raise CAKeyDiffers(ca)
+    if not may_delete and (ca.has_private_key
+                           or Certificate.query.filter_by(caref=ca.refid).first() is not None
+                           or CA.query.filter(CA.caref == ca.refid, CA.id != ca.id).first() is not None):
+        raise KeyReplacementForbidden('delete:cas permission required to replace the key of a CA that has '
+                                      'its private key here or issued certificates')
+    return True
+
+
+def import_audit_prefix(ca):
+    """The audit text of an update by import, with what update_ca_from_import did to the key of the CA."""
+    said = ca.__dict__.pop('_key_change', None)
+    return f'Updated CA via import: {ca.descr}' + (f'; {said}' if said else '')
+
+
 def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=None, encrypted_prv=None, name=None,
-                          replace_cross=False, refuse_offline=True):
+                          replace_cross=False, refuse_offline=True, username='system',
+                          replace_key=False, may_delete=False):
     """Apply an imported CA certificate to its existing record; returns whether the stored key was unbound.
 
     The stored key is checked before anything is changed, then the CA row is locked until the
     caller's commit. Raises ImportConflict when the key cannot be checked (HSM unreachable, key
-    unreadable), when it changed meanwhile, or when the CA was deleted; CAOffline when the locked row
+    unreadable), when it changed meanwhile, when it was revoked as compromised, or when the CA was deleted; CAOffline when the locked row
     is offline and refuse_offline is true; CAChangedMeanwhile when its pending state or renewal request
     changed since the call; LaterCertificateHeld when the locked row holds a
-    certificate of the key issued no earlier; CertificateAlreadyHeld when it holds this very one.
-    The caller commits.
+    certificate of the key issued no earlier; CertificateAlreadyHeld when it holds this very one;
+    CAKeyDiffers when the CA has another key and *replace_key* is false, KeyReplacementForbidden when it
+    is true without the right it needs (_refuse_key_replacement). The caller commits.
     """
     from services.ca_service import CAService
     from utils.cert_issuer import stored_private_key_matches, hsm_key_binding_matches
+    # Before the HSM lookup below, which may commit; decided again under the lock
+    _refuse_key_replacement(existing_ca, cert, replace_key, may_delete)
     # The key state the decision below is made on, compared again under the CA row lock
     decided_on = (existing_ca.prv, existing_ca.hsm_key_id)
     # What chose this update over install_on_pending_ca: a request stored since must not be left outstanding
@@ -491,13 +605,19 @@ def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=Non
         raise CAChangedMeanwhile('This CA changed meanwhile; import the certificate again')
     if not key_pem and (existing_ca.prv, existing_ca.hsm_key_id) != decided_on:
         raise CAKeyChanged()
+    other_key = _refuse_key_replacement(existing_ca, cert, replace_key, may_delete)
+    had_key = existing_ca.has_private_key
     # A later certificate installed since the caller's check wins: the date rule is decided on the locked row
     if holds_later_certificate(existing_ca, cert, replace_cross=replace_cross):
         raise LaterCertificateHeld(later_certificate_held_message(existing_ca))
+    if not holds_certificate(existing_ca, cert):
+        refuse_compromised_ca_key(cert)
 
-    old_serial = stored_certificate_serial(existing_ca)
+    former = stored_certificate(existing_ca)
     # A name given since the first import is the operator's: only one given now replaces it
     existing_ca.descr = name or existing_ca.descr or cert_info['cn']
+    from services.ca import previous_certs
+    previous_certs.keep(existing_ca, cert, previous_certs.IMPORTED, username)
     existing_ca.crt = base64.b64encode(cert_pem).decode('utf-8')
     if key_pem:
         existing_ca.prv = encrypted_prv
@@ -505,16 +625,14 @@ def update_ca_from_import(existing_ca, cert, cert_pem, cert_info, *, key_pem=Non
     elif key_dropped:
         existing_ca.prv = None
         existing_ca.hsm_key_id = None
+    existing_ca._key_change = None if not other_key else (
+        'its private key was replaced' if had_key and key_pem else
+        'its private key was removed' if key_dropped else 'it now certifies another key')
     existing_ca.issuer = cert_info['issuer']
     existing_ca.valid_from = cert_info['valid_from']
     existing_ca.valid_to = cert_info['valid_to']
     existing_ca.ski = cert_info.get('ski')
-    if old_serial is not None and old_serial != cert.serial_number:
-        # Revocation is per certificate (RFC 5280): the new one is not the revoked one
-        existing_ca.revoked = False
-        existing_ca.revoked_at = None
-        existing_ca.revoke_reason = None
-        existing_ca.invalidity_at = None
+    leave_former_revocation(existing_ca, cert, former)
     existing_ca.serial_number = str(cert.serial_number)
     from services.ca import parent_confirmation
     parent_confirmation.settle_parent(existing_ca, cert)
@@ -873,6 +991,8 @@ def find_existing_ca_for_import(cert_info, cert, cross_mode='auto', username='sy
         from services.ca import cross_certs
         try:
             return record, cross_certs.attach_certificate(record, cert, username, commit=False)
+        except cross_certs.CrossCertKeyCompromised as err:
+            raise CAKeyCompromised(err.refusal) from err
         except cross_certs.CrossCertError as err:
             raise ImportConflict(err.message) from err
 
@@ -959,9 +1079,44 @@ def later_certificate_held_message(ca):
             'issued no earlier than this one')
 
 
+def attach_to_revoke(cert, username='system'):
+    """``(ca, (row, warnings))`` once *cert*, another certificate of the compromised key of a CA held here, is
+    attached to that CA, where it can be revoked; None when the usual rules decide. The caller commits."""
+    from models import CA
+    from services.ca import cross_certs
+    from utils.cert_issuer import self_signed_first
+    try:
+        compromised_keys.refuse_compromised_certificate(cert)
+        return None
+    except compromised_keys.CompromisedKey:
+        pass
+    if is_self_signed(cert):
+        return None
+    try:
+        wanted = _spki_of(cert)
+    except Exception:  # noqa: BLE001 - an unsupported key: the usual rules name it
+        return None
+    held = [ca for ca in CA.query.filter_by(subject=cert.subject.rfc4514_string()).order_by(CA.id)
+            if ca.crt and _record_identity(ca)[1] == wanted]
+    if not held or any(holds_certificate(ca, cert) for ca in held):
+        return None
+    ca = self_signed_first(held)[0]
+    if not cross_certs.left_to_revoke(ca, cert):
+        return None
+    try:
+        return ca, cross_certs.attach_certificate(ca, cert, username, commit=False)
+    except cross_certs.CrossCertError as err:
+        conflict = ImportConflict(err.message)
+        conflict.held = err.holder
+        raise conflict from err
+
+
 def resolve_ca_import_target(cert_info, cert, cross_mode='auto', username='system'):
     """find_existing_ca_for_import, where the CA waiting for this certificate's key wins over a
     subject match: the signer may move the subject onto a keyless copy or a homonym (#504)."""
+    left = attach_to_revoke(cert, username) if cross_mode != 'refuse' else None
+    if left:
+        return left
     try:
         existing, attached = find_existing_ca_for_import(cert_info, cert, cross_mode, username)
     except AmbiguousImportTarget:
@@ -987,34 +1142,44 @@ def find_existing_certificate(cert_info, cert):
         subject=cert_info['subject'],
         issuer=cert_info['issuer']
     ).order_by(Certificate.id).all()
-    return _select_existing(candidates, cert, 'certificate')
+    from services.cert.versions import certificate_digest
+    digest = cert.fingerprint(hashes.SHA256()).hex()
+    # An earlier version is only that very certificate: anything else belongs to its record
+    held = next((c for c in candidates if c.version_of_id and certificate_digest(c.crt) == digest), None)
+    return held or _select_existing([c for c in candidates if not c.version_of_id], cert, 'certificate')
 
 
-def find_pending_csr_for_certificate(cert):
+def pending_csrs_by_key() -> dict:
+    """The pending CSR records of the instance by public key (SPKI), the newest first; a request nobody
+    can read is left out."""
+    from models import Certificate
+    from auth.ca_scope import ALL
+    from utils.cert_status import pending_requests
+    found = {}
+    for record in pending_requests(scope=ALL).order_by(Certificate.id.desc()).all():
+        try:
+            stored = record.csr
+            csr_pem = stored.encode('utf-8') if stored.startswith('-----BEGIN') else base64.b64decode(stored)
+            spki = _spki_of(x509.load_pem_x509_csr(csr_pem, default_backend()))
+        except Exception:
+            continue
+        found.setdefault(spki, []).append(record)
+    return found
+
+
+def find_pending_csr_for_certificate(cert, pending=None):
     """
     The pending CSR record (request stored, no certificate yet) whose public
     key is this certificate's, or None (#341).
 
     A certificate issued by an external CA for a CSR generated here has an
     issuer the CSR record never had, so subject/issuer matching cannot find
-    it; the key pair is the one thing the two share.
+    it; the key pair is the one thing the two share. *pending*: ``pending_csrs_by_key``
+    already read, for a caller asking for many certificates.
     """
-    from models import Certificate
     wanted = _spki_of(cert)
-    from auth.ca_scope import ALL
-    from utils.cert_status import pending_requests
-    pending = pending_requests(scope=ALL).order_by(Certificate.id.desc()).all()
-    for record in pending:
-        try:
-            stored = record.csr
-            csr_pem = stored.encode('utf-8') if stored.startswith('-----BEGIN') else base64.b64decode(stored)
-            csr = x509.load_pem_x509_csr(csr_pem, default_backend())
-            spki = _spki_of(csr)
-        except Exception:
-            continue
-        if spki == wanted and not _issued_for_request(record.csr, cert):
-            return record
-    return None
+    found = (pending_csrs_by_key() if pending is None else pending).get(wanted, ())
+    return next((record for record in found if not _issued_for_request(record.csr, cert)), None)
 
 
 def _issued_for_request(stored_csr, cert):

@@ -61,7 +61,7 @@ function plainLine(line) {
 /** The sections of a guide chapter: { id, title, text } per heading, the text before the first one under the chapter's title. */
 export function chapterSections(chapter, title, markdown, english) {
   const ids = guideHeadings(chapter, markdown, english)
-  const sections = [{ id: null, title, lines: [] }]
+  const sections = [{ id: null, title: null, lines: [] }]
   let fenced = false
   let n = 0
   for (const line of (markdown || '').split('\n')) {
@@ -77,39 +77,48 @@ export function chapterSections(chapter, title, markdown, english) {
   }
   return sections
     .map((s) => ({ id: s.id, title: s.title, text: s.lines.join(' ') }))
-    .filter((s) => s.id || s.text)
+    // The opening stays without text: it is by it that the chapter's name is found
+    .filter((s, i) => i === 0 || s.id || s.text)
 }
 
 /** The sections of a quick help (the navigation chapter): its overview, then a section per part. */
 export function quickSections(quick) {
   const item = (it) => (typeof it === 'object' ? [it.label, it.text].filter(Boolean).join(': ') : it)
-  const parts = [{ id: null, title: quick.title, text: [quick.subtitle, quick.overview].filter(Boolean).join(' ') }]
+  const parts = [{ id: null, title: null, text: [quick.subtitle, quick.overview].filter(Boolean).join(' ') }]
   for (const s of quick.sections || []) {
     const text = [s.content, ...(s.items || []).map(item), ...(s.definitions || []).map((d) => `${d.term}: ${d.description}`), s.example]
     parts.push({ id: null, title: s.title, text: text.filter(Boolean).join(' ') })
   }
-  for (const list of [quick.tips, quick.warnings]) if (list?.length) parts.push({ id: null, title: quick.title, text: list.join(' ') })
+  for (const list of [quick.tips, quick.warnings]) if (list?.length) parts.push({ id: null, title: null, text: list.join(' ') })
   return parts
 }
 
-/** An index entry per section: { chapter, chapterTitle, id, title, text, haystack }. */
+/** An index entry per section: { chapter, id, title, text, haystack, head }; no title: the chapter itself, found by `chapterTitle` too; `head`: its opening. */
 export function indexEntries(chapter, chapterTitle, sections) {
-  return sections.map((s) => ({ chapter, chapterTitle, id: s.id, title: s.title, text: s.text, haystack: fold(`${s.title}\n${s.text}`) }))
+  return sections.map((s, i) => ({ chapter, head: i === 0, id: s.id, title: s.title, text: s.text, haystack: fold(`${s.title ?? chapterTitle}\n${s.text}`) }))
 }
 
-/** The sections holding every term, in the index's order. */
-export function searchIndex(index, terms) {
+/**
+ * The sections holding every term, in the index's order. `namesOf(chapter)`: the names it goes by in the interface; its
+ * opening is found by them, and a chapter so named comes before those that only speak of it.
+ */
+export function searchIndex(index, terms, namesOf = () => []) {
   if (!terms.length) return []
-  return index.filter((e) => terms.every((t) => e.haystack.includes(t)))
+  const names = {}
+  const nameOf = (e) => (names[e.chapter] ??= fold(namesOf(e.chapter).join('\n')))
+  const holds = (text) => terms.every((t) => text.includes(t))
+  const found = index.filter((e) => holds(e.head ? `${e.haystack}\n${nameOf(e)}` : e.haystack))
+  const named = (e) => holds(nameOf(e))
+  return [...found.filter(named), ...found.filter((e) => !named(e))]
 }
 
-/** Results by chapter, in the index's order: [{ chapter, chapterTitle, results }]. */
+/** Results by chapter, in the index's order: [{ chapter, results }]. */
 export function groupByChapter(results) {
   const groups = []
   for (const r of results) {
     const last = groups[groups.length - 1]
     if (last?.chapter === r.chapter) last.results.push(r)
-    else groups.push({ chapter: r.chapter, chapterTitle: r.chapterTitle, results: [r] })
+    else groups.push({ chapter: r.chapter, results: [r] })
   }
   return groups
 }

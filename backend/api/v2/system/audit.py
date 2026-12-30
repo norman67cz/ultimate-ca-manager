@@ -7,10 +7,13 @@ from flask import request, current_app
 from auth.unified import require_auth
 from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.db_transaction import safe_commit
+from utils.port_number import port_number
+from utils.request_fields import BOOL, CHECKED, Body, accepts
 from models import db
 from services.audit_service import AuditService
 from services.retention_service import (
     RetentionPolicy, RetentionSettingError, cleanup_audit_logs as do_cleanup)
+from services.settings_registry import SETTINGS
 from services.syslog_service import syslog_forwarder
 from services.audit.staging import forward_to_syslog, syslog_copy
 from api.v2.settings import set_config
@@ -32,11 +35,17 @@ def get_audit_retention():
 
 @bp.route('/api/v2/system/audit/retention', methods=['PUT'])
 @require_auth(['admin:system'])
+@accepts(Body({
+    'retention_days': SETTINGS['audit_retention_days'].written_as(), 'auto_cleanup': BOOL,
+    'archive_before_delete': BOOL,
+}, read_only=('total_logs', 'logs_to_delete', 'oldest_log', 'newest_log', 'last_cleanup', 'total_deleted',
+              'total_deleted_lifetime', 'cutoff_date')))
 def update_audit_retention():
     """Update audit log retention settings"""
     try:
         data = request.get_json() or {}
-        settings = RetentionPolicy.update_settings(**data)
+        settings = RetentionPolicy.update_settings(
+            **{k: data[k] for k in ('retention_days', 'auto_cleanup', 'archive_before_delete') if k in data})
         return success_response(
             message="Retention settings updated",
             data=settings
@@ -50,6 +59,7 @@ def update_audit_retention():
 
 @bp.route('/api/v2/system/audit/cleanup', methods=['POST'])
 @require_auth(['admin:system'])
+@accepts(Body({'retention_days': CHECKED}))
 def cleanup_audit_logs():
     """Manually trigger audit log cleanup"""
     try:
@@ -79,32 +89,73 @@ def get_syslog_config():
         return error_response("Failed to get syslog config", 500)
 
 
+def _syslog_types_refusal(data):
+    """Why a value given cannot be one of the forwarding, or None: a null never turns a check off nor moves the transport."""
+    if not isinstance(data, dict):
+        return 'Expected a JSON object'
+    for flag in ('enabled', 'tls', 'tls_verify'):
+        if flag in data and not isinstance(data[flag], bool):
+            return f'{flag} must be a boolean'
+    if 'port' in data and port_number(data['port']) is None:
+        return 'Port must be a number between 1 and 65535'
+    if not isinstance(data.get('protocol', ''), str):
+        return "Protocol must be 'udp' or 'tcp'"
+    if not isinstance(data.get('framing', ''), str):
+        return "Framing must be 'octet' or 'line'"
+    # These two alone take null: no host, every category
+    host, categories = data.get('host'), data.get('categories')
+    if host is not None and not isinstance(host, str):
+        return 'Host must be a string'
+    if categories is not None and not (isinstance(categories, list) and all(isinstance(c, str) for c in categories)):
+        return 'Categories must be a list of names'
+    return None
+
+
 @bp.route('/api/v2/system/audit/syslog', methods=['PUT'])
 @require_auth(['admin:system'])
+@accepts(Body({key: CHECKED for key in (
+    'enabled', 'host', 'port', 'protocol', 'tls', 'tls_verify', 'framing', 'categories')}))
 def update_syslog_config():
-    """Update remote syslog configuration"""
+    """Update remote syslog configuration: a key left out keeps its stored value"""
     try:
-        data = request.get_json()
+        # Silent: a body that is not JSON is no data, not a failure of the server
+        data = request.get_json(silent=True)
         if not data:
             return error_response("No data provided", 400)
+        refusal = _syslog_types_refusal(data)
+        if refusal:
+            return error_response(refusal, 400)
 
-        # Validate
-        host = data.get('host', '').strip()
-        port = int(data.get('port', 514))
-        protocol = data.get('protocol', 'udp').lower()
-        enabled = bool(data.get('enabled', False))
-        tls = bool(data.get('tls', False))
-        tls_verify = bool(data.get('tls_verify', True))
-        framing = data.get('framing') or (
-            'octet' if protocol == 'tcp' and tls else 'line'
-        )
-        framing = framing.lower() if isinstance(framing, str) else ''
+        # The stored values, not this process's forwarder, which may be late on another's save
+        syslog_forwarder.load_from_db()
+        stored = syslog_forwarder.config
+        # It would forward nothing and look like a category; one already stored may be sent back
+        known = [*syslog_forwarder.ALL_CATEGORIES, *stored['categories']]
+        unknown = [c for c in data.get('categories') or [] if c not in known]
+        if unknown:
+            return error_response(
+                f"Unknown category: {unknown[0][:40]} (one of: {', '.join(syslog_forwarder.ALL_CATEGORIES)})", 400,
+                details={'reason': 'invalid_value', 'field': 'categories'})
+        transport = (stored['protocol'], stored['tls'])
+        framing_given = 'framing' in data
+        data = {**stored, **data}
+
+        # Validate the merged whole
+        host = (data['host'] or '').strip()
+        port = port_number(data['port'])
+        protocol = data['protocol'].lower()
+        enabled, tls, tls_verify = data['enabled'], data['tls'], data['tls_verify']
+        # Another transport takes its own framing (RFC 5425 §4.3 over TLS) unless the request says it
+        if framing_given or (protocol, tls) == transport:
+            framing = data['framing'].lower()
+        else:
+            framing = 'octet' if protocol == 'tcp' and tls else 'line'
         # No box checked forwards everything: save and show it as every box
-        categories = data.get('categories') or list(syslog_forwarder.ALL_CATEGORIES)
+        categories = data['categories'] or list(syslog_forwarder.ALL_CATEGORIES)
 
         if protocol not in ('udp', 'tcp'):
             return error_response("Protocol must be 'udp' or 'tcp'", 400)
-        if port < 1 or port > 65535:
+        if port is None:
             return error_response("Port must be between 1 and 65535", 400)
         if framing not in ('octet', 'line'):
             return error_response("Framing must be 'octet' or 'line'", 400)

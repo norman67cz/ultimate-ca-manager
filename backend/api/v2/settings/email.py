@@ -6,6 +6,8 @@ from flask import g, request
 from auth.unified import has_permission, require_auth
 from utils.response import success_response, error_response, test_passed_response, test_verdict_response
 from utils.ssrf_protection import validate_url_not_cloud_metadata
+from utils.port_number import port_number
+from utils.request_fields import BOOL, CHECKED, Body, accepts, choice, nullable, text
 from utils.secret_target import changed_targets, keeps_saved_secret, retarget_error
 from models import db
 from services.audit_service import AuditService
@@ -28,8 +30,8 @@ def _smtp_security(smtp):
 @bp.route('/api/v2/settings/email', methods=['GET'])
 @require_auth(['read:settings'])
 def get_email_settings():
-    """Get email/SMTP settings"""
-    from models.email_notification import SMTPConfig
+    """Get email/SMTP settings: what the sender uses, or what a first save would store"""
+    from models.email_notification import DEFAULT_FROM_NAME, SMTPConfig
 
     smtp = SMTPConfig.query.first()
     if not smtp:
@@ -43,8 +45,9 @@ def get_email_settings():
             'smtp_ssl': False,
             'smtp_security': 'starttls',
             'smtp_auth': True,
+            'smtp_auth_method': 'password',
             'smtp_content_type': 'html',
-            'from_name': 'UCM Certificate Manager',
+            'from_name': DEFAULT_FROM_NAME,
             'from_email': ''
         })
 
@@ -52,7 +55,7 @@ def get_email_settings():
         'id': smtp.id,
         'enabled': smtp.enabled,
         'smtp_host': smtp.smtp_host or '',
-        'smtp_port': smtp.smtp_port or 587,
+        'smtp_port': smtp.smtp_port,
         'smtp_username': smtp.smtp_user or '',  # Model uses smtp_user
         'smtp_password': '********' if smtp._smtp_password else '',  # Masked
         'smtp_tls': smtp.smtp_use_tls,  # Model uses smtp_use_tls
@@ -60,7 +63,7 @@ def get_email_settings():
         'smtp_security': _smtp_security(smtp),
         'smtp_auth': smtp.smtp_auth if smtp.smtp_auth is not None else True,
         'smtp_content_type': smtp.smtp_content_type or 'html',
-        'from_name': smtp.smtp_from_name or 'UCM Certificate Manager',
+        'from_name': smtp.smtp_from_name or '',
         'from_email': smtp.smtp_from or '',
         # OAuth2 (XOAUTH2) fields — secrets/tokens never returned, only flags
         # 'none' when SMTP authentication is off, so the UI does not show the
@@ -81,7 +84,7 @@ def get_email_settings():
 def _smtp_target(smtp):
     """Where mail and its reset links go, as the sender reads it from the row."""
     method = 'none' if smtp.smtp_auth is False else (smtp.smtp_auth_method or 'password')
-    target = {'smtp_host': smtp.smtp_host or '', 'smtp_port': smtp.smtp_port or 587,
+    target = {'smtp_host': smtp.smtp_host or '', 'smtp_port': smtp.smtp_port,
               'smtp_security': _smtp_security(smtp), 'smtp_auth_method': method,
               'from_email': smtp.smtp_from or ''}
     # The account that signs in sends the mail; its password alone stays write:settings
@@ -118,7 +121,7 @@ def _smtp_retarget_check(smtp, data):
     the unused ones, and the refresh token, that a moved target drops instead.
     """
     security = 'ssl' if smtp.smtp_use_ssl else ('starttls' if smtp.smtp_use_tls else 'none')
-    server = {'smtp_host': smtp.smtp_host, 'smtp_port': smtp.smtp_port or 587,
+    server = {'smtp_host': smtp.smtp_host, 'smtp_port': smtp.smtp_port,
               'smtp_username': smtp.smtp_user, 'smtp_security': security}
     if 'smtp_security' not in data:
         server.update(smtp_tls=bool(smtp.smtp_use_tls), smtp_ssl=bool(smtp.smtp_use_ssl))
@@ -162,6 +165,16 @@ def _smtp_retarget_check(smtp, data):
 
 @bp.route('/api/v2/settings/email', methods=['PATCH'])
 @require_auth(['write:settings'])
+@accepts(Body({
+    'enabled': BOOL, 'smtp_port': CHECKED, 'smtp_security': CHECKED, 'smtp_tls': nullable(BOOL),
+    'smtp_ssl': nullable(BOOL), 'smtp_auth': nullable(BOOL),
+    'smtp_auth_method': choice('none', 'password', 'oauth2'), 'smtp_content_type': choice('html', 'text', 'both'),
+    **{key: nullable(text()) for key in (
+        'smtp_host', 'smtp_username', 'from_name', 'from_email', 'smtp_oauth_provider', 'smtp_oauth_tenant_id',
+        'smtp_oauth_client_id', 'smtp_oauth_authorize_url', 'smtp_oauth_token_url', 'smtp_oauth_scope',
+        'smtp_oauth_redirect_uri')},
+    'smtp_password': nullable(text(secret=True)), 'smtp_oauth_client_secret': nullable(text(secret=True)),
+}, read_only=('id', 'has_oauth_client_secret', 'has_oauth_refresh_token')))
 def update_email_settings():
     """Update email/SMTP settings"""
     from models.email_notification import SMTPConfig
@@ -171,6 +184,9 @@ def update_email_settings():
         return error_response('No data provided', 400)
     if 'smtp_security' in data and data['smtp_security'] not in SMTP_SECURITY_MODES:
         return error_response('smtp_security must be one of: none, starttls, ssl', 400)
+    # A null is the port of a row that has none, as the GET gives it
+    if data.get('smtp_port') is not None and port_number(data['smtp_port']) is None:
+        return error_response('smtp_port must be a number between 1 and 65535', 400)
 
     smtp = SMTPConfig.query.first()
     stale = []
@@ -179,7 +195,7 @@ def update_email_settings():
         if err:
             return err
     if not smtp:
-        smtp = SMTPConfig()
+        smtp = SMTPConfig(smtp_port=587)  # the default one, before the flush too: not a move
         db.session.add(smtp)
     target_before = _smtp_target(smtp)
 
@@ -189,7 +205,7 @@ def update_email_settings():
     if 'smtp_host' in data:
         smtp.smtp_host = data['smtp_host']
     if 'smtp_port' in data:
-        smtp.smtp_port = int(data['smtp_port'])
+        smtp.smtp_port = port_number(data['smtp_port'])
     if 'smtp_username' in data:
         smtp.smtp_user = data['smtp_username']  # Model uses smtp_user
     if 'smtp_password' in data and data['smtp_password'] and data['smtp_password'] != '********':
@@ -205,7 +221,7 @@ def update_email_settings():
             smtp.smtp_use_ssl = bool(data['smtp_ssl'])
     if 'smtp_auth' in data:
         smtp.smtp_auth = bool(data['smtp_auth'])
-    if 'smtp_content_type' in data and data['smtp_content_type'] in ('html', 'text', 'both'):
+    if 'smtp_content_type' in data:
         smtp.smtp_content_type = data['smtp_content_type']
     if 'from_name' in data:
         smtp.smtp_from_name = data['from_name']  # Model uses smtp_from_name

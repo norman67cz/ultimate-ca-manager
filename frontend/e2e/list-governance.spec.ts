@@ -18,7 +18,7 @@ const LISTS = [
   { name: 'logs', url: '/logs', region: '#logs-scroll', sorted: 'Time', journal: true, empty: true },
   { name: 'operations', url: '/operations?tab=bulk', region: '#ops-scroll', sorted: 'Common name' },
   { name: 'scheduler', url: '/settings?tab=scheduler', region: '#scheduler-scroll', sorted: 'Task' },
-  { name: 'backups', url: '/settings?tab=backup', region: '#backup-scroll', sorted: 'Created', empty: true },
+  { name: 'backups', url: '/settings?tab=backup', region: '#backup-scroll', sorted: 'Created' },
 ]
 
 // Fixed names, created once per base and reused by every test: a seed per test grew the shared lists without end
@@ -72,7 +72,12 @@ async function seed(api, { journal = false } = {}) {
   }
 }
 
+// The archives of the server: without one, their list is not drawn
+const ARCHIVES = { items: [20, 19].map((day) => ({ filename: `ucm_backup_202611${day}_021500.ucmbkp`, size_bytes: 48_000_000 + day, created_at: `2026-11-${day} 02:15:00 UTC` })),
+  meta: { total: 2, page: 1, pages: 1, per_page: 20 } }
+
 async function open(page, list) {
+  if (list.name === 'backups') await page.route('**/api/v2/system/backups?**', (route) => route.fulfill({ json: { data: ARCHIVES } }))
   await page.goto(list.url)
   await expect(page.locator(`${list.region} thead th`).first()).toBeVisible()
   // The skeleton rows gone: the list is read
@@ -214,6 +219,8 @@ test.describe('the columns at 1600 px', () => {
     await expect(page).toHaveURL(/\/rbac\?sort=users&order=asc$/)
     await page.reload()
     await expect(page.locator('#module-scroll thead th[aria-sort=ascending]')).toHaveText('Users')
+    // The runs are among the first columns to fold: they are there with the room
+    await page.setViewportSize({ width: 1820, height: 1000 })
     await open(page, LISTS.find((l) => l.name === 'scheduler'))
     await page.locator('#scheduler-scroll thead th button[data-sort=runs]').click()
     await expect(page).toHaveURL(/tasks-sort=runs&tasks-order=asc/)

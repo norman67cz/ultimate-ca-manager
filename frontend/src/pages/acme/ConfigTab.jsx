@@ -70,10 +70,9 @@ export function TosPreview({ body }) {
 // (acmeSettings) and the saved settings (saved); every change comes back through updateSetting.
 const FIELDS = ['enabled', 'issuing_ca_id', 'default_profile', 'default_digest', 'revoke_on_renewal', 'allow_private_ips',
   'caa_identifiers', 'caa_enforce', 'dns_persist_enabled']
-const norm = (k, v) => (k === 'allow_private_ips' ? v ?? true : ['enabled', 'revoke_on_renewal', 'caa_enforce', 'dns_persist_enabled'].includes(k) ? !!v
-  : k === 'default_digest' ? v || 'sha256' : v ?? '')
+const norm = (k, v) => (['enabled', 'revoke_on_renewal', 'allow_private_ips', 'caa_enforce', 'dns_persist_enabled'].includes(k) ? !!v : v ?? '')
 
-export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedProfiles = {}, cas, templates = [], updateSetting, onSaveConfig, onReset, saving,
+export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedProfiles = {}, cas, templates = [], templatesWait, templatesDenied = false, updateSetting, onSaveConfig, onReset, saving,
   revokeSuperseded, onRevokeSupersededChange, onToggleRevokeOnRenewal, canWrite }) {
   const { t } = useTranslation()
   const [editOpen, setEditOpen] = useState(false)
@@ -127,7 +126,8 @@ export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedPro
       id: 'server', label: t('acme.acmeServer'), icon: 'refresh', desc: t('acme.aboutAcmeDesc'),
       groups: [{ legend: t('acme.acmeServer'), fields: [
         { key: 'enabled', label: t('acme.enableAcmeServer'), hint: t('acme.enableAcmeServerDesc'), checkbox: true, disabled: off },
-        { key: 'issuing_ca_id', label: t('acme.defaultIssuingCA'), disabled: !acmeSettings.enabled || off,
+        // A saved CA holds its deletion: it can be cleared with the service off
+        { key: 'issuing_ca_id', label: t('acme.defaultIssuingCA'), disabled: off || (!acmeSettings.enabled && !saved.issuing_ca_id),
           hint: unlisted > 0 ? t('cas.notListedForSigning', { count: unlisted }) : undefined,
           options: [['', t('common.acmeSelectCA')], ...withLevels(t, cas, pickerCas(cas, acmeSettings.issuing_ca_id), (ca) => ca.name || ca.common_name).map(ca => [ca.id.toString(), ca.levelLabel])] },
       ] }],
@@ -138,7 +138,8 @@ export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedPro
       groups: [],
       children: (
         <fieldset className="settings-group stacked" aria-label={t('acme.profiles')}>
-          <ProfilesEditor value={acmeSettings.profiles || {}} saved={savedProfiles} onChange={onProfiles} disabled={off} templates={templates} />
+          {templates ? <ProfilesEditor value={acmeSettings.profiles || {}} saved={savedProfiles} onChange={onProfiles} disabled={off} templates={templates} /> : templatesWait}
+          {templatesDenied && <Notice id="acme-templates-denied">{t('acme.templatesDenied')}</Notice>}
           <p className="muted small">{t('acme.profileTemplateHelp')}</p>
           <div className="settings-grid">
             <Field label={t('acme.defaultProfile')} hint={t('acme.defaultProfileDesc')} id="acme-default-profile">
@@ -151,7 +152,7 @@ export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedPro
             </Field>
             <Field label={t('acme.defaultDigest')} hint={t('acme.defaultDigestDesc')} id="acme-default-digest">
               {(p) => (
-                <select {...p} value={acmeSettings.default_digest || 'sha256'} disabled={off || undefined} onChange={(e) => updateSetting('default_digest', e.target.value)}>
+                <select {...p} value={acmeSettings.default_digest} disabled={off || undefined} onChange={(e) => updateSetting('default_digest', e.target.value)}>
                   <option value="sha256">SHA-256</option><option value="sha384">SHA-384</option><option value="sha512">SHA-512</option>
                 </select>
               )}
@@ -217,7 +218,7 @@ export default function ConfigTab({ acmeSettings, saved = acmeSettings, savedPro
               <TosPreview body={tos?.body} />
             </div>
           ) : <p className="muted small">{t('acme.termsOfServiceHelper')}</p>}
-          {canWrite && <div className="copy-url"><Btn icon="settings" write onClick={handleOpenEdit}>{t('common.edit')}</Btn></div>}
+          {canWrite && <div className="copy-url"><Btn icon="edit" write onClick={handleOpenEdit}>{t('common.edit')}</Btn></div>}
         </fieldset>
       ),
     },

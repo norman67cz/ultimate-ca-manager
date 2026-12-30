@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickPanelAction } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 import { notificationSpies } from './pageRenderingSetup.jsx'
 import { acmeService } from '../../services/acme.service'
@@ -12,6 +13,8 @@ vi.mock('../../hooks/usePermission', () => ({
   usePermission: () => ({ hasPermission: () => true, canRead: () => true, canWrite: () => true, canDelete: () => true, isAdmin: () => true }),
 }))
 import ACMEPage from '../ACMEPage'
+import ACMEClientPage from '../ACMEClientPage'
+import './protocolViews'
 
 const ok = (data) => vi.fn().mockResolvedValue({ data })
 const ACCOUNT = { id: 5, account_id: 'acct-5', contact: ['mailto:ops@example.com'], status: 'valid', created_at: '2026-01-01T00:00:00Z' }
@@ -35,7 +38,7 @@ describe('ACME account deactivation', () => {
     render(<MemoryRouter initialEntries={['/acme']}><ACMEPage /></MemoryRouter>)
     fireEvent.click(await screen.findByRole('button', { name: 'acct/acct-5' }))
     await waitFor(() => expect(acmeService.getAccountById).toHaveBeenCalled())
-    fireEvent.click(await screen.findByRole('button', { name: 'acme.disableAccount' }))
+    pickPanelAction(await screen.findByRole('complementary', { name: /atelier.detailOf/ }), 'acme.disableAccount')
     // The mockup's acmeDisableDialog, then no second question
     const dialog = await screen.findByRole('dialog', { name: 'acme.disableTitle' })
     fireEvent.click(within(dialog).getByRole('button', { name: 'acme.disableConfirm' }))
@@ -45,10 +48,9 @@ describe('ACME account deactivation', () => {
 
   it('asks the same question for an account at an upstream ACME CA', async () => {
     acmeService.getCaAccounts = ok([{ id: 9, label: 'Upstream', name: 'Upstream', directory_url: 'https://ca.example/directory', is_registered: true, is_default: true }])
-    render(<MemoryRouter initialEntries={['/acme?tab=upstream']}><ACMEPage /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={['/acme-client?tab=accounts']}><ACMEClientPage /></MemoryRouter>)
     fireEvent.click((await screen.findAllByRole('button', { name: /^acme\.openDetail|^Upstream$|atelier.openDetail/ }))[0])
-    const button = (await screen.findAllByRole('button', { name: /common\.deactivate$/ }))[0]
-    fireEvent.click(button)
+    pickPanelAction(await screen.findByRole('complementary', { name: /atelier.detailOf/ }), 'common.deactivate')
     await waitFor(() => expect(notificationSpies.showConfirm).toHaveBeenCalled())
     expect(notificationSpies.showConfirm.mock.calls[0][1]).toMatchObject({
       title: 'acme.deactivateAccountTitle', confirmText: 'common.deactivateAccount', variant: 'danger',

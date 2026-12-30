@@ -10,6 +10,7 @@ Handles:
 """
 
 import base64
+import json
 import logging
 import secrets
 from typing import List, Dict, Optional, Any
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from flask import has_request_context, request
 from sqlalchemy.exc import IntegrityError
@@ -39,13 +41,22 @@ def _encrypt_prv(raw_pem: str) -> str:
     return encrypt_private_key(base64.b64encode(raw_pem.encode()).decode())
 from .matcher import KeyMatcher
 from utils.foreign_algorithms import comparable_spki
-from utils.cert_issuer import signing_ca_for
+from utils.cert_issuer import signing_ca_candidates, signing_ca_for
 from .validator import ImportValidator, ValidationResult
 from utils import key_algorithms
+from utils.cooperative import give_turn
 from utils.datetime_utils import utc_now
 from utils.key_type import unsignable_csr_key, weak_ca_key_refusal
 
 logger = logging.getLogger(__name__)
+
+# Rows one read, then one insert, takes while the import holds the write lock
+WRITTEN_TOGETHER = 100
+
+
+def _weak_ca_key(key_obj: Optional[ParsedObject]) -> Optional[str]:
+    """``weak_ca_key_refusal`` of a matched key, on its public half: the private one is not read again."""
+    return weak_ca_key_refusal(load_der_public_key(key_obj.spki)) if key_obj else None
 
 
 def _stored_cert(ca):
@@ -200,6 +211,8 @@ class SmartImporter:
         # CAs completed here: (CA, its parent warnings as (position in result.warnings, text), its Deferred)
         self._completed = []
         self._parsed = None
+        # What `_prepare` made before the first write, by id() of the parsed object
+        self._sealed, self._rows = {}, {}
 
     def _parse(self, content, password) -> List[ParsedObject]:
         """The parse of *content*, run once for ``imports_cas`` then ``execute``: each costs key derivations."""
@@ -376,6 +389,9 @@ class SmartImporter:
             # Match keys
             matching = self.matcher.match_all(objects)
             
+            # From the first write to the commit SQLite lets no other writer in: what costs is done before
+            self._prepare(objects, matching, username, import_cas, import_certs, import_csrs)
+
             # Import CAs first (respecting hierarchy)
             if import_cas:
                 self._import_cas(objects, chains, matching, result, desc_prefix, username, skip_duplicates,
@@ -394,8 +410,8 @@ class SmartImporter:
                                            for entry in deferred.audits)
             self._stage_audit()
             # Snapshotted before the commit expires the rows, announced once it holds
-            submitted = [db.session.get(Certificate, cid).to_dict()
-                         for cid in result.imported_ids.get('csrs', [])]
+            submitted = [self._rows[id(o)].to_dict() for o in objects if o.type == ObjectType.CSR] \
+                if import_csrs else []
             db.session.commit()
             committed = True
         except (FipsRestricted, UnreadableCertificate, ParentGone):
@@ -445,6 +461,7 @@ class SmartImporter:
                      for cid in result.imported_ids.get('certificates', []))
         steps.extend((lambda c=csr: emit_csr_submitted(c, actor=username)) for csr in submitted)
         for step in steps:
+            give_turn()
             try:
                 step()
             except Exception as e:  # noqa: BLE001 - the import is committed, the rest is best effort
@@ -477,12 +494,39 @@ class SmartImporter:
         subject_to_refid: Dict[str, str] = {}
         ski_to_refid: Dict[str, str] = {}
         bundle_roots = [o for o in ca_objects if o.is_self_signed and o.ski]
-        from services.import_service import relink_parent_caref  # imported late: import_service imports this package
+        from services.import_service import (  # imported late: import_service imports this package
+            ImportConflict, attach_to_revoke, new_ca_refusal, relink_parent_caref)
 
+        keys = KeyMatcher.keys_by_object(objects, matching)
         for ca_obj in ca_objects:
+            give_turn()
+            cn = self._get_cn(ca_obj)
+            try:
+                left = attach_to_revoke(
+                    x509.load_pem_x509_certificate(ca_obj.raw_pem.encode(), default_backend()), username)
+            except ImportConflict as e:
+                if e.held is not None:
+                    subject_to_refid.setdefault(ca_obj.subject, e.held.refid)
+                    self._note_held(result, ca_obj, e.held)
+                    continue
+                result.warnings.append(f"Skipped cross-certificate: {cn}: {e}")
+                result.warning_details.append({
+                    'code': 'cross_certificate_skipped', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
+                continue
+            if left:
+                target, (row, notes) = left
+                self._attached_cross.append((target, row))
+                if row.revoked:
+                    notes = ['Its issuer has revoked it already', *notes]
+                result.warnings.append('. '.join([f"Attached to CA '{target.descr}': {cn} issued by "
+                                                  f"{self._get_cn(ca_obj, issuer=True)}", *notes]))
+                result.warning_details.append({
+                    'code': 'cross_certificate_attached', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
+                subject_to_refid.setdefault(ca_obj.subject, target.refid)
+                continue
+
             counterpart = self._cross_counterpart(ca_obj, bundle_roots)
             if counterpart is not None:
-                cn = self._get_cn(ca_obj)
                 refid = counterpart or subject_to_refid.get(ca_obj.subject)
                 attached = self._attach_cross(refid, ca_obj, username)
                 if attached is True:
@@ -491,6 +535,8 @@ class SmartImporter:
                         f"(the self-signed {cn} is kept)")
                     result.warning_details.append({
                         'code': 'cross_certificate_attached', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
+                elif isinstance(attached, CA):
+                    self._note_held(result, ca_obj, attached)
                 else:
                     result.warnings.append(
                         f"Skipped cross-certificate: {cn} issued by {self._get_cn(ca_obj, issuer=True)} "
@@ -502,7 +548,7 @@ class SmartImporter:
                 continue
 
             # Before the duplicate check: a CA holding a renewal request has this SKI already
-            completed = self._complete_pending_ca(ca_obj, objects, matching, result, username, labels)
+            completed = self._complete_pending_ca(ca_obj, keys.get(id(ca_obj)), result, username, labels)
             if completed is not None:
                 subject_to_refid[ca_obj.subject] = completed.refid
                 if completed.ski:
@@ -533,24 +579,14 @@ class SmartImporter:
             caref = relink_parent_caref(x509.load_pem_x509_certificate(ca_obj.raw_pem.encode()), None)
 
             # Find matching private key
-            prv = None
-            refused = None
-            for key_idx, cert_idx in matching.get("matched_pairs", []):
-                if objects[cert_idx] == ca_obj:
-                    key_obj = objects[key_idx]
-                    weak = weak_ca_key_refusal(key_obj.raw_pem)
-                    if weak:
-                        refused = weak
-                        break
-                    prv = _encrypt_prv(key_obj.raw_pem)
-                    result.keys_matched += 1
-                    break
-            
+            key_obj = keys.get(id(ca_obj))
+            refused = _weak_ca_key(key_obj)
             if refused:
                 cn = self._get_cn(ca_obj)
                 result.warnings.append(f"Skipped CA '{cn}': {refused}")
                 result.warning_details.append({'code': 'ca_key_refused', 'subject': ca_obj.subject, 'reason': refused})
                 continue
+            prv = self._sealed[id(ca_obj)] if key_obj else None
 
             # Create CA
             refid = secrets.token_hex(8)
@@ -573,9 +609,13 @@ class SmartImporter:
                 created_by=username
             )
             # Deleted after its revocation and imported again: still revoked (#343)
-            from services.ca_service import CAService
-            CAService.apply_persisted_revocation(ca)
-            
+            refused = new_ca_refusal(ca)
+            if refused:
+                result.warnings.append(f"Skipped CA '{self._get_cn(ca_obj)}': {refused}")
+                result.warning_details.append({'code': 'ca_key_refused', 'subject': ca_obj.subject, 'reason': refused})
+                continue
+            result.keys_matched += bool(key_obj)
+
             db.session.add(ca)
             db.session.flush()
             
@@ -610,7 +650,7 @@ class SmartImporter:
         db.session.flush()
         result.unverifiable_parents = parent_confirmation.notices([ca for ca in unlinked if not ca.caref] + proposed)
     
-    def _complete_pending_ca(self, ca_obj, objects, matching, result, username, labels):
+    def _complete_pending_ca(self, ca_obj, key_obj, result, username, labels):
         """The CA waiting here for this certificate, once installed on it (#504); None when no
         CA of the caller's write:cas scope waits for its key, or when the certificate is a
         cross-certificate of a CA already holding one. A refusal refuses the import."""
@@ -632,8 +672,7 @@ class SmartImporter:
         stored = _record_identity(pending)[0] if pending.crt else None
         if stored is not None and refused_as_cross_certificate(pending, stored, cert):
             return None
-        key_obj = next((objects[k] for k, c in matching.get("matched_pairs", []) if objects[c] == ca_obj), None)
-        refused = key_obj is not None and weak_ca_key_refusal(key_obj.raw_pem)
+        refused = _weak_ca_key(key_obj)
         if refused:
             raise _ItemRefused(f"CA '{cn}' not installed on '{pending.descr}': {refused}")
         had_key, waiting_name = pending.has_private_key, pending.descr
@@ -642,7 +681,7 @@ class SmartImporter:
         try:
             _, warnings, _ = install_on_pending_ca(
                 pending, ca_obj.raw_pem.encode(), username,
-                encrypted_prv=_encrypt_prv(key_obj.raw_pem) if key_obj is not None else None,
+                encrypted_prv=self._sealed[id(ca_obj)] if key_obj is not None else None,
                 name=name, description=description, deferred=deferred, refuse_earlier=True)
         except CertificateAlreadyHeld:
             # Installed meanwhile by another request: a duplicate, nothing written, nothing completed
@@ -675,7 +714,8 @@ class SmartImporter:
         return cert is not None and is_self_signed(cert)
 
     def _attach_cross(self, refid, ca_obj, username):
-        """True once *ca_obj* is attached to the CA *refid*; else the reason it was not ('' if unknown)."""
+        """True once *ca_obj* is attached to the CA *refid*; else the CA that has it already, or the
+        reason it was not ('' if unknown)."""
         from services.ca import cross_certs
         target = CA.query.filter_by(refid=refid).first() if refid else None
         if target is None:
@@ -684,9 +724,16 @@ class SmartImporter:
             cert = x509.load_pem_x509_certificate(ca_obj.raw_pem.encode(), default_backend())
             row, _ = cross_certs.attach_certificate(target, cert, username, commit=False)
         except cross_certs.CrossCertError as e:
-            return e.message
+            return e.holder or e.message
         self._attached_cross.append((target, row))
         return True
+
+    def _note_held(self, result, ca_obj, holder):
+        """Report *ca_obj*, a certificate the CA *holder* has already."""
+        result.warnings.append(f"Already held by CA '{holder.descr}': {self._get_cn(ca_obj)} issued by "
+                               f"{self._get_cn(ca_obj, issuer=True)}")
+        result.warning_details.append({
+            'code': 'cross_certificate_held', 'subject': ca_obj.subject, 'issuer': ca_obj.issuer})
 
     def _cross_counterpart(self, ca_obj: ParsedObject, bundle_roots: List[ParsedObject]) -> Optional[str]:
         """Refid (or '') of the self-signed CA whose key *ca_obj* cross-certifies, else None.
@@ -720,106 +767,168 @@ class SmartImporter:
         username: str,
         skip_duplicates: bool
     ):
-        """Import leaf certificates"""
-        
+        """Import leaf certificates: each `WRITTEN_TOGETHER` of them is read, judged, then stored in one insert"""
+        from functools import lru_cache
+        from services.import_service import pending_csrs_by_key
+
         # Get leaf certificates (not CAs)
         cert_objects = [o for o in objects if o.type == ObjectType.CERTIFICATE and not _is_ca_import_target(o)]
         
+        if not cert_objects:
+            return
+        keys = KeyMatcher.keys_by_object(objects, matching)
+        candidates = lru_cache(maxsize=None)(signing_ca_candidates)
+        pending = pending_csrs_by_key()
+        for start in range(0, len(cert_objects), WRITTEN_TOGETHER):
+            give_turn()
+            self._import_certificates_together(cert_objects[start:start + WRITTEN_TOGETHER], keys, candidates,
+                                               pending, result, username, skip_duplicates)
+
+    def _import_certificates_together(self, cert_objects, keys, candidates, pending, result, username, skip_duplicates):
+        """One read of what the serials of *cert_objects* already name, then one insert of the rows to store."""
+        from models import RevokedSerial
+        from services.cert.issued_lookup import apply_persisted_revocation
+        from services.smart_import.validator import find_existing_cert_by_identity
+        from utils.serial_format import canonical_serial
+
+        serials = {canonical_serial(o.serial_number) for o in cert_objects if o.serial_number}
+        by_serial = self._rows_by_serial(serials)
+        recorded = {serial for (serial,) in db.session.query(RevokedSerial.serial_number).filter(
+            RevokedSerial.serial_number.in_(serials)).distinct()}
+
+        stored, new = [], []
         for cert_obj in cert_objects:
+            serial = canonical_serial(cert_obj.serial_number)
+            same_serial = by_serial.setdefault(serial, [])
             # Check duplicate via (serial_number, issuer) + SHA-256 fingerprint (#85)
-            if skip_duplicates:
-                from services.smart_import.validator import find_existing_cert_by_identity
-                existing = find_existing_cert_by_identity(
-                    Certificate, cert_obj.serial_number, cert_obj.issuer, cert_obj.raw_pem
-                )
-                if existing:
-                    result.warnings.append(f"Skipped duplicate certificate: {self._get_cn(cert_obj)}")
-                    continue
-            
+            if skip_duplicates and find_existing_cert_by_identity(
+                    Certificate, cert_obj.serial_number, cert_obj.issuer, cert_obj.raw_pem, same_serial):
+                result.warnings.append(f"Skipped duplicate certificate: {self._get_cn(cert_obj)}")
+                continue
+
             # The issuing CA is the stored one whose key signed it, found by AKI then DN
             caref = None
             try:
-                ca = signing_ca_for(x509.load_pem_x509_certificate(cert_obj.raw_pem.encode()))
+                ca = signing_ca_for(x509.load_pem_x509_certificate(cert_obj.raw_pem.encode()), candidates)
                 caref = ca.refid if ca else None
             except ValueError:
                 pass
-            
+
             # The unique (caref, serial_number) index holds whatever skip_duplicates says
-            if Certificate.stored_under(caref, cert_obj.serial_number):
+            if caref and serial and any(row.caref == caref for row in same_serial):
                 result.warnings.append(f"Skipped certificate {self._get_cn(cert_obj)}: "
                                        f"serial {cert_obj.serial_number} {Certificate.DUPLICATE_SERIAL}")
                 continue
 
-            # Find matching private key
-            prv = None
-            key_pem = None
-            for key_idx, cert_idx in matching.get("matched_pairs", []):
-                if objects[cert_idx] == cert_obj:
-                    key_obj = objects[key_idx]
-                    key_pem = key_obj.raw_pem.encode()
-                    prv = encrypt_private_key(base64.b64encode(key_pem).decode())
-                    result.keys_matched += 1
-                    break
+            key_obj = keys.get(id(cert_obj))
+            result.keys_matched += bool(key_obj)
 
             # A certificate issued elsewhere for a CSR pending here completes
             # that record, which keeps its private key (#341)
-            pending_csr = self._complete_pending_csr(cert_obj, caref, key_pem, username)
-            if pending_csr is not None:
-                if pending_csr.prv and key_pem is None:
+            completed = self._complete_pending_csr(
+                cert_obj, caref, key_obj.raw_pem.encode() if key_obj else None, username, pending)
+            if completed is not None:
+                if completed.prv and key_obj is None:
                     result.keys_matched += 1
-                result.certificates_imported += 1
-                result.imported_ids["certificates"].append(pending_csr.id)
-                # Staged, not committed: it rides the bundle's own commit,
-                # like every other entry this importer writes.
-                self._log_audit("certificate_imported", pending_csr.id,
-                                pending_csr.descr, username)
+                same_serial.append(completed)
+                stored.append(("certificate_imported", completed))
                 result.warnings.append(
                     f"Certificate {self._get_cn(cert_obj)} attached to its pending CSR"
                 )
                 continue
-            
-            # Extract CN for subject_cn
-            cn = self._get_cn(cert_obj)
-            if not cn or cn == "Unknown":
-                cn = cert_obj.san_dns[0] if cert_obj.san_dns else None
-            
-            # Create certificate
-            import json
-            cert = Certificate(
-                refid=secrets.token_urlsafe(16),
-                descr=cn or 'Certificate',
-                caref=caref,
-                crt=base64.b64encode(cert_obj.raw_pem.encode()).decode(),
-                prv=prv,
-                cert_type="server_cert",
-                subject=cert_obj.subject,
-                subject_cn=cn,
-                issuer=cert_obj.issuer,
-                serial_number=cert_obj.serial_number,
-                aki=cert_obj.aki,
-                ski=cert_obj.ski,
-                valid_from=datetime.fromisoformat(cert_obj.not_before.replace('Z', '+00:00')) if cert_obj.not_before else None,
-                valid_to=datetime.fromisoformat(cert_obj.not_after.replace('Z', '+00:00')) if cert_obj.not_after else None,
-                san_dns=json.dumps(cert_obj.san_dns) if cert_obj.san_dns else None,
-                san_ip=json.dumps(cert_obj.san_ip) if cert_obj.san_ip else None,
-                san_email=json.dumps(cert_obj.san_email) if cert_obj.san_email else None,
-                san_uri=json.dumps(cert_obj.san_uri) if cert_obj.san_uri else None,
-                source="import",
-                imported_from="smart_import",
-                created_by=username
-            )
-            from services.cert.issued_lookup import apply_persisted_revocation
-            apply_persisted_revocation(cert)
-            
-            db.session.add(cert)
-            db.session.flush()
-            
+
+            row = self._rows[id(cert_obj)]
+            row.caref = caref
+            if serial in recorded:
+                apply_persisted_revocation(row)
+            same_serial.append(row)
+            new.append(row)
+            stored.append(("import_certificate", row))
+
+        db.session.add_all(new)
+        db.session.flush()
+        for action, row in stored:
             result.certificates_imported += 1
-            result.imported_ids["certificates"].append(cert.id)
-            
-            # Audit log
-            self._log_audit("import_certificate", cert.id, cert.descr, username)
-    
+            result.imported_ids["certificates"].append(row.id)
+            # Staged, not committed: it rides the bundle's own commit
+            self._log_audit(action, row.id, row.descr, username)
+
+    @staticmethod
+    def _rows_by_serial(serials) -> Dict[str, List[Certificate]]:
+        found: Dict[str, List[Certificate]] = {}
+        for row in Certificate.query.filter(Certificate.serial_number.in_(serials)).order_by(Certificate.id):
+            found.setdefault(row.serial_number, []).append(row)
+        return found
+
+    def _prepare(self, objects, matching, username, import_cas, import_certs, import_csrs):
+        """Encrypt the keys and build the rows of the certificates and requests to import, nothing written:
+        the other requests run in between."""
+        self._sealed, self._rows = {}, {}
+        keys = KeyMatcher.keys_by_object(objects, matching)
+        for obj in objects:
+            is_ca = obj.type == ObjectType.CERTIFICATE and _is_ca_import_target(obj)
+            wanted = import_cas if is_ca else {ObjectType.CERTIFICATE: import_certs,
+                                               ObjectType.CSR: import_csrs}.get(obj.type)
+            if not wanted:
+                continue
+            give_turn()
+            key_obj = keys.get(id(obj))
+            prv = self._sealed[id(obj)] = _encrypt_prv(key_obj.raw_pem) if key_obj else None
+            if not is_ca:
+                build = self._certificate_row if obj.type == ObjectType.CERTIFICATE else self._csr_row
+                self._rows[id(obj)] = build(obj, prv, username)
+
+    def _certificate_row(self, cert_obj, prv, username) -> Certificate:
+        """The row of a leaf certificate, its issuing CA left to the write."""
+        # Extract CN for subject_cn
+        cn = self._get_cn(cert_obj)
+        if not cn or cn == "Unknown":
+            cn = cert_obj.san_dns[0] if cert_obj.san_dns else None
+        return Certificate(
+            refid=secrets.token_urlsafe(16),
+            descr=cn or 'Certificate',
+            crt=base64.b64encode(cert_obj.raw_pem.encode()).decode(),
+            prv=prv,
+            cert_type="server_cert",
+            subject=cert_obj.subject,
+            subject_cn=cn,
+            issuer=cert_obj.issuer,
+            serial_number=cert_obj.serial_number,
+            aki=cert_obj.aki,
+            ski=cert_obj.ski,
+            valid_from=datetime.fromisoformat(cert_obj.not_before.replace('Z', '+00:00')) if cert_obj.not_before else None,
+            valid_to=datetime.fromisoformat(cert_obj.not_after.replace('Z', '+00:00')) if cert_obj.not_after else None,
+            san_dns=json.dumps(cert_obj.san_dns) if cert_obj.san_dns else None,
+            san_ip=json.dumps(cert_obj.san_ip) if cert_obj.san_ip else None,
+            san_email=json.dumps(cert_obj.san_email) if cert_obj.san_email else None,
+            san_uri=json.dumps(cert_obj.san_uri) if cert_obj.san_uri else None,
+            source="import",
+            imported_from="smart_import",
+            created_by=username
+        )
+
+    def _csr_row(self, csr_obj, prv, username) -> Certificate:
+        """The row of a request, without a certificate."""
+        cn = self._get_cn(csr_obj)
+        if not cn or cn == "Unknown":
+            cn = csr_obj.san_dns[0] if csr_obj.san_dns else "CSR"
+        return Certificate(
+            refid=secrets.token_urlsafe(16),
+            descr=cn,
+            csr=base64.b64encode(csr_obj.raw_pem.encode()).decode(),
+            prv=prv,
+            cert_type="server_cert",
+            subject=csr_obj.subject,
+            subject_cn=cn,
+            san_dns=json.dumps(csr_obj.san_dns) if csr_obj.san_dns else None,
+            san_ip=json.dumps(csr_obj.san_ip) if csr_obj.san_ip else None,
+            san_email=json.dumps(csr_obj.san_email) if csr_obj.san_email else None,
+            san_uri=json.dumps(csr_obj.san_uri) if csr_obj.san_uri else None,
+            source="import",
+            imported_from="smart_import",
+            created_by=username
+        )
+
     def _import_csrs(
         self,
         objects: List[ParsedObject],
@@ -829,53 +938,23 @@ class SmartImporter:
         username: str
     ):
         """Import CSRs"""
-        
         csr_objects = [o for o in objects if o.type == ObjectType.CSR]
-        
-        for csr_obj in csr_objects:
-            cn = self._get_cn(csr_obj)
-            if not cn or cn == "Unknown":
-                cn = csr_obj.san_dns[0] if csr_obj.san_dns else "CSR"
-            
-            # Find matching private key
-            prv = None
-            for csr_idx, key_idx in matching.get("csr_key_pairs", []):
-                if objects[csr_idx] == csr_obj:
-                    key_obj = objects[key_idx]
-                    prv = _encrypt_prv(key_obj.raw_pem)
-                    result.keys_matched += 1
-                    break
-            
-            # Create certificate entry for CSR (without crt)
-            import json
-            cert = Certificate(
-                refid=secrets.token_urlsafe(16),
-                descr=cn,
-                csr=base64.b64encode(csr_obj.raw_pem.encode()).decode(),
-                prv=prv,
-                cert_type="server_cert",
-                subject=csr_obj.subject,
-                subject_cn=cn,
-                san_dns=json.dumps(csr_obj.san_dns) if csr_obj.san_dns else None,
-                san_ip=json.dumps(csr_obj.san_ip) if csr_obj.san_ip else None,
-                san_email=json.dumps(csr_obj.san_email) if csr_obj.san_email else None,
-                san_uri=json.dumps(csr_obj.san_uri) if csr_obj.san_uri else None,
-                source="import",
-                imported_from="smart_import",
-                created_by=username
-            )
-            
-            db.session.add(cert)
+        keys = KeyMatcher.keys_by_object(objects, matching)
+        for start in range(0, len(csr_objects), WRITTEN_TOGETHER):
+            give_turn()
+            together = csr_objects[start:start + WRITTEN_TOGETHER]
+            rows = [self._rows[id(o)] for o in together]
+            db.session.add_all(rows)
             db.session.flush()
-            
-            result.csrs_imported += 1
-            result.imported_ids["csrs"].append(cert.id)
-            
-            # Audit log
-            self._log_audit("import_csr", cert.id, cert.descr, username)
-    
-    def _complete_pending_csr(self, cert_obj: ParsedObject, caref, key_pem, username: str):
-        """The pending CSR record this certificate completes, or None."""
+            result.keys_matched += sum(id(o) in keys for o in together)
+            result.csrs_imported += len(rows)
+            for row in rows:
+                result.imported_ids["csrs"].append(row.id)
+                self._log_audit("import_csr", row.id, row.descr, username)
+
+    def _complete_pending_csr(self, cert_obj: ParsedObject, caref, key_pem, username: str, waiting: Dict):
+        """The pending CSR record this certificate completes, or None; it leaves *waiting*
+        (``pending_csrs_by_key``)."""
         from cryptography import x509
         from cryptography.hazmat.backends import default_backend
         from services.import_service import find_pending_csr_for_certificate
@@ -884,9 +963,12 @@ class SmartImporter:
             cert = x509.load_pem_x509_certificate(cert_obj.raw_pem.encode(), default_backend())
         except Exception:
             return None
-        pending = find_pending_csr_for_certificate(cert)
+        pending = find_pending_csr_for_certificate(cert, waiting)
         if pending is None:
             return None
+        for records in waiting.values():
+            if pending in records:
+                records.remove(pending)
         # The caller commits the whole bundle at once
         return CertificateService.complete_external_csr(
             pending, cert, cert_obj.raw_pem.encode(),
@@ -920,8 +1002,9 @@ class SmartImporter:
         ))
 
     def _stage_audit(self):
-        from services.audit.staging import stage_audit_entry
+        from services.audit.staging import stage_audit_entries
 
         pending, self._pending_audit = self._pending_audit, []
-        for fields in pending:
-            stage_audit_entry(**fields)
+        for start in range(0, len(pending), WRITTEN_TOGETHER):
+            give_turn()
+            stage_audit_entries(pending[start:start + WRITTEN_TOGETHER])

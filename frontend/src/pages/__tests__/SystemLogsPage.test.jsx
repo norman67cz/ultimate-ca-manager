@@ -69,6 +69,11 @@ describe('SystemLogsPage', () => {
   })
   afterEach(() => vi.useRealTimers())
 
+  it('bears its own name, as each page behind a tab', async () => {
+    await renderPage()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('common.systemLogs')
+  })
+
   it('heads the table with the column names', async () => {
     await renderPage()
     // the first column holds the page's checkbox
@@ -126,7 +131,6 @@ describe('SystemLogsPage', () => {
     expect(stats).toContain('logs.errorCount {"count":"6"}')        // ERROR + CRITICAL
     expect(stats).toContain('logs.warningCount {"count":"13"}')
     expect(stats).toContain('logs.componentCount {"count":"2"}')
-    expect(document.querySelector('.page-head .total').textContent).toBe('logs.unit {"count":1193}')
   })
 
   it('asks the server for the application log, INFO and 200 lines by default', async () => {

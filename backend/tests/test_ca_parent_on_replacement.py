@@ -10,7 +10,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from models import CA, db
+from models import CA, CAPreviousCertificate, db
 from tests.conftest import get_json
 from tests.test_ca_parent_confirmation import _audits, _gost_pem, _import, _later, _rsa_pem, _serial, _tag
 
@@ -24,6 +24,7 @@ def made(app):
     yield ids
     with app.app_context():
         for ca_id in sorted(ids, reverse=True):
+            CAPreviousCertificate.query.filter_by(ca_id=ca_id).delete()
             CA.query.filter_by(id=ca_id).delete()
         db.session.commit()
 
@@ -134,7 +135,8 @@ def test_a_renewal_by_the_same_parent_keeps_the_link(app, auth_client, linked, r
 
 def test_a_renewal_by_the_parent_under_its_new_key_keeps_the_link(app, auth_client, linked):
     w, new_root_key = linked, _key()
-    rekeyed = _import(auth_client, _rsa_pem(w['root_cn'], new_root_key, serial=_serial()), cross_mode='replace')
+    rekeyed = _import(auth_client, _rsa_pem(w['root_cn'], new_root_key, serial=_serial()), cross_mode='replace',
+                      replace_key='true')
     assert rekeyed['id'] == w['root']['id']
     _import(auth_client, _rsa_pem(w['cn'], w['key'], w['root_cn'], new_root_key, serial=_serial()),
             cross_mode='replace')
@@ -392,7 +394,8 @@ def rekeyed(app, auth_client, made):
     child = _import(auth_client, pem(make_cert(cn, key, root_cn, old_key)) + _key_pem(key))
     made.append(child['id'])
     assert child['caref'] == root['refid']
-    assert _import(auth_client, pem(make_cert(root_cn, _key())), cross_mode='replace')['id'] == root['id']
+    assert _import(auth_client, pem(make_cert(root_cn, _key())), cross_mode='replace',
+                   replace_key='true')['id'] == root['id']
     return root, child
 
 
@@ -400,7 +403,7 @@ def _revoke_by_flag(app, ca_id):
     """Revoked as a restore without the parent's revocation record leaves it: the flag alone."""
     with app.app_context():
         ca = db.session.get(CA, ca_id)
-        ca.revoked, ca.revoked_at, ca.revoke_reason = True, dt.datetime(2026, 2, 1), 'keyCompromise'
+        ca.revoked, ca.revoked_at, ca.revoke_reason = True, dt.datetime(2026, 2, 1), 'superseded'
         db.session.commit()
 
 
@@ -502,7 +505,7 @@ def _case_re_keyed(app, auth_client, made):
     key = _key()
     child = _import(auth_client, pem(make_cert(f'Tbl Rekey Child {tag}', key, f'Tbl Rekey {tag}', old_key)))
     made.append(child['id'])
-    _import(auth_client, pem(make_cert(f'Tbl Rekey {tag}', _key())), cross_mode='replace')
+    _import(auth_client, pem(make_cert(f'Tbl Rekey {tag}', _key())), cross_mode='replace', replace_key='true')
     return child['id'], root['refid'], lambda: pem(make_cert(
         f'Tbl Rekey Child {tag}', key, f'Tbl Rekey {tag}', old_key, not_before=dt.datetime.now(dt.timezone.utc)))
 

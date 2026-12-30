@@ -1,8 +1,13 @@
 CERT_EXPIRING = 'cert_expiring'
+CA_EXPIRING = 'ca_expiring'
 CERT_ISSUED = 'cert_issued'
 CERT_REVOKED = 'cert_revoked'
 CRL_EXPIRING = 'crl_expiring'
 CA_CREATED = 'ca_created'
 SECURITY_ALERT = 'security_alert'
 PASSWORD_CHANGED = 'password_changed'
+# What UCM gave up on: written to the expiry recipients unless a row names others (recipients.py)
+DEPLOY_FAILED = 'deploy_failed'
+ACME_RENEWAL_FAILED = 'acme_renewal_failed'
+AUTO_RENEWAL = 'auto_renewal'
 DAILY_DIGEST = 'daily_digest'

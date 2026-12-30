@@ -7,6 +7,7 @@ from flask import request, current_app, Response
 from auth.unified import require_auth
 from config.settings import Config
 from utils.response import success_response, error_response
+from utils.request_fields import CHECKED, Body, accepts
 from utils.trusted_proxy import client_ip
 from models import CA, Certificate, db
 from services.audit_service import AuditService
@@ -613,12 +614,18 @@ def get_rate_limit_config():
 
 @bp.route('/api/v2/system/security/rate-limit', methods=['PUT'])
 @require_auth(['admin:system'])
+@accepts(Body({'enabled': CHECKED, 'custom_limits': CHECKED, 'whitelist_add': CHECKED, 'whitelist_remove': CHECKED},
+              read_only=('config', 'stats')))
 def update_rate_limit_config():
     """Update rate limiting configuration"""
     try:
         data = request.get_json() or {}
         from security.rate_limiter import RateLimitConfig
         invalid = RateLimitConfig.validate_update(data)
+        # The GET nests under config what is set at the top level: sent back as read, or refused
+        if not invalid and 'config' in data and not RateLimitConfig.is_current(data['config']):
+            invalid = ('config is read-only and differs from the current one: send enabled, custom_limits, '
+                       'whitelist_add or whitelist_remove outside it')
         if invalid:
             return error_response(invalid, 400)
 

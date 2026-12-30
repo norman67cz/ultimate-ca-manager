@@ -1,4 +1,6 @@
-"""In a merge, a row revoked here stays revoked: the archive may only revoke more.
+"""In a merge, a row revoked here stays revoked: the archive may only revoke more. A revoked
+cross-certificate stays so in a replacement too: it is an entry of its issuer's CRL. So does a
+revoked SSH certificate, an entry of its CA's KRL.
 
 X.509 certificates and CAs keep theirs in restore_core (`_kept_revocation`, with the hold
 rules). Every other table restored in a merge whose rows reach a final state is here: the
@@ -27,6 +29,7 @@ KEPT_STATES = {
     # cross_certs.revoke: no hold for a cross-certificate, and it is no longer served
     'ca_cross_certificates': (lambda row: bool(row.revoked),
                               ('revoked', 'revoked_at', 'revoke_reason'), {'served': False}),
+    'ca_previous_certificates': (lambda row: bool(row.revoked), ('revoked', 'revoked_at', 'revoke_reason'), {}),
     'api_keys': (lambda row: row.is_active is False, ('is_active',), {}),
     'auth_certificates': (lambda row: row.enabled is False, ('enabled',), {}),
     # RFC 8555 §7.3.6: a deactivated account is never reactivated; 'revoked' is the server's
@@ -51,10 +54,14 @@ KEPT_STATES = {
 }
 
 
+# Kept by a replacement as well: restore/revocations.py keeps the issuer's record or the KRL line beside them
+KEPT_IN_BOTH_MODES = ('ca_cross_certificates', 'ca_previous_certificates', 'ssh_certificates')
+
+
 def held_here(section_name: str, row: Any, merging: bool) -> Optional[Dict[str, Any]]:
-    """The revoked state *row* holds here, to put back after a merge applies the archive."""
+    """The revoked state *row* holds here, to put back once the archive is applied."""
     entry = KEPT_STATES.get(section_name)
-    if not merging or entry is None or row is None:
+    if entry is None or row is None or not (merging or section_name in KEPT_IN_BOTH_MODES):
         return None
     revoked, columns, implied = entry
     if not revoked(row):

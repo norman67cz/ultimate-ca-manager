@@ -1,4 +1,4 @@
-/** The shell around the page: bar, status bar, search entries, help, and the overlays it keeps mounted. */
+/** The shell around the page: side menu, bar, search entries, help, and the overlays it keeps mounted. */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { lazy, Suspense } from 'react'
 import { render, screen, within, act, waitFor, cleanup } from '@testing-library/react'
@@ -27,7 +27,7 @@ vi.mock('../../../services', () => ({
   settingsService: { getExpiryAlerts: vi.fn().mockResolvedValue({ data: {} }) },
   acmeService: {}, crlService: {},
 }))
-vi.mock('../../../services/dashboard.service', () => ({ dashboardService: { getQueue: vi.fn().mockResolvedValue({ data: { items: [] } }) } }))
+vi.mock('../../../services/overview.service', () => ({ overviewService: { getQueue: vi.fn().mockResolvedValue({ data: { items: [] } }) } }))
 vi.mock('../../../services/audit.service', () => ({ default: { getLogs: vi.fn().mockResolvedValue({ data: [] }) } }))
 vi.mock('../../CommandPalette', async () => {
   const actual = await vi.importActual('../../CommandPalette')
@@ -47,6 +47,7 @@ vi.mock('../../KofiSupportCard', () => ({ KofiSupportCard: () => <div data-testi
 
 import { AppShell } from '../../AppShell'
 import { helpContent } from '../../../data/helpContent'
+import { guideChapter } from '../../../navigation/guide'
 import { Zone } from '../../atelier/Zone'
 import { resetHealthForTests } from '../health'
 import { InspectorProvider, useInspector } from '../../../contexts/InspectorContext'
@@ -69,8 +70,8 @@ function setup(path = '/') {
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route element={<AppShell />}>
-            <Route path="/zone" element={<Zone><h1>zone body</h1></Zone>} />
-            <Route path="*" element={<p>page body <button type="button" className="lv-btn is-primary">Issue</button></p>} />
+            <Route path="/zone" element={<Zone><h1>zone body</h1><button type="button">zone action</button></Zone>} />
+            <Route path="*" element={<p>page body <button type="button" className="btn primary" data-write="">Issue</button></p>} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -97,6 +98,15 @@ describe('AppShell', () => {
     // A page drawn outside the mockup's zones has no #main: the skip link falls back to the page slot
     expect(document.getElementById('shell-page')).toHaveFocus()
     expect(document.getElementById('shell-page')).toContainElement(screen.getByText(/page body/))
+  })
+
+  it('leads into a zone, whose first control takes the next Tab', async () => {
+    const user = setup('/zone')
+    await user.tab()
+    await user.keyboard('{Enter}')
+    expect(document.getElementById('main')).toHaveFocus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'zone action' })).toHaveFocus()
   })
 
   it('names the page in the tab title and paints the browser chrome with the theme background', async () => {
@@ -159,13 +169,12 @@ describe('AppShell', () => {
     expect(screen.getByRole('button', { name: 'Issue' })).toHaveAttribute('aria-describedby', 'failover-note')
   })
 
-  it('renders the bar, the page and the status bar, and no sidebar', async () => {
+  it('renders the menu with the version in its foot, the bar and the page, and no bar under it', async () => {
     setup('/certificates')
     expect(screen.getByRole('banner')).toBeInTheDocument()
     expect(screen.getByText('page body')).toBeInTheDocument()
     expect(await screen.findByText(/shell\.version/)).toBeInTheDocument()
-    expect(screen.getByRole('contentinfo')).toBeInTheDocument()
-    expect(screen.queryByText('Certificate Manager')).toBeNull()
+    expect(screen.queryByRole('contentinfo')).toBeNull()
   })
 
   it('keeps the overlays mounted', () => {
@@ -206,6 +215,12 @@ describe('AppShell', () => {
 
   // The mockup's help(): its wide modal() with the sections in a .help-grid, not a floating window
   const helpDialog = () => screen.queryByTestId('help-dialog')
+  it.each([['/windows', 'windows'], ['/deployment', 'deployment']])('has the help button of %s on its own chapter', async (path, chapter) => {
+    const user = setup(path)
+    await user.click(screen.getByRole('button', { name: 'common.help' }))
+    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(guideChapter(chapter).labelKey)
+  })
+
   it('opens the help of the current page in the wide dialog with ?, closes it with ? and Back to the console', async () => {
     const user = setup('/certificates')
     expect(helpDialog()).toBeNull()
@@ -213,7 +228,7 @@ describe('AppShell', () => {
     const dialog = helpDialog()
     expect(dialog.tagName).toBe('DIALOG')
     expect(dialog).toHaveClass('wide')
-    expect(within(dialog).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.certificates.title)
+    expect(within(dialog).getByRole('heading', { level: 2 })).toHaveTextContent('shell.bar.certificates')
     expect(dialog.querySelector('.help-grid section h3')).toBeTruthy()
     expect(document.querySelector('.fixed')).toBeNull()
     await user.keyboard('?')
@@ -223,65 +238,73 @@ describe('AppShell', () => {
     expect(helpDialog()).toBeNull()
   })
 
-  it('opens the navigation help from the Modules menu, then returns to the page help', async () => {
-    const user = setup('/certificates')
-    await user.click(screen.getByRole('button', { name: /shell\.modules$/ }))
-    await user.click(screen.getByRole('button', { name: /shell\.navHelp/ }))
-    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.navigation.title)
-    await user.keyboard('?')
-    expect(helpDialog()).toBeNull()
-    await user.keyboard('?')
-    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.certificates.title)
-  })
-
   it('opens the help of the page from the palette, the way to it on a phone', async () => {
     const user = setup('/certificates')
     await user.click(screen.getByRole('button', { name: 'shell.search' }))
     await user.click(screen.getByRole('button', { name: 'palette help' }))
     expect(screen.getByTestId('palette')).toHaveAttribute('data-open', 'false')
-    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.certificates.title)
+    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent('shell.bar.certificates')
   })
 
   // The system logs have a guide chapter: the bar gives its help as on every documented page
   it('gives the system logs their help in the bar', async () => {
     const user = setup('/logs')
     await user.click(screen.getByRole('button', { name: 'common.help' }))
-    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.systemLogs.title)
+    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent('common.systemLogs')
   })
 
-  // Under 1000 px the bar's help button is hidden: the account menu carries the page's help
-  it('opens the help of the page from the account menu', async () => {
-    const user = setup('/certificates')
-    await user.click(document.getElementById('user-button'))
-    await user.click(screen.getByRole('button', { name: 'commandPalette.pageHelp' }))
-    expect(document.getElementById('user-menu')).toHaveAttribute('hidden')
-    expect(within(helpDialog()).getByRole('heading', { level: 2 })).toHaveTextContent(helpContent.certificates.title)
-  })
-
-  it('marks the module of the URL current in the bar', () => {
+  it('marks the module of the URL current in the menu', () => {
     setup('/certificates/12')
     const nav = screen.getByRole('navigation', { name: 'shell.mainNav' })
     const current = within(nav).getAllByRole('link').filter(a => a.getAttribute('aria-current') === 'page')
     expect(current.map(a => a.getAttribute('data-module'))).toEqual(['certificates'])
   })
 
-  it('is the mockup\'s frame: the masthead, the stage, the status bar, the bars under the scope of its rules', () => {
+  it('frames the page with the menu and the bar, under the scope of their rules, the page out of it', () => {
     setup('/certificates')
     const app = document.querySelector('.shell-app')
-    const bar = screen.getByRole('contentinfo')
+    const menu = document.getElementById('side-menu')
     const masthead = screen.getByRole('banner')
     const main = document.querySelector('.shell-main')
-    expect(masthead).toHaveClass('masthead')
-    expect(bar).toHaveClass('statusbar')
-    // Each bar in a scope of no box of its own; the page slot outside any scope (a page brings its own)
-    for (const el of [masthead, bar]) expect(el.parentElement).toHaveClass('atl', 'atl-island')
+    // Menu and bar in a scope of no box of its own; the page slot outside any scope (a page brings its own)
+    for (const el of [menu, masthead]) expect(el.parentElement).toHaveClass('atl', 'atl-island')
     expect(main.parentElement).toBe(app)
     expect(main.closest('.atl')).toBeNull()
     expect(main).toContainElement(screen.getByText('page body'))
-    expect(main).not.toContainElement(bar)
-    // The order of the mockup: masthead, its session banner and notification panel slots, the stage, the status bar
-    const order = [masthead, document.getElementById('session-banner-slot'), document.getElementById('notif-slot'), main, bar]
+    // In the tab order: the menu, the bar, its session banner and notification slots, the page
+    const order = [menu, masthead, document.getElementById('session-banner-slot'), document.getElementById('notif-slot'), main]
     for (let i = 1; i < order.length; i++) expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('on a phone keeps the menu in a drawer, opened from the bar', async () => {
+    vi.stubGlobal('matchMedia', (q) => ({ matches: 390 <= Number(q.match(/(\d+)px/)?.[1]), addEventListener() {}, removeEventListener() {} }))
+    const user = setup('/certificates')
+    expect(document.getElementById('side-menu')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'shell.menu.open' }))
+    await user.click(within(screen.getByTestId('menu-drawer')).getByRole('link', { name: 'common.acmeServer' }))
+    expect(screen.queryByTestId('menu-drawer')).toBeNull()
+    await waitFor(() => expect(document.title).toBe('common.acmeServer · UCM'))
+    vi.unstubAllGlobals()
+  })
+
+  it('gives a page the tabs of the pages that share its entry, by address and by view', async () => {
+    setup('/zone-tabs')
+    expect(document.querySelector('.page-tabs')).toBeNull()
+    cleanup()
+    const { PageHead } = await import('../../atelier')
+    const at = (path) => {
+      render(
+        <InspectorProvider><MemoryRouter initialEntries={[path]}><Routes><Route element={<AppShell />}>
+          <Route path="*" element={<PageHead title="head" />} />
+        </Route></Routes></MemoryRouter></InspectorProvider>,
+      )
+      return [...screen.getByRole('navigation', { name: 'shell.moduleLabel.users' }).querySelectorAll('a')].map((a) => [a.getAttribute('href'), a.getAttribute('aria-current')])
+    }
+    expect(at('/users')).toEqual([['/users', 'page'], ['/users?tab=groups', null], ['/rbac', null]])
+    cleanup()
+    expect(at('/users?tab=groups')).toEqual([['/users', null], ['/users?tab=groups', 'page'], ['/rbac', null]])
+    cleanup()
+    expect(at('/rbac')).toEqual([['/users', null], ['/users?tab=groups', null], ['/rbac', 'page']])
   })
 
   it('draws no dock of its own: an open object belongs to the dock its zone draws', () => {
@@ -295,14 +318,12 @@ describe('AppShell', () => {
     act(() => inspector.closeAll())
   })
 
-  it.each(['/certificates', '/'])('has one bottom bar on %s', (path) => {
+  it.each(['/certificates', '/'])('holds the banners, then the page, on %s', (path) => {
     setup(path)
     const content = document.querySelector('.shell-content')
     // The banners' place draws nothing in the nominal state: an empty stage, then the page
     expect([...content.children].map(c => c.className)).toEqual(['atl atl-island', 'shell-page'])
     expect(content.querySelector('.shell-banners').textContent).toBe('')
-    // The notification panel's own foot is not a bar of the page
-    expect(document.querySelectorAll('footer:not(.notif-foot)')).toHaveLength(1)
     expect(screen.queryByText(/^windows\./)).toBeNull()
   })
 })
@@ -326,7 +347,7 @@ describe('a page whose code is still loading', () => {
     )
     expect(screen.queryByText('application loader')).toBeNull()
     expect(screen.getByRole('banner')).toBeVisible()
-    expect(screen.getByRole('contentinfo')).toBeVisible()
+    expect(document.getElementById('side-menu')).toBeVisible()
     const wait = within(document.getElementById('shell-page')).getByRole('status', { name: 'common.loading' })
     expect(wait).toBeVisible()
     await act(async () => { arrive() })
@@ -353,7 +374,7 @@ describe('following a link to a page whose code is still loading', () => {
       </InspectorProvider>
     )
     expect(await screen.findByText('certificates page')).toBeVisible()
-    const activity = () => document.querySelector('.main-nav a[data-module="audit"]')
+    const activity = () => document.querySelector('.side-menu a[data-module="audit"]')
     const before = document.title
     await user.click(activity())
     await waitFor(() => expect(activity()).toHaveAttribute('aria-current', 'page'))
@@ -362,7 +383,7 @@ describe('following a link to a page whose code is still loading', () => {
     expect(wait).toBeVisible()
     expect(screen.queryByText('certificates page')).toBeNull()
     expect(screen.getByRole('banner')).toBeVisible()
-    expect(screen.getByRole('contentinfo')).toBeVisible()
+    expect(document.getElementById('side-menu')).toBeVisible()
     await act(async () => { arrive() })
     expect(await screen.findByText('activity page')).toBeVisible()
     expect(screen.queryByRole('status', { name: 'common.loading' })).toBeNull()

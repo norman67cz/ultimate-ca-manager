@@ -10,6 +10,8 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 from models import db, CA, Certificate
+from models.ca import cached_scope
+from services.ca.ca_signing import CAOfflineError
 from services.cert.unique_subject import (SubjectTaken, audit_override, refuse_taken_subject,
                                           successor_holder)
 from utils.ca_serial_counter import (
@@ -17,7 +19,7 @@ from utils.ca_serial_counter import (
     rollback_unless_serial_collision)
 from services.file_regen_service import mirror_private_key
 from services.trust_store import TrustStoreService
-from utils.dn_parse import subject_common_name
+from utils.dn_parse import most_specific_common_name
 from utils.request_names import RequestRejected
 from utils.file_naming import cert_cert_path, cert_key_path, cert_csr_path, ca_cert_path, ca_key_path
 
@@ -93,6 +95,10 @@ def _related_signer(cert_id):
     key = serialization.load_pem_private_key(
         load_pem_bytes(row.prv, context=f'certificate {row.id}'), password=None)
     return row, cert, key
+
+
+class CSRGone(ValueError):
+    """The CSR was deleted while it was being signed."""
 
 
 class CSRMixin:
@@ -214,9 +220,10 @@ class CSRMixin:
         return certificate
 
     @staticmethod
+    @cached_scope
     @retry_on_serial_collision
     def sign_csr(
-        cert_id: int,
+        cert_id: Optional[int],
         caref: str,
         cert_type: str = 'server_cert',
         validity_days: int = 397,
@@ -239,6 +246,7 @@ class CSRMixin:
         validity_seconds: int = None,
         no_expiry: bool = False,
         posed_names=None,
+        new_row=None,
     ) -> Certificate:
         """
         Sign a CSR with a CA
@@ -272,12 +280,14 @@ class CSRMixin:
             validity_seconds: the exact duration (#477), which wins over validity_days
             posed_names: ``(subject, SAN entries)`` UCM sets itself: the CSR then gives its
                 public key and nothing else (ACME device attestation)
+            new_row: with *cert_id* None, makes the row that holds the CSR; it is stored once
+                signed only, so nothing written keeps the database during the signature
 
         Returns:
             Updated Certificate with signed cert (or new CA record for intermediate_ca)
         """
         # Get certificate with CSR
-        certificate = db.session.get(Certificate, cert_id)
+        certificate = new_row() if new_row is not None else db.session.get(Certificate, cert_id)
         if not certificate:
             raise ValueError("Certificate not found")
 
@@ -440,9 +450,7 @@ class CSRMixin:
         # Extract subject and SANs
         subject_str = cert.subject.rfc4514_string() if cert.subject else None
 
-        # From the subject OBJECT -- see utils.dn_parse.subject_common_name for
-        # why splitting rfc4514_string() picked the WRONG commonName.
-        cn_value = subject_common_name(cert.subject)
+        cn_value = most_specific_common_name(cert.subject)
 
         # Extract SANs
         san_dns_list = []
@@ -466,8 +474,10 @@ class CSRMixin:
         if not cn_value and certificate.descr:
             cn_value = certificate.descr
 
-        # Update certificate record
-        certificate.caref = caref
+        if new_row is not None:
+            db.session.add(certificate)
+            db.session.flush()
+            cert_id = certificate.id
         # Only the request that still sees the row unsigned may store the
         # certificate: two workers signing the same CSR would otherwise both
         # issue, the second overwriting the first's certificate
@@ -478,7 +488,10 @@ class CSRMixin:
                  synchronize_session=False)
         if claimed != 1:
             db.session.rollback()
+            if db.session.query(Certificate.id).filter(Certificate.id == cert_id).first() is None:
+                raise CSRGone('The CSR was deleted meanwhile')
             raise ValueError('CSR was signed by another request')
+        certificate.caref = caref
         certificate.crt = base64.b64encode(cert_pem).decode('utf-8')
         certificate.cert_type = cert_type
         certificate.descr = settle_csr_descr(certificate.descr, cn_value)
@@ -591,6 +604,10 @@ class CSRMixin:
             db.session.commit()
         except SubjectTaken:
             raise
+        except CAOfflineError as e:
+            db.session.rollback()
+            logger.warning(f"Signed CSR {cert_id} not stored: {e}")
+            raise
         except Exception as _commit_err:
             rollback_unless_serial_collision(_commit_err)
             log_commit_failure(logger, "Storing the signed CSR failed", _commit_err)
@@ -608,7 +625,8 @@ class CSRMixin:
         # Audit log with centralized service
         from services.audit_service import AuditService
         if new_ca:
-            AuditService.log_ca('ca_created', new_ca, f'Intermediate CA created from signed CSR: {new_ca.descr}')
+            AuditService.log_ca('ca_created', new_ca, f'Intermediate CA created from signed CSR: {new_ca.descr}, '
+                                f'CA: {ca.id} ({ca.descr}), serial: {new_ca.serial_number}')
             # Save CA cert file
             ca_path = ca_cert_path(new_ca)
             with open(ca_path, 'wb') as f:
@@ -622,7 +640,8 @@ class CSRMixin:
             emit_ca_created(new_ca.to_dict(), actor=username)
             return new_ca
         else:
-            AuditService.log_certificate('csr_signed', certificate, f'Signed CSR: {certificate.descr}')
+            AuditService.log_certificate('csr_signed', certificate, f'Signed CSR: {certificate.descr}, '
+                                         f'CA: {ca.id}, serial: {certificate.serial_number}')
             # Save signed certificate
             cert_path = cert_cert_path(certificate)
             with open(cert_path, 'wb') as f:
@@ -662,7 +681,7 @@ class CSRMixin:
         if _spki_der(csr_obj.public_key()) != _spki_der(cert.public_key()):
             raise ValueError("Certificate public key does not match the CSR")
 
-        cn_value = subject_common_name(cert.subject)
+        cn_value = most_specific_common_name(cert.subject)
 
         san_dns_list, san_ip_list, san_email_list, san_uri_list = [], [], [], []
         try:

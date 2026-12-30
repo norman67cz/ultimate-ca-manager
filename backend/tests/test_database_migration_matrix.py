@@ -191,6 +191,32 @@ class TestTheMatrix:
         # plan copied, and the plan is what the statistics report.
         assert source_tables - set(stats['tables']) <= {'alembic_version'}
 
+    @pytest.mark.parametrize('target', ['sqlite', pytest.param('postgresql', marks=_needs_pg)])
+    def test_dates_shifted_on_a_former_postgresql_are_not_carried_over(self, app, create_ca, target, request):
+        """The source came from a PostgreSQL outside UTC: its registry says the dates were checked, on SQLite."""
+        from datetime import timedelta
+        from models import CA
+        url = request.getfixturevalue('sqlite_target' if target == 'sqlite' else 'pg_target')
+        ca = create_ca(cn='Matrix Shifted CA')
+        with app.app_context():
+            row = db.session.get(CA, ca['id'])
+            true = row.valid_from, row.valid_to
+            row.valid_from, row.valid_to = (at + timedelta(hours=1) for at in true)
+            db.session.commit()
+            try:
+                ok, message, stats = migration.migrate_data(url)
+            finally:
+                row.valid_from, row.valid_to = true
+                db.session.commit()
+            assert ok is True, message
+            assert stats['dates_corrected']['certificate_authorities'] == 1
+            engine = create_engine(url)
+            try:
+                with engine.connect() as conn:
+                    assert tuple(conn.execute(db.select(CA.valid_from, CA.valid_to).where(CA.id == ca['id'])).one()) == true
+            finally:
+                engine.dispose()
+
     @_needs_pg
     def test_sqlite_to_postgresql(self, app, create_ca, pg_target):
         create_ca(cn='Matrix To PostgreSQL CA')
@@ -202,6 +228,35 @@ class TestTheMatrix:
         assert stats['rows_migrated'] > 0
         copied = _counts(pg_target, ['users', 'certificate_authorities'])
         assert copied['users'] == stats['tables']['users']
+
+    @_needs_pg
+    def test_a_crl_numbered_by_date_reaches_postgresql(self, app, create_ca, pg_target):
+        from models.crl import CRLMetadata, CRLNumberCounter
+        from utils.datetime_utils import utc_now
+        dated, now = 20261229101500, utc_now()
+        ca = create_ca(cn='Matrix Dated CRL CA')
+        with app.app_context():
+            crl = CRLMetadata(ca_id=ca['id'], crl_number=dated, base_crl_number=dated - 1, this_update=now,
+                              next_update=now, crl_pem='x', crl_der=b'x', is_external=True)
+            counter = CRLNumberCounter(issuer_key='matrix-dated', last_number=dated)
+            db.session.add_all([crl, counter])
+            db.session.commit()
+            try:
+                ok, message, _ = migration.migrate_data(pg_target)
+            finally:
+                db.session.delete(crl)
+                db.session.delete(counter)
+                db.session.commit()
+        assert ok is True, message
+        engine = create_engine(pg_target)
+        try:
+            with engine.connect() as conn:
+                assert conn.execute(text('SELECT crl_number, base_crl_number FROM crl_metadata WHERE ca_id = :ca '
+                                         'AND is_external'), {'ca': ca['id']}).all() == [(dated, dated - 1)]
+                assert conn.execute(text("SELECT last_number FROM crl_number_counters WHERE issuer_key = 'matrix-dated'"
+                                         )).scalar() == dated
+        finally:
+            engine.dispose()
 
     @_needs_pg
     def test_postgresql_to_sqlite(self, app, create_ca, pg_target,

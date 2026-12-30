@@ -21,17 +21,20 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
 
 from models import Certificate
+from services.ad_connector import lookup as directory
 from services.ad_connector import renewal_identity
-from services.ca.ca_signing import AlreadySuperseded, SubjectTaken
+from services.ca.ca_signing import AlreadySuperseded, RenewedRevoked, SubjectTaken
+from services.cert.issued_lookup import san_identity_matches
 from services.cert.unique_subject import applies as applies_unique_subject, sid_holder
 from services.ca_service import CAService
 from services.policy_service import PolicyViolation
-from services.protocol_approval import RENEWED_REVOKED, AlreadyIssued
+from services.protocol_approval import RENEWED_COMPROMISED, RENEWED_REVOKED, AlreadyIssued, renewal_withdrawal
 from utils.csr_extensions import extensions_of, requested_extensions
 from utils.datetime_utils import utc_now
 from utils.validity import SECONDS_PER_DAY, stored_validity
 from utils import key_algorithms
 from utils.issuance_defaults import default_issue_key_type
+from services.compromised_keys import COMPROMISED_CSR, key_revoked_as_compromised
 from utils.key_type import validate_enrollment_csr
 from utils.request_names import RequestRejected
 from utils.no_expiry import NoExpiryTemplate
@@ -74,16 +77,18 @@ class HeldForApproval(Exception):
         self.approval = approval
 
 
-def _pass_gate(gate, csr, template, subject, san, signing_cert=None, renewed=None):
+def _pass_gate(gate, csr, template, subject, san, signing_cert=None, renewed=None, requester_sid=None):
     """None when *gate* lets the request through, else the error to answer;
     raises :class:`HeldForApproval` when a policy holds it. ``renewed``: the certificate
     a Kerberos request renews, held with the request."""
     if gate is None:
         return None
-    from services.protocol_approval import ApprovalGateUnavailable
+    from services.protocol_approval import ApprovalGateUnavailable, ApprovalsNotCombined, NamesChanged
     try:
         approval = gate(csr=csr, template=template, subject=subject, san=san, signing_cert=signing_cert,
-                        renewed=renewed)
+                        renewed=renewed, requester_sid=requester_sid)
+    except (ApprovalsNotCombined, NamesChanged) as e:
+        return str(e)
     except ApprovalGateUnavailable:
         return ServerError('Policy evaluation failed')
     if approval is not None:
@@ -200,6 +205,8 @@ def _validate_csr(csr, require_pop=True, allow_naked_subject=False):
         requested_extensions(csr)
     except RequestRejected as e:  # an empty SAN, an extension that cannot be read
         return str(e)
+    if key_revoked_as_compromised(csr.public_key()):
+        return COMPROMISED_CSR
     if not allow_naked_subject and _is_naked_csr(csr):
         return 'CSR subject must include a non-empty CN or a SubjectAltName'
 
@@ -284,17 +291,6 @@ def _san_values(cert_or_csr):
     except x509.ExtensionNotFound:
         return None
     return {(type(name).__name__, str(getattr(name, 'value', name))) for name in ext.value}
-
-
-def _san_matches(signing_cert, csr):
-    """Mirrors EST's ``_reenroll_san_matches``: a CSR without SAN is
-    accepted (tolerant of clients that omit it), but a CSR that does
-    include SAN must match the signing certificate's SAN exactly."""
-    csr_sans = _san_values(csr)
-    if csr_sans is None:
-        return True
-    cert_sans = _san_values(signing_cert) or set()
-    return csr_sans == cert_sans
 
 
 def _load_csr(csr_der):
@@ -532,7 +528,8 @@ def _renewal_template(ca, renewed_cert, csr, *, profile):
         # A broader template is not stamped (the next renewal would inherit its
         # EKUs): the renewal is then at par with the certificate's own EKUs
         if set(extra) - prior or not extra:
-            return None, [oid for oid in extra if oid in prior], _issuable_ekus(prior), None
+            own, refusal = _own_ekus(renewed_cert)
+            return None, [oid for oid in extra if oid in prior], own, refusal
         return matched, extra, extra, None
 
     # The OID is under the root of one of this instance's profiles, or derived from one of its
@@ -557,15 +554,25 @@ def _renewal_template(ca, renewed_cert, csr, *, profile):
         asked = (f"template '{other.name}'" if other is not None and other.id != template.id
                  else 'other Extended Key Usages')
         return None, [], None, f"Renewal stays on template '{template.name}'; the request asks for {asked}"
-    return template, extra, extra or None, None
+    if not extra:  # the template sets no usage: the renewed certificate bounds them
+        own, refusal = _own_ekus(renewed_cert, csr)
+        return template, [], own, refusal
+    return template, extra, extra, None
 
 
-def _issuable_ekus(prior):
-    """The EKUs of a renewed certificate a renewal may carry over: valid, never a capped one."""
-    from utils.eku_validation import MAX_EKU_COUNT, PROTOCOL_UNBINDABLE_EKU_OIDS, validate_oid
-    kept = [oid for oid in sorted(prior)
-            if oid not in PROTOCOL_UNBINDABLE_EKU_OIDS and validate_oid(oid) is None]
-    return kept[:MAX_EKU_COUNT] or None
+def _own_ekus(renewed_cert, csr=None):
+    """``(EKUs, refusal)`` of a renewal no template sets the usages of: those of *renewed_cert* an
+    enrollee may get, only what *csr* asks for when it asks (``est_presented.carried_ekus``); None as
+    EKUs when that certificate restricts nothing."""
+    from services.est_presented import NotCarried, carried_ekus, usages_of
+    from utils.eku_validation import MAX_EKU_COUNT, validate_oid
+    try:
+        kept = carried_ekus(usages_of(csr) if csr is not None else None, usages_of(renewed_cert), renewed_cert)
+    except NotCarried as e:
+        return None, str(e)
+    if kept is None:
+        return None, None
+    return [oid.dotted_string for oid in kept if validate_oid(oid.dotted_string) is None][:MAX_EKU_COUNT], None
 
 
 def _ca_templates(ca, *, profile):
@@ -1135,6 +1142,7 @@ def _user_directory_subject(connector, sam_account_name, patterned=None, *, prof
     return subject, san
 
 
+@directory.answers_kept()
 def issue(ca, csr_der, validity_days, source='wstep', require_pop=True, kerberos_principal=None,
           outer_signed_data=None, gate=None, on_stored=None, renewal=None, approved_renewal=None, *, profile,
           validity_seconds=None):
@@ -1315,6 +1323,11 @@ def issue(ca, csr_der, validity_days, source='wstep', require_pop=True, kerberos
         if renewed is None or _template_ext_oid(renewed) is not None:
             return None, _other_key_refusal(ca, csr, profile=profile) or NO_TEMPLATE
         exempted = renewed
+    own_ekus = None
+    if exempted is not None:  # no template sets its usages: the renewed certificate bounds them
+        own_ekus, refusal = _own_ekus(exempted, csr)
+        if refusal:
+            return None, refusal
     template_oid = None
     if matched_template is not None:
         template_oid = _template_oid_for(ca, matched_template, profile=profile)
@@ -1381,7 +1394,7 @@ def issue(ca, csr_der, validity_days, source='wstep', require_pop=True, kerberos
     # The approval gate sees the subject and names the certificate will carry
     err = _pass_gate(gate, csr, matched_template,
                      override_subject if override_subject is not None else csr.subject, override_san,
-                     renewed=renewed)
+                     renewed=renewed, requester_sid=requester_sid)
     if err:
         return None, err
 
@@ -1402,7 +1415,7 @@ def issue(ca, csr_der, validity_days, source='wstep', require_pop=True, kerberos
             # way a Smartcard Logon template still issues correctly.
             extra_ekus=_template_extra_ekus(matched_template),
             # As in AD CS and on renewal, the template's EKUs replace the request's
-            template_ekus=_template_extra_ekus(matched_template) or None,
+            template_ekus=_template_extra_ekus(matched_template) or own_ekus,
             policy_template_id=getattr(matched_template, 'id', None),
             template_id=getattr(matched_template, 'id', None),
             cert_type=cert_type, template_key_usage=template_ku, on_stored=on_stored,
@@ -1414,6 +1427,8 @@ def issue(ca, csr_der, validity_days, source='wstep', require_pop=True, kerberos
             renews=(find_issued_rows(renewal_ca, exempted)
                     if exempted is not None and applies_unique_subject(ca, patterned) else None),
         )
+    except RenewedRevoked:
+        return None, RENEWED_REVOKED
     except AlreadySuperseded:
         return None, RENEWED_SUPERSEDED
     except SubjectTaken as e:
@@ -1656,31 +1671,32 @@ def certificate_issuer(ca, cert, *, profile):
 def _renewal_refusal(ca, cert, *, profile):
     """(row, refusal): *cert*'s stored row and why it cannot be renewed, None while valid; one
     check for a request on arrival and for a held one at its approval, under the CA that issued it."""
-    from services.cert.issued_lookup import EXPIRED, OK, REVOKED, SUPERSEDED, issued_certificate_status
+    from services.cert.issued_lookup import (
+        COMPROMISED_KEY, EXPIRED, OK, REVOKED, SUPERSEDED, protocol_renewal_status)
     from services.windows_profiles import former_ca_refusal
     issuer = _issuing_ca(ca, cert, profile=profile)
-    row, status = issued_certificate_status(issuer, cert)
+    row, status = protocol_renewal_status(issuer, cert, windows=True)
     # A revoked former CA revokes, for its path, every certificate under it (RFC 5280 6.1.3)
     if issuer.id != ca.id and former_ca_refusal(issuer):
         return row, RENEWED_REVOKED
     if status == OK:
         return row, None
-    return row, {REVOKED: RENEWED_REVOKED, SUPERSEDED: RENEWED_SUPERSEDED,
+    return row, {REVOKED: RENEWED_REVOKED, SUPERSEDED: RENEWED_SUPERSEDED, COMPROMISED_KEY: RENEWED_COMPROMISED,
                  EXPIRED: RENEWED_EXPIRED}.get(status, RENEWED_NOT_VALID)
 
 
-def renewed_certificate_revoked(ca, cert, *, profile):
-    """Whether the certificate an approved renewal replaces is revoked at delivery, read under the CA
-    that issued it whatever the profile lists by then (a delisting does not hide a revocation)."""
-    from services.cert.issued_lookup import REVOKED, find_issued_rows, issued_certificate_status
+def renewed_certificate_withdrawn(ca, cert, *, profile):
+    """Why an approved renewal of *cert* is no longer delivered (``renewal_withdrawal``), or None: read under
+    the CA that issued it whatever the profile lists by then (a delisting does not hide a revocation)."""
+    from services.cert.issued_lookup import find_issued_rows
     from services.windows_profiles import former_ca_refusal
     from utils.cert_issuer import signing_ca_for
     issuer = _issuing_ca(ca, cert, profile=profile)
     if issuer.id == ca.id and not find_issued_rows(ca, cert):
         issuer = signing_ca_for(cert) or ca
     if issuer.id != ca.id and former_ca_refusal(issuer):
-        return True
-    return issued_certificate_status(issuer, cert)[1] == REVOKED
+        return RENEWED_REVOKED
+    return renewal_withdrawal(issuer, cert)
 
 
 def _requester_holds(cert, principal, sam_account_name, connector, requester_sid, *, profile):
@@ -1764,15 +1780,16 @@ def _renewable_certificate(ca, cert):
     and still holds; (row or None, error) otherwise. Serial and subject are
     public, so a self-signed lookalike must not pass."""
     from services.cert.issued_lookup import (
-        OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, issued_certificate_status,
+        COMPROMISED_KEY, OK, REVOKED, EXPIRED, NOT_YET_VALID, SUPERSEDED, protocol_renewal_status,
     )
-    db_cert, status = issued_certificate_status(ca, cert)
+    db_cert, status = protocol_renewal_status(ca, cert, windows=True)
     if status != OK:
         return db_cert, {
             REVOKED: 'Signing certificate has been revoked',
             EXPIRED: 'Signing certificate has expired',
             NOT_YET_VALID: 'Signing certificate is not yet valid',
             SUPERSEDED: 'Signing certificate has been superseded by a newer one',
+            COMPROMISED_KEY: 'The key of the signing certificate was revoked as compromised',
         }.get(status, 'Signing certificate is not recognized')
     return _windows_row(ca, cert, db_cert), None
 
@@ -1817,6 +1834,7 @@ def _renewal_pattern_subject(template, found, *, profile):
     return (None, refusal) if refusal else (subject, None)
 
 
+@directory.answers_kept()
 def _sign_renewal(ca, signing_cert, db_cert, csr, validity_days, source, require_pop, gate=None,
                   on_stored=None, *, profile, validity_seconds=None):
     """Issue the renewal once the caller has authenticated ``signing_cert``, under the
@@ -1834,7 +1852,7 @@ def _sign_renewal(ca, signing_cert, db_cert, csr, validity_days, source, require
 
     if signing_cert.subject != csr.subject:
         return None, 'CSR subject does not match signing certificate'
-    if not _san_matches(signing_cert, csr):
+    if not san_identity_matches(signing_cert, csr):
         return None, 'CSR SubjectAltName does not match signing certificate'
 
     matched_template, extra_ekus, issued_ekus, refusal = _renewal_template(ca, signing_cert, csr, profile=profile)
@@ -1867,7 +1885,7 @@ def _sign_renewal(ca, signing_cert, db_cert, csr, validity_days, source, require
 
     err = _pass_gate(gate, csr, matched_template,
                      override_subject if override_subject is not None else csr.subject, None,
-                     signing_cert=signing_cert)
+                     signing_cert=signing_cert, requester_sid=requester_sid)
     if err:
         return None, err
 
@@ -1890,6 +1908,8 @@ def _sign_renewal(ca, signing_cert, db_cert, csr, validity_days, source, require
             windows_profile_id=profile.id, unique_subject=override_subject is not None,
             subject_holder=sid_holder(requester_sid), audit_subject_refusal=False,
         )
+    except RenewedRevoked:
+        return None, 'Signing certificate has been revoked'
     except AlreadySuperseded:
         return None, 'Signing certificate has been superseded by a newer one'
     except SubjectTaken as e:

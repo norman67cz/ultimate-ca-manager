@@ -1,10 +1,10 @@
 /**
  * CRL / OCSP as the mockup's crl module draws it: the list (CRL, Publiée, Prochaine mise à jour,
- * OCSP, État) with states read from the CRL's real dates, the responder's figures in the filters'
- * aside, the one-object dock with its tabs, and the actions each permission allows.
+ * OCSP, État) with states read from the CRL's real dates, the responder in the state
+ * line, the one-object dock with its tabs, and the actions each permission allows.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -43,7 +43,7 @@ const CAS = vi.hoisted(() => [
 ])
 const svc = vi.hoisted(() => ({
   getAll: vi.fn(), getOcspStatus: vi.fn(), getOcspStats: vi.fn(), getForCA: vi.fn(), getOcspResponder: vi.fn(),
-  regenerate: vi.fn(), toggleAutoRegen: vi.fn(), configureCrl: vi.fn(), getEligibleOcspResponders: vi.fn(), setOcspResponder: vi.fn(),
+  regenerate: vi.fn(), toggleAutoRegen: vi.fn(), configureCrl: vi.fn(), getEligibleOcspResponders: vi.fn(), setOcspResponder: vi.fn(), removeOcspResponder: vi.fn(),
 }))
 const cas = vi.hoisted(() => ({ getAll: vi.fn(), update: vi.fn() }))
 vi.mock('../../services', () => ({ casService: cas, crlService: svc }))
@@ -54,6 +54,7 @@ const setup = vi.hoisted(() => ({ state: { visible: false } }))
 vi.mock('../../components/shell/useSetup', async (actual) => ({ ...(await actual()), useSetup: () => setup.state }))
 import CRLOCSPPage from '../CRLOCSPPage'
 import { crlState } from '../protocols/protocolStates'
+import './protocolViews'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -84,6 +85,32 @@ afterEach(() => vi.useRealTimers())
 const page = () => render(<MemoryRouter><CRLOCSPPage /></MemoryRouter>)
 const rowOf = (name) => screen.getAllByRole('row').find((r) => within(r).queryByRole('button', { name }))
 
+describe('a CRL that lacks revocations', () => {
+  const lacking = (block) => svc.getAll.mockResolvedValue({ data: [{ ca_id: 1, crl_number: 9, revoked_count: 0, this_update: '2026-11-08T06:00:00Z', next_update: '2026-11-15T06:00:00Z', unlisted_revocations: 2, signing_block: block }] })
+
+  it.each(['ca_offline', 'crl_unreadable'])('says so in the list, then why and what to do, with the list to take to the key (%s)', async (cause) => {
+    lacking(cause)
+    page()
+    expect(await screen.findByText('crlOcsp.states.incomplete', { selector: 'tbody *' })).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Services CA', { selector: 'tbody *' }))
+    const notice = (await screen.findByText(/crlOcsp\.unlisted/)).closest('.notice')
+    expect(notice).toHaveTextContent(`revocation.publication.cause.${cause}`)
+    expect(notice).toHaveTextContent(`revocation.publication.todo.${cause}`)
+    expect(within(notice).getByRole('button', { name: 'crlOcsp.missingList' })).toBeInTheDocument()
+    fireEvent.click(within(notice).getByRole('button', { name: 'cas.uploadCrl' }))
+    expect(await screen.findByTestId('upload-crl-dialog')).toBeInTheDocument()
+  })
+
+  it('offers no upload where UCM signs itself', async () => {
+    lacking('hsm_unreachable')
+    page()
+    fireEvent.click(await screen.findByText('Services CA', { selector: 'tbody *' }))
+    const notice = (await screen.findByText(/crlOcsp\.unlisted/)).closest('.notice')
+    expect(notice).toHaveTextContent('revocation.publication.todo.hsm_unreachable')
+    expect(within(notice).queryByRole('button')).toBeNull()
+  })
+})
+
 describe('the CRL / OCSP list', () => {
   it('draws the mockup columns and a state per CRL from its real dates', async () => {
     const { container } = page()
@@ -99,8 +126,12 @@ describe('the CRL / OCSP list', () => {
     expect(rowOf('Internal CA')).toHaveTextContent('crlOcsp.states.soon')
     expect(rowOf('Old CA')).toHaveTextContent('crlOcsp.states.expired')
     expect(rowOf('New CA')).toHaveTextContent('crlOcsp.states.none')
-    expect(container.querySelector('.active-filters')).toHaveTextContent('crlOcsp.responderAside')
-    expect(container.querySelector('.active-filters')).toHaveTextContent('"count":10,"rate":40')
+    // The responder in the state line; the states as chips of the toolbar, no row of filters
+    const line = screen.getByRole('region', { name: 'crlOcsp.responder' })
+    expect(line).toHaveTextContent('crlOcsp.responderprotocols.status.active')
+    expect(line).toHaveTextContent('crlOcsp.requestsAnswered10')
+    expect(container.querySelector('.active-filters')).toBeNull()
+    expect(screen.getByRole('group', { name: 'crlOcsp.filterByState' }).closest('.toolbar')).not.toBeNull()
   })
 
   it('filters by a state chip and by the search', async () => {
@@ -189,6 +220,8 @@ describe('the CRL / OCSP list', () => {
 
   it('computes the state on the CRL dates, never on the publish cadence', () => {
     expect(crlState({ has_crl: false }, NOW)).toBe('none')
+    // A CRL whose dates are good but that lacks a revocation is not up to date
+    expect(crlState({ has_crl: true, crl_next_update: '2026-11-12T20:00:00Z', unlisted_revocations: 1 }, NOW)).toBe('incomplete')
     expect(crlState({ has_crl: true, crl_next_update: '2026-11-08T11:00:00Z', crl_next_publish: '2026-12-01T00:00:00Z' }, NOW)).toBe('expired')
     expect(crlState({ has_crl: true, crl_next_update: '2026-11-08T20:00:00Z' }, NOW)).toBe('soon')
     expect(crlState({ has_crl: true, crl_next_update: '2026-11-12T20:00:00Z', crl_next_publish: '2026-11-08T13:00:00Z' }, NOW)).toBe('current')
@@ -205,6 +238,56 @@ describe('the CRL / OCSP dock', () => {
     fireEvent.click(within(dock).getByRole('button', { name: 'crlOcsp.regenerateCRL' }))
     await waitFor(() => expect(svc.regenerate).toHaveBeenCalledWith(1))
     expect(within(dock).getByRole('button', { name: 'common.download' })).toBeInTheDocument()
+  })
+
+  it('downloads the CRL in force, published elsewhere since the panel opened', async () => {
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Services CA' }))
+    const dock = await screen.findByRole('complementary', { name: /atelier.detailOf/ })
+    const button = await within(dock).findByRole('button', { name: 'common.download' })
+    const files = []
+    const url = vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { files.push(blob); return 'blob:x' })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      svc.getForCA.mockResolvedValue({ data: { crl_pem: 'the next one' } })
+      fireEvent.click(button)
+      await waitFor(() => expect(files).toHaveLength(1))
+      expect(await files[0].text()).toBe('the next one')
+      // Not read, nothing is saved in its place
+      svc.getForCA.mockRejectedValueOnce(new Error('unreachable'))
+      fireEvent.click(button)
+      await waitFor(() => expect(notify.showError).toHaveBeenCalledWith('unreachable'))
+      expect(files).toHaveLength(1)
+    } finally { url.mockRestore(); click.mockRestore() }
+  })
+
+  it('a download answered after another authority was opened leaves its panel alone', async () => {
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Services CA' }))
+    const button = await screen.findByRole('button', { name: 'common.download' })
+    const url = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x')
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      let late
+      svc.getForCA.mockImplementationOnce(() => new Promise((resolve) => { late = () => resolve({ data: { crl_pem: 'of Services' } }) }))
+      fireEvent.click(button)
+      svc.getForCA.mockResolvedValue({ data: null })
+      fireEvent.click(screen.getByRole('button', { name: 'Internal CA' }))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'common.download' })).toBeNull())
+      await act(async () => { late() })
+      expect(click).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('button', { name: 'common.download' })).toBeNull()
+    } finally { url.mockRestore(); click.mockRestore() }
+  })
+
+  it('says so when the CRL to download is gone, and the button goes', async () => {
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Services CA' }))
+    const button = await screen.findByRole('button', { name: 'common.download' })
+    svc.getForCA.mockResolvedValue({ data: null })
+    fireEvent.click(button)
+    await waitFor(() => expect(notify.showWarning).toHaveBeenCalledWith('crlOcsp.summaryNone'))
+    expect(screen.queryByRole('button', { name: 'common.download' })).toBeNull()
   })
 
   it('lists the violations of a CRL the mode refuses to sign, not one English line', async () => {
@@ -262,6 +345,33 @@ describe('the CRL / OCSP dock', () => {
     await waitFor(() => expect(svc.setOcspResponder).toHaveBeenCalledWith(1, 7))
   })
 
+  it('asks before a delegated responder is removed: refused, nothing is sent', async () => {
+    svc.getOcspResponder.mockResolvedValue({ data: { responder: { common_name: 'OCSP signer', serial_number: '0A' } } })
+    svc.removeOcspResponder.mockResolvedValue({})
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Services CA' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'OCSP' }))
+    notify.showConfirm.mockResolvedValueOnce(false)
+    fireEvent.click(await screen.findByRole('button', { name: 'crlOcsp.removeResponder' }))
+    await waitFor(() => expect(notify.showConfirm).toHaveBeenCalledWith(expect.stringContaining('crlOcsp.removeResponderConfirm'), expect.objectContaining({ variant: 'danger' })))
+    expect(svc.removeOcspResponder).not.toHaveBeenCalled()
+    notify.showConfirm.mockResolvedValueOnce(true)
+    fireEvent.click(screen.getByRole('button', { name: 'crlOcsp.removeResponder' }))
+    await waitFor(() => expect(svc.removeOcspResponder).toHaveBeenCalledWith(1))
+    expect(await screen.findByText('crlOcsp.delegatedResponderNone')).toBeInTheDocument()
+  })
+
+  it('a change says so and the list is read again', async () => {
+    cas.update.mockResolvedValue({ data: { aia_ca_issuers_enabled: true } })
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Services CA' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'crlOcsp.cdpNote' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'crlOcsp.aiaIssuers' }))
+    await waitFor(() => expect(cas.update).toHaveBeenCalledWith(1, { aia_ca_issuers_enabled: true }))
+    await waitFor(() => expect(notify.showSuccess).toHaveBeenCalledWith('crlOcsp.aiaIssuersEnabled {"name":"Services CA"}'))
+    await waitFor(() => expect(cas.getAll).toHaveBeenCalledTimes(2))
+  })
+
   it('hides the responder choice without write:cas', async () => {
     perms.cas = false
     page()
@@ -286,6 +396,7 @@ describe('the CRL / OCSP states', () => {
     page()
     expect(await screen.findByText('crlOcsp.emptyTitle')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'crlOcsp.createCa' })).toHaveAttribute('href', '/cas')
+    expect(document.querySelector('table, .toolbar, .protocol-status')).toBeNull()
   })
 
   it('leads the empty list to the setup assistant while its steps remain', async () => {

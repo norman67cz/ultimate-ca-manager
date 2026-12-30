@@ -64,6 +64,7 @@ vi.mock('../../services/tsa.service', () => ({
 
 import TSAPage from '../TSAPage'
 import { tsaService } from '../../services/tsa.service'
+import './protocolViews'
 
 async function openSettings(ca_refid) {
   tsaService.getConfig.mockResolvedValue({
@@ -128,5 +129,31 @@ describe('TSAPage signing CA pickers (#426)', () => {
     chooseUnlisted(field, 'ca-keyless')
     expect(labels(field)).toEqual(['Signing CA', 'Keyless root'])
     expect(field).toHaveTextContent('cas.notListedForSigning:1')
+  })
+})
+
+describe('TSAPage signing CA with TSA off (#522)', () => {
+  async function select(ca_refid) {
+    tsaService.getConfig.mockResolvedValue({
+      data: { enabled: false, ca_refid, policy_oid: '1.2.3.4.1', signer_cert_refid: '', signer: { configured: false } },
+    })
+    tsaService.getStats.mockResolvedValue({ data: { total: 0 } })
+    tsaService.getSignerCandidates.mockResolvedValue({ data: [] })
+    render(<MemoryRouter initialEntries={['/tsa-config?tab=config']}><TSAPage /></MemoryRouter>)
+    await screen.findByText('tsa.signingCertDesc')
+    return screen.findByRole('combobox', { name: 'tsa.signingCA' })
+  }
+
+  it('stays editable while a CA is saved, so that the CA can be released', async () => {
+    const field = await select('ca-sign')
+    expect(field).not.toBeDisabled()
+    // Still editable once emptied and not yet saved
+    fireEvent.change(field, { target: { value: '' } })
+    expect(field.value).toBe('')
+    expect(field).not.toBeDisabled()
+  })
+
+  it('is greyed with the other settings while none is saved', async () => {
+    expect(await select('')).toBeDisabled()
   })
 })

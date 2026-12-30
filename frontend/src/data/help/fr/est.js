@@ -7,8 +7,8 @@ export default {
       {
         title: 'Onglets',
         items: [
-          { label: 'Points d’enrôlement', text: 'Le point par défaut et un par libellé d’AC (/.well-known/est/<libellé>/), avec Autorité, Authentification (certificat client, ou certificat client ou mot de passe dès que des identifiants HTTP Basic sont enregistrés) et État. Un point ouvre son détail avec ses cinq URL et les totaux d’enrôlement' },
-          { label: 'Configuration', text: 'Activer EST, AC émettrice, validité, chaîne dans les réponses, libellés d’AC et identifiants HTTP Basic, dans un formulaire avec sa barre d’enregistrement ; un libellé répété bloque l’enregistrement' },
+          { label: 'Service', text: 'La ligne d’état donne l’AC, l’adresse à copier et la dernière opération ; la fiche donne l’authentification acceptée (certificat client, ou certificat client ou mot de passe dès que des identifiants HTTP Basic sont enregistrés), la validité, les certificats émis et les demandes refusées, une adresse par libellé d’AC et, repliée, l’adresse de chaque opération' },
+          { label: 'Paramètres', text: 'Activer EST, AC émettrice, validité, chaîne dans les réponses, libellés d’AC, identifiants HTTP Basic et noms qu’un certificat peut demander, dans un formulaire avec sa barre d’enregistrement ; un libellé répété bloque l’enregistrement' },
         ]
       },
       {
@@ -16,9 +16,10 @@ export default {
         items: [
           { label: 'mTLS (TLS mutuel)', text: 'Le client présente un certificat lors de la poignée de main TLS, méthode d’authentification la plus forte' },
           { label: 'HTTP Basic Auth', text: 'Repli par nom d’utilisateur/mot de passe lorsque mTLS n’est pas disponible. Avec allow_empty_username défini via PATCH /api/v2/est/config, un client peut aussi envoyer un nom d’utilisateur vide avec le mot de passe (RFC 7030 §3.2.3, v2.252). Un nom d’utilisateur n’est enregistré qu’avec un mot de passe, et sans deux-points (:) ; laissez-le vide pour n’accepter que les certificats clients. Un nom d’utilisateur enregistré auparavant sans mot de passe affiche une notice : Basic reste désactivé tant qu’aucun mot de passe n’est enregistré' },
-          { label: 'Certificat présenté', text: 'Pour /simpleenroll et /serverkeygen en mTLS, un certificat signé par l’AC EST doit être un certificat qu’elle détient encore : les certificats révoqués, remplacés ou supprimés sont refusés (RFC 7030 §3.3.2) ; un certificat qu’une autre AC de ce serveur a émis est refusé dès que lui ou une AC au-dessus est révoqué, ou une fois expiré (v2.252) ; celui d’une autorité que ce serveur ne détient pas est laissé à la couche TLS' },
+          { label: 'Certificat présenté', text: 'Pour /simpleenroll et /serverkeygen en mTLS, un certificat signé par l’AC EST doit être un certificat qu’elle détient encore : les certificats révoqués, remplacés ou supprimés sont refusés (RFC 7030 §3.3.2) ; un certificat qu’une autre AC de ce serveur a émis est refusé dès que lui ou une AC au-dessus est révoqué, une fois expiré, ou une fois remplacé par son renouvellement. Le certificat de connexion d’un compte UCM désactivé est refusé. Celui d’une autorité que ce serveur ne détient pas est laissé à la couche TLS' },
+          { label: 'Noms qu’un certificat peut demander', text: 'Par défaut, un certificat client n’obtient que les noms qu’il porte déjà, et aucun usage de clé qu’il n’a pas. Choisissez N’importe quel nom pour les appareils qui font leur premier enrôlement avec un certificat fabricant (IDevID) : n’importe quel certificat d’appareil peut alors obtenir un certificat pour n’importe quel nom. Un premier enrôlement qui porte le mot de passe EST peut demander n’importe quel nom ; un réenrôlement garde toujours les noms de son certificat' },
           { label: 'Liaison tls-unique', text: 'Une CSR avec un challengePassword doit porter la valeur tls-unique de sa connexion TLS 1.2 vers UCM (RFC 7030 §3.5) ; elle est refusée avec 400 quand la valeur diffère ou ne peut pas être vérifiée (TLS 1.3, proxy devant). /csrattrs n’en demande pas. ignore_challenge_password, défini via PATCH /api/v2/est/config, désactive la vérification pour un client qui y met un mot de passe (v2.252)' },
-          { label: 'Clés compromises', text: 'Une CSR dont la clé a été révoquée comme compromise (keyCompromise) est refusée avec 400 (v2.252)' },
+          { label: 'Clés compromises', text: 'Une CSR dont la clé a été révoquée comme compromise est refusée avec 400 (v2.252)' },
         ]
       },
       {
@@ -37,7 +38,7 @@ export default {
       'EST est le remplacement moderne de SCEP : préférez EST pour les nouveaux déploiements',
       'Utilisez l’authentification mTLS pour la meilleure sécurité : Basic Auth est un repli',
       'Le point de terminaison /simplereenroll nécessite que le client présente son certificat actuel via mTLS',
-      'Copiez les URL des points de terminaison depuis le détail d’un point d’enrôlement pour configurer vos clients EST',
+      'Copiez les adresses depuis la page pour configurer vos clients EST',
     ],
     warnings: [
       'EST nécessite HTTPS : le client doit faire confiance au certificat du serveur UCM ou à l’AC',
@@ -76,7 +77,8 @@ Le client présente un certificat lors de la poignée de main TLS. UCM valide le
 - **Méthode la plus forte** : identité client cryptographique
 - **Requis pour** \`/simplereenroll\` : le client doit présenter son certificat actuel
 - **Port 8443** : quand UCM termine le TLS, la poignée de main accepte les certificats de l’AC de confiance mTLS (Paramètres → Sécurité) et des AC situées en dessous uniquement ; pour ré-inscrire des certificats d’une AC EST hors de cette branche, faites confiance à une AC au-dessus des deux (v2.252)
-- **Certificat présenté** : pour \`/simpleenroll\` et \`/serverkeygen\`, un certificat signé par l’AC EST doit être un certificat qu’elle détient encore : les certificats révoqués, remplacés ou supprimés sont refusés (RFC 7030 §3.3.2). Un certificat qu’une autre AC de ce serveur a émis est refusé dès que lui ou une AC au-dessus est révoqué, ou une fois expiré (v2.252) ; celui d’une autorité que ce serveur ne détient pas est laissé à la couche TLS
+- **Certificat présenté** : pour \`/simpleenroll\` et \`/serverkeygen\`, un certificat signé par l’AC EST doit être un certificat qu’elle détient encore : les certificats révoqués, remplacés ou supprimés sont refusés (RFC 7030 §3.3.2). Un certificat qu’une autre AC de ce serveur a émis est refusé dès que lui ou une AC au-dessus est révoqué, une fois expiré, ou une fois remplacé par son renouvellement. Le certificat de connexion d’un compte UCM désactivé est refusé. Celui d’une autorité que ce serveur ne détient pas est laissé à la couche TLS
+- **Noms qu’un certificat peut demander** : par défaut, un certificat client n’obtient que les noms qu’il porte déjà, et aucun usage de clé qu’il n’a pas. Choisissez **N’importe quel nom** pour les appareils qui font leur premier enrôlement avec un certificat fabricant (IDevID) : n’importe quel certificat d’appareil peut alors obtenir un certificat pour n’importe quel nom. Un premier enrôlement qui porte le mot de passe EST peut demander n’importe quel nom ; un réenrôlement garde toujours les noms de son certificat
 - **Liaison tls-unique** : une CSR avec un \`challengePassword\` doit porter la valeur \`tls-unique\` de sa connexion TLS 1.2 vers UCM (RFC 7030 §3.5), et est refusée avec 400 quand la valeur diffère ou ne peut pas être vérifiée (TLS 1.3, proxy devant) ; \`/csrattrs\` n’en demande pas. \`ignore_challenge_password\`, défini via \`PATCH /api/v2/est/config\`, désactive la vérification pour un client qui y met un mot de passe (v2.252)
 - **Dépend de** la configuration correcte de la terminaison TLS (le proxy inverse doit transmettre \`SSL_CLIENT_CERT\` à UCM)
 
@@ -141,9 +143,9 @@ La clé privée est livrée en PKCS#8 non chiffré (\`application/pkcs8\`), prot
 
 ## Points d’accès
 
-Le détail d’un point d’enrôlement affiche :
-- **URL des points de terminaison** : URL prêtes à copier-coller pour chaque opération EST
-- **Statistiques d’inscription** : inscriptions totales, réussies et en échec
+La page affiche :
+- **Adresse** : l’adresse par défaut, une par libellé d’AC, et l’URL prête à coller de chaque opération
+- **Activité** : certificats émis et demandes refusées, avec la dernière opération et le dernier échec
 
 ## Exemples d’intégration
 

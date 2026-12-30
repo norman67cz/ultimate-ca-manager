@@ -8,16 +8,18 @@ import { Link } from 'react-router'
 import { Bar, Icon, skWidth } from '../atelier'
 import { dashboardService, overviewService } from '../../services'
 import { usePermission } from '../../hooks/usePermission'
-import { queueSplit } from '../../lib/overviewQueue'
+import { actsOn, onlyWatches, queueSplit } from '../../lib/overviewQueue'
 import { HEALTH_DAYS, ISSUANCE_DAYS, failuresPerDay, issuedPerDay, seriesStats } from '../../lib/overviewViz'
+import { listHref } from '../../lib/overviewFilters'
 import { expiryCalendar } from '../../lib/overviewHorizon'
 import { KeepWith, NB, SEP, num, useCardData, useLang } from './shared'
 import { MiniBars, SplitBar, Spark, useChartTip } from './viz'
 
 const count = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 const FAIL_DAYS = 14
-// The third figure's columns: the expirations of the next 30 UTC days, one column per week
-const EXPIRY_DAYS = 30
+// The third figure and its columns: what ends today or in the next 30 UTC days, one column per week. One source
+// with the horizon, wide enough to hold all the queue says to renew
+const EXPIRY_DAYS = 31
 const PROTOCOLS = ['acme', 'scep', 'est']
 const SERIES_COLOR = { acme: 'var(--s1)', scep: 'var(--s2)', est: 'var(--s3)' }
 // The counts under the figures: their label key under overview.metrics.more
@@ -66,7 +68,8 @@ function Metric({ id, value, label, sub, tone, chart, to, href, onClick, loading
   return <a {...props} tabIndex={tip ? 0 : undefined}>{inner}</a>
 }
 
-export function MetricStrip({ showCard }) {
+/** queueShown: the queue card is on the page and says its own count, so the strip does not. */
+export function MetricStrip({ showCard, queueShown = false }) {
   const { t } = useTranslation()
   const lang = useLang()
   const tip = useChartTip()
@@ -80,7 +83,7 @@ export function MetricStrip({ showCard }) {
     () => overviewService.peekHealth(HEALTH_DAYS))
   const issuanceState = useCardData(() => overviewService.getIssuance(ISSUANCE_DAYS), ['certificate', 'ca'], 'issuance',
     () => overviewService.peekIssuance(ISSUANCE_DAYS))
-  const expiryState = useCardData(() => overviewService.getExpirations(EXPIRY_DAYS), ['certificate', 'ca'], 'expirations-30',
+  const expiryState = useCardData(() => overviewService.getExpirations(EXPIRY_DAYS), ['certificate', 'ca'], 'expirations-31',
     () => overviewService.peekExpirations(EXPIRY_DAYS))
   const stats = statsState.data || {}
   const first = (s) => s.status === 'loading' && !s.data
@@ -96,26 +99,29 @@ export function MetricStrip({ showCard }) {
   ) : t('overview.metrics.inventory')
 
   // To handle: critical rows, the rest to do, what is only to watch
-  const queue = queueSplit(queueState.data)
+  const acts = actsOn({ hasPermission, canAny })
+  const watcher = onlyWatches(acts)
+  const queue = queueSplit(queueState.data, acts)
   const items = Array.isArray(queueState.data?.items) ? queueState.data.items : []
-  const critical = items.filter((i) => i.tier === 'critical').length
+  const critical = items.filter((i) => i.tier === 'critical' && acts(i.kind)).length
   const todo = queue.act === null ? null : Math.max(0, queue.act - critical)
   const queueParts = [
     { key: 'critical', value: critical, color: 'var(--bad)', label: t('overview.metrics.critical', { count: critical }) },
     { key: 'todo', value: todo || 0, color: 'var(--warn-fill)', label: t('overview.metrics.todo', { count: todo || 0 }) },
     { key: 'watch', value: queue.watch || 0, color: 'var(--s0)', label: t('overview.metrics.watch', { count: queue.watch || 0 }) },
   ]
-  const queueSub = queue.total === null ? null : critical > 0 ? (
+  const queueSub = queue.total === null || watcher ? null : critical > 0 ? (
     <KeepWith lead={<span className="delta bad"><Icon name="warning" />{queueParts[0].label}</span>} text={`${SEP}${queueParts[1].label}${SEP}${queueParts[2].label}`} />
-  ) : t('overview.metrics.queueSub', { act: t('overview.metrics.interventions', { count: queue.act }), watch: queue.watch })
+  ) : queueParts[2].label
 
-  // Expiring within the window: the stock already expired goes under it
-  const expiring = count(stats.expiring_soon)
+  // Expiring within the window: how many wait for an operator, and the stock already expired, go under it
+  const expiring = count(expiryState.data?.total)
+  const toRenew = count(expiryState.data?.to_renew)
   const expired = count(stats.expired)
   const expiryWeeks = expiryCalendar(expiryState.data?.periods, expiryState.data?.from)
   const expiryPeak = expiryWeeks.flatMap((w) => w.days).reduce((best, d) => (!d.out && d.total > (best?.total || 0) ? d : best), null)
   const expirySub = [
-    expiryPeak ? t('overview.metrics.expiryPeak', { count: expiryPeak.total, date: dayLabel(expiryPeak.date, lang) }) : null,
+    toRenew ? t('overview.horizon.toRenew', { count: toRenew }) : expiryPeak && expiryPeak.total < expiring ? t('overview.metrics.expiryPeak', { count: expiryPeak.total, date: dayLabel(expiryPeak.date, lang) }) : null,
     expired === null ? t('overview.metrics.toCheck') : t('overview.metrics.alreadyExpired', { count: expired }),
   ].filter(Boolean).join(SEP)
 
@@ -142,7 +148,7 @@ export function MetricStrip({ showCard }) {
       ],
       hint: t('overview.metrics.tip.openInventory'),
     },
-    queue: queue.total !== null && {
+    queue: queue.total !== null && !watcher && {
       title: t('overview.cards.queue'),
       rows: queueParts.map((p) => ({ label: t(`overview.metrics.part.${p.key}`), value: p.value, color: p.color })),
       hint: showCard ? t('overview.metrics.tip.openQueue') : null,
@@ -172,21 +178,21 @@ export function MetricStrip({ showCard }) {
 
   return (
     <>
-      <div className={more.length > 0 ? 'metric-strip with-more' : 'metric-strip'}>
+      <div className={['metric-strip', more.length > 0 && 'with-more', queueShown && 'three'].filter(Boolean).join(' ')}>
         <Metric id="certificates" index={0} loading={first(statsState)} value={certificates} label={t('overview.metrics.certificates')}
           chart={issued && <Spark values={issued.values} label={t('overview.metrics.issuedAlt', { count: issued.values.length, today: issuedStats.today })} />}
           sub={certSub} to={certificates === null ? null : '/certificates'} tip={bind('certificates')} />
-        <Metric id="queue" index={1} loading={first(queueState)} value={queue.total} label={t('overview.cards.queue')}
-          tone={queue.total > 0 ? 'warn' : ''}
-          chart={queue.total > 0 && <SplitBar parts={queueParts} label={queueParts.map((p) => p.label).join(', ')} />}
-          sub={queueSub} href="#card-queue" onClick={queue.total === null || !showCard ? null : () => showCard('queue', { group: '' })} tip={bind('queue')} />
-        <Metric id="expiring" index={2} loading={first(statsState)} value={expiring} label={t('overview.metrics.expiring')}
+        {!queueShown && <Metric id="queue" index={1} loading={first(queueState)} value={watcher ? queue.total : queue.act}
+          label={t(watcher ? 'overview.queue.watcherTitle' : 'overview.cards.queue')} tone={!watcher && queue.act > 0 ? 'warn' : ''}
+          chart={!watcher && queue.total > 0 && <SplitBar parts={queueParts} label={queueParts.map((p) => p.label).join(', ')} />}
+          sub={queueSub} href="#card-queue" onClick={queue.total === null || !showCard ? null : () => showCard('queue', { group: '' })} tip={bind('queue')} />}
+        <Metric id="expiring" index={2} loading={first(expiryState)} value={expiring} label={t('overview.metrics.expiring')}
           chart={expiryWeeks.length > 0 && (
-            <MiniBars values={expiryWeeks.map((w) => w.total)} w={84} tone="var(--warn-fill)"
+            <MiniBars values={expiryWeeks.map((w) => w.total)} w={84} now={0} tone="var(--warn-fill)"
               label={t('overview.metrics.expiryAlt', { count: expiryWeeks.length, total: expiryWeeks.reduce((a, w) => a + w.total, 0) })} />
           )}
           sub={expirySub}
-          to={expiring === null ? null : '/certificates?status=expiring'} tip={bind('expiring')} />
+          to={expiring === null ? null : listHref(expiryState.data.filter_hint)} tip={bind('expiring')} />
         <Metric id="failures" index={3} loading={first(healthState)} value={failures} label={t('overview.metrics.failures')}
           tone={failures > 0 ? 'bad' : ''}
           chart={failSeries && <MiniBars values={failSeries} tone="var(--bad)" label={t('overview.metrics.failuresAlt', { count: failSeries.length, today: failures })} />}

@@ -22,15 +22,17 @@ function Node({ ca, tree, issued, t }) {
   const hidden = (tree.kids.get(ca.id) || []).length - children.length
   const count = issued === null ? '–' : (issued.get(ca.refid) ?? 0)
   const state = String(ca.status || 'active').toLowerCase()
+  // Offline is the state of an authority with nothing worse to say
+  const offline = !!ca.offline && state === 'active'
   const [tone, icon] = STATE_BADGE[state] || ['warn', 'warning']
-  const crl = <span><Icon name={ca.cdp_enabled ? 'check' : 'block'} />{t(ca.cdp_enabled ? 'overview.hierarchy.crlOn' : 'overview.hierarchy.crlOff')}</span>
+  const crl = <span><Icon name={ca.cdp_enabled ? 'check' : 'none'} />{t(ca.cdp_enabled ? 'overview.hierarchy.crlOn' : 'overview.hierarchy.crlOff')}</span>
   return (
     <li className="hier-node">
       <Link className={`hier-card state-${state}`} to={`/cas/${ca.id}`} data-ca-link={ca.id}>
         <span className="hier-head">
           <Icon name={ca.parent_id ? 'branch' : 'shield'} />
           <strong>{nameOf(ca)}</strong>
-          {state === 'active'
+          {offline ? <span className="badge muted"><Icon name="lock" />{t('overview.hierarchy.offline')}</span> : state === 'active'
             ? <span className="sr-only">{t('overview.hierarchy.active')}</span>
             : <span className={`badge ${tone}`}><Icon name={icon} />{stateLabel(t, ca.status)}</span>}
         </span>
@@ -38,12 +40,12 @@ function Node({ ca, tree, issued, t }) {
           {ca.parent_id ? (
             <>
               {crl}
-              <span><Icon name={ca.ocsp_enabled ? 'check' : 'block'} />{t(ca.ocsp_enabled ? 'overview.hierarchy.ocspOn' : 'overview.hierarchy.ocspOff')}</span>
+              <span><Icon name={ca.ocsp_enabled ? 'check' : 'none'} />{t(ca.ocsp_enabled ? 'overview.hierarchy.ocspOn' : 'overview.hierarchy.ocspOff')}</span>
               <span><Icon name="cert" />{t('overview.hierarchy.issued', { count })}</span>
             </>
           ) : (
             <>
-              {ca.offline && <span><Icon name="lock" />{t('overview.hierarchy.offline')}</span>}
+              {ca.offline && !offline && <span><Icon name="lock" />{t('overview.hierarchy.offline')}</span>}
               {crl}
               {ca.cross_certificate_count > 0 && <span><Icon name="link" />{t('overview.hierarchy.crossSigned')}</span>}
             </>
@@ -103,12 +105,9 @@ export function HierarchyCard() {
   const issued = Array.isArray(byCa) ? new Map(byCa.map((e) => [e.caref, recentTotal(e, DAYS)])) : null
   const tree = boundedTree(cas, issued)
   const total = typeof state.meta?.total === 'number' ? state.meta.total : cas.length
-  const sub = casLoaded && [
-    t('overview.hierarchy.sub', {
-      authorities: t('overview.hierarchy.authorities', { count: total }), roots: t('overview.hierarchy.roots', { count: tree.rootCount }),
-    }),
-    tree.listed < cas.length ? t('overview.hierarchy.bounded', { shown: tree.listed, total }) : null,
-  ].filter(Boolean).join(' ')
+  const help = casLoaded ? t('overview.hierarchy.sub', {
+    authorities: t('overview.hierarchy.authorities', { count: total }), roots: t('overview.hierarchy.roots', { count: tree.rootCount }),
+  }) : undefined
 
   return (
     <OverviewCard id="hierarchy" state={state} route="GET /api/v2/cas" missing={state.data?.missing}
@@ -117,7 +116,7 @@ export function HierarchyCard() {
           <EmptyBlock id="cas" icon="shield" title={t('overview.hierarchy.emptyTitle')} text={t('overview.hierarchy.emptyText')} />
         </div>
       )}
-      sub={sub || undefined}
+      help={help} sub={casLoaded && tree.listed < cas.length ? t('overview.hierarchy.bounded', { shown: tree.listed, total }) : undefined}
       tools={casLoaded && <Link to="/cas" className="text-link" data-nav="cas">{t('overview.hierarchy.explore')} <Icon name="right" /></Link>}>
       {casLoaded ? (
         <div className="panel-content hier-columns">

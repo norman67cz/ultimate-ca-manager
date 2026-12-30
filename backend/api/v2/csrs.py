@@ -15,20 +15,27 @@ from auth.ca_scope import (ALL, NOT_IN_SCOPE, OutOfScope, ca_filter, ca_for, cer
                            covers_certificate, hide_unreadable_related, readable_request, scope_of,
                            with_readable_related)
 from auth.unified import has_permission, require_auth
+from services.approval_gate import NamesApprovalConflict, PairApprovalConflict, new_request_conflict
+from services.approval_names import names_of, organization_of, others_of, signing_error, stored_names
 from services.cert.unique_subject import OVERRIDE_FIELD, SubjectTaken, override_requested, taken_response
 from utils.response import success_response, error_response, created_response, no_content_response
+from utils.row_id import row_of
 from utils import notices as notices_mod
 from utils.export_password import validate_export_password
 from utils.export_options import FORMAT, PASSWORD, read_export_options
 from utils.pagination import parse_request_pagination, parse_request_sort
+from utils.dn_parse import common_names, most_specific_common_name
 from utils.dn_validation import validate_dn_field
 from utils.san_parse import is_valid_san_email
+from utils.san_search import san_search_terms
 from utils.request_names import RequestRejected
 from utils.file_validation import validate_upload, CERT_EXTENSIONS
 from utils.sanitize import content_disposition
 from models import db, Certificate, CA
 from models.ca_parent_lock import ParentGone
 from utils.ca_serial_counter import IssuerGone
+from services.ca.ca_signing import IssuerWithdrawn
+from services.cert.mixins.csr import CSRGone
 from services.cabf.context import requested_validity
 from services.cert_service import CertificateService
 from services.cert.mixins.csr import RelatedSignerError
@@ -39,6 +46,8 @@ from utils.custom_extensions import TemplateConfigError
 from fips_mode import FipsRestricted
 from utils import key_algorithms
 from utils.csr_diagnostics import weak_csr_hash_error
+from services import compromised_keys
+from services.compromised_keys import CompromisedKey
 from utils.key_type import unsignable_csr_key
 from utils.san_parse import (general_names_from_buckets, parse_extra_san_payload,
                              san_buckets_from_general_names)
@@ -89,7 +98,7 @@ def _ca_by_id_or_refid(ca_id):
     if ca_id is None or ca_id == '':
         return None
     if isinstance(ca_id, int) or str(ca_id).isdecimal():
-        return db.session.get(CA, int(ca_id))
+        return row_of(CA, ca_id)
     return CA.query.filter_by(refid=str(ca_id)).first()
 
 # Backend cert_type values that produce a CA record with signing authority.
@@ -109,8 +118,8 @@ def _request_search_term():
 def _apply_request_search(query, search, include_signer=False):
     """Filter a CSR listing by a free-text term (LIKE wildcards escaped).
 
-    Matches the subject, description and requester -- same contract as the
-    certificates list, so paginated consumers can search server-side (#294).
+    Matches the subject, alternative names, description and requester -- same
+    contract as the certificates list, so paginated consumers can search server-side (#294).
     With ``include_signer`` it also matches the signing CA's name, which the
     history table shows as "Signed By".
     """
@@ -122,6 +131,7 @@ def _apply_request_search(query, search, include_signer=False):
         Certificate.subject.ilike(pattern, escape='\\'),
         Certificate.descr.ilike(pattern, escape='\\'),
         Certificate.created_by.ilike(pattern, escape='\\'),
+        *san_search_terms(search),
     ]
     if include_signer:
         signer_refids = db.session.query(CA.refid).filter(CA.descr.ilike(pattern, escape='\\'))
@@ -189,22 +199,20 @@ def list_csrs():
         }
     )
 def _csr_identity(cert):
-    """``(cn, dns_names, key_label)`` of a stored request, or raises ValueError."""
+    """``(common_names, dns_names, key_label)`` a policy scopes a stored request by, or raises ValueError."""
     from cryptography import x509 as _x509
-    from cryptography.x509.oid import ExtensionOID as _ExtOID, NameOID as _NameOID
+    from cryptography.x509.oid import ExtensionOID as _ExtOID
     csr_obj = _x509.load_pem_x509_csr(base64.b64decode(cert.csr))
     unsignable = unsignable_csr_key(csr_obj)
     if unsignable:
         raise ValueError(unsignable)
-    cn_attrs = csr_obj.subject.get_attributes_for_oid(_NameOID.COMMON_NAME)
-    csr_cn = cn_attrs[0].value if cn_attrs else None
     try:
         csr_dns = list(requested_extensions(csr_obj).get_extension_for_oid(
             _ExtOID.SUBJECT_ALTERNATIVE_NAME).value.get_values_for_type(_x509.DNSName))
     except _x509.ExtensionNotFound:
         csr_dns = []
     from services.policy_service import key_label_for_public_key
-    return csr_cn, csr_dns, key_label_for_public_key(csr_obj.public_key())
+    return common_names(csr_obj.subject), csr_dns, key_label_for_public_key(csr_obj.public_key())
 
 
 def _san_type_refusal(cert, template_id, extra_san=None):
@@ -239,10 +247,10 @@ def _policy_rule_refusal(ca, cert, template_id, validity_seconds, extra_dns=(), 
     terms than the ones asked for says so."""
     try:
         from services.policy_service import PolicyEvaluationService
-        csr_cn, csr_dns, key_label = _csr_identity(cert)
+        csr_cns, csr_dns, key_label = _csr_identity(cert)
         csr_dns = csr_dns + [d for d in extra_dns if d not in csr_dns]
         requested = validity_seconds
-        policies = PolicyEvaluationService.applicable_policies(ca.id, template_id, csr_cn, csr_dns)
+        policies = PolicyEvaluationService.applicable_policies(ca.id, template_id, csr_cns, csr_dns)
         advisories = []
         # A CA is judged in days: a cap under one day is refused, never applied
         unit = {'validity_days': validity_seconds // SECONDS_PER_DAY} if whole_days else {
@@ -250,7 +258,7 @@ def _policy_rule_refusal(ca, cert, template_id, validity_seconds, extra_dns=(), 
         violations, granted, capped_by = PolicyEvaluationService.enforce_rules(
             policies, key_type=key_label, dns_name_count=len(set(csr_dns)),
             signer=ca, notices=advisories,
-            context={'operation': 'csr', 'subject': csr_cn, 'ca_id': ca.id}, **unit)
+            context={'operation': 'csr', 'subject': csr_cns[0] if csr_cns else None, 'ca_id': ca.id}, **unit)
         validity_seconds = granted * SECONDS_PER_DAY if whole_days else granted
     except (ValueError, TypeError) as e:
         return f'Invalid CSR: {e}', validity_seconds, None
@@ -357,21 +365,38 @@ def _ca_signing_refusal(backend_cert_type, extra_san):
     return None
 
 
+def _names_shown(cert, cert_type, template_id, extra_san):
+    """The names the signature would give, for the approver; those of the CSR when it would refuse them."""
+    try:
+        csr_obj = x509.load_pem_x509_csr(base64.b64decode(cert.csr))
+        return names_of(csr_obj.subject, _names_of(csr_obj, cert_type, template_id, extra_san))
+    except (RequestRejected, PolicyViolation, ValueError, TypeError):
+        return stored_names(cert.csr) + names_of(x509.Name([]), general_names_from_buckets(extra_san or {}))
+
+
+def _refuse_compromised_key(cert):
+    """CompromisedKey when the key of the stored request was revoked as compromised."""
+    compromised_keys.refuse_compromised_csr(x509.load_pem_x509_csr(base64.b64decode(cert.csr)))
+
+
 def _approval_for_csr(user, ca, cert, data, validity_seconds, cert_type, extra_ekus, validity_notice=None,
                       extra_san=None, custom_extensions=None, override=False, no_expiry=False):
     """Queue the signing for approval when a policy requires it: ``(policy,
     approval)`` or ``(None, None)``. Raises on evaluation error."""
     from services.approval_gate import queue_if_approval_required
-    csr_cn, csr_dns, _key = _csr_identity(cert)
+    csr_cns, csr_dns, _key = _csr_identity(cert)
+    subject = x509.load_pem_x509_csr(base64.b64decode(cert.csr)).subject
     extra_dns = (extra_san or {}).get('san_dns') or []
     csr_dns = csr_dns + [d for d in extra_dns if d not in csr_dns]
+    names = _names_shown(cert, cert_type, data.get('template_id'), extra_san)
     return queue_if_approval_required(
-        user, ca_id=ca.id, template_id=data.get('template_id'), cn=csr_cn, san_list=csr_dns,
-        request_type='csr',
+        user, ca_id=ca.id, template_id=data.get('template_id'), cn=csr_cns, san_list=csr_dns,
+        others=others_of(names), request_type='csr',
         request_data={
-            'csr_id': cert.id, 'ca_id': ca.id, 'ca_refid': ca.refid, 'cn': csr_cn, 'cert_type': cert_type,
+            'csr_id': cert.id, 'ca_id': ca.id, 'ca_refid': ca.refid, 'cn': csr_cns[0] if csr_cns else None,
+            'names': names, 'cert_type': cert_type,
             **_validity_request_data(validity_seconds), 'extra_ekus': extra_ekus,
-            'template_id': data.get('template_id'),
+            'template_id': data.get('template_id'), **organization_of(subject),
             # Names added to the request's own (#389), signed as approved
             'extra_san': extra_san,
             'custom_extensions': custom_extensions or [],
@@ -887,7 +912,6 @@ def resubmit_csr(csr_id):
         return error_response('The stored request cannot be read', 400)
 
     buckets = san_buckets_from_general_names(names)
-    cn_attrs = csr.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
     row = Certificate(
         refid=str(uuid.uuid4()),
         descr=signed.descr,
@@ -895,7 +919,7 @@ def resubmit_csr(csr_id):
         crt=None,
         prv=signed.prv,
         subject=csr.subject.rfc4514_string(),
-        subject_cn=cn_attrs[0].value if cn_attrs else None,
+        subject_cn=most_specific_common_name(csr.subject),
         **{key: json.dumps(values) if values else None for key, values in buckets.items()},
         # Signed here by an operator, whatever protocol issued the original:
         # an inherited 'acme' would hide it from expiry alerts and renewals
@@ -1191,10 +1215,10 @@ def preview_csr_sans():
     ca_refusal = _ca_signing_refusal(backend_cert_type, extra_san)
     if ca_refusal:
         return error_response(*ca_refusal)
-    from services.template_service import disabled_template_error
-    disabled = disabled_template_error(data.get('template_id'))
-    if disabled:
-        return error_response(disabled, 400)
+    from services.template_service import requested_template
+    _template, refused = requested_template(data)
+    if refused:
+        return error_response(refused, 400)
     try:
         csr_obj = x509.load_pem_x509_csr(pem.strip().encode())
     except (ValueError, TypeError) as e:
@@ -1237,6 +1261,9 @@ def sign_csr(csr_id):
         return error_response('CSR already signed', 400)
     
     data = request.get_json(silent=True) or {}
+    refused = signing_error(data)
+    if refused:
+        return error_response(refused, 400)
     override = override_requested(data)
     ca_id = data.get('ca_id')
     from utils import no_expiry as no_expiry_mod
@@ -1305,10 +1332,10 @@ def sign_csr(csr_id):
     if refusal:
         return error_response(refusal, 400)
 
-    from services.template_service import disabled_template_error
-    disabled = disabled_template_error(data.get('template_id'))
-    if disabled:
-        return error_response(disabled, 400)
+    from services.template_service import requested_template
+    _template, refused = requested_template(data)
+    if refused:
+        return error_response(refused, 400)
     try:
         san_refusal = _san_type_refusal(cert, data.get('template_id'), extra_san)
     except (ValueError, TypeError) as e:
@@ -1332,6 +1359,7 @@ def sign_csr(csr_id):
         refusal = _no_expiry_refusal(ca, validity_seconds, probe, signs_ca)
         if refusal:
             return error_response(refusal, 400)
+    _refuse_compromised_key(cert)  # never queued for an approver either
     # An issuance policy that requires approval binds this path as it binds
     # the issue form (administrators bypass). Fail closed on any error.
     try:
@@ -1339,6 +1367,8 @@ def sign_csr(csr_id):
             g.current_user, ca, cert, data, validity_seconds, backend_cert_type, extra_ekus,
             validity_notice=validity_notice, extra_san=extra_san, custom_extensions=custom_extensions,
             override=override, no_expiry=no_expiry)
+    except PairApprovalConflict as e:
+        return new_request_conflict(e)
     except Exception as e:
         refused = locked_refusal(e)
         if refused is not None:
@@ -1414,6 +1444,8 @@ def sign_csr(csr_id):
         )
     except FipsRestricted:
         raise
+    except (IssuerWithdrawn, CSRGone) as e:
+        return error_response(str(e), 409)
     except (ParentGone, IssuerGone):
         # The signing CA's tree was deleted between the request's read and the write
         db.session.rollback()
@@ -1465,6 +1497,9 @@ def bulk_sign_csrs():
     if ids_error:
         return ids_error
     data = request.get_json()
+    refused = signing_error(data)
+    if refused:
+        return error_response(refused, 400)
 
     ca_id = data.get('ca_id')
     from utils import no_expiry as no_expiry_mod
@@ -1487,10 +1522,10 @@ def bulk_sign_csrs():
     ca = _signing_ca(_ca_by_id_or_refid(ca_id))
     if not ca.crt or not ca.has_private_key:
         return error_response('CA is not valid for signing', 400)
-    from services.template_service import disabled_template_error
-    disabled = disabled_template_error(data.get('template_id'))
-    if disabled:
-        return error_response(disabled, 400)
+    from services.template_service import requested_template
+    _template, refused = requested_template(data)
+    if refused:
+        return error_response(refused, 400)
 
     if no_expiry:
         refusal = _no_expiry_refusal(ca, 1, 0)
@@ -1539,9 +1574,16 @@ def bulk_sign_csrs():
                 results['failed'].append({'id': csr_id, 'error': refusal})
                 continue
             try:
+                _refuse_compromised_key(cert)
                 policy, approval = _approval_for_csr(
                     g.current_user, ca, cert, data, item_validity, 'server_cert', None,
                     validity_notice=_item_notice, no_expiry=no_expiry)
+            except PairApprovalConflict as e:
+                results['failed'].append({'id': csr_id, 'error': e.separately() if isinstance(e, NamesApprovalConflict) else str(e)})
+                continue
+            except CompromisedKey as e:
+                results['failed'].append({'id': csr_id, 'error': compromised_keys.told(e)})
+                continue
             except Exception as e:
                 # Rolled back: a failed flush would otherwise fail every request after this one
                 db.session.rollback()
@@ -1576,8 +1618,9 @@ def bulk_sign_csrs():
             results['failed'].append({'id': csr_id, 'error': f'Policy violation: {e}'})
         except SubjectTaken as e:
             results['failed'].append({'id': csr_id, 'error': e.audited})
-        except (FipsRestricted, TemplateConfigError, RequestRejected, ValidityOutOfRange) as e:
-            results['failed'].append({'id': csr_id, 'error': str(e)})
+        except (FipsRestricted, TemplateConfigError, RequestRejected, ValidityOutOfRange,
+                IssuerWithdrawn, CSRGone) as e:
+            results['failed'].append({'id': csr_id, 'error': compromised_keys.told(e)})
         except Exception as e:
             # Rolled back: the next requests go on, this one is sent again by its caller
             db.session.rollback()

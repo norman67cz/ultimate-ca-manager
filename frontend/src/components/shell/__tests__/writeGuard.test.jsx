@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, act, fireEvent } from '@testing-library/react'
 import { useState } from 'react'
+import { Btn } from '../../atelier'
 import { useCentralWriteGuard, applyWriteGuard } from '../writeGuard'
 
 const NOTE = 'shell-writes-note'
@@ -12,18 +13,18 @@ const RUNNING = { suspended: false }
 function Page({ busy = false, onIssue = () => {}, onRead = () => {}, onSubmit = (e) => e.preventDefault() }) {
   return (
     <>
-      <header className="shell-topbar"><button type="button" className="shell-btn is-primary">bar</button></header>
+      <header className="shell-topbar"><Btn tone="primary">bar</Btn></header>
       <div className="shell-main">
-        <button type="button" className="lv-btn is-primary" onClick={onIssue} disabled={busy}>Issue</button>
-        <button type="button" className="lv-btn is-quiet" data-write>Import</button>
-        <button type="button" className="lv-btn is-quiet">Filter</button>
-        <button type="button" className="lv-btn is-primary" data-write="false" onClick={onRead}>Retry</button>
-        <button type="button" className="btn-gradient danger">Delete</button>
-        <a className="lv-btn is-primary" href="/certificates?action=create" onClick={onIssue}>Issue page</a>
+        <Btn tone="primary" onClick={onIssue} disabled={busy}>Issue</Btn>
+        <Btn write>Import</Btn>
+        <Btn>Filter</Btn>
+        <Btn tone="primary" write={false} onClick={onRead}>Retry</Btn>
+        <Btn tone="danger">Delete</Btn>
+        <a className="btn primary" data-write="" href="/certificates?action=create" onClick={onIssue}>Issue page</a>
         <form onSubmit={onSubmit}><input aria-label="name" /><button type="submit">Save</button></form>
-        <button type="button" className="lv-btn is-primary" disabled>Own reason</button>
+        <Btn tone="primary" disabled>Own reason</Btn>
       </div>
-      <div role="dialog"><button type="button" className="wk-btn is-primary">Publish</button></div>
+      <div role="dialog"><Btn tone="primary">Publish</Btn></div>
     </>
   )
 }
@@ -47,6 +48,21 @@ describe('applyWriteGuard', () => {
     const link = screen.getByRole('link', { name: 'Issue page' })
     expect(link).toHaveAttribute('aria-disabled', 'true')
     expect(link).toHaveAttribute('aria-describedby', NOTE)
+  })
+
+  it('keeps the entry of a menu in the keyboard\'s path, its reason said, its click without effect', () => {
+    const publish = vi.fn()
+    function Menu() {
+      useCentralWriteGuard(SUSPENDED)
+      return <div className="shell-main"><div role="menu"><button type="button" role="menuitem" data-write="" onClick={publish}>Publish now</button></div></div>
+    }
+    render(<Menu />)
+    const entry = screen.getByRole('menuitem', { name: 'Publish now' })
+    expect(entry).toBeEnabled()
+    expect(entry).toHaveAttribute('aria-disabled', 'true')
+    expect(entry).toHaveAttribute('aria-describedby', NOTE)
+    fireEvent.click(entry)
+    expect(publish).not.toHaveBeenCalled()
   })
 
   it('leaves alone what only reads, what opts out, and the shell bars', () => {

@@ -8,14 +8,15 @@
  */
 import { GROUPS, MODULES, isVisible, moduleById } from './registry'
 
-// Chapters whose key differs from their module's id, and the chapters of a settings tab
+// Chapters whose key differs from their module's id, and the chapters of a tab of their own
 const MODULE_OF = {
   dashboard: 'dashboard', auditLogs: 'audit', crlocsp: 'crl-ocsp', usersGroups: 'users', certTools: 'tools',
   sshCas: 'ssh-cas', sshCertificates: 'ssh-certificates', sshHosts: 'ssh-hosts', systemLogs: 'logs',
-  sso: 'settings', security: 'settings', msca: 'settings',
+  acmeClient: 'acme-client',
+  sso: 'settings', security: 'settings', msca: 'windows',
 }
 const TAB_OF = { sso: 'sso', security: 'security', msca: 'microsoftCA' }
-// Chapters not named after a module: the label of the settings tab they describe
+// Chapters not named after a module: the label of the tab they describe. Any other bears its module's, as the page does
 const LABEL_OF = { navigation: 'commands.categories.navigation', sso: 'settings.tabs.sso', security: 'settings.tabs.security', msca: 'settings.tabs.microsoftCA' }
 // The console as a whole, before the groups of the registry
 const GENERAL = ['navigation', 'dashboard', 'account', 'security']
@@ -37,8 +38,8 @@ export const GUIDE_CHAPTERS = (() => {
   for (const g of GROUPS) {
     for (const m of MODULES.filter((x) => x.group === g.id)) {
       keys.push(keyOf(m.id))
-      // The settings tabs follow the settings
-      if (m.id === 'settings') keys.push(...Object.keys(TAB_OF).filter((k) => !GENERAL.includes(k)))
+      // The chapters of a module's tabs follow it
+      keys.push(...Object.keys(TAB_OF).filter((k) => MODULE_OF[k] === m.id && !GENERAL.includes(k)))
     }
   }
   return keys.map(chapter)
@@ -52,6 +53,12 @@ export function guideGroups() {
 }
 
 export const guideChapter = (key) => GUIDE_CHAPTERS.find((c) => c.key === key) || null
+
+/** The label keys a chapter goes by: its name, then the longer or former one of its module. */
+export function guideNameKeys(key) {
+  const c = guideChapter(key)
+  return [c?.labelKey, c?.labelKey === c?.module?.labelKey && c?.module?.formerKey].filter(Boolean)
+}
 
 /** The page a chapter describes, when the account may open it; null otherwise. */
 export function openPagePath(c, can) {

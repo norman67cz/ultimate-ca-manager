@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction, panelActions } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -97,7 +98,6 @@ describe('the HSM list', () => {
     const { container } = render(<MemoryRouter><HSMPage /></MemoryRouter>)
     await screen.findByRole('button', { name: 'Partition 1' })
     expect(container.querySelector('.atl h1#main-title')).toHaveTextContent('shell.moduleLabel.hsm')
-    expect(container.querySelector('.page-head .total')).toHaveTextContent('hsm.unit {"count":2}')
     expect(screen.getAllByRole('columnheader').map((h) => h.textContent))
       .toEqual(['atelier.name', 'hsm.columns.type', 'hsm.columns.keys', 'hsm.columns.checked', 'atelier.state', 'common.actions'])
     const chips = within(screen.getByRole('group', { name: 'hsm.filterByState' })).getAllByRole('button').map((b) => b.textContent)
@@ -186,6 +186,16 @@ describe('the HSM dock', () => {
     expect(rowOf('Bao transit')).toHaveClass('opened')
   })
 
+  it('claims no empty HSM before a test: its keys are not read yet', async () => {
+    svc.getKeys.mockResolvedValue({ data: [] })
+    renderAtUrl(<HSMPage />, '/hsm?item=2')
+    const dock = await screen.findByRole('complementary')
+    expect(await within(dock).findByText('hsm.keysUnreadHint')).toBeInTheDocument()
+    expect(within(dock).getByText('hsm.keysUnread')).toBeInTheDocument()
+    expect(within(dock).queryByText('hsm.noKeysInHsm')).toBeNull()
+    expect([...rowOf('Bao transit').querySelectorAll('td')].map((td) => td.textContent)).toContain('—')
+  })
+
   it('gives each action to the permission it needs', async () => {
     perms.write = false
     perms.del = false
@@ -193,7 +203,8 @@ describe('the HSM dock', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Partition 1' }))
     const dock = container.querySelector('aside#inspector')
     expect(within(dock).getByRole('button', { name: 'common.test' })).toBeTruthy()
-    for (const name of ['common.syncKeys', 'common.edit', 'hsm.deleteProvider']) expect(within(dock).queryByRole('button', { name })).toBeNull()
+    expect(within(dock).queryByRole('button', { name: 'common.syncKeys' })).toBeNull()
+    expect(panelActions(dock)).toEqual([])
     fireEvent.click(within(dock).getByRole('tab', { name: 'hsm.hsmKeys' }))
     await within(dock).findByText('ca-root')
     expect(within(dock).queryByRole('button', { name: 'common.generate' })).toBeNull()
@@ -240,7 +251,7 @@ describe('the provider saved from its dock', () => {
     fireEvent.click(within(dock).getByRole('tab', { name: 'common.config' }))
     const mountPath = () => within(dock).getByText('hsm.openbaoConfig.mountPath', { selector: 'dt' }).closest('div.row')
     await waitFor(() => expect(mountPath()).toHaveTextContent('pki-transit'))
-    fireEvent.click(within(dock).getByRole('button', { name: 'common.edit' }))
+    pickAction(within(dock).getByRole('button', { name: /^inspector\.moreActions/ }), 'common.edit')
     fireEvent.click(await screen.findByRole('button', { name: 'common.save' }))
     await waitFor(() => expect(svc.updateProvider).toHaveBeenCalledWith(2, expect.anything()))
     await waitFor(() => expect(notify.showSuccess).toHaveBeenCalled())

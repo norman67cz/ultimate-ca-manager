@@ -24,7 +24,7 @@ from services.import_service import (
     find_existing_certificate, find_pending_csr_for_certificate,
     keyless_duplicate_warnings, ca_awaits_certificate, holds_certificate, holds_later_certificate,
     later_certificate_held_message, keep_held_certificate, LaterCertificateHeld, CAOffline,
-    AmbiguousImportTarget, CrossCertificateImport, ImportConflict, CertificateAlreadyHeld, update_ca_from_import, install_on_pending_ca, stored_certificate_serial,
+    AmbiguousImportTarget, CrossCertificateImport, ImportConflict, CertificateAlreadyHeld, refuse_compromised_ca_key, import_audit_prefix, update_ca_from_import, install_on_pending_ca, stored_certificate_serial,
     serialize_cert_to_pem, serialize_key_to_pem, relink_parent_caref
 )
 from services.cert_service import CertificateService
@@ -100,6 +100,8 @@ def import_certificate():
         ca_id: Optional CA ID to link to
         import_key: Whether to import private key (default: true)
         update_existing: Whether to update if duplicate found (default: true)
+        replace_key: Whether a CA certificate of another key may replace the key of the existing CA
+            (default: false, 409); needs delete:cas when that CA has its key here or issued certificates
     """
 
     # Get file data from either file upload or pasted PEM content
@@ -125,6 +127,7 @@ def import_certificate():
     ca_id = request.form.get('ca_id', type=int)
     import_key = request.form.get('import_key', 'true').lower() == 'true'
     update_existing = request.form.get('update_existing', 'true').lower() == 'true'
+    replace_key = request.form.get('replace_key', 'false').lower() == 'true'
     cross_mode = cross_mode_from(request.form.get('cross_mode'))
     if cross_mode is None:
         return error_response('cross_mode must be auto, attach, replace or refuse', 400)
@@ -177,7 +180,7 @@ def import_certificate():
                 return error_response(str(e), 409, e.details)
             except ImportConflict as e:
                 db.session.rollback()
-                return error_response(str(e), 409, e.details)
+                return error_response(str(e), 409, e.details, problem_type=e.problem_type)
             if attached:
                 data = finish_cross_attach(existing_ca, attached, username)
                 return created_response(data=data, message=f'Cross-certificate attached to CA "{existing_ca.descr}"')
@@ -225,7 +228,7 @@ def import_certificate():
                         return error_response(str(e), 409, LATER_CERTIFICATE_HELD)
                     except ImportConflict as e:
                         db.session.rollback()
-                        return error_response(str(e), 409, e.details)
+                        return error_response(str(e), 409, e.details, problem_type=e.problem_type)
                     except CrossCertificateImport as e:
                         db.session.rollback()
                         return error_response(str(e), 409, e.details)
@@ -253,7 +256,8 @@ def import_certificate():
                     key_dropped = update_ca_from_import(
                         existing_ca, cert, cert_pem, cert_info,
                         key_pem=key_pem, encrypted_prv=encrypted_prv, name=name,
-                        replace_cross=cross_mode == 'replace')
+                        replace_cross=cross_mode == 'replace', username=username,
+                        replace_key=replace_key, may_delete=has_permission('delete:cas', g.permissions))
                     if description:
                         existing_ca.description = description
                     if tag:
@@ -266,7 +270,7 @@ def import_certificate():
                     return error_response(str(e), 409, LATER_CERTIFICATE_HELD)
                 except ImportConflict as e:
                     db.session.rollback()
-                    return error_response(str(e), 409, e.details)
+                    return error_response(str(e), e.status, e.details, problem_type=e.problem_type)
 
                 ok, err = safe_commit(logger, "Failed to update CA", deadlock_retry=True)
                 if not ok:
@@ -276,7 +280,7 @@ def import_certificate():
                     resource_type='ca',
                     resource_id=existing_ca.id,
                     resource_name=existing_ca.descr,
-                    details=ca_labels.audit_details(f'Updated CA via import: {existing_ca.descr}',
+                    details=ca_labels.audit_details(import_audit_prefix(existing_ca),
                                                     ca_labels.changes(*old_labels, existing_ca)),
                     success=True
                 )
@@ -324,7 +328,8 @@ def import_certificate():
                 imported_from='manual'
             )
             # Deleted after its revocation and imported again: still revoked (#343)
-            CAService.apply_persisted_revocation(ca)
+            if not CAService.apply_persisted_revocation(ca):
+                refuse_compromised_ca_key(cert)
             # BR 1.1: a TLS subordinate of a CA in the mode is in it, published as a creation is
             from services.cabf import activation as cabf_activation
             cabf_activation.flow_down_linked([ca])
@@ -562,6 +567,9 @@ def import_certificate():
     except (FipsRestricted, OutOfScope):
         db.session.rollback()
         raise  # the app handlers answer with their own status and problem type
+    except ImportConflict as e:
+        db.session.rollback()
+        return error_response(str(e), 409, e.details, problem_type=e.problem_type)
     except (MalformedKey, KeyPasswordError, UnreadableCertificate) as e:
         db.session.rollback()
         return error_response(str(e), 400)

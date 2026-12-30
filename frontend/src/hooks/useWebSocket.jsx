@@ -110,15 +110,20 @@ const DATA_CHANGED_TYPE = {
 
 // A bulk revoke emits one event per certificate. Announcing each one had every
 // open tab reload its whole page that many times over, so the announcements
-// are collected and sent once the burst is over.
+// are collected and sent once the burst is over, a second after its first event at the latest.
 const ANNOUNCE_DELAY_MS = 250;
+const ANNOUNCE_MAX_WAIT_MS = 1000;
 let pendingResources = null;
 let pendingTimer = null;
+let pendingDeadline = null;
 
 function flushDataChanges() {
   const resources = pendingResources;
   pendingResources = null;
+  clearTimeout(pendingTimer);
+  clearTimeout(pendingDeadline);
   pendingTimer = null;
+  pendingDeadline = null;
   if (!resources) return;
   for (const resource of resources) {
     window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: resource } }));
@@ -126,7 +131,10 @@ function flushDataChanges() {
 }
 
 function queueDataChange(resource) {
-  if (!pendingResources) pendingResources = new Set();
+  if (!pendingResources) {
+    pendingResources = new Set();
+    pendingDeadline = setTimeout(flushDataChanges, ANNOUNCE_MAX_WAIT_MS);
+  }
   pendingResources.add(resource);
   if (pendingTimer) clearTimeout(pendingTimer);
   pendingTimer = setTimeout(flushDataChanges, ANNOUNCE_DELAY_MS);
@@ -235,6 +243,7 @@ export function WebSocketProvider({ children }) {
   const tRef = useRef(t);
   tRef.current = t;
   const muteUntilRef = useRef(0);
+  const quietUntilRef = useRef(0);
   const hasConnectedRef = useRef(false);
   const reconnectTimerRef = useRef(null);
   const retryStepRef = useRef(0);
@@ -341,11 +350,11 @@ export function WebSocketProvider({ children }) {
       // the window where it knows already: no reload nor toast then, but its memory is still forgotten.
       const muted = Date.now() < muteUntilRef.current;
       announceDataChange(payload.type, { muted });
-      if (muted) return;
+      if (muted || Date.now() < quietUntilRef.current) return;
 
       const notif = getEventNotification(payload, tRef.current);
       if (notif) {
-        notifyRef.current[notif.method]?.(notif.msg);
+        notifyRef.current[notif.method]?.(notif.msg, { event: true });
       }
     });
     
@@ -398,9 +407,10 @@ export function WebSocketProvider({ children }) {
     }
   }, []);
   
-  // Mute WS toasts briefly (call before local action to prevent double notif)
-  const muteToasts = useCallback((ms = 3000) => {
-    muteUntilRef.current = Date.now() + ms;
+  // Mute WS toasts briefly (call before local action to prevent double notif), with the reloads they
+  // announce unless `reloads` keeps them, for a caller that does not read again all it changed
+  const muteToasts = useCallback((ms = 3000, { reloads = false } = {}) => {
+    (reloads ? quietUntilRef : muteUntilRef).current = Date.now() + ms;
   }, []);
   
   // Auto-connect/disconnect based on auth state

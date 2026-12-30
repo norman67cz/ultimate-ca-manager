@@ -65,6 +65,14 @@ async function eachBubble(page: Page, scope: Locator, check: (bubble: Locator) =
   }
 }
 
+// The groups a section folds, opened: their fields have help too
+async function unfold(section: Locator) {
+  await expect(section.locator('.settings-grid').first()).toBeAttached()
+  const folded = section.locator('.fold-toggle[aria-expanded="false"]')
+  // By the keyboard: a pointer left there would hover the help a scroll brings under it
+  while (await folded.count()) await folded.first().press('Enter')
+}
+
 // What covers each corner of the bubble, a pixel inside it: the bubble itself, never the page around it
 const hiddenCorners = (bubble: Locator) => bubble.evaluate((el) => {
   const r = el.getBoundingClientRect()
@@ -81,6 +89,7 @@ test.describe('Verre, its panels behind a backdrop filter', () => {
       await page.goto(`/settings?tab=${tab}`)
       await expectPalette(page, 'verre', 'light')
       const section = page.locator(`#set-sec-${tab}`)
+      await unfold(section)
       await expect(section.locator('.help-tip-btn').first()).toBeVisible()
       await eachBubble(page, section, async (bubble) => {
         expect(await hiddenCorners(bubble), `${await bubble.textContent()} at ${JSON.stringify(await bubble.boundingBox())}`).toBe(0)
@@ -89,16 +98,17 @@ test.describe('Verre, its panels behind a backdrop filter', () => {
   }
 })
 
-// A scroll that takes a bubble's button out of the window (the settings page holds its section in place
-// while those above load) leaves the bubble drawn inside the window, at its edge
+// A scroll that takes a bubble's button out of the window leaves the bubble drawn inside the window, at its edge
 test('a bubble stays in the window when a scroll takes its button out of it', async ({ page, api }) => {
   void api
   await page.goto('/settings?tab=security')
-  const text = page.locator('.help-tip-text', { hasText: 'Only these IP addresses and networks' })
-  const help = page.locator(`.help-tip-btn[aria-controls="${await text.getAttribute('id')}"]`)
+  await unfold(page.locator('#set-sec-security'))
+  const help = page.locator('#set-sec-security .help-tip-btn:visible').first()
   await expect(help).toBeVisible()
-  // what moves the frame by hand ends the settings page's hold on its section
-  await page.evaluate(() => window.dispatchEvent(new WheelEvent('wheel')))
+  // Room to scroll the button out by either edge, whatever the section holds
+  await page.addStyleTag({ content: '#set-sec-security{margin-block:1200px !important}' })
+  const text = page.locator(`[id="${await help.getAttribute('aria-controls')}"]`)
+  await expect(help).toBeVisible()
   await help.focus()
   await expect(help).toHaveAttribute('aria-expanded', 'true')
   for (const [side, to] of [['below', 150], ['above', -150]] as const) {

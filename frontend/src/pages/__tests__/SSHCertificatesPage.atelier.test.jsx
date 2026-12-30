@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction, panelActions } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 const stable = vi.hoisted(() => ({
@@ -64,8 +65,8 @@ describe('the SSH certificate list', () => {
   it('counts each state from the server and asks the server for the chosen one', async () => {
     page()
     await screen.findByRole('button', { name: 'alice' })
-    const chips = screen.getByRole('group', { name: 'sshCertificates.filterByState' })
-    await waitFor(() => expect([...chips.querySelectorAll('.counter')].map((c) => c.textContent)).toEqual(['6', '3', '1', '2']))
+    const chips = await screen.findByRole('group', { name: 'sshCertificates.filterByState' })
+    await waitFor(() => expect([...chips.querySelectorAll('.chip-count')].map((c) => c.textContent)).toEqual(['6', '3', '1', '2']))
     fireEvent.click(within(chips).getByRole('button', { name: /sshCertificates\.statusRevoked/ }))
     await waitFor(() => expect(lastParams()).toMatchObject({ status: ['revoked'], page: 1 }))
   })
@@ -91,23 +92,17 @@ describe('the SSH certificate list', () => {
     const row = (await screen.findByRole('button', { name: 'alice' })).closest('tr')
     expect(row.querySelector('.badge.bad')).toHaveTextContent('sshCertificates.statusExpired')
     expect(row.querySelector('.badge.warn')).toBeNull()
-    const chips = screen.getByRole('group', { name: 'sshCertificates.filterByState' })
+    const chips = await screen.findByRole('group', { name: 'sshCertificates.filterByState' })
     expect(within(chips).getByRole('button', { name: /sshCertificates\.statusExpired/ }).querySelector('.dot')).toBeNull()
   })
 
-  it('keeps the link to the authorities and Importer on a phone, in the page actions menu', async () => {
+  it('keeps Importer on a phone, in the page actions menu', async () => {
     m.mobile = true
     page()
     await screen.findAllByRole('button', { name: 'alice' })
     fireEvent.click(screen.getByRole('button', { name: 'atelier.pageActions' }))
-    const menu = screen.getByTestId('inspector-actions-dialog')
-    expect(within(menu).getAllByRole('button').map((b) => b.textContent).filter(Boolean)).toEqual(['sshCas.title', 'common.import'])
-  })
-
-  it('links to the SSH authorities at their registered address', async () => {
-    page()
-    await screen.findByRole('button', { name: 'alice' })
-    expect(screen.getByRole('link', { name: 'sshCas.title' })).toHaveAttribute('href', '/ssh/cas')
+    const menu = screen.getByTestId('action-menu')
+    expect(within(menu).getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['common.import'])
   })
 
   it('keeps a long principal list whole in its cell and its title, the ellipsis shortening it', async () => {
@@ -137,7 +132,7 @@ describe('the SSH certificate dock', () => {
     const { container, unmount } = page()
     fireEvent.click(await screen.findByRole('button', { name: 'alice' }))
     const dock = await waitFor(() => { const d = container.querySelector('aside#inspector'); expect(d).toBeTruthy(); return d })
-    fireEvent.click(await within(dock).findByRole('button', { name: 'sshCertificates.revokeCertificate' }))
+    pickAction(dock.querySelector('[data-ssh-cert-menu]'), 'sshCertificates.revokeCertificate')
     const dialog = document.querySelector('dialog')
     expect(dialog).toHaveClass('narrow')
     expect(dialog.querySelector('.modal-actions .btn.danger')).toHaveTextContent('sshCertificates.revokeCertificate')
@@ -147,7 +142,7 @@ describe('the SSH certificate dock', () => {
     const again = page()
     fireEvent.click(await screen.findByRole('button', { name: 'alice' }))
     await waitFor(() => expect(again.container.querySelector('aside#inspector')).toBeTruthy())
-    expect(within(again.container.querySelector('aside#inspector')).queryByRole('button', { name: 'sshCertificates.revokeCertificate' })).toBeNull()
+    expect(panelActions(again.container.querySelector('aside#inspector'))).toEqual([])
     expect(screen.queryByRole('button', { name: 'sshCertificates.issueCertificate' })).toBeNull()
   })
 })
@@ -159,8 +154,8 @@ describe('the SSH certificate dock, deletion', () => {
     const dock = await waitFor(() => { const d = container.querySelector('aside#inspector'); expect(d).toBeTruthy(); return d })
     expect(dock.querySelector('#ssh-cert-delete')).toBeNull()
     fireEvent.click(dock.querySelector('[data-ssh-cert-menu]'))
-    const menu = await screen.findByTestId('inspector-actions-dialog')
-    expect(menu.querySelector('[data-action="cert-delete"]')).toHaveClass('danger')
+    const menu = await screen.findByTestId('action-menu')
+    expect([...menu.querySelectorAll('[data-group="danger"] [role=menuitem]')].map((b) => b.dataset.action)).toEqual(['revoke', 'delete'])
   })
 })
 
@@ -220,5 +215,44 @@ describe('the SSH certificate dock in typed rows', () => {
     expect(rowIn(dock, 'sshCertificates.extensions').querySelector('dd.absent')).toHaveTextContent('—')
     expect(rowIn(dock, 'sshCertificates.extensions')).toHaveClass('long')
     expect(rowIn(dock, 'force-command').querySelector('dd.v .code-value')).toHaveTextContent('/bin/true')
+  })
+})
+
+describe('deleting an SSH certificate', () => {
+  const clickDelete = async () => {
+    page()
+    const row = (await screen.findByRole('button', { name: 'alice' })).closest('tr')
+    pickAction(within(row).getByRole('button', { name: 'inspector.moreActions' }), 'common.delete')
+  }
+
+  it('offers to revoke a valid one first, which the server would refuse to delete', async () => {
+    const ask = vi.spyOn(stable.notify, 'showConfirm').mockResolvedValue(true)
+    await clickDelete()
+    expect(await screen.findByRole('heading', { name: 'sshCertificates.revokeCertificate' })).toBeInTheDocument()
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask).toHaveBeenCalledWith('sshCertificates.deleteNeedsRevoke', expect.anything())
+  })
+
+  it('asks the plain question for an expired one', async () => {
+    getAll.mockResolvedValue({ data: [{ ...ALICE, status: 'expired' }], meta: { total: 1 } })
+    const ask = vi.spyOn(stable.notify, 'showConfirm').mockResolvedValue(false)
+    await clickDelete()
+    await waitFor(() => expect(ask).toHaveBeenCalledWith('confirmDelete.effect.sshCertificate', expect.anything()))
+  })
+})
+
+describe('the name of a certificate', () => {
+  const host = (over) => ({ ...ALICE, id: 9, cert_type: 'host', key_id: 'web01.example.com@Hosts CA', principals: ['web01.example.com'], ca_name: 'Hosts CA', ...over })
+  it.each([
+    ['its host alone when the CA set its key ID', {}, 'web01.example.com'],
+    ['each of its hosts', { key_id: 'web01.example.com,10.0.0.1@Hosts CA', principals: ['web01.example.com', '10.0.0.1'] }, 'web01.example.com, 10.0.0.1'],
+    ['the key ID chosen after the host, whatever follows it', { key_id: 'web01.example.com@blue' }, 'web01.example.com@blue'],
+    ['the key ID when the CA is gone', { ca_name: null }, 'web01.example.com@Hosts CA'],
+    ['the key ID someone chose', { key_id: 'rack-4' }, 'rack-4'],
+    ['the key ID of a user, whatever it holds', { cert_type: 'user', key_id: 'ops@Users CA', principals: ['ops'] }, 'ops@Users CA'],
+  ])('is %s', async (_what, over, name) => {
+    getAll.mockResolvedValue({ data: [host(over)], meta: { total: 1 } })
+    page()
+    expect(await screen.findByRole('button', { name })).toBeInTheDocument()
   })
 })

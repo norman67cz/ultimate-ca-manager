@@ -12,11 +12,15 @@ import { BulkOutcome, runEach } from '../../components/work'
 import { approvalsService } from '../../services'
 import { useNotification } from '../../contexts'
 import { useOpenEntity } from '../../hooks/useOpenEntity'
+import { useWebSocket } from '../../hooks/useWebSocket'
 import { showNotices } from '../../lib/notices'
 import { cabfRefusalOf } from '../../lib/cabf'
 import { reportFailure, showCabfRefusal } from '../../lib/cabfReport'
-import { approvedLocalOnlyRevocationWarning } from '../../lib/revocationOutcome'
-import { requestTitle, requesterOf } from './approvalModel'
+import { approvedLocalOnlyRevocationWarning, previousRevokedText, warnOfRevocation } from '../../lib/revocationOutcome'
+import { loadCaIndex, requestTitle, requesterOf } from './approvalModel'
+import { DecisionTerms } from './RequestTerms'
+import { TERMS_CHANGED_PROBLEM } from './useRequestTerms'
+import { usePermission } from '../../hooks'
 
 // The decision went through but issued nothing: closed, or the issuance failed and the request stays
 function approvalFailure(result, t) {
@@ -35,6 +39,7 @@ export const REASON_MAX = 200
 export function useApprovalDecision({ onDone, refocus } = {}) {
   const { t } = useTranslation()
   const { showSuccess, showError, showWarning, showConfirm } = useNotification()
+  const { muteToasts } = useWebSocket()
   const openEntity = useOpenEntity()
   const [ask, setAsk] = useState(null) // { kind: 'approve'|'reject', requests }
   const [comment, setComment] = useState('')
@@ -42,9 +47,22 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState(null)
   const box = useRef(null)
+  // The digest of the terms read of each request: nothing is approved before they are
+  const [digests, setDigests] = useState({})
+  const [round, setRound] = useState(0)
+  const [caNames, setCaNames] = useState(() => new Map())
+  const { canRead, canAny } = usePermission()
+  const readsCas = canAny ? canAny('read:cas') : canRead('cas')
+  useEffect(() => {
+    if (!ask || !readsCas) return undefined
+    let live = true
+    loadCaIndex().then((index) => { if (live) setCaNames(index) })
+    return () => { live = false }
+  }, [ask, readsCas])
 
   const open = (kind, requests) => {
     setAsk({ kind, requests })
+    setDigests({})
     setComment('')
     setInvalid(false)
     setOutcome(null)
@@ -69,12 +87,13 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
       showSuccess(t('approvals.work.toast.rejectedOne', { id: req.id }))
       return
     }
-    const result = await approvalsService.approve(req.id, comment.trim() || undefined)
+    // The event of what the approval does says less than its answer
+    muteToasts(undefined, { reloads: true })
+    const result = await approvalsService.approve(req.id, comment.trim() || undefined, digests[req.id])
     const d = result?.data
     if (d?.certificate_issued && d.certificate?.revoked) {
-      showSuccess(t('approvals.revocationPerformed'))
-      const localOnly = approvedLocalOnlyRevocationWarning(d.certificate, t)
-      if (localOnly) showWarning(localOnly)
+      showSuccess([t('approvals.revocationPerformed'), previousRevokedText(d.certificate, t)].filter(Boolean).join('. '))
+      warnOfRevocation([approvedLocalOnlyRevocationWarning(d.certificate, t)], d.certificate, t, showWarning)
     } else if (d?.certificate_issued) {
       showSuccess(t('approvals.certificateIssued'))
       showNotices(result, showWarning)
@@ -110,6 +129,14 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
         try {
           await decideOne(kind, requests[0])
         } catch (err) {
+          if (err?.data?.type === TERMS_CHANGED_PROBLEM) {
+            // Read again in the same dialog, then decided
+            showError(t('approvals.terms.changedMeanwhile'))
+            setDigests({})
+            setRound((n) => n + 1)
+            report = true
+            return
+          }
           // The server says why (already closed by someone else, expired...)
           reportFailure(err, t('approvals.actionFailed'), { showError, showConfirm }, t)
         }
@@ -117,7 +144,7 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
       } else {
         const done = await runEach(requests, async (req) => {
           const result = kind === 'approve'
-            ? await approvalsService.approve(req.id, comment.trim() || undefined)
+            ? await approvalsService.approve(req.id, comment.trim() || undefined, digests[req.id])
             : await approvalsService.reject(req.id, comment.trim())
           const failed = kind === 'approve' ? approvalFailure(result, t) : null
           if (failed) throw new Error(failed)
@@ -146,6 +173,7 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
     : t(`approvals.work.dialog.${approve ? 'approve' : 'reject'}${many ? 'Many' : 'One'}`)
   const subtitle = !ask ? '' : many ? t('work.dialog.requests', { count: ask.requests.length }) : t('work.dialog.request', { id: ask.requests[0].id })
 
+  const unread = approve && ask.requests.some((req) => (digests[req.id] ?? null) === null)
   const describedBy = invalid ? 'decision-hint err-decision' : 'decision-hint'
   const dialog = ask && (
     <AtelierDialog title={title} subtitle={subtitle} onClose={dismiss} testId="decision-dialog">
@@ -158,6 +186,8 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
               {ask.requests.map((req) => (
                 <li key={req.id}>
                   <strong>#{req.id}</strong> · {requestTitle(req, t)} <span className="muted">({requesterOf(req, t)})</span>
+                  <DecisionTerms key={round} req={req} ca={caNames.get(String(req.request_summary?.ca_id))?.name}
+                    onRead={(id, digest) => setDigests((all) => (all[id] === digest ? all : { ...all, [id]: digest }))} />
                 </li>
               ))}
             </ul>
@@ -182,7 +212,7 @@ export function useApprovalDecision({ onDone, refocus } = {}) {
           </div>
           <div className="modal-actions">
             <Btn data-action="close-modal" onClick={dismiss}>{t('common.cancel')}</Btn>
-            <Btn tone={approve ? 'primary' : 'danger'} icon={approve ? 'check' : 'block'} disabled={busy || undefined} onClick={confirm}
+            <Btn tone={approve ? 'primary' : 'danger'} icon={approve ? 'check' : 'refuse'} disabled={busy || unread || undefined} onClick={confirm}
               data-confirm-decision={approve ? 'approve' : 'refuse'} data-testid="decision-confirm">
               {t(approve ? 'approvals.work.approve' : 'approvals.work.reject')}{many ? ` (${ask.requests.length})` : ''}
             </Btn>

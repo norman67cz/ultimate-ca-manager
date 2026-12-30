@@ -197,7 +197,7 @@ it. Without a master key, entries are sealed with SHA-256, which anyone able to 
 database can recompute, and the check reports the log as not protected. A retention purge
 removes the oldest entries only and records, sealed, where the log now starts.
 
-`GET /api/v2/audit/verify` (Audit Logs > Verify integrity) reports `intact`, `broken` at
+`GET /api/v2/audit/verify` (Activity > Verify integrity) reports `intact`, `broken` at
 entry N, or `unprotected`. It runs as a background job in the scheduler process, page by page,
 so the web worker stays available and other writes go on meanwhile; past 25 seconds the route
 answers `202` and the job is followed at `/api/v2/system/jobs/<id>` (see API_REFERENCE.md,
@@ -233,6 +233,8 @@ Proactive email notifications before certificates expire.
 - 7 days before expiry
 - 1 day before expiry
 
+CAs have their own schedule: 365, 180, 90, 30, 14, 7 and 1 days before expiry (`ca_alert_days`), kept to the days shorter than the lifetime of the CA.
+
 #### Configuration
 ```bash
 # Get settings
@@ -255,7 +257,7 @@ POST /api/v2/system/alerts/expiry/check
 
 Alerts switched on need at least one recipient: a `PUT` that would leave them on without one answers `400` (`details.reason` `recipients_required`), and while a stored configuration has none the check reports `skipped: "no_recipients"` instead of sending.
 
-Requires SMTP configuration in Settings > SMTP.
+Alerts leave only through a mail server ready to send, set in Settings > E-mail and alerts; `GET` says so in `delivery`.
 
 ---
 
@@ -284,7 +286,7 @@ WebAuthn authentication includes rate limiting:
 - A code checked in an open session (disabling 2FA, regenerating recovery codes) counts against the same per-account budget as the login's second step
 - A password checked in an open session counts on a per-account counter of its own, with the same threshold and duration, and never locks the login
 - Account lockout after repeated failures; at the password and LDAP login each attempt is counted before its password is checked (at LDAP on the local account the directory entry opens, not the name typed), so attempts sent together on any node check at most `max_login_attempts` passwords
-- The lockout is the password's and the LDAP bind's: a client certificate or a passkey is not refused by it, and its success neither resets the password's count nor lifts its lock
+- The lockout is the password's and the LDAP bind's: a client certificate or a security key is not refused by it, and its success neither resets the password's count nor lifts its lock
 - Separate rate limit from password login
 
 ### 9. SSO Audit Logging (v2.52+)
@@ -418,7 +420,7 @@ FLASK_ENV=production
 ## Security Monitoring
 
 ### Audit Dashboard
-Access security metrics at **Activity** in the top bar:
+Access security metrics at **Governance > Activity**:
 - Failed login attempts
 - Rate limited requests
 - Permission denied events

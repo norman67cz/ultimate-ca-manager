@@ -73,11 +73,13 @@ for (const width of [1000, 1280, 1600]) {
   })
 }
 
-test.describe('the columns at 1600 px', () => {
-  test.use({ viewport: { width: 1600, height: 1000 } })
+// A page of 1572 px beside the side menu
+test.describe('the columns at 1860 px', () => {
+  test.use({ viewport: { width: 1860, height: 1000 } })
 
   test('one column takes the room left: the description, else the name; a number reads at the right', async ({ page, api }) => {
-    await createCA(api)
+    const ca = await createCA(api)
+    await issueCert(api, ca.id, { description: 'Front door', validity_days: 1 })
     const absorbers = {}
     for (const list of LISTS) {
       await open(page, list)
@@ -118,15 +120,18 @@ test.describe('the columns at 1600 px', () => {
 test.describe('row actions under 1250 px', () => {
   test.use({ viewport: { width: 1100, height: 900 } })
 
-  test('a module list keeps its first action and its chevron; only the certificates\' Export gives way', async ({ page, api }) => {
+  test('a module list keeps the menu of its rows and its chevron; a certificate has its chevron alone', async ({ page, api }) => {
     const ca = await createCA(api)
     await issueCert(api, ca.id)
     await open(page, LISTS[1])
-    const download = page.locator('#ca-list-scroll tbody tr .table-actions .icon-btn:first-child').first()
-    await expect(download).toBeVisible()
+    // This test's own: an authority waiting for its certificate has no action
+    await page.getByRole('searchbox', { name: 'Search the authorities' }).fill(ca.common_name)
+    const module = page.locator('#ca-list-scroll tbody tr').filter({ hasText: ca.common_name }).locator('.table-actions')
+    await expect(module.locator('[aria-haspopup="menu"]')).toBeVisible()
+    await expect(module.locator('button[data-open]')).toBeVisible()
     await open(page, LISTS[0])
     const actions = page.locator('#cert-scroll tbody tr').first().locator('.table-actions')
-    await expect(actions.locator('[data-spare]')).toBeHidden()
+    await expect(actions.getByRole('button')).toHaveCount(1)
     await expect(actions.locator('button[data-open]')).toBeVisible()
   })
 })
@@ -458,7 +463,7 @@ test.describe('the column handles', () => {
   test('beside the dock, a widened issuer keeps its width while other columns fold first; the Columns dialog resets it', async ({ page, api }) => {
     const ca = await createCA(api, { commonName: `Production Intermediate Authority ${uid('ca')}` })
     const cert = await issueCert(api, ca.id)
-    await page.setViewportSize({ width: 1406, height: 809 })
+    await page.setViewportSize({ width: 1800, height: 809 })
     await dockRight(page)
     await page.goto('/certificates')
     await page.getByRole('main').getByRole('searchbox').fill(cert.common_name)
@@ -474,7 +479,9 @@ test.describe('the column handles', () => {
     await page.evaluate(() => localStorage.setItem('ucm-certs-table-widths', JSON.stringify({ ca: 320 })))
     await page.reload()
     await expect(page.locator('.atl #app')).toHaveClass(/dock-right/)
-    await expect(page.locator('#cert-scroll tbody tr').first()).toBeVisible()
+    // The same single row: what the other tests issue meanwhile would ask for more room
+    await page.getByRole('main').getByRole('searchbox').fill(cert.common_name)
+    await expect(page.locator('#cert-scroll tbody tr')).toHaveCount(1)
     await expect.poll(() => issuer.evaluate((el) => Math.round(el.getBoundingClientRect().width))).toBe(320)
     // The columns that folded without it are still folded, more may be, never the issuer
     const after = await folded()
@@ -482,8 +489,14 @@ test.describe('the column handles', () => {
     expect(after.length).toBeGreaterThanOrEqual(before.length)
     const g = await geometry(page, '#cert-scroll')
     expect([g.over <= 1, g.page <= 0, g.lost]).toEqual([true, true, 0])
-    // The Columns dialog of the certificates resets the widths and the hidden columns
-    await page.getByRole('main').getByRole('button', { name: 'Columns', exact: true }).click()
+    // The Columns dialog of the certificates resets the widths and the hidden columns; short of room, its button is in the tools' menu
+    const tools = page.getByRole('main').getByRole('button', { name: 'More list tools', exact: true })
+    const button = page.getByRole('main').getByRole('button', { name: 'Columns', exact: true })
+    await expect(tools.or(button)).toBeVisible()
+    if (await tools.count()) {
+      await tools.click()
+      await page.getByRole('menuitem', { name: 'Columns', exact: true }).click()
+    } else await button.click()
     await page.getByRole('dialog').getByRole('button', { name: 'Reset columns' }).click()
     await expect.poll(() => issuer.evaluate((el) => Math.round(el.getBoundingClientRect().width))).not.toBe(320)
     expect(await page.evaluate(() => localStorage.getItem('ucm-certs-table-widths'))).toBeNull()

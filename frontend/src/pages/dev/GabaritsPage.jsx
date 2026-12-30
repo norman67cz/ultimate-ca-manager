@@ -8,7 +8,7 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router'
 import {
-  Zone, PageHead, Btn, Pill, StateFilters, TableView, SearchField, FilterSelect, TableFooter, LoadError, EmptyBlock,
+  Zone, PageHead, Btn, Pill, StateFilters, FilterChips, Toolbar, TableView, SearchField, FilterSelect, TableFooter, LoadError, EmptyBlock,
   ListView, Dock, DockBody, SimpleOverview, WorkView, RecordRow, SettingsView, Card, Icon, BatchBar, IconBtn,
 } from '../../components/atelier'
 import * as D from './gabaritsData'
@@ -64,7 +64,7 @@ function Certificates({ state }) {
       <TableView label="Liste des certificats" tableLabel="Tableau des certificats" kind="certificates" scrollId="cert-scroll" caption="Certificats fictifs. Activez un nom pour ouvrir son inspecteur."
         columns={columns} rows={state === 'loading' ? [] : rows} loading={state === 'loading'} rowLabel={(r) => r.name} onOpen={() => {}}
         openedId={state ? undefined : rows.find((r) => r.name === 'vpn.example.com')?.id} busy={state === 'loading'}
-        rowActions={() => [{ icon: 'download', label: 'Exporter', spare: true, onClick: () => {} }]} sort={{ key: 'days', asc: true }} onSort={() => {}}
+        rowActions={() => [{ icon: 'download', label: 'Exporter', main: true, onClick: () => {} }]} sort={{ key: 'days', asc: true }} onSort={() => {}}
         selection={{ selected, onToggle: (id) => setSelected((s) => { const x = new Set(s); if (x.has(id)) x.delete(id); else x.add(id); return x }), onTogglePage: (on) => setSelected(on ? new Set(rows.map((r) => r.id)) : new Set()) }}
         search={<>
           <SearchField id="search" name="q" label="Rechercher un certificat" placeholder={C.placeholder} value="" onChange={() => {}} />
@@ -83,8 +83,7 @@ function Certificates({ state }) {
           action={{ label: 'Ouvrir l’assistant de configuration', icon: 'right', to: '/', primary: true }} />}
         card={(r) => ({ description: r.description, meta: [r.ca, r.source], note: r.key && <span className="key-note"><Icon name="key" />Clé privée dans UCM</span>, status: <Pill label={r.status} tone={r.tone} />, end: r.expiry })}
         footer={<TableFooter range={state === 'empty' ? '0–0 sur 0 certificats' : C.range}
-          pagination={{ page: 1, pages: state === 'empty' ? 1 : 4, perPage: 12, sizes: [12, 24, 50], onPage: () => {}, onPerPage: () => {}, perPageLabel: 'Certificats par page' }} />}
-        captionNote={C.caption[0]} />
+          pagination={{ page: 1, pages: state === 'empty' ? 1 : 4, perPage: 12, sizes: [12, 24, 50], onPage: () => {}, onPerPage: () => {}, perPageLabel: 'Certificats par page' }} />} />
     </Zone>
   )
 }
@@ -108,7 +107,8 @@ function Templates({ item, state }) {
       </Dock>
     )}>
       <PageHead title={T.title} total={T.total} intent={T.intent} />
-      <ListView filters={{ views: T.views, active: filter, onChange: setFilter, label: 'Filtrer par état', aside: T.aside }} label={T.title}
+      <ListView label={T.title}
+        toolbar={<Toolbar><SearchField label="Rechercher" value="" /><FilterChips views={T.views} active={filter} onChange={setFilter} label="Filtrer par état" /></Toolbar>}
         caption={`${T.title}, données fictives. Activez un nom pour ouvrir son détail.`} icon="template" rows={state === 'loading' ? [] : shown} loading={state === 'loading'}
         title={(r) => r.cells[0]} status={(r) => <Pill label={r.cells[5]} tone={r.tone} />} columns={[...cols, { status: true }]} openedId={open}
         onOpen={(r) => setOpen(r.id)} footer={{ range: T.footer[0], note: T.footer[1] }} />
@@ -149,7 +149,6 @@ function Settings() {
       <PageHead title={S.title} total={S.total} intent={S.intent} />
       <SettingsView sections={sections} values={values} changed={changed} tocLabel="Sections des paramètres"
         onChange={(k, v) => setValues((p) => ({ ...p, [k]: v }))} onReset={() => setValues(D.settingsValues)} onSave={() => {}}
-        lastSaved={{ at: '6 nov. 2026, 10:12', by: 'administrateur' }}
         history={{ title: S.history.title, text: S.history.text, children: (
           <ul className="record-list">{S.history.rows.map((h) => <RecordRow key={h.title} title={h.title} meta={h.meta} badge={<span className="rl-meta">{h.badge}</span>} />)}</ul>
         ) }} />

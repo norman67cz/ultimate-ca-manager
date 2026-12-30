@@ -4,16 +4,13 @@
  * The detail window and the page slide-overs render the same list.
  *
  * Returns { actions, modals, refresh, handler }. `actions` is the ordered
- * list { id, label, icon, onClick, visible, disabled, danger }; `modals` is a
- * fragment to render once; `handler(id)` gives a visible action's callback.
+ * list { id, label, icon, onClick, visible, disabled, danger, write }, items of an
+ * ActionMenu (`icon` names a drawing of components/atelier); `modals` is a fragment to render once; `handler(id)` gives a visible action's callback.
  */
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  Certificate, ShieldCheck, Trash, X, ArrowsClockwise, ShieldWarning, PushPin,
-  SealCheck, Vault, PencilSimple, Key, UploadSimple, Copy, FileText,
-} from '@phosphor-icons/react'
 import { useNotification } from '../contexts'
+import { useWebSocket } from './useWebSocket'
 import { usePermission } from './index'
 import { useCertificateCaId } from './useCertificateCa'
 import { CertificateLintModal } from '../components/CertificateLintModal'
@@ -35,18 +32,18 @@ import { certificatesService, casService, userCertificatesService } from '../ser
 import { ENTITY_RESOURCE, entityService, entityTitle } from '../lib/entityDetail'
 import { isOnHold, downloadBlob } from '../lib/utils'
 import { holdsNoKey } from '../lib/caSelection'
+import { treeUsesHsm } from '../lib/caScope'
 import { canExportPrivateKey } from '../lib/exportPermissions'
 import { keyKept } from '../pages/certificates/certificateSources'
-import { localOnlyRevocationWarning } from '../lib/revocationOutcome'
+import { localOnlyRevocationWarning, previousRevokedText, warnOfRevocation } from '../lib/revocationOutcome'
 import { downloadExport } from '../lib/exportDownload'
-import { askRenewal } from '../lib/renewalPrompt'
+import { confirmMscaRenewal } from '../lib/renewalPrompt'
 import { renameCertificate } from '../lib/certificateRename'
-import { showNotices } from '../lib/notices'
+import { showNotices, showWarnings } from '../lib/notices'
+import { reportCaRevocation } from '../lib/caRevocation'
 import { reportFailure } from '../lib/cabfReport'
+import { askDeletion } from '../lib/confirmDeletion'
 import { duplicateCA, duplicateCertificate, isCaCertificate } from '../lib/duplicateCertificate'
-
-// Entity type -> messages.confirm.delete.* key; every locale defines these
-const CONFIRM_DELETE_KEY = { certificate: 'certificate', user_certificate: 'certificate', ca: 'ca', truststore: 'truststore' }
 
 // The rights of a certificate that may hold on some CAs only (#464): judged on its own CA
 const CERT_SCOPED = ['write:certificates', 'delete:certificates', 'read:private_keys', 'write:key_recovery']
@@ -68,15 +65,17 @@ const definedOnly = (obj) => Object.fromEntries(Object.entries(obj || {}).filter
  * @param {object} [p.permissions]  { canWrite, canDelete, hasPermission } override
  * @param {Function} [p.t]  translator override
  * @param {{ Export?, Revoke?, Issue? }} [p.dialogs]  other export, revocation and issue dialogs, same props as the mockup's defaults
+ * @param {boolean} [p.exposed]  opens on the revocation of an exposed key
  * @param {object[]} [p.cas]  the CAs the creation form of a CA's duplicate offers as parents
  */
-export function useEntityActions({ type, entity, entityId, onChanged, onClose, onOpenEntity, onMutate, afterMutation = 'close', permissions, t: tOverride, dialogs, cas }) {
+export function useEntityActions({ type, entity, entityId, onChanged, onClose, onOpenEntity, onMutate, afterMutation = 'close', permissions, t: tOverride, dialogs, cas, exposed = false }) {
   const ExportDialog = dialogs?.Export || AtelierExport
   const RevokeDialog = dialogs?.Revoke || AtelierRevoke
   const IssueDialog = dialogs?.Issue || IssueCertificateDialog
   const { t: hookT } = useTranslation()
   const t = tOverride || hookT
   const { showSuccess, showError, showConfirm, showPrompt, showWarning } = useNotification()
+  const { muteToasts } = useWebSocket()
   const ambient = usePermission()
   const certificate = type === 'certificate'
   const onItsCa = certificate && !permissions && typeof ambient.canOnCa === 'function'
@@ -92,7 +91,9 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
   const [exportOpen, setExportOpen] = useState(false)
   const [lintOpen, setLintOpen] = useState(false)
   const [keyRecoveryOpen, setKeyRecoveryOpen] = useState(false)
-  const [revokeOpen, setRevokeOpen] = useState(false)
+  const [revokeOpen, setRevokeOpen] = useState(exposed)
+  // The renewal left for a revocation: its reason is the exposed key
+  const [keyExposed, setKeyExposed] = useState(exposed)
   const [revoking, setRevoking] = useState(false)
   const [offlineOpen, setOfflineOpen] = useState(false)
   const [restoreOpen, setRestoreOpen] = useState(false)
@@ -149,51 +150,58 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
     }
   }
 
+  const revokedText = (res, text) => [text, previousRevokedText(res?.data, t)].filter(Boolean).join('. ')
+
   const handleRevokeConfirm = async (reason, options) => {
+    // The deletion asked with this revocation goes with it alone: refused or held, it is forgotten
+    const thenDelete = deleteAfterRevoke
+    setDeleteAfterRevoke(false)
+    setKeyExposed(false)
     setRevokeOpen(false)
     setRevoking(true)
     try {
       onMutate?.()
+      // The event of this revocation says less than its answer
+      muteToasts(undefined, { reloads: true })
       let queued = null
       let deleted = false
       if (isCA) {
         // Intermediate CA revoked from its parent (#343)
-        const res = await casService.revoke(id, { reason })
+        const res = await casService.revoke(id, { reason, ...options })
         if (res?.data?.approval_required) queued = t('cas.revocationApprovalRequired', { policy: res.data.policy_name })
-        else showSuccess(t('cas.revokeSuccess', 'CA revoked'))
-        // The parent could not publish the revocation (offline parent, CDP off)
+        else reportCaRevocation(res, t('cas.revokeSuccess', 'CA revoked'), { t, showSuccess, showWarning })
         const revoked = res?.data || res
-        const codes = revoked?.warning_codes || []
-        if (codes.length) codes.forEach(code => showWarning(t(`cas.revokeWarnings.${code}`)))
-        else for (const w of revoked?.warnings || []) showWarning(w)
         if (!queued && revoked?.id) onChanged?.({ ...data, ...revoked })
       } else if (isUserCert) {
         // id is the enrolment id, which only this route resolves; the
         // certificates route would look it up in a different table.
         const res = await userCertificatesService.revoke(id, reason)
         if (res?.data?.approval_required) queued = t('certificates.revocationApprovalRequired', { policy: res.data.policy_name })
-        else showSuccess(t('messages.success.other.revoked'))
+        else {
+          const localOnly = localOnlyRevocationWarning(res, t)
+          if (!localOnly) showSuccess(revokedText(res, t('messages.success.other.revoked')))
+          warnOfRevocation([localOnly, localOnly && previousRevokedText(res?.data, t)], res?.data, t, showWarning, res?.message)
+        }
       } else {
         const res = await certificatesService.revoke(id, reason, options)
         const relatedRevoked = res?.data?.related_revoked
         if (res?.data?.approval_required) queued = t('certificates.revocationApprovalRequired', { policy: res.data.policy_name })
         else {
           const localOnly = localOnlyRevocationWarning(res, t)
-          if (localOnly) showWarning(localOnly)
-          else showSuccess(relatedRevoked != null
+          if (!localOnly) showSuccess(revokedText(res, relatedRevoked != null
             ? t('revocation.revokedWithRelated', { id: relatedRevoked })
-            : t('messages.success.other.revoked'))
-          if (res?.data?.related_not_revoked != null) {
-            showWarning(t('revocation.relatedRevokeFailed', { id: res.data.related_not_revoked }))
-          } else if (options?.revokeRelated && relatedRevoked == null) showWarning(t('revocation.relatedNotRevoked'))
+            : t('messages.success.other.revoked')))
+          const other = res?.data?.related_not_revoked
+          warnOfRevocation([localOnly, localOnly && previousRevokedText(res?.data, t),
+            other != null ? t('revocation.relatedRevokeFailed', { id: other })
+              : options?.revokeRelated && relatedRevoked == null && t('revocation.relatedNotRevoked')],
+          res?.data, t, showWarning, res?.message)
         }
       }
       if (queued) {
         // Held by a revocation policy: nothing was revoked, so nothing is deleted
         showWarning(queued)
-        setDeleteAfterRevoke(false)
-      } else if (deleteAfterRevoke) {
-        setDeleteAfterRevoke(false)
+      } else if (thenDelete) {
         try {
           await entityService(type).delete(id)
           showSuccess(t('common.deleted'))
@@ -274,11 +282,10 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
       setRenewOpen(true)
       return
     }
-    const body = await askRenewal(data, { showPrompt, showConfirm, showError, t })
-    if (!body) return
+    if (!await confirmMscaRenewal(data, { showConfirm, t })) return
     try {
       onMutate?.()
-      const res = await certificatesService.renew(id, body)
+      const res = await certificatesService.renew(id, {})
       if (res?.data?.approval_required) {
         showWarning(t('certificates.approvalRequired', { policy: res.data.policy_name }))
       } else if (res?.meta?.msca_status === 'pending') {
@@ -349,7 +356,7 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
     const unpublished = isCert && data?.revocation_published === false
     if ((isCert || isUserCert) && data && status !== 'revoked' && status !== 'expired' && !unpublished) {
       const revokeFirst = await showConfirm(t('certificates.deleteNeedsRevoke'), {
-        title: t('common.deleteCertificate'),
+        title: t('certificates.stillValidTitle', { name: title }),
         confirmText: t('certificates.revokeThenDelete'),
         variant: 'danger'
       })
@@ -358,6 +365,7 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
       setRevokeOpen(true)
       return
     }
+    let kept = 0
     // A CA that issued goes only with what it issued, offered to whoever may delete both (#490)
     if (isCA) {
       const tree = await caTreeBelow()
@@ -365,16 +373,15 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
         setCaTree(tree)
         return
       }
+      kept = tree?.kept_revocations ?? await keptRevocations()
     }
     const stillValid = unpublished && status !== 'revoked' && status !== 'expired'
-    const confirmed = await showConfirm(
-      stillValid ? t(data?.no_rev_avail === true ? 'certificates.deleteNoRevAvail' : 'certificates.deleteWithoutRevocation') : t(`messages.confirm.delete.${CONFIRM_DELETE_KEY[type] || 'generic'}`),
-      {
-        title: t('common.confirmDelete', 'Confirm Delete'),
-        confirmText: t('common.delete', 'Delete'),
-        variant: 'danger'
-      }
-    )
+    const confirmed = stillValid
+      ? await showConfirm(t('certificates.deleteUnrevocable'), {
+        title: t('confirmDelete.title', { name: title }), confirmText: t('common.delete'), variant: 'danger',
+      })
+      : await askDeletion(showConfirm, t, isUserCert ? 'clientCertificate' : isCA && data.uses_hsm ? 'caHsm' : type, title,
+        kept > 0 ? t('confirmDelete.keptRevocations', { count: kept }) : '')
     if (!confirmed) return
     try {
       onMutate?.()
@@ -384,6 +391,15 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
       close()
     } catch (err) {
       showError(err.message || t('common.deleteFailed'))
+    }
+  }
+
+  // The count is a word of the dialog: without it the deletion is still asked
+  const keptRevocations = async () => {
+    try {
+      return await casService.keptRevocations?.([id]) || 0
+    } catch {
+      return 0
     }
   }
 
@@ -443,73 +459,73 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
   const hasPrivateKey = !!data?.has_private_key
   const external = isCA && data?.imported_from === 'external_csr'
   const lintable = isCert || isUserCert
-  const row = (spec) => ({ disabled: false, danger: false, inBar: true, tone: 'primary', ...spec })
+  const row = (spec) => ({ disabled: false, danger: false, inBar: true, write: true, ...spec })
 
   const actions = data ? [
     // Hidden for a pending external-CSR CA: there is nothing to export yet
-    row({ id: 'export', label: t('export.title', 'Export'), icon: Certificate,
+    row({ id: 'export', label: t('export.title', 'Export'), icon: 'download', write: false,
       onClick: () => setExportOpen(true), visible: !(isCA && data.pending) }),
-    row({ id: 'downloadCsr', label: t('cas.downloadCsr', 'Download CSR'), icon: Certificate,
+    row({ id: 'downloadCsr', label: t('cas.downloadCsr', 'Download CSR'), icon: 'download', write: false,
       onClick: handleDownloadCsr, visible: isCA && !!data.has_csr }),
-    row({ id: 'uploadCertificate', label: t('cas.uploadCertificate', 'Upload certificate'), icon: ShieldCheck, tone: 'success',
+    row({ id: 'uploadCertificate', label: t('cas.uploadCertificate', 'Upload certificate'), icon: 'upload',
       onClick: () => setUploadCertOpen(true),
       visible: isCA && canWrite('cas') && external && (data.pending || data.has_csr) && !data.offline }),
-    row({ id: 'renewCsr', label: t('cas.renewViaCsr', 'Renew via CSR'), icon: ArrowsClockwise, tone: 'success',
+    row({ id: 'renewCsr', label: t('cas.renewViaCsr', 'Renew via CSR'), icon: 'renew',
       onClick: handleRenewCsr,
       visible: isCA && canWrite('cas') && external && !data.pending && !data.offline && !data.revoked }),
-    row({ id: 'lint', label: t('lint.action', 'Lint'), icon: SealCheck,
+    row({ id: 'lint', label: t('lint.action', 'Lint'), icon: 'checklist', write: false,
       onClick: () => setLintOpen(true), visible: lintable }),
-    row({ id: 'keyRecovery', label: t('keyRecovery.requestShort', 'Recover key'), icon: Vault,
+    row({ id: 'keyRecovery', label: t('keyRecovery.requestShort', 'Recover key'), icon: 'archive',
       onClick: () => setKeyRecoveryOpen(true),
       visible: lintable && hasPrivateKey && !keyKept(data) && hasPermission('write:key_recovery') }),
-    row({ id: 'pins', label: t('templates.managePins', 'Manage Pins'), icon: PushPin,
+    row({ id: 'pins', label: t('templates.managePins', 'Manage Pins'), icon: 'pin',
       onClick: handleManagePins,
       visible: isCA && canWrite('cas') && canWrite('templates') && !data.pending }),
     // A certificate held without its key takes one (the route checks it matches)
-    row({ id: 'uploadKey', label: t('certificates.uploadKey'), icon: UploadSimple,
+    row({ id: 'uploadKey', label: t('certificates.uploadKey'), icon: 'upload',
       onClick: () => setUploadKeyOpen(true), visible: isCert && canWrite('certificates') && !hasPrivateKey }),
-    row({ id: 'rename', label: t('certificates.rename', 'Rename'), icon: PencilSimple,
+    row({ id: 'rename', label: t('certificates.rename', 'Rename'), icon: 'edit',
       onClick: handleRename, visible: isCert && canWrite('certificates') }),
     // A certificate: a new issuance from any CA the operator may issue from, so not judged on its own CA.
     // A CA: a new CA, offered with the right of the Create CA button
-    row({ id: 'duplicate', label: t('certificates.duplicate.action'), icon: Copy,
+    row({ id: 'duplicate', label: t('certificates.duplicate.action'), icon: 'duplicate',
       onClick: isCA ? handleDuplicateCa : handleDuplicate,
       visible: (isCert && !!canAny?.('write:certificates') && !isCaCertificate(data)) || (isCA && canWrite('cas')) }),
-    row({ id: 'template-from-cert', label: t('templates.fromCertificate.action'), icon: FileText,
+    row({ id: 'template-from-cert', label: t('templates.fromCertificate.action'), icon: 'template',
       onClick: handleTemplateFromCert, visible: isCert && canWrite('templates') && !isCaCertificate(data) }),
-    row({ id: 'renew', label: t('common.renew', 'Renew'), icon: ArrowsClockwise, tone: 'success',
+    row({ id: 'renew', label: t('common.renew', 'Renew'), icon: 'renew',
       onClick: handleRenew,
       // Under a revoked or broken own chain the server refuses it; a revoked CA only on a served
       // cross path does not stop it. Duplicate issues from another CA
-      visible: isCert && canWrite('certificates') && !data.revoked
+      visible: isCert && canWrite('certificates') && !data.revoked && data.version_of_id == null
         && !(['revoked', 'broken'].includes(data.chain_status?.status) && data.chain_status?.own_chain)
         && (data.has_private_key || data.source === 'msca') }),
-    row({ id: 'revoke', label: isCA ? t('cas.revoke', 'Revoke CA') : t('common.revoke', 'Revoke'), icon: X, iconWeight: 'bold', tone: 'warning',
+    row({ id: 'revoke', label: isCA ? t('cas.revoke', 'Revoke CA') : t('common.revoke', 'Revoke'), icon: 'block', danger: true,
       onClick: () => setRevokeOpen(true),
       // A certificate on hold can still be revoked for good (RFC 5280 §5.2.4);
       // a CA is revoked by its parent, so it needs one held in UCM (#343); on hold in its issuer's CRL too (#494)
       visible: ((isCert || isUserCert) && canWrite(resource) && (!data.revoked || onHold))
         || (isCA && canWrite('cas') && (!data.revoked || !!data.on_hold) && (!data.revoked_in_chain || !!data.on_hold_in_chain) && !data.pending
           && !data.is_root && data.type !== 'root' && !!data.parent_id) }),
-    row({ id: 'unhold', label: t('certificates.removeHold', 'Remove Hold'), icon: ArrowsClockwise, tone: 'success',
+    row({ id: 'unhold', label: t('certificates.removeHold', 'Remove Hold'), icon: 'play',
       onClick: handleUnhold, visible: isCert && canWrite('certificates') && onHold }),
     // Shown when the server says the revocation was never published and may be lifted (#450)
-    row({ id: 'liftLocalRevocation', label: t('certificates.liftLocalRevocation'), icon: ArrowsClockwise, tone: 'warning',
+    row({ id: 'liftLocalRevocation', label: t('certificates.liftLocalRevocation'), icon: 'undo',
       onClick: handleLiftLocalRevocation, visible: isCert && hasPermission('admin:system') && !!data.local_revocation_lift }),
     // Offline needs the key in UCM's own store, and a revoked CA stays visibly revoked (#348)
-    row({ id: 'offline', label: t('cas.takeOffline', 'Take Offline'), icon: ShieldWarning, tone: 'warning',
+    row({ id: 'offline', label: t('cas.takeOffline', 'Take Offline'), icon: 'lock',
       onClick: () => setOfflineOpen(true),
       visible: isCA && canWrite('cas') && !data.offline && !data.pending && !data.revoked
         && data.has_private_key && !data.uses_hsm }),
-    row({ id: 'restore', label: t('cas.restore', 'Restore'), icon: ArrowsClockwise, tone: 'success',
+    row({ id: 'restore', label: t('cas.restore', 'Restore'), icon: 'unlock',
       onClick: () => setRestoreOpen(true), visible: isCA && canWrite('cas') && !!data.offline }),
     // Rendered by the CA panel's "no key" banner, not by the action bar
-    row({ id: 'importKey', label: t('cas.importPrivateKey', 'Import private key'), icon: Key, inBar: false,
+    row({ id: 'importKey', label: t('cas.importPrivateKey', 'Import private key'), icon: 'key', inBar: false,
       onClick: () => setImportKeyOpen(true), visible: isCA && canWrite('cas') && holdsNoKey(data) }),
     // The key an HSM still holds (#458): the server asks read:hsm too, as for a new CA on an HSM key
-    row({ id: 'attachHsmKey', label: t('cas.useHsmKey', 'Use a key from the HSM'), icon: Key, inBar: false,
+    row({ id: 'attachHsmKey', label: t('cas.useHsmKey', 'Use a key from the HSM'), icon: 'chip', inBar: false,
       onClick: () => setAttachHsmKeyOpen(true), visible: isCA && canWrite('cas') && hasPermission('read:hsm') && holdsNoKey(data) }),
-    row({ id: 'delete', label: t('common.delete'), icon: Trash, danger: true, iconOnly: true, end: true,
+    row({ id: 'delete', label: t('common.delete'), icon: 'trash', danger: true,
       onClick: handleDelete, visible: canDelete(resource) }),
   ] : []
 
@@ -541,10 +557,12 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
       )}
       {(isCert || isUserCert || isCA) && (
         <RevokeDialog
-          allowHold={!isCA && !onHold}
+          allowHold={!isCA && !onHold && !deleteAfterRevoke}
           caCertificate={isCA}
+          keyCertificatesOf={isCA ? data : undefined}
           open={revokeOpen}
-          onClose={() => { setRevokeOpen(false); setDeleteAfterRevoke(false) }}
+          suggested={keyExposed ? 'keyCompromise' : undefined}
+          onClose={() => { setRevokeOpen(false); setDeleteAfterRevoke(false); setKeyExposed(false) }}
           onConfirm={handleRevokeConfirm}
           certificate={data}
           loading={revoking}
@@ -554,6 +572,7 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
       )}
       {isCert && renewOpen && (
         <IssueDialog open={renewOpen} mode="renew" certificate={data} onMutate={onMutate}
+          onRevoke={() => { setRenewOpen(false); setKeyExposed(true); setRevokeOpen(true) }}
           // Renewed in place: the surface stays on the certificate and reloads it once the result screen closes
           onOpenChange={(next) => { setRenewOpen(next); if (!next && renewed.current) { renewed.current = false; reload() } }}
           onIssued={() => { renewed.current = true; refresh() }}
@@ -585,7 +604,7 @@ export function useEntityActions({ type, entity, entityId, onChanged, onClose, o
           <RestoreModal open={restoreOpen} onClose={() => setRestoreOpen(false)} ca={data} onSuccess={settle} />
           <UploadCACertModal open={uploadCertOpen} onClose={() => setUploadCertOpen(false)} ca={data} onSuccess={settle} />
           {caTree && (
-            <DeleteCATreeDialog ca={data} tree={caTree} onClose={() => setCaTree(null)} onDeleted={handleTreeDeleted} onMutate={onMutate} />
+            <DeleteCATreeDialog ca={data} tree={caTree} hsm={treeUsesHsm(data, cas)} onClose={() => setCaTree(null)} onDeleted={handleTreeDeleted} onMutate={onMutate} />
           )}
           {caDuplicate && (
             <CreateCAModal open cas={cas || []} initialData={caDuplicate} onClose={() => setCaDuplicate(null)}

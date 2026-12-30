@@ -15,7 +15,7 @@ function cramped(el) {
 
 /**
  * Beside the dock anchored at the right (#app.dock-right), a toolbar short of room folds as the mockup's
- * phone toolbar: the search on its own line, the filters and tools on the next. A change of width unfolds
+ * phone toolbar: the search on its own line, the filters and tools together on the next. A change of width unfolds
  * it and measures again, before the browser paints.
  */
 function useFoldedToolbar(ref) {
@@ -41,10 +41,11 @@ function useFoldedToolbar(ref) {
   return folded
 }
 
-export function Toolbar({ children }) {
+/** tools(folded): what follows the children, which may take less room once the toolbar is folded. */
+export function Toolbar({ children, tools }) {
   const ref = useRef(null)
   const folded = useFoldedToolbar(ref)
-  return <div ref={ref} className={folded ? 'toolbar folded' : 'toolbar'}>{children}</div>
+  return <div ref={ref} className={folded ? 'toolbar folded' : 'toolbar'}>{children}{tools?.(folded)}</div>
 }
 
 /** `.search`: the field, its hidden label and the live count of results when the server searches. */
@@ -62,10 +63,15 @@ export function SearchField({ id, name, label, placeholder, value, onChange, onK
   )
 }
 
+// The length of a text in letters of the Latin alphabet: one of the CJK scripts takes the room of two
+const lengthOf = (text) => [...String(text ?? '')].reduce((n, c) => n + (c >= '\u1100' ? 2 : 1), 0)
+
 /** options: [{ value, label }]; groups: [{ label, options }] drawn as optgroups after the options. */
 export function FilterSelect({ id, label, value, onChange, options = [], groups = [] }) {
+  // The length of the choice shown: what a toolbar shares its line by
+  const shown = [...options, ...groups.flatMap((g) => g.options)].find((o) => String(o.value) === String(value))
   return (
-    <select className="filter-select" id={id} aria-label={label} value={value} onChange={(e) => onChange?.(e.target.value)}>
+    <select className="filter-select" id={id} aria-label={label} style={{ '--chars': lengthOf(shown?.label) || undefined }} value={value} onChange={(e) => onChange?.(e.target.value)}>
       {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
       {groups.map((g) => (
         <optgroup key={g.label} label={g.label}>
