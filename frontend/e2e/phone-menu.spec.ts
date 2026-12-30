@@ -118,10 +118,12 @@ test.describe('at 320 by 568 with a live notification', () => {
     await openMenu(page)
     const link = drawer(page).locator('a[data-module="tools"]')
     await link.scrollIntoViewIfNeeded()
+    const before = (await link.boundingBox())!
     await createCA(api)
     const notice = page.locator('#toast.visible')
     await expect(notice).toContainText('CA created')
-    await link.scrollIntoViewIfNeeded()
+    const after = (await link.boundingBox())!
+    expect(Math.abs(after.y - before.y), 'a notice must not move a menu target under a finger').toBeLessThan(1)
     const hit = await link.evaluate((element) => {
       const box = element.getBoundingClientRect()
       const target = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)

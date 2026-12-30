@@ -72,11 +72,14 @@
 :root .atl dialog.side-drawer { position: fixed; inset: 0 auto 0 0; margin: 0; width: min(320px, 88vw); height: 100dvh; max-height: none; border-width: 0 1px 0 0; border-radius: 0; overflow: hidden; }
 :root .atl dialog.side-drawer[open] { display: flex; flex-direction: column; }
 :root .atl dialog.side-drawer > .modal-body { flex: 1; min-height: 0; padding: 0; display: flex; flex-direction: column; overflow: hidden; }
-:root .atl dialog.side-drawer .side-menu { flex: 1; border: 0; background: transparent; }
+/* Keep a fixed notice row even before an event arrives, so a link cannot move under a finger. */
+:root .atl dialog.side-drawer .side-menu { flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) 80px auto; border: 0; background: transparent; }
+:root .atl dialog.side-drawer .side-scroll { grid-row: 1; }
+
 :root .atl dialog.side-drawer .side-link { min-height: 40px; padding-block: 4px; font-size: var(--fs-text); }
-/* A live notice takes its own space in the drawer instead of covering a touch target. */
-:root .atl dialog.side-drawer .side-menu > #toast.visible { position: static; order: 2; flex-shrink: 0; width: auto; max-width: none; max-height: 30dvh; overflow-y: auto; margin: 8px 10px; transform: none; }
-:root .atl dialog.side-drawer .side-foot { order: 3; }
+/* The notice stays in its reserved row, including when a long message needs scrolling. */
+:root .atl dialog.side-drawer .side-menu > #toast.visible { position: static; grid-row: 2; align-self: center; width: auto; max-width: none; max-height: 64px; overflow-y: auto; margin: 0 10px; transform: none; }
+:root .atl dialog.side-drawer .side-foot { grid-row: 3; }
 /* The button of the menu under a finger, in a window too low or too narrow for the whole menu */
 @media (pointer: coarse) {
   :root .atl .side-menu .side-head .icon-btn { width: 40px; min-height: 40px; }
