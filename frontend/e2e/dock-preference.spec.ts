@@ -53,7 +53,7 @@ test.describe('desktop', () => {
     // A changed URL can precede rendering of the destination page. Wait for the
     // authorities page itself before following the Certificates link back.
     await expect(page).toHaveURL(/\/cas(?:\?|$)/)
-    await expect(page.getByRole('heading', { level: 1, name: 'Certificate Authorities' })).toBeVisible()
+    await expect(page.getByRole('heading', { level: 1, name: 'Authorities', exact: true })).toBeVisible()
     await page.getByRole('navigation', { name: 'Main navigation' }).locator('a[data-module="certificates"]').click()
     await expect(page).toHaveURL(/\/certificates(?:\?|$)/)
     await expect(page.locator('#inspector')).toBeVisible()
