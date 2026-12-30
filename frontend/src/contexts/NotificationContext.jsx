@@ -430,7 +430,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   }, [id])
   useLayoutEffect(() => {
     const el = ref.current
-    if (!host || !id || typeof el?.showPopover !== 'function') return
+    if (!host || host.matches('.side-drawer') || !id || typeof el?.showPopover !== 'function') return
     let shown = false
     try { shown = el.matches(':popover-open') } catch { /* an engine without the selector */ }
     if (!shown) try { el.showPopover() } catch { /* not in the document */ }
@@ -626,7 +626,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   // In a dialog the line is moved, so its own live region would be new: the announcement says it
   const line = (
       <div id="toast" ref={ref} role={host ? undefined : 'status'} aria-live={host ? 'off' : toast?.type === 'error' ? 'assertive' : 'polite'} className={cls}
-        popover={host && canPopover() ? 'manual' : undefined}
+        popover={host && !host.matches('.side-drawer') && canPopover() ? 'manual' : undefined}
         tabIndex={-1} aria-keyshortcuts="F8"
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={stopSwipe}
         onPointerLeave={() => onPause('hover', false)}
@@ -661,7 +661,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   )
   return (
     <div className="atl atl-island">
-      {host ? createPortal(line, host) : line}
+      {host ? createPortal(line, host.matches('.side-drawer') ? host.querySelector('.side-menu') || host : host) : line}
       {announce && <Announce key={announce.id} host={announce.host} text={announce.text} assertive={announce.assertive} onDone={endAnnounce} />}
     </div>
   )

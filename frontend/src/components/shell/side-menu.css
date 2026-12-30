@@ -74,6 +74,9 @@
 :root .atl dialog.side-drawer > .modal-body { flex: 1; min-height: 0; padding: 0; display: flex; flex-direction: column; overflow: hidden; }
 :root .atl dialog.side-drawer .side-menu { flex: 1; border: 0; background: transparent; }
 :root .atl dialog.side-drawer .side-link { min-height: 40px; padding-block: 4px; font-size: var(--fs-text); }
+/* A live notice takes its own space in the drawer instead of covering a touch target. */
+:root .atl dialog.side-drawer .side-menu > #toast.visible { position: static; order: 2; flex-shrink: 0; width: auto; max-width: none; max-height: 30dvh; overflow-y: auto; margin: 8px 10px; transform: none; }
+:root .atl dialog.side-drawer .side-foot { order: 3; }
 /* The button of the menu under a finger, in a window too low or too narrow for the whole menu */
 @media (pointer: coarse) {
   :root .atl .side-menu .side-head .icon-btn { width: 40px; min-height: 40px; }

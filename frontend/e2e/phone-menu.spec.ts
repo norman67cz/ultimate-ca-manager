@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import { test, expect, open } from './support/fixtures'
+import { test, expect, open, createCA } from './support/fixtures'
 
 // The side menu under a finger, on a phone held both ways and on a small one
 const drawer = (page: Page) => page.getByTestId('menu-drawer')
@@ -108,3 +108,28 @@ for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
     })
   })
 }
+
+// A real event from this signed-in account must not make a menu item untouchable.
+test.describe('at 320 by 568 with a live notification', () => {
+  test.use({ viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true })
+
+  test('a menu entry remains touchable while an own CA notice is displayed', async ({ page, api }) => {
+    await open(page, '/settings')
+    await openMenu(page)
+    const link = drawer(page).locator('a[data-module="tools"]')
+    await link.scrollIntoViewIfNeeded()
+    await createCA(api)
+    const notice = page.locator('#toast.visible')
+    await expect(notice).toContainText('CA created')
+    await link.scrollIntoViewIfNeeded()
+    const hit = await link.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      const target = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+      return target === element || element.contains(target)
+    })
+    expect(hit, 'the menu link must receive a real touch while the notice is visible').toBe(true)
+    await link.tap()
+    await expect(page).toHaveURL(/\/tools$/)
+    await expect(drawer(page)).toHaveCount(0)
+  })
+})
