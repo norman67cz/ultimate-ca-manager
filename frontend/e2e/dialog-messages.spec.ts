@@ -116,7 +116,10 @@ test('a long action notice remains readable and actionable at phone height', { t
   const toast = page.locator('#toast')
   await expect(toast).toContainText('E2E: publication failed attempt 1')
   expect(requests).toEqual([`POST /api/v2/crl/${ca.id}/regenerate`])
-  await page.getByRole('combobox', { name: 'Navigate' }).selectOption('cas')
+  // The v3.13 side menu replaced the legacy Navigate combobox; keep this an in-app transition.
+  await page.locator('#menu-button').click()
+  await page.getByTestId('menu-drawer').locator('a[data-module="cas"]').click()
+  await expect(page).toHaveURL(/\/cas(?:\?|$)/)
   const opener = page.locator('[data-action=create-ca]').first()
   await opener.click()
   const dialog = page.locator('dialog[data-testid=create-ca-dialog]')
