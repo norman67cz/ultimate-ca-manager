@@ -6,6 +6,7 @@ import json
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import bindparam, text
+from sqlalchemy.exc import IntegrityError
 
 from models import AuditLog, db
 from tests.test_restore_audit_ids import _entries, _verify, world  # noqa: F401 (fixture)
@@ -185,6 +186,74 @@ def test_authenticated_foreign_entry_keeps_local_history_separate(world, monkeyp
                 assert current['protection']['foreign_resource_status'] == 'verified'
         finally:
             key_encryption.reload()
+
+
+@pytest.mark.parametrize('change, expected_code', [
+    ('remove_mark', 'mark_missing'),
+    ('add_mark', 'marked_here'),
+    ('null_mark', 'schema_rejected'),
+])
+def test_authenticated_mark_survives_reload_and_detects_database_change(world, change, expected_code):
+    """The real verifier checks both directions on persisted SQLite and PostgreSQL rows.
+
+    A NULL mark is rejected by the schema, not reported by the verifier. These
+    cases use a separate installation and key for every database/test case.
+    """
+    from services.audit.chain import append_entry, attest_marks
+    from services.audit_service import AuditService
+    from utils.datetime_utils import utc_now
+
+    here = world(f'mark_{change}', Fernet.generate_key().decode('ascii'))
+    with here.on():
+        local = append_entry(AuditLog(timestamp=utc_now(), username='audit-mark-test',
+                                      action='local', resource_type='certificate',
+                                      resource_id='123', success=True, foreign_resource=False)).id
+        foreign = append_entry(AuditLog(timestamp=utc_now(), username='audit-mark-test',
+                                        action='restored_foreign', resource_type='certificate',
+                                        resource_id='123', success=True, foreign_resource=True)).id
+        attest_marks([foreign], username='audit-mark-test')
+        db.session.commit()
+
+    # A new binding/session proves that the positive control is persisted, not
+    # merely an ORM identity-map value or a mocked verifier result.
+    with here.on():
+        assert db.session.get(AuditLog, local).foreign_resource is False
+        assert db.session.get(AuditLog, foreign).foreign_resource is True
+        original_hashes = {i: db.session.get(AuditLog, i).entry_hash for i in (local, foreign)}
+        report = AuditService.verify_integrity()
+        assert report['status'] == 'intact', report
+        assert report['protection']['foreign_resource_status'] == 'verified', report
+        for entry_id in (local, foreign):
+            limited = AuditService.verify_integrity(start_id=entry_id, end_id=entry_id)
+            assert limited['status'] == 'intact', limited
+            assert limited['protection']['foreign_resource_status'] == 'verified', limited
+
+        target = foreign if change != 'add_mark' else local
+        if change == 'null_mark':
+            with pytest.raises(IntegrityError):
+                db.session.execute(text('UPDATE audit_logs SET foreign_resource = NULL WHERE id = :id'),
+                                   {'id': target})
+                db.session.commit()
+            db.session.rollback()
+        else:
+            db.session.execute(text('UPDATE audit_logs SET foreign_resource = :value WHERE id = :id'),
+                               {'value': change == 'add_mark', 'id': target})
+            db.session.commit()
+
+    with here.on():
+        assert {i: db.session.get(AuditLog, i).entry_hash for i in (local, foreign)} == original_hashes
+        assert db.session.get(AuditLog, target).foreign_resource is (change == 'add_mark' if change != 'null_mark' else True)
+        report = AuditService.verify_integrity()
+        limited = AuditService.verify_integrity(start_id=target, end_id=target)
+        if change == 'null_mark':
+            assert report['status'] == limited['status'] == 'intact', report
+            assert report['protection']['foreign_resource_status'] == 'verified', report
+            assert limited['protection']['foreign_resource_status'] == 'verified', limited
+        else:
+            assert report['status'] == limited['status'] == 'broken', report
+            assert report['first_error_code'] == limited['first_error_code'] == expected_code, report
+            assert report['protection']['foreign_resource_status'] == 'broken', report
+            assert limited['protection']['foreign_resource_status'] == 'broken', limited
 
 
 class _Counted(int):
