@@ -652,7 +652,7 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   const ca = await createCA(api)
   const csrCn = `${uid('short-dialog')}.example.com`
   const certCn = `${uid('short-notice')}.example.com`
-  await api.post('/csrs', { cn: csrCn, key_type: 'RSA 2048' })
+  const csr = await api.post('/csrs', { cn: csrCn, key_type: 'RSA 2048' })
   await page.setViewportSize({ width: 1600, height: 900 })
   const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
     .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }))
@@ -661,9 +661,14 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   await page.getByRole('main').getByRole('row').filter({ hasText: csrCn }).locator('.entity-name').click()
   const panel = page.locator('#inspector')
   await expect(panel.getByText(csrCn).first()).toBeVisible()
-  await panel.getByRole('button', { name: /^Other actions for/ }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Delete CSR' })
+  const actions = panel.getByRole('button', { name: /^Other actions for CSR-/ })
+  const actionName = await actions.getAttribute('aria-label')
+  expect(actionName).toMatch(/^Other actions for CSR-\d+$/)
+  await actions.click()
+  const menu = page.getByRole('menu', { name: actionName! })
+  await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible()
+  await menu.getByRole('menuitem', { name: 'Delete', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: `Delete “${csrCn}”?` })
   await expect(dialog).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await watchNoticeSamples(page, 'dialog[open]', '.modal-actions:last-child')
@@ -688,6 +693,7 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   expect(state.hits).toEqual([{ name: 'Cancel', reachable: true }, { name: 'Delete', reachable: true }])
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(dialog).toBeHidden()
+  expect((await api.get(`/csrs/${csr.id}`)).common_name).toBe(csrCn)
 })
 
 // Resize and line wrapping change the popover height while the modal and its actions remain open.
