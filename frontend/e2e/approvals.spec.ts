@@ -77,8 +77,9 @@ test('a held request shows every name asked for, and the one its policy covers',
   }
 })
 
-// Two policies whose approvals do not combine: the form says which names to separate, in the page's words
-test('names under two approval groups are refused with both ways out', async ({ api, signIn }) => {
+// Two policies whose approvals do not combine: the form says which names to separate, in the page's words.
+// This exact-message layout check runs after concurrent tests have stopped sending unrelated audit notices.
+test('names under two approval groups are refused with both ways out', { tag: '@notices' }, async ({ api, signIn }) => {
   const ca = await createCA(api)
   const zone = `${uid('zone')}.test`
   const names = []
