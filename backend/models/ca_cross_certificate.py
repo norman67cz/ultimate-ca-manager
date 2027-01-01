@@ -43,11 +43,36 @@ class CACrossCertificate(db.Model):
         return bool(self.valid_from and self.valid_from > utc_now())
 
     @property
+    def withdrawn(self):
+        """Revoked, certifying a CA whose own certificate is revoked or on hold, or of a compromised key: presented
+        in no chain, since the key would stay accepted through it (RFC 5280 §3.3)."""
+        return self._revoked_with_its_ca or self.key_compromised
+
+    @property
+    def _revoked_with_its_ca(self):
+        if self.revoked:
+            return True
+        return self.ca is not None and (self.ca.is_revoked or self.ca.issuer_crl_listing() is not None)
+
+    @property
+    def presentable(self):
+        """Servable, unless ``key_compromised``: read apart, for a list that asks the keys of all its rows at once."""
+        return not self.expired and not self.not_yet_valid and not self._revoked_with_its_ca
+
+    @property
+    def key_compromised(self):
+        """Its key was revoked as compromised, with this certificate or another: it is only held to be revoked."""
+        from services.compromised_keys import compromised_among
+        from utils.spki_digest import certificate_key_sha256
+        return bool(compromised_among([certificate_key_sha256(self.crt)]))
+
+    @property
     def servable(self):
-        """Only an unrevoked cross-certificate inside its validity period may be served or offered."""
-        return not self.revoked and not self.expired and not self.not_yet_valid
+        """Only a cross-certificate that is not withdrawn, inside its validity period, may be served or offered."""
+        return self.presentable and not self.key_compromised
 
     def to_dict(self):
+        key_compromised = self.key_compromised
         return {
             'id': self.id,
             'ca_id': self.ca_id,
@@ -65,6 +90,8 @@ class CACrossCertificate(db.Model):
             'revoke_reason': self.revoke_reason,
             'expired': self.expired,
             'not_yet_valid': self.not_yet_valid,
+            'key_compromised': key_compromised,
+            'servable': self.presentable and not key_compromised,
             'created_at': utc_isoformat(self.created_at),
             'created_by': self.created_by,
         }

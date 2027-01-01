@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor, configure } from '@testing-library/react'
-import { MemoryRouter, useNavigate } from 'react-router'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router'
 import { act } from 'react'
 import contract from '../../../../contracts/queue_links.json'
 
@@ -28,7 +28,8 @@ vi.mock('../../contexts', () => ({
   useMobile: () => ({ isMobile: false, isTablet: false, screenWidth: 1280, sidebarOpen: true, setSidebarOpen: () => {} }),
   useInspector: () => ({ openEntity: () => {}, windows: [], prefs: {}, updatePrefs: () => {} }),
 }))
-vi.mock('../../hooks', () => ({
+vi.mock('../../hooks', async () => ({
+  usePersistedState: (await vi.importActual('../../hooks/usePersistedState')).usePersistedState,
   usePermission: () => ({ canWrite: () => true, canRead: () => true, canDelete: () => true, hasPermission: () => true }),
   useClipboard: () => ({ copy: () => {} }),
 }))
@@ -44,6 +45,9 @@ import SCEPPage from '../SCEPPage'
 import KeyRecoveryPage from '../KeyRecoveryPage'
 import CRLOCSPPage from '../CRLOCSPPage'
 import ACMEPage from '../ACMEPage'
+import HSMPage from '../HSMPage'
+import ACMEClientPage from '../ACMEClientPage'
+import './protocolViews'
 
 // A loaded machine slows the first render past the default second
 configure({ asyncUtilTimeout: 5000 })
@@ -51,8 +55,12 @@ configure({ asyncUtilTimeout: 5000 })
 const ID = 7
 const PAGES = {
   '/approvals': ApprovalsPage, '/scep-config': SCEPPage, '/key-recovery': KeyRecoveryPage,
-  '/crl-ocsp': CRLOCSPPage, '/acme': ACMEPage,
+  '/crl-ocsp': CRLOCSPPage, '/acme': ACMEPage, '/hsm': HSMPage,
 }
+// The client's orders left /acme for a page of their own: their link is redirected there
+const AcmePages = () => (
+  <Routes><Route path="/acme" element={<ACMEPage />} /><Route path="/acme-client" element={<ACMEClientPage />} /></Routes>
+)
 
 // What the API holds for object 7, by the path the page must ask for, and what the open page then shows
 const OBJECTS = {
@@ -61,15 +69,21 @@ const OBJECTS = {
   key_recovery_pending: { path: '/key-recovery/7', body: { id: ID, status: 'pending', cert_cn: 'linked-escrow.example.com', reason: 'r' }, shows: 'linked-escrow.example.com' },
   acme_order_failed: { path: '/acme/orders/7', body: { id: ID, domain: 'linked-local.example.com', status: 'Invalid', account: 'a', method: 'DNS', expires: '2026-01-01' }, shows: 'linked-local.example.com' },
   acme_client_renewal_failed: { path: '/acme/client/orders/7', body: { id: ID, primary_domain: 'linked-client.example.com', status: 'valid', renewal_failures: 2 }, shows: 'linked-client.example.com' },
+  revocation_unpublished: { path: null, label: 'crlOcsp.crlValidity' },
+  crl_deploy_failed: { path: null, label: 'crlOcsp.crlValidity' },
   crl_due: { path: null, label: 'crlOcsp.crlValidity' },
   crl_missing: { path: null, label: 'crlOcsp.crlValidity' },
   crl_refused: { path: null, label: 'crlOcsp.crlValidity' },
+  hsm_provider_suspended: { path: '/hsm/providers/7', body: { id: ID, name: 'linked-module', provider_type: 'pkcs11', suspended: true, failure_cause: 'credentials_refused' }, shows: 'hsm.failure.credentials_refused' },
+  hsm_provider_failing: { path: '/hsm/providers/7', body: { id: ID, name: 'linked-module', provider_type: 'pkcs11', suspended: true, failure_cause: 'credentials_refused' }, shows: 'hsm.failure.credentials_refused' },
 }
+OBJECTS.acme_client_order_failed = OBJECTS.acme_client_renewal_failed
 const CA = { id: ID, name: 'linked-ca-name', descr: 'linked-ca-name', common_name: 'linked-ca-name', has_private_key: true }
 
 function answer(url) {
   const path = url.split('?')[0]
   for (const o of Object.values(OBJECTS)) if (o.path === path) return { data: o.body }
+  if (path === '/hsm/providers') return { data: [OBJECTS.hsm_provider_suspended.body] }
   if (path === '/cas') return { data: [CA] }
   if (path === '/acme/orders') return { data: { items: [], meta: { page: 1, per_page: 50, total: 0 } } }
   if (path === '/key-recovery') return { data: { requests: [], dual_control: true } }
@@ -89,7 +103,7 @@ describe('work-queue links open their object', () => {
 
   it.each(linked.map((l) => [l.kind, l]))('%s', async (kind, link) => {
     const target = OBJECTS[kind]
-    const Page = PAGES[link.route]
+    const Page = link.route === '/acme' ? AcmePages : PAGES[link.route]
     render(<MemoryRouter initialEntries={[link.template.replace('{id}', String(ID))]}><Page /></MemoryRouter>)
     if (target.path) await waitFor(() => expect(api.get.mock.calls.some(([u]) => u.split('?')[0] === target.path)).toBe(true))
     if (target.label) expect(await screen.findByLabelText(target.label)).toBeInTheDocument()
@@ -129,7 +143,7 @@ describe('work-queue links open their object', () => {
   ])('%s opens its tab when followed from the open /acme page', async (kind, query) => {
     let go
     const Nav = () => { go = useNavigate(); return null }
-    render(<MemoryRouter initialEntries={['/acme']}><Nav /><ACMEPage /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={['/acme']}><Nav /><AcmePages /></MemoryRouter>)
     await waitFor(() => expect(go).toBeTruthy())
     await act(async () => { go('/acme' + query) })
     expect((await screen.findAllByText(OBJECTS[kind].shows)).length).toBeGreaterThan(0)

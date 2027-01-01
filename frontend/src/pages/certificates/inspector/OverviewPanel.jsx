@@ -11,18 +11,20 @@ import { formatDate, extractCN } from '../../../lib/utils'
 import { validityFacts, chainNodes, chainCompleteness, chainRevocation, lastAcmeFailure, certificateKeyLevelLabel, serialHex, certTypeLabel, originLabel, complianceReasonLabel } from '../../../lib/certificateDetail'
 import { compactAgo, relativeShort } from '../../../lib/relativeTime'
 import { durationWords } from '../../../lib/duration'
-import { inLastThird, isShortLived } from '../../../lib/shortLived'
+import { inLastThird, isShortLived, shortLivedRule } from '../../../lib/shortLived'
 import { serverMs } from '../../../lib/serverTime'
 import { signatureHashName } from '../../../lib/signatureName'
 import { sourceLabel, sourceOf, SOURCE_LABEL_KEYS } from '../certificateSources'
 import { usePermission } from '../../../hooks'
 import { useCertificateCaId } from '../../../hooks/useCertificateCa'
 import { acmeService } from '../../../services/acme.service'
+import { PublicationNotice } from '../../../components/PublicationNotice'
 import { CertDeploySection } from '../../../components/deploy/CertDeploySection'
 import { CertBadge } from '../CertBadge'
 import { stateOf } from '../certState'
 import { chainRevocationText } from '../chainRevocationText'
 import { CommentDialog } from './CommentDialog'
+import { PreviousVersionNotice, PreviousVersions } from '../previous/PreviousVersions'
 
 const GRADE_TONES = { 'A+': 'good', A: 'good', B: 'good', C: 'warn', D: 'warn', F: 'bad' }
 const ACME_CLIENT_SOURCES = ['acme_client', 'letsencrypt']
@@ -96,6 +98,9 @@ function MiniChain({ cert, title, openCa }) {
   )
 }
 
+// The work queue calls the client late from there (dashboard_aggregates.CLIENT_RENEWAL_OVERDUE_DAYS)
+const CLIENT_LATE_DAYS = 7
+
 function Validity({ cert }) {
   const { t } = useTranslation()
   const f = validityFacts(cert)
@@ -113,6 +118,8 @@ function Validity({ cert }) {
   const short = isShortLived(cert)
   const due = short ? inLastThird(cert) : f.short
   const warn = short ? due : f.days !== null && f.days < 30
+  // By a renewal in place (its record), or by another certificate for the same names
+  const replacedBy = cert.current_version?.id ?? cert.replaced_by_id
   return (
     <section>
       <h3 className="section-title">{t('inspector.cert.validity')}</h3>
@@ -132,8 +139,14 @@ function Validity({ cert }) {
       {revoked ? <p className="mini-notice">{t(cert.no_rev_avail !== true ? 'inspector.cert.revokedNotice'
         : cert.ocsp_answers_revocation === false ? 'inspector.cert.revokedLocalUnansweredNotice' : 'inspector.cert.revokedLocalNotice')}</p>
         : chain ? <p className="mini-notice bad" data-testid="chain-revoked-notice"><Icon name="warning" />{t('inspector.cert.chainRevokedWarning')} {chainRevocationText(chain, t)}</p>
+        // Replaced, or renewed by who holds the key: nothing to do here
+        : due && !expired && (replacedBy != null || cert.version_of_id) ? <p className="mini-notice plain" data-testid="cert-replaced"><Icon name="check" />{t('inspector.cert.replacedNotice', { id: replacedBy ?? cert.version_of_id })}</p>
+        : due && !expired && cert.client_renews ? (f.days >= CLIENT_LATE_DAYS
+          ? <p className="mini-notice plain" data-testid="cert-client-renews"><Icon name="refresh" />{t('inspector.cert.clientRenewsNotice')}</p>
+          : <p className="mini-notice" data-testid="cert-client-renews"><Icon name="clock" />{t('inspector.cert.clientLateNotice')}</p>)
         : due && hours ? <p className="mini-notice"><Icon name="clock" />{t('inspector.cert.renewSoonIn', { duration: durationWords(Math.max(60, Math.floor(leftMs / 1000)), t) })}</p>
-          : due ? <p className="mini-notice"><Icon name="clock" />{t('inspector.cert.renewSoon', { count: f.days })}</p> : null}
+          : due ? <p className="mini-notice"><Icon name="clock" />{t('inspector.cert.renewSoon', { count: f.days })}</p>
+            : short && !expired ? <p className="mini-notice plain"><Icon name="clock" />{shortLivedRule(cert, t)}</p> : null}
       {failure && (
         // The error is a sentence: a long row, the order, its domain and its age under it
         <Facts className="last-failure" data-testid="acme-last-failure" items={[{
@@ -161,7 +174,7 @@ function Identity({ cert, onOpenRelated, onChanged, idPrefix = '' }) {
   const weakSig = /sha-?1|md5/i.test(cert.signature_algorithm || '')
   const template = cert.template_name
     ? (cert.template_overrides?.length
-      ? `${cert.template_name} (${t('certificates.modifiedFromTemplate')}: ${cert.template_overrides.map((f) => (OVERRIDE_LABELS[f] ? t(OVERRIDE_LABELS[f]) : f)).join(', ')})`
+      ? `${cert.template_name} (${t('table.filterChip', { label: t('certificates.modifiedFromTemplate'), value: cert.template_overrides.map((f) => (OVERRIDE_LABELS[f] ? t(OVERRIDE_LABELS[f]) : f)).join(', ') })})`
       : cert.template_name)
     : null
   const relatedId = cert.related_certificate_id ?? null
@@ -194,6 +207,12 @@ function Identity({ cert, onOpenRelated, onChanged, idPrefix = '' }) {
         serial ? { label: t('inspector.cert.serial'), value: serial, kind: 'hex', long: serial.length > 23 } : [t('inspector.cert.serial'), '—'],
         // The product's own facts, after the mockup's
         cert.has_private_key ? [t('common.privateKey'), t('inspector.cert.keyHeld')] : { label: t('common.privateKey'), absent: t('inspector.cert.keyNotHeld') },
+        cert.client_renews && [t('inspector.cert.renewal'), t('inspector.cert.clientRenews')],
+        cert.replaced_by_id != null && [t('inspector.cert.replacedBy'), (
+          <a className="text-link" href={`/certificates/${cert.replaced_by_id}`} onClick={onOpenRelated ? (e) => { e.preventDefault(); onOpenRelated(cert.replaced_by_id) } : undefined}>
+            #{cert.replaced_by_id}
+          </a>
+        )],
         relatedId != null && [t('certificates.hybrid.relatedCertificate'), (
           <a className="text-link" href={`/certificates/${relatedId}`} aria-label={t('certificates.hybrid.openRelated', { id: relatedId })}
             onClick={onOpenRelated ? (e) => { e.preventDefault(); onOpenRelated(relatedId) } : undefined}>
@@ -282,6 +301,8 @@ export function OverviewPanel({ cert, title, openCa, onOpenRelated, onChanged, i
   const { t } = useTranslation()
   return (
     <>
+      <PreviousVersionNotice cert={cert} onOpen={onOpenRelated} onChanged={onChanged} />
+      {cert.revoked && <PublicationNotice publication={cert.revocation_publication} />}
       <div className="detail-overview" data-testid="certificate-overview">
         <Validity cert={cert} />
         <Identity cert={cert} onOpenRelated={onOpenRelated} onChanged={onChanged} idPrefix={idPrefix} />
@@ -293,6 +314,7 @@ export function OverviewPanel({ cert, title, openCa, onOpenRelated, onChanged, i
           )}
         </section>
       </div>
+      <PreviousVersions cert={cert} onOpen={onOpenRelated} />
       <MoreDetails cert={cert} deploy={deploy} />
     </>
   )

@@ -2,7 +2,7 @@
  * Reports: the mockup's reports module, a workView() of the scheduled reports grouped by their
  * next run, each downloadable now, and its moduleInspector() dock (Rapport, Exécutions, then the
  * product's Aperçu). The reports without a schedule take the folded section below the queue, where
- * the mockup lists its runs (the server keeps none it serves). Page actions: compose a PDF,
+ * the mockup lists its runs (the server keeps none it serves); unfolded while none is scheduled. Page actions: compose a PDF,
  * schedule a report (the mockup's scheduleDialog()).
  */
 import { useState, useEffect, useCallback } from 'react'
@@ -18,6 +18,7 @@ import {
 } from './reports/reportModel'
 import { useReportActions } from './reports/useReportActions'
 import { ReportDock } from './reports/ReportDetail'
+import { titleKey } from '../navigation/registry'
 
 const REPORT_SECTIONS = ['report', 'runs', 'preview']
 
@@ -100,12 +101,11 @@ export default function ReportsPage() {
       actions: (disabled) => downloadButton(e, disabled),
     })),
   }))
-  const scheduledCount = entries.length - unscheduled.length
 
   const bulk = (canExport || canSchedule) ? (ids, clear) => (
     <>
       {canExport && <Btn icon="download" onClick={() => actions.downloadMany(ids)}>{t('reports.download')}</Btn>}
-      {canSchedule && <Btn icon="block" write onClick={async () => { await actions.suspend(ids); clear() }}>{t('reports.work.suspend')}</Btn>}
+      {canSchedule && <Btn icon="pause" write onClick={async () => { await actions.suspend(ids); clear() }}>{t('reports.work.suspend')}</Btn>}
     </>
   ) : undefined
 
@@ -115,15 +115,9 @@ export default function ReportsPage() {
 
   return (
     <Zone dock={dock} after={actions.dialog}>
-      <PageHead title={t('reports.title')} total={state === 'ready' ? t('reports.work.total', { count: scheduledCount }) : ''}
-        intent={t('reports.work.intent')}
-        more={[canExport && { id: 'report-pdf', icon: 'file', label: t('reports.work.customPdf'), onClick: () => actions.openPdf() }]}
-        actions={(canExport || canSchedule) && (
-          <>
-            {canExport && <Btn icon="file" id="report-pdf" onClick={() => actions.openPdf('report-pdf')}>{t('reports.work.customPdf')}</Btn>}
-            {canSchedule && <Btn tone="primary" icon="plus" id="report-schedule" data-action="report-schedule" onClick={() => actions.openSchedule()}>{t('reports.work.schedule')}</Btn>}
-          </>
-        )} />
+      <PageHead title={t(titleKey('reports'))}
+        more={[canExport && { id: 'report-pdf', icon: 'file', label: t('reports.work.customPdf'), button: { id: 'report-pdf' }, onClick: () => actions.openPdf('report-pdf') }]}
+        actions={canSchedule && <Btn tone="primary" icon="plus" id="report-schedule" data-action="report-schedule" onClick={() => actions.openSchedule()}>{t('reports.work.schedule')}</Btn>} />
       <WorkView
         state={state}
         error={(
@@ -143,6 +137,8 @@ export default function ReportsPage() {
           label: t('reports.work.unscheduled'),
           count: unscheduled.length,
           catalog: true,
+          open: unscheduled.length === entries.length,
+          visitKey: 'ucm-reports-unscheduled',
           children: unscheduled.map((e) => (
             <RecordRow key={e.key}
               title={<button type="button" className="text-link" data-item={e.key} data-open={e.key} onClick={() => open(e)}>{reportName(e.key, t)}</button>}

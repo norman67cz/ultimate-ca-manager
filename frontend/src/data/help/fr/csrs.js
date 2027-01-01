@@ -113,7 +113,7 @@ Le certificat résultant apparaît sur la page des certificats.
 Ce qu’une demande peut porter est contrôlé comme sur le formulaire d’émission, et chaque refus indique sa raison :
 - **Sujet** : CN, O et OU de 64 caractères au plus, L et ST de 128, C un code pays à deux lettres en PrintableString (RFC 5280 annexe A)
 - **Noms DNS** : lettres, chiffres et tirets dans des labels séparés par des points (pas de tiret bas), un joker seulement comme premier label entier, pas de point final, un dernier label non entièrement numérique, jamais une adresse IP. Un nom internationalisé saisi dans le formulaire est émis sous sa forme A-label (\`xn--\`)
-- **Noms issus du CN** : une demande sans SAN reçoit un nom DNS de son CN seulement quand le CN est en syntaxe de nom DNS (jamais \`John Doe\`) ; un label unique comme \`intranet\` ne compte que pour un certificat de serveur ou d’appareil, pas pour client, e-mail ou signature de code, et un certificat e-mail (S/MIME) n’en reçoit aucun, même d’un CN à points comme \`john.doe\` ; un CN de serveur qui ressemble à un hôte et n’en donne aucun est signalé dans un avis, et une sous-AC n’en reçoit aucun
+- **Noms issus du CN** : une demande sans SAN reçoit un nom DNS de son CN seulement quand le CN est en syntaxe de nom DNS (jamais \`John Doe\`) ; un label unique comme \`intranet\` ne compte que pour un certificat de serveur ou d’appareil, pas pour client, e-mail ou signature de code, et un certificat e-mail (S/MIME) n’en reçoit aucun, même d’un CN à points comme \`john.doe\` ; un CN de serveur qui ressemble à un hôte et n’en donne aucun est signalé dans un avis, et une sous-AC n’en reçoit aucun. Le formulaire d’émission suit la même règle pour un certificat de serveur
 - **E-mail dans le sujet** : une emailAddress valide est aussi ajoutée au SAN comme nom e-mail, pour tout type de certificat
 - **Key Usage** : une demande sans Key Usage reçoit celui de son type, comme sur le formulaire d’émission (client, signature de code et e-mail inclus)
 - Une AC parente avec pathLen 0, ou un nom hors des contraintes de noms de l’AC, est refusé avec cette raison ; le CN à points d’un certificat e-mail n’est contrôlé comme nom DNS que si le certificat porte aussi Server Auth
@@ -146,7 +146,7 @@ Lors de la signature via AC Microsoft, vous pouvez inscrire pour le compte d’u
 Pour un certificat délivré par une AC publique ou tierce, conservez la clé dans UCM et n’envoyez que la demande :
 
 1. **Générer une CSR** dans UCM, puis **Télécharger la CSR** et soumettez-la à l’AC externe
-2. Au retour du certificat, importez-le depuis la page Certificats (**Importer**, fichier ou PEM collé) ou via **Opérations → Import intelligent**
+2. Au retour du certificat, importez-le depuis la page Certificats (**Importer**, fichier ou PEM collé) ou via **Import et export → Import intelligent**
 3. UCM reconnaît le certificat par sa clé publique, complète la CSR en attente et conserve sa clé privée : le certificat s’exporte alors avec la clé (PEM, PKCS#12, JKS) comme n’importe quel autre
 
 La CSR passe de **En attente** à **Historique**. Si le certificat doit être installé ailleurs, **Télécharger la clé privée** sur la CSR en attente fournit la clé (nécessite la permission read:private_keys, comme toute exportation directe de clé).

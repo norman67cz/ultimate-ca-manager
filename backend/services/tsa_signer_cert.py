@@ -157,8 +157,6 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         raise TsaSignerIssueError(f'Failed to load CA signing key: {exc}', 500)
 
     new_key = _generate_key(key_type, key_size, curve, ca.id)
-    from models.generated_key import remember_generated_key
-    remember_generated_key(new_key.public_key())  # a key pair UCM generated (BR 6.1.1.3)
 
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     try:
@@ -218,8 +216,10 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
         context={'operation': 'issuance', 'subject': cn, 'ca_id': ca.id})
     if violations:
         raise TsaSignerIssueError('Policy violation: ' + '; '.join(violations), 400)
-    new_cert = builder.sign(ca_key, sign_hash, default_backend(),
-                            rsa_padding=rsa_padding_for(ca_key, sign_hash))
+    from services.cabf import ucm_generated_keys
+    with ucm_generated_keys(new_key.public_key()):  # BR 6.1.1.3
+        new_cert = builder.sign(ca_key, sign_hash, default_backend(),
+                                rsa_padding=rsa_padding_for(ca_key, sign_hash))
 
     cert_pem = new_cert.public_bytes(serialization.Encoding.PEM).decode('utf-8')
     key_pem = private_key_to_pem(new_key).decode('utf-8')
@@ -267,8 +267,13 @@ def issue_tsa_signer_certificate(*, ca, cn=None, validity_days=None,
     )
     db.session.add(db_cert)
     # Counted in the commit that writes the certificate, undone with it
+    from services.ca.ca_signing import IssuerWithdrawn
     from utils.ca_serial_counter import next_ca_serial
-    next_ca_serial(ca)
+    try:
+        next_ca_serial(ca)
+    except IssuerWithdrawn as exc:
+        db.session.rollback()
+        raise TsaSignerIssueError(str(exc), 409) from exc
     ok, _err = safe_commit(logger, 'Failed to persist TSA signer certificate')
     if not ok:
         raise TsaSignerIssueError('Failed to persist TSA signer certificate', 500)

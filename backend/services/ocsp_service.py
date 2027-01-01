@@ -26,6 +26,7 @@ from sqlalchemy import case, or_
 import fips_mode
 from fips_mode import FipsRestricted
 from models import db, CA, Certificate, SystemConfig, OCSPResponse
+from services.hsm.base_provider import HsmConnectionError
 from utils import key_algorithms
 from utils.datetime_utils import utc_now
 from utils.key_codec import refuse_eddsa_key
@@ -35,10 +36,6 @@ from utils.serial_format import serial_to_hex, serial_variants
 logger = logging.getLogger(__name__)
 
 _NONCE_OID = '1.3.6.1.5.5.7.48.1.2'
-_DEFAULT_RESPONSE_VALIDITY_HOURS = 24
-# Upper bound (7 days): a longer-lived response keeps a revocation masked for
-# any client that cached the HTTP response, defeating timely revocation.
-_MAX_RESPONSE_VALIDITY_HOURS = 168
 _HASH_ALGORITHMS = {
     'sha1': hashes.SHA1,
     'sha224': hashes.SHA224,
@@ -195,13 +192,16 @@ def _child_ca_for_serial(issuer: CA, cert_serial: int, variants) -> Optional[CA]
     return None
 
 
-def _cross_certificate_for_serial(issuer: CA, cert_serial: int, variants):
-    """The cross-certificate *issuer* signed that carries *cert_serial*, or None."""
+def _other_certificate_for_serial(issuer: CA, cert_serial: int, variants):
+    """The certificate carrying *cert_serial* that *issuer* signed for a CA beside its current one: a
+    cross-certificate, or one replaced since (good until its end, RFC 5280 §4.1.2.5); a revoked row first."""
+    from models.ca_cross_certificate import CACrossCertificate
+    from models.ca_previous_certificate import CAPreviousCertificate
     from services.ca import cross_certs
-    for row in cross_certs.rows_of_issuer(issuer, variants):
-        if _record_holds_serial(row, cert_serial) is not False:
-            return row
-    return None
+    rows = [row for model in (CACrossCertificate, CAPreviousCertificate)
+            for row in cross_certs.rows_of_issuer(issuer, variants, model)
+            if _record_holds_serial(row, cert_serial) is not False]
+    return next((row for row in rows if row.revoked), rows[0] if rows else None)
 
 
 class _PlaceholderRSAKey:
@@ -426,6 +426,13 @@ class OCSPService:
             raise OCSPSigningUnavailable(str(e)) from e
 
     @staticmethod
+    def _try_later(error) -> bytes:
+        """RFC 6960 section 2.3: the responder works, and cannot answer for now."""
+        logger.warning("OCSP response not signed: %s", error)
+        return ocsp.OCSPResponseBuilder.build_unsuccessful(
+            ocsp.OCSPResponseStatus.TRY_LATER).public_bytes(serialization.Encoding.DER)
+
+    @staticmethod
     def _bound_next_update(next_update, signing_cert, use_delegated):
         """A response must not claim currency beyond its signer's life: a
         delegated responder's nextUpdate is capped at its notAfter. The
@@ -596,28 +603,8 @@ class OCSPService:
 
     @staticmethod
     def _configured_validity_hours() -> int:
-        config = SystemConfig.query.filter_by(
-            key='ocsp_response_validity_hours'
-        ).first()
-        raw_value = config.value if config else str(_DEFAULT_RESPONSE_VALIDITY_HOURS)
-        try:
-            hours = int(raw_value)
-            if hours <= 0:
-                raise ValueError
-            if hours > _MAX_RESPONSE_VALIDITY_HOURS:
-                logger.warning(
-                    "ocsp_response_validity_hours %s exceeds max %s; clamping",
-                    hours, _MAX_RESPONSE_VALIDITY_HOURS,
-                )
-                return _MAX_RESPONSE_VALIDITY_HOURS
-            return hours
-        except (TypeError, ValueError):
-            logger.warning(
-                "Invalid ocsp_response_validity_hours value %r; using default %s",
-                raw_value,
-                _DEFAULT_RESPONSE_VALIDITY_HOURS,
-            )
-            return _DEFAULT_RESPONSE_VALIDITY_HOURS
+        from services.settings_registry import effective
+        return effective('ocsp_response_validity_hours')
 
     @staticmethod
     def _serial_spellings(cert_serial: int):
@@ -679,11 +666,11 @@ class OCSPService:
                     return (child_ca, 'revoked', *_answered(ca, child_ca, cert_serial))
                 certificate = child_ca
             else:
-                # A cross-certificate of another CA's key lives in its own table (#400)
-                cross = _cross_certificate_for_serial(ca, cert_serial, variants)
-                if cross is not None and cross.revoked:
-                    return (cross, 'revoked', *_answered(ca, cross, cert_serial))
-                certificate = cross
+                # The other certificates of a CA's key live in their own tables (#400)
+                other = _other_certificate_for_serial(ca, cert_serial, variants)
+                if other is not None and other.revoked:
+                    return (other, 'revoked', *_answered(ca, other, cert_serial))
+                certificate = other
         # Persistent revocation table: deleted certificates, a CA deleted after
         # its revocation and imported again, and a non-revoked row holding a
         # serial this CA revoked (reimported, or left by an earlier release)
@@ -863,6 +850,8 @@ class OCSPService:
                 error_response.public_bytes(serialization.Encoding.DER),
                 ('unauthorized',),
             )
+        except HsmConnectionError as e:
+            return self._try_later(e), ('try_later',)
         except Exception as e:
             logger.error(
                 f"Failed to generate multi-certificate OCSP response: {e}",
@@ -1052,6 +1041,8 @@ class OCSPService:
                 ocsp.OCSPResponseStatus.UNAUTHORIZED
             )
             return error_response.public_bytes(serialization.Encoding.DER), 'unauthorized'
+        except HsmConnectionError as e:
+            return self._try_later(e), 'try_later'
         except Exception as e:
             logger.error(f"Failed to generate OCSP response: {e}", exc_info=True)
             error_response = ocsp.OCSPResponseBuilder.build_unsuccessful(

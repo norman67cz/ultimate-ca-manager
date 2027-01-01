@@ -9,7 +9,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useParams, useNavigate } from 'react-router'
 import {
-  Zone, Icon, Btn, IconBtn, Pill, PageHead, Toolbar, SearchField, FilterSelect, ListView, Dock, DockBody,
+  Zone, ActionMenu, Icon, Btn, IconBtn, Pill, PageHead, Toolbar, SearchField, FilterChips, FilterSelect, ListView, Dock, DockBody,
   Section, Facts, CodeValue, EmptyBlock, NoMatch, Input, Select, Textarea, ChoiceField, AtelierDialog, Notice, useSortParam,
 } from '../components/atelier'
 import { sshCertificatesService, sshCasService } from '../services'
@@ -17,13 +17,13 @@ import { useNotification } from '../contexts'
 import { usePermission, useWebSocket, useClipboard, usePersistedState } from '../hooks'
 import { useDockSelection, asId } from '../components/atelier/useDockParam'
 import { copyRow, fact } from '../components/atelier/facts'
-import { PhoneMoreActions } from './pki/PhoneMoreActions'
-import { CertMenu } from './certificates/inspector/CertMenu'
 import { formatDate, downloadBlob } from '../lib/utils'
 import { SSH_VALIDITY_PRESETS, sshCustomRange, sshLastLocalEnd, sshPresetWithin, sshPresetsFor } from '../lib/sshValidity'
 import { serverMs } from '../lib/serverTime'
 import { sanitizeDownloadName } from '../lib/filename'
 import { SSH_EDDSA_KEY_TYPES, SSH_FIPS_DEFAULT_KEY_TYPE, sshEddsaRefused, sshKeyOptions, useKeyPlatform } from '../lib/policyAlgorithms'
+import { askDeletion } from '../lib/confirmDeletion'
+import { titleKey } from '../navigation/registry'
 
 // ============= CONSTANTS =============
 
@@ -42,6 +42,11 @@ const DEFAULT_EXTENSIONS = [
   'permit-user-rc',
 ]
 
+// The name of a certificate: its key ID; the host alone when the CA set it (host@CA), the CA having its own column
+const nameOf = (c) => {
+  const host = c.cert_type === 'host' && (c.principals || []).join(',')
+  return host && c.ca_name && c.key_id === `${host}@${c.ca_name}` ? c.principals.join(', ') : c.key_id
+}
 // The columns the server sorts, by its keys (the principals ask nothing of it); the nearest expiry first
 const SORTS = { name: 'key_id', type: 'cert_type', expires: 'valid_to', ca: 'ca', status: 'status' }
 const BY_EXPIRY = { key: 'valid_to', asc: true }
@@ -198,9 +203,15 @@ export default function SSHCertificatesPage() {
   }
 
   const handleDelete = async (cert) => {
-    const confirmed = await showConfirm(t('sshCertificates.deleteConfirm'), {
-      title: t('sshCertificates.deleteCertificate'), confirmText: t('common.delete'), variant: 'danger',
-    })
+    // The server refuses it while valid: the KRL is built from these rows
+    if (!cert.revoked && getStatus(cert, t).key === 'valid') {
+      const revokeFirst = canWrite('ssh') && await showConfirm(t('sshCertificates.deleteNeedsRevoke'), {
+        title: t('certificates.stillValidTitle', { name: cert.key_id }), confirmText: t('sshCertificates.revokeCertificate'), variant: 'danger',
+      })
+      if (revokeFirst) handleRevoke(cert)
+      if (canWrite('ssh')) return
+    }
+    const confirmed = await askDeletion(showConfirm, t, 'sshCertificate', cert.key_id)
     if (!confirmed) return
     try {
       muteToasts()
@@ -289,16 +300,17 @@ export default function SSHCertificatesPage() {
 
   const dock = open && (
     <Dock label={t('atelier.detailOf', { name: t('sshCertificates.title') })} tabsLabel={t('atelier.openItem')} activeKey={open.id}
-      tabs={[{ key: open.id, title: open.key_id || t('common.unnamed'), icon: 'terminal' }]} onClose={() => setSelectedCert(null)}>
-      <DockBody icon="terminal" title={open.key_id || t('common.unnamed')} badge={statusPill(open)}
-        section={section} onSection={setSection} sectionsLabel={t('atelier.sectionsOf', { name: open.key_id || '' })}
+      tabs={[{ key: open.id, title: nameOf(open) || t('common.unnamed'), icon: 'terminal' }]} onClose={() => setSelectedCert(null)}>
+      <DockBody icon="terminal" title={nameOf(open) || t('common.unnamed')} badge={statusPill(open)}
+        section={section} onSection={setSection} sectionsLabel={t('atelier.sectionsOf', { name: nameOf(open) || '' })}
         sections={[['overview', t('atelier.overview')], ['grants', t('sshCertificates.grants')], ['certificate', t('sshCertificates.certificate')]]}
         actions={<>
           <Btn icon="download" id="ssh-cert-export" onClick={() => handleExport(open)}>{t('common.export')}</Btn>
-          {canWrite('ssh') && openStatus.key === 'valid' && (
-            <Btn tone="danger" icon="block" id="ssh-cert-revoke" onClick={() => handleRevoke(open)}>{t('sshCertificates.revokeCertificate')}</Btn>
-          )}
-          {canDelete('ssh') && <IconBtn quiet icon="more" title={false} label={t('sshCertificates.moreActions', { name: open.key_id || '' })} data-ssh-cert-menu={open.id} onClick={() => setDialog('menu')} />}
+          <ActionMenu label={t('sshCertificates.moreActions', { name: nameOf(open) || '' })} name={nameOf(open) || t('common.unnamed')} data-ssh-cert-menu={open.id}
+            items={[
+              canWrite('ssh') && openStatus.key === 'valid' && { id: 'revoke', icon: 'block', label: t('sshCertificates.revokeCertificate'), danger: true, write: true, onClick: () => handleRevoke(open) },
+              canDelete('ssh') && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) },
+            ]} />
         </>}>
         {section === 'overview' && (
           <div className="module-detail">
@@ -353,11 +365,6 @@ export default function SSHCertificatesPage() {
 
   return (
     <Zone dock={dock} after={<>
-      {/* Deletion goes through the panel's « ⋯ » menu, as on the CSR and template panels */}
-      {dialog === 'menu' && open && (
-        <CertMenu title={t('sshCertificates.actionsTitle')} name={open.key_id || t('common.unnamed')} onClose={() => setDialog(null)}
-          items={[{ id: 'delete', icon: 'close', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) }]} />
-      )}
       {dialog === 'issue' && (
         <AtelierDialog title={t('sshCertificates.issueCertificate')} size="wide" onClose={() => setDialog(null)} returnTo="ssh-cert-new">
           <IssueCertificateForm cas={cas} canListCas={canListSshCas} onSubmit={handleIssueSubmit} onCancel={() => setDialog(null)} />
@@ -379,27 +386,22 @@ export default function SSHCertificatesPage() {
         </AtelierDialog>
       )}
       {dialog === 'revoke' && revokingCert && (
-        <AtelierDialog title={t('sshCertificates.revokeCertificate')} subtitle={revokingCert.key_id} size="narrow" onClose={closeRevoke} returnTo="ssh-cert-revoke">
+        <AtelierDialog title={t('sshCertificates.revokeCertificate')} subtitle={revokingCert.key_id} size="narrow" onClose={closeRevoke}>
           <RevokeCertificateForm cert={revokingCert} onSubmit={handleRevokeSubmit} onCancel={closeRevoke} />
         </AtelierDialog>
       )}
     </>}>
-      <PageHead title={t('sshCertificates.title')} total={t('sshCertificates.subtitle', { count: total })} intent={t('sshCertificates.intent')}
-        actions={<>
-          <Btn tone="quiet" icon="terminal" id="ssh-switch" to="/ssh/cas">{t('sshCas.title')}</Btn>
-          {canWrite('ssh') && <Btn tone="quiet" icon="upload" id="ssh-cert-import" write onClick={() => setDialog('import')}>{t('common.import')}</Btn>}
-          <PhoneMoreActions title={t('sshCertificates.title')} items={[
-            { id: 'ssh-switch', icon: 'terminal', label: t('sshCas.title'), onClick: () => navigate('/ssh/cas') },
-            canWrite('ssh') && { id: 'import', icon: 'upload', label: t('common.import'), write: true, onClick: () => setDialog('import') },
-          ]} />
-          {issue && <Btn tone="primary" icon="plus" id="ssh-cert-new" onClick={issue.onClick}>{issue.label}</Btn>}
-        </>} />
+      <PageHead title={t(titleKey('ssh-certificates'))}
+        more={[
+          canWrite('ssh') && { id: 'import', icon: 'upload', label: t('common.import'), write: true, group: 'use', onClick: () => setDialog('import') },
+        ]}
+        actions={issue && <Btn tone="primary" icon="plus" id="ssh-cert-new" onClick={issue.onClick}>{issue.label}</Btn>} />
       <ListView label={t('sshCertificates.title')} caption={t('sshCertificates.caption')} icon="terminal" rows={certificates} loading={loading && !certificates.length}
-        filters={{ views, active: filterStatus, onChange: changeFilter(setFilterStatus), label: t('sshCertificates.filterByState') }}
         toolbar={(
           <Toolbar>
             <SearchField id="ssh-cert-search" name="q" label={t('sshCertificates.searchLabel')} placeholder={t('sshCertificates.searchLabel')} value={searchValue}
               onChange={changeFilter(setSearchValue)} />
+            <FilterChips views={views} active={filterStatus} onChange={changeFilter(setFilterStatus)} label={t('sshCertificates.filterByState')} />
             <FilterSelect id="ssh-cert-type" label={t('sshCertificates.certType')} value={filterType} onChange={changeFilter(setFilterType)}
               options={[{ value: '', label: t('common.allTypes') }, { value: 'user', label: t('sshCertificates.typeUser') }, { value: 'host', label: t('sshCertificates.typeHost') }]} />
             {cas.length > 0 && (
@@ -408,7 +410,7 @@ export default function SSHCertificatesPage() {
             )}
           </Toolbar>
         )}
-        title={(c) => c.key_id || t('common.unnamed')} status={statusPill} openedId={open?.id} onOpen={openCert}
+        title={(c) => nameOf(c) || t('common.unnamed')} status={statusPill} openedId={open?.id} onOpen={openCert}
         sort={sort} onSort={onSort} nameSort={SORTS.name}
         nameExtra={(c) => (c.serial_shared_with?.length > 0 ? <> <Pill label={t('sshCertificates.serialShared')} tone="warn" icon="warning" /></> : null)}
         columns={[
@@ -420,8 +422,8 @@ export default function SSHCertificatesPage() {
         ]}
         rowActions={(c) => [
           { icon: 'download', label: t('common.export'), onClick: handleExport },
-          ...(canWrite('ssh') && getStatus(c, t).key === 'valid' ? [{ icon: 'block', label: t('sshCertificates.revokeCertificate'), write: true, onClick: handleRevoke }] : []),
-          ...(canDelete('ssh') ? [{ icon: 'close', label: t('common.delete'), write: true, onClick: handleDelete }] : []),
+          ...(canWrite('ssh') && getStatus(c, t).key === 'valid' ? [{ icon: 'block', label: t('sshCertificates.revokeCertificate'), danger: true, write: true, onClick: handleRevoke }] : []),
+          ...(canDelete('ssh') ? [{ icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: handleDelete }] : []),
         ]}
         empty={narrowed ? (
           <NoMatch title={t('table.noResults')} text={t('table.adjustFilters')} resetLabel={t('table.clearFilters')}

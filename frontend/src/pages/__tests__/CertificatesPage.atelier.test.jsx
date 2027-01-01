@@ -126,11 +126,10 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers() })
 
 describe('CertificatesPage: the page head (pageHead)', () => {
-  it('shows the title, the whole inventory in words and the intent', async () => {
+  it('shows the title alone: the chips and the footer say how many', async () => {
     await mount()
-    expect(within(head()).getByRole('heading', { level: 1, name: 'common.certificates' })).toHaveAttribute('id', 'main-title')
-    await waitFor(() => expect(head().querySelector('.total')).toHaveTextContent('certificates.total:1234'))
-    expect(head()).toHaveTextContent('certificates.intent')
+    expect(within(head()).getByRole('heading', { level: 1, name: 'shell.bar.certificates' })).toHaveAttribute('id', 'main-title')
+    expect(head().querySelector('.total, p')).toBeNull()
   })
 
   it('puts Importer then Émettre, the main action last', async () => {
@@ -153,7 +152,7 @@ describe('CertificatesPage: the page head (pageHead)', () => {
     state.mobile = true
     await mount()
     fireEvent.click(within(head()).getByRole('button', { name: /^atelier\.pageActions/ }))
-    fireEvent.click(within(screen.getByTestId('inspector-actions-dialog')).getByRole('button', { name: 'common.import' }))
+    fireEvent.click(within(screen.getByTestId('action-menu')).getByRole('menuitem', { name: 'common.import' }))
     expect(screen.getByTestId('import-open')).toBeInTheDocument()
   })
 
@@ -170,7 +169,7 @@ describe('CertificatesPage: the state filters (statusFilters)', () => {
     await waitFor(() => expect(tab('')).toHaveTextContent(/^certificates\.views\.all1,234$/))
     expect(tabs().map((b) => b.dataset.status)).toEqual(['', 'expiring', 'valid', 'expired', 'revoked', 'archived'])
     expect(tab('expiring').querySelector('.dot.warn')).not.toBeNull()
-    expect(tab('archived').querySelector('.counter')).toBeNull()
+    expect(tab('archived').querySelector('.chip-count')).toBeNull()
     expect(tab('').getAttribute('aria-pressed')).toBe('true')
   })
 
@@ -329,7 +328,8 @@ describe('CertificatesPage: the toolbar (tableView)', () => {
 
   it('pages on the server: size, next, jump', async () => {
     await mount()
-    expect(zone().querySelector('footer.table-footer')).toHaveTextContent('certificates.range:276/1/12')
+    expect(zone().querySelector('footer.table-footer')).toHaveTextContent('certificates.range:276/1/25')
+    expect(lastParams()).toMatchObject({ page: 1, per_page: 25 })
     fireEvent.click(screen.getByRole('button', { name: 'table.nextPage' }))
     await waitFor(() => expect(lastParams().page).toBe(2))
     fireEvent.change(screen.getByRole('combobox', { name: 'certificates.perPageLabel' }), { target: { value: '50' } })
@@ -342,6 +342,12 @@ describe('CertificatesPage: the toolbar (tableView)', () => {
 })
 
 describe('CertificatesPage: the rows', () => {
+  it('draws no description column while no certificate shown has one', async () => {
+    await mount('/certificates', [{ ...WEB, descr: null, description: null, friendly_name: null }, SOON].map((c) => ({ ...c, descr: null })))
+    expect(zone().querySelector('th.col-name')).not.toBeNull()
+    expect(zone().querySelector('th.col-description')).toBeNull()
+  })
+
   it('reads name, description, state, issuer, source, expiry and algorithm across the row', async () => {
     await mount()
     const cells = [...row('web.example.com').querySelectorAll('td')].map((td) => td.textContent)
@@ -386,12 +392,10 @@ describe('CertificatesPage: the rows', () => {
     expect(state.openEntity).toHaveBeenCalledWith('certificate', 8)
   })
 
-  it('exports one certificate from its row, to a read-only operator too', async () => {
-    state.write = false
+  it('repeats no action on every row: the name and the chevron open the panel that holds them all', async () => {
     await mount()
-    fireEvent.click(within(row('web.example.com')).getByRole('button', { name: 'table.rowAction:web.example.com/export.title' }))
-    expect(screen.getByTestId('export-open')).toHaveTextContent('web.example.com')
-    expect(state.openEntity).not.toHaveBeenCalled()
+    expect(within(row('web.example.com')).getAllByRole('button').map((b) => b.getAttribute('aria-label') || b.textContent))
+      .toEqual(['web.example.com', 'table.openRow:web.example.com'])
   })
 
   it('marks the row of the certificate on top in the dock, not a CA of the same id', async () => {
@@ -788,7 +792,6 @@ describe('CertificatesPage: states (emptyBlock, loadError, skeletonRows)', () =>
     render(<MemoryRouter><CertificatesPage /></MemoryRouter>)
     await waitFor(() => expect(zone().querySelectorAll('tr.sk-row').length).toBe(12))
     expect(tab('').querySelector('.sk-num')).not.toBeNull()
-    expect(head().querySelector('.total')).toHaveTextContent('')
   })
 })
 

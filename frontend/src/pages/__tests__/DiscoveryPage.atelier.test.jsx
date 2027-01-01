@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction, panelActions } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 const authState = vi.hoisted(() => ({ permissions: ['*'] }))
@@ -82,7 +83,7 @@ describe('DiscoveryPage analyses (the mockup module list)', () => {
     renderAt()
     await screen.findByRole('button', { name: 'Réseau A' })
     expect(screen.getByRole('heading', { level: 1, name: 'shell.moduleLabel.discovery' })).toBeInTheDocument()
-    expect(screen.getByText('discovery.scans.unit:3')).toBeInTheDocument()
+    expect(document.querySelector('.page-head .total, .page-head p')).toBeNull()
     expect(screen.getAllByRole('columnheader').map((th) => th.textContent)).toEqual(
       ['atelier.name', 'discovery.form.range', 'discovery.scans.found', 'discovery.scans.last', 'atelier.state', 'common.actions'])
     const row = (name) => screen.getByRole('button', { name }).closest('tr')
@@ -110,7 +111,7 @@ describe('DiscoveryPage analyses (the mockup module list)', () => {
     await waitFor(() => expect(svc.scanProfile).toHaveBeenCalledWith(1))
     fireEvent.click(within(dock).getByRole('tab', { name: 'discovery.scans.runsTab' }))
     expect(within(dock).getAllByRole('listitem')).toHaveLength(2)
-    fireEvent.click(within(dock).getByRole('button', { name: 'common.delete…' }))
+    pickAction(within(dock).getByRole('button', { name: /^inspector\.moreActions/ }), 'common.delete…')
     const dialog = await screen.findByTestId('discovery-remove-dialog')
     expect(svc.deleteProfile).not.toHaveBeenCalled()
     fireEvent.click(within(dialog).getByRole('button', { name: 'common.delete' }))
@@ -202,16 +203,33 @@ describe('DiscoveryPage found certificates and history (the product views)', () 
     await waitFor(() => expect(svc.getAll.mock.calls.at(-1)[0].status).toEqual(['unmanaged']))
   })
 
+  it('tells the place in the inventory from the validity: an expired one is not merely unknown', async () => {
+    svc.getAll.mockResolvedValue({ data: [
+      { ...FOUND[0], id: 7, subject: 'CN=late.example.com', is_expired: true, days_until_expiry: -3 },
+      { ...FOUND[0], id: 8, subject: 'CN=soon.example.com', status: 'managed', is_expired: false, days_until_expiry: 9 },
+      { ...FOUND[0], id: 9, subject: 'CN=fine.example.com', is_expired: false, days_until_expiry: 200 },
+    ], meta: { total: 3 } })
+    renderAt('/discovery?tab=discovered')
+    const cells = async (name) => {
+      const tr = (await screen.findByRole('button', { name })).closest('tr')
+      const words = tr.querySelector('.bad:not(.badge), .warn:not(.badge)')
+      return [tr.querySelector('.badge').textContent, words && [words.className, words.textContent.replace(/[^a-zA-Z.].*$/, '')]]
+    }
+    expect(await cells('late.example.com')).toEqual(['discovery.found.state.unmanaged', ['bad', 'common.expired']])
+    expect(await cells('soon.example.com')).toEqual(['discovery.found.state.managed', ['warn', 'discovery.found.inDays']])
+    expect(await cells('fine.example.com')).toEqual(['discovery.found.state.unmanaged', null])
+  })
+
   it('offers the removal of a found certificate on delete:certificates only', async () => {
     authState.permissions = ['read:certificates']
     const { unmount } = renderAt('/discovery?tab=discovered')
     fireEvent.click(await screen.findByRole('button', { name: 'intranet.example.com' }))
-    expect(screen.queryByRole('button', { name: /common.delete/ })).toBeNull()
+    expect(panelActions(screen.getByRole('complementary', { name: 'atelier.detailOf' }))).toEqual([])
     unmount()
     authState.permissions = ['read:certificates', 'delete:certificates']
     renderAt('/discovery?tab=discovered')
     fireEvent.click(await screen.findByRole('button', { name: 'intranet.example.com' }))
-    fireEvent.click(within(screen.getByRole('complementary', { name: 'atelier.detailOf' })).getByRole('button', { name: 'common.delete…' }))
+    pickAction(within(screen.getByRole('complementary', { name: 'atelier.detailOf' })).getByRole('button', { name: /^inspector\.moreActions/ }), 'common.delete…')
     fireEvent.click(within(await screen.findByTestId('discovery-remove-dialog')).getByRole('button', { name: 'common.delete' }))
     await waitFor(() => expect(svc.delete).toHaveBeenCalledWith(5))
   })
@@ -221,7 +239,7 @@ describe('DiscoveryPage found certificates and history (the product views)', () 
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
     Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
     svc.getById.mockResolvedValue({ data: {
-      fingerprint_sha256: 'ab'.repeat(32), extensions: { subject_key_identifier: { value: 'a1b2c3d4' }, key_usage: { usages: ['digital_signature'], critical: true } },
+      fingerprint_sha256: 'ab'.repeat(32), extensions: { subject_key_identifier: { value: 'a1b2c3d4' }, authority_key_identifier: { key_id: 'BB:71', serial: '1234', issuer: [{ type: 'DirName', value: 'CN=Root' }] }, key_usage: { usages: ['digital_signature'], critical: true } },
     } })
     renderAt('/discovery?tab=discovered')
     fireEvent.click(await screen.findByRole('button', { name: 'intranet.example.com' }))
@@ -229,7 +247,7 @@ describe('DiscoveryPage found certificates and history (the product views)', () 
     expect(dock.querySelector('dl.props')).toBeNull()
     const row = (term) => within(dock).getAllByText(term, { selector: 'dt' })[0].closest('.row')
     expect(row('discovery.host').querySelector('.code-value.url')).toHaveTextContent('192.0.2.10:443')
-    expect(row('atelier.state').querySelector('dd.v .badge')).toBeTruthy()
+    expect(row('discovery.found.inventory').querySelector('dd.v .badge')).toBeTruthy()
     expect(row('common.serialNumber').querySelector('dd.absent')).toHaveTextContent('—')
     expect(row('CN').querySelector('dd.v')).toHaveTextContent('intranet.example.com')
     // The digest in four lines of eight octets, copied whole
@@ -240,6 +258,8 @@ describe('DiscoveryPage found certificates and history (the product views)', () 
     // A key identifier is a digest too; an extension's OID and criticality under its value
     expect(row('Subject Key Identifier').querySelector('.code-value.hex')).toHaveTextContent('A1:B2:C3:D4')
     expect(row('Subject Key Identifier')).toHaveClass('wide')
+    expect(row('Authority Key Identifier').querySelector('.code-value.hex')).toHaveTextContent('BB:71')
+    expect(row('Authority Key Identifier')).toHaveTextContent('Issuer (DirName): CN=RootSerial Number: 12:34')
     expect(row('Key Usage').querySelector('dd.v > .sub')).toHaveTextContent('2.5.29.15 · inspector.cert.critical')
   })
 
@@ -335,7 +355,7 @@ describe('DiscoveryPage sorts each view', () => {
     expect(screen.getByRole('button', { name: 'table.fullExpires' }).closest('th')).toHaveAttribute('aria-sort', 'ascending')
     expect(sorted()).toEqual(['ascending'])
     expect(screen.getAllByRole('columnheader').filter((h) => h.querySelector('button[data-sort]')).map((h) => h.textContent))
-      .toEqual(['atelier.name', 'discovery.host', 'common.issuer', 'common.expires', 'atelier.state'])
+      .toEqual(['atelier.name', 'discovery.host', 'common.issuer', 'common.expires', 'discovery.found.inventory'])
     // A header asks the server again from the first page; the rows stay the server's order
     svc.getAll.mockResolvedValue({ data: { items: [FOUND[1], FOUND[0]], total: 2 } })
     fireEvent.click(screen.getByRole('button', { name: 'common.issuer' }))
@@ -351,7 +371,7 @@ describe('DiscoveryPage sorts each view', () => {
     renderAtUrl(<DiscoveryPage />, '/discovery?tab=discovered&sort=state&order=desc')
     await screen.findByRole('button', { name: 'intranet.example.com' })
     expect(svc.getAll).toHaveBeenLastCalledWith(expect.objectContaining({ sort_by: 'status', sort_order: 'desc' }))
-    expect(screen.getByRole('button', { name: 'atelier.state' }).closest('th')).toHaveAttribute('aria-sort', 'descending')
+    expect(screen.getByRole('button', { name: 'discovery.found.inventory' }).closest('th')).toHaveAttribute('aria-sort', 'descending')
     fireEvent.click(screen.getAllByRole('button', { name: 'discovery.views.history' })[0])
     expect(await screen.findByRole('button', { name: 'table.fullStarted' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'table.fullStarted' }).closest('th')).toHaveAttribute('aria-sort', 'descending')

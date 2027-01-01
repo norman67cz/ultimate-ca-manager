@@ -2,7 +2,7 @@ export default {
   helpContent: {
     title: 'Activité',
     subtitle: 'Le journal d’audit de chaque opération',
-    overview: 'Chaque opération effectuée dans UCM, du certificat au journal : qui a fait quoi, quand, d’où, avec quel résultat. La liste lit le serveur page par page ; les filtres, l’export, la vérification d’intégrité et le nettoyage portent sur tout le journal.',
+    overview: 'Chaque opération effectuée dans UCM, du certificat au journal : qui a fait quoi, quand, d’où, avec quel résultat. La liste lit le serveur page par page ; les filtres, l’export, la vérification d’intégrité et le nettoyage portent sur tout le journal. Les administrateurs ont aussi l’onglet Journaux système, le journal propre au serveur.',
     sections: [
       {
         title: 'Trouver une entrée',
@@ -47,7 +47,7 @@ Chaque ligne montre l’heure (et le jour quand ce n’est pas aujourd’hui), l
 - **Action** : le code tel que le serveur le stocke
 - **Adresse IP** et **Client** (user agent), quand ils ont été enregistrés
 
-Quand l’entrée nomme un certificat ou une autorité, **Inspecter le certificat** (ou **Voir l’autorité**) l’ouvre dans l’inspecteur.
+Quand l’entrée nomme un certificat ou une autorité, **Inspecter le certificat** (ou **Voir l’autorité**) l’ouvre dans le panneau de détail.
 
 Sur un téléphone, chaque entrée est une carte qui montre les mêmes informations : un appui n’importe où sur elle, ou sur sa flèche, ouvre le détail.
 

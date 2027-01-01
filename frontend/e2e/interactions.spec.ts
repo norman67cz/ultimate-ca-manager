@@ -73,7 +73,7 @@ test.describe('a row opens its object from anywhere on it', () => {
 test.describe('the ACME views beside the right dock at 1406 px', () => {
   test.use({ viewport: { width: 1406, height: 900 } })
 
-  test('the views past the room are in « More », the shown one stays in the row', async ({ page, api }) => {
+  test('the row of views keeps to its column, the shown one in sight', async ({ page, api }) => {
     await dockRight(page)
     // One account to open, fed to the page alone: the listing whatever its query, never an account's own routes
     const listing = (url: URL) => url.pathname === '/api/v2/acme/accounts'
@@ -91,27 +91,19 @@ test.describe('the ACME views beside the right dock at 1406 px', () => {
     await expect(page.locator('#app.dock-right')).toHaveCount(1)
     await expect(page.locator('#inspector')).toBeVisible()
     const tabs = page.getByRole('tablist', { name: 'View' })
-    expect(await tabs.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
-    const shown = await tabs.getByRole('tab').count()
-    expect(shown).toBeLessThan(11)
+    await expect(tabs.getByRole('tab')).toHaveCount(7)
     const frame = await box(page.locator('.page-views'))
-    const more = page.getByRole('button', { name: 'More', exact: true })
-    const m = await box(more)
-    expect(m.x + m.width).toBeLessThanOrEqual(frame.x + frame.width + EPS)
-    await more.click()
-    const menu = page.getByRole('menu', { name: 'Other views' })
-    // The row settles once the dock's transition ends: every view is either in it or in the menu
-    await expect.poll(async () => (await tabs.getByRole('tab').count()) + (await menu.getByRole('menuitem').count())).toBe(12)
-    await expect(menu.getByRole('menuitem')).not.toHaveCount(0)
-    expect(await onTop(menu)).toBe(true)
-    await menu.getByRole('menuitem', { name: /^Issued certificates/ }).click()
-    await expect(tabs.getByRole('tab', { name: /^Issued certificates/ })).toHaveAttribute('aria-selected', 'true')
-    expect(await onTop(tabs.getByRole('tab', { name: /^Issued certificates/ }))).toBe(true)
+    const inspector = await box(page.locator('#inspector'))
+    expect(frame.x + frame.width).toBeLessThanOrEqual(inspector.x + EPS)
+    const certificates = tabs.getByRole('tab', { name: /^Certificates/ })
+    await certificates.click()
+    await expect(certificates).toHaveAttribute('aria-selected', 'true')
+    expect(await onTop(certificates)).toBe(true)
   })
 })
 
 test.describe('a list and its inspector scroll apart', () => {
-  test.use({ viewport: { width: 1600, height: 640 } })
+  test.use({ viewport: { width: 1600, height: 560 } })
 
   /** Scrolls `list` to its end: the inspector stays where it was and the page itself does not scroll. */
   async function scrollApart(page: Page, list: Locator, inspector: Locator) {
@@ -141,7 +133,9 @@ test.describe('a list and its inspector scroll apart', () => {
 
   test('certificates and templates: the list and the dock', async ({ page, api }) => {
     const ca = await createCA(api)
-    for (let i = 0; i < 8; i++) await issueCert(api, ca.id)
+    for (let i = 0; i < 14; i++) await issueCert(api, ca.id)
+    // Low enough for the few system templates to overflow under a one-line page head
+    await page.setViewportSize({ width: 1600, height: 460 })
     for (const path of ['/certificates', '/templates']) {
       await page.goto(path)
       await page.locator('tbody tr').first().locator('button.entity-name').click()
@@ -155,8 +149,6 @@ test.describe('a list and its inspector scroll apart', () => {
 test.describe('the panels of the bar', () => {
   test.use({ viewport: { width: 1600, height: 1000 } })
   const PANELS = {
-    language: { button: '#language-button', panel: '#language-menu' },
-    theme: { button: '#theme-button', panel: '#theme-menu' },
     notifications: { button: '#notif-button', panel: '#notif-panel' },
     account: { button: '#user-button', panel: '#user-menu' },
   }
@@ -180,19 +172,19 @@ test.describe('the panels of the bar', () => {
 
   test('the help and the palette close the open menu; a click outside and the cross close the notifications', async ({ page, api }) => {
     await page.goto('/certificates')
-    await page.locator('#theme-button').click()
+    await page.locator('#user-button').click()
     await page.getByRole('button', { name: 'Search and navigate' }).click()
     await expect(page.getByRole('dialog')).toBeVisible()
-    await expect(page.locator('#theme-menu')).toBeHidden()
+    await expect(page.locator('#user-menu')).toBeHidden()
     await page.keyboard.press('Escape')
     await page.locator('#notif-button').click()
     await expect(page.locator('#notif-panel')).toBeVisible()
     await page.getByRole('heading', { level: 1 }).click()
     await expect(page.locator('#notif-panel')).toBeHidden()
     await page.locator('#notif-button').click()
-    await page.locator('#theme-button').click()
+    await page.locator('#user-button').click()
     await page.locator('#notif-button').click()
-    await expect(page.locator('#theme-menu')).toBeHidden()
+    await expect(page.locator('#user-menu')).toBeHidden()
     await page.locator('#notif-close').click()
     await expect(page.locator('#notif-panel')).toBeHidden()
   })
@@ -216,7 +208,7 @@ test.describe('the account menu', () => {
     expect(a.x + a.width).toBeLessThan(n.x)
     expect(n.y).toBeLessThan(a.y + a.height)
     await expect(menu.locator('dl.user-facts dt').first()).toBeVisible()
-    await expect(menu.getByRole('separator')).toBeVisible()
+    await expect(menu.getByRole('separator').last()).toBeVisible()
     // Lock and Sign out sit apart, after the separator
     expect(await menu.locator('[role="separator"] + #user-lock + #user-logout').count()).toBe(1)
   })
@@ -227,11 +219,9 @@ test('Aurore with System follows the system between dark and light', async ({ ap
   const { page } = await signIn(user.username, user.password)
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.goto('/')
-  const theme = page.getByRole('button', { name: /^Theme: / })
-  await theme.click()
-  await page.getByRole('menuitemradio', { name: 'Aurore', exact: true }).click()
-  await theme.click()
-  await page.getByRole('menuitemradio', { name: /^System/ }).click()
+  await page.locator('#user-button').click()
+  await page.locator('#user-theme').selectOption('aurore')
+  await page.locator('#user-mode').selectOption('system')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'aurore')
   await expect(page.locator('html')).toHaveAttribute('data-mode', 'dark')
   await page.emulateMedia({ colorScheme: 'light' })

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { pickAction } from '../../../test/moreActions'
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -93,18 +94,19 @@ describe('LocalOrdersTab', () => {
     expect(screen.queryByText('acme.purgeLocalOrders')).not.toBeInTheDocument()
   })
 
-  it('closes its toolbar with Refresh on the right, after the purge', async () => {
+  it('closes its toolbar with the purge, then Refresh on the right', async () => {
     render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findAllByText('example.com')
     const bar = document.querySelector('.toolbar')
     expect(bar.lastElementChild).toHaveAccessibleName('common.refresh')
-    expect(bar.lastElementChild.previousElementSibling).toHaveClass('spacer')
+    expect(bar.lastElementChild.previousElementSibling).toHaveAttribute('id', 'acme-orders-purge')
+    expect(bar.querySelector('#acme-orders-purge').previousElementSibling).toHaveClass('spacer')
   })
 
   it('passes translated scope and danger options to delete confirmation', async () => {
     render(<WithDockSlot><LocalOrdersTab /></WithDockSlot>)
     await screen.findAllByText('example.com')
-    fireEvent.click(screen.getByTitle('common.delete'))
+    pickAction(document.querySelector('tbody [aria-haspopup="menu"]'), 'common.delete')
 
     await waitFor(() => expect(mocks.showConfirm).toHaveBeenCalledWith(
       'acme.deleteLocalOrderConfirmDesc:example.com',
@@ -144,7 +146,7 @@ describe('LocalOrdersTab', () => {
     await screen.findByText('1 / 2')
     fireEvent.click(screen.getByRole('button', { name: 'table.nextPage' }))
     await screen.findByText('2 / 2')
-    fireEvent.click(screen.getByTitle('common.delete'))
+    pickAction(document.querySelector('tbody [aria-haspopup="menu"]'), 'common.delete')
 
     await waitFor(() => {
       const urls = mocks.get.mock.calls.map(([url]) => url)

@@ -11,8 +11,27 @@ const NotificationContext = createContext()
 // How long a sending waits for its answer: the client cannot tie a request to the sending that
 // launched it, so a delay bounds it, long enough for a slow write, short for a background message
 export const SENDING_MS = 10000
+// Two messages never share an id, however close: one would take the other's delay and leave with it
+let lastId = 0
 // A message that stays takes the mockup's failure toast; its icon and rule follow its type (extensions.css)
 const TOAST_TONES = { success: ['check', 'good'], error: ['warning', 'bad'], warning: ['warning', 'warn'], info: ['bell', 'accent'] }
+
+/**
+ * What the line shows: the newest message, except that a success, an information or a warning event of the
+ * server waits for the end of the passing warning it would push off the screen before it is read; not of one
+ * covered already, by a message that may stay.
+ */
+const passing = (toast) => toast.type === 'warning' && toast.duration > 0 && !toast.event
+const yields = (toast) => toast.type === 'success' || toast.type === 'info' || (toast.type === 'warning' && toast.event)
+function lineOf(toasts) {
+  const kept = toasts.findLast((toast) => !yields(toast))
+  const shown = kept && passing(kept) ? kept : toasts.at(-1)
+  const warned = toasts.some(passing)
+  // A warning that is covered keeps its time, and so does what waits behind one until a newer message shows
+  const waiting = new Set(toasts.filter((toast) => toast !== shown && warned
+    && (passing(toast) || (yields(toast) && !yields(shown)))).map((toast) => toast.id))
+  return { shown, waiting }
+}
 
 function AskDialog({ title, testId, onClose, children }) {
   return <AtelierDialog title={title} size="narrow" onClose={onClose} testId={testId}>{children}</AtelierDialog>
@@ -26,7 +45,7 @@ function ConfirmBody({ dialog, t, onAnswer }) {
   return (
     <>
       {danger
-        ? <div className="notice warn"><Icon name="warning" /><span>{dialog.message}</span></div>
+        ? <div className="notice warn"><Icon name="warning" />{typeof dialog.message === 'string' ? <span>{dialog.message}</span> : <div>{dialog.message}</div>}</div>
         : typeof dialog.message === 'string' ? <p className="event-detail">{dialog.message}</p>
           // A message built of blocks (a list of violations) is not a paragraph
           : <div className="event-detail">{dialog.message}</div>}
@@ -68,7 +87,7 @@ export function NotificationProvider({ children }) {
   const [promptDialog, setPromptDialog] = useState(null)
   const [promptValue, setPromptValue] = useState('')
 
-  // id -> { handle, remaining, started }: each running delay, stopped and resumed together
+  // id -> { handle, remaining, started }: each delay, running (a handle) or stopped
   const timers = useRef(new Map())
   // What holds the delays: 'hover', 'focus' (in the message), 'window' (in the background)
   const pauses = useRef(new Set())
@@ -79,23 +98,32 @@ export function NotificationProvider({ children }) {
     setToasts(prev => prev.filter(toast => toast.id !== id))
   }, [])
 
-  const runTimer = useCallback((id, entry) => {
-    entry.started = Date.now()
-    entry.handle = setTimeout(() => removeToast(id), entry.remaining)
+  const { shown, waiting } = useMemo(() => lineOf(toasts), [toasts])
+  const waits = useRef(waiting)
+  const runTimers = useCallback(() => {
+    for (const [id, entry] of timers.current) {
+      const run = !pauses.current.size && !waits.current.has(id)
+      if (run === (entry.handle !== null)) continue
+      if (run) {
+        entry.started = Date.now()
+        entry.handle = setTimeout(() => removeToast(id), entry.remaining)
+      } else {
+        clearTimeout(entry.handle)
+        entry.handle = null
+        entry.remaining -= Date.now() - entry.started
+      }
+    }
   }, [removeToast])
+  useLayoutEffect(() => {
+    waits.current = waiting
+    runTimers()
+  }, [waiting, runTimers])
 
   const setPause = useCallback((source, on) => {
-    const was = pauses.current.size > 0
     if (on) pauses.current.add(source)
     else pauses.current.delete(source)
-    const now = pauses.current.size > 0
-    if (was === now) return
-    for (const [id, entry] of timers.current) {
-      if (!now) { runTimer(id, entry); continue }
-      clearTimeout(entry.handle)
-      entry.remaining -= Date.now() - entry.started
-    }
-  }, [runTimer])
+    runTimers()
+  }, [runTimers])
 
   useEffect(() => {
     // blur and focus do not bubble: these hear the window's own, not an element's
@@ -163,31 +191,29 @@ export function NotificationProvider({ children }) {
     return dialog
   }, [disarm])
 
-  const pushToast = useCallback((type, message, duration, action) => {
-    const id = Date.now() + Math.random() // unique even when called in a tight loop
-    setToasts(prev => [...prev, { id, type, message, duration, action }])
-    if (duration > 0) {
-      const entry = { handle: null, remaining: duration, started: 0 }
-      timers.current.set(id, entry)
-      if (!pauses.current.size) runTimer(id, entry)
-    }
-  }, [runTimer])
+  const pushToast = useCallback((type, message, duration, action, event = false) => {
+    const id = ++lastId
+    // Its delay starts once the line is drawn with it (runTimers)
+    if (duration > 0) timers.current.set(id, { handle: null, remaining: duration, started: 0 })
+    setToasts(prev => [...prev, { id, type, message, duration, action, event }])
+  }, [])
 
   // options: a duration in ms (0 keeps the toast until it is closed) or { duration, action: { label, onClick } };
-  // a toast that carries an action stays until it is used or closed, as the mockup's failure toast
+  // a toast that carries an action stays until it is used or closed, as the mockup's failure toast;
+  // `event`: raised by the server, never the answer to what the user sent
   const addToast = useCallback((type, message, options) => {
     const opts = options !== null && typeof options === 'object' ? options : { duration: options }
     const action = opts.action && opts.action.label && typeof opts.action.onClick === 'function' ? opts.action : null
     // Only an error or a warning without action answers the sending; a success ends it with its task,
     // an information leaves it armed
-    const sent = (type === 'error' || type === 'warning') && !action ? answered() : null
-    if (type === 'success') answered()
+    const sent = (type === 'error' || type === 'warning') && !action && !opts.event ? answered() : null
+    if (type === 'success' && !opts.event) answered()
     const form = sent ? formDialogBar(sent) : null
     if (form) {
-      setDialogNotice({ id: Date.now() + Math.random(), type, message, duration: opts.duration, ...form })
+      setDialogNotice({ id: ++lastId, type, message, duration: opts.duration, ...form })
       return
     }
-    pushToast(type, message, opts.duration ?? (action ? 0 : 5000), action)
+    pushToast(type, message, opts.duration ?? (action ? 0 : 5000), action, !!opts.event)
   }, [pushToast, answered])
 
   // A notice whose dialog closed before it was painted would be lost: it is shown as a toast
@@ -261,7 +287,7 @@ export function NotificationProvider({ children }) {
     <NotificationContext.Provider value={value}>
       {children}
       {dialogNotice && <DialogNotice notice={dialogNotice} onClose={clearNotice} onLost={noticeLost} closeLabel={t('common.closeMessage')} />}
-      <ToastLine toast={toasts[toasts.length - 1]} onClose={removeToast} onPause={setPause} closeLabel={t('common.closeMessage')} />
+      <ToastLine toast={shown} onClose={removeToast} onPause={setPause} closeLabel={t('common.closeMessage')} />
 
       {/* Confirmation and prompt: the mockup's narrow modal(); inside a dialog still drawn by Radix, its own layer */}
       {confirmDialog && (
@@ -281,7 +307,7 @@ export function NotificationProvider({ children }) {
 
 /**
  * The mockup's toast(): one line at the bottom centre, a newer message in place of the one shown (an
- * older one still running comes back when it ends). A passing message is the inverted pill; one that
+ * older one still running comes back when it ends; a passing warning keeps its place, lineOf). A passing message is the inverted pill; one that
  * stays or carries an action is the framed failure line, its action and Fermer le message. The line
  * stays mounted, so each message is announced: an error assertively, the others politely.
  * Kept from Radix Toast: delays paused by pointer, focus or window blur; F8; swipe down; modal announcement.
@@ -377,6 +403,9 @@ function Announce({ host, text, assertive, onDone }) {
   )
 }
 
+// Between the message and the foot of a dialog it stands above
+const FOOT_GAP = 12
+
 function ToastLine({ toast, onClose, onPause, closeLabel }) {
   const ref = useRef(null)
   const origin = useRef(null)
@@ -401,7 +430,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   }, [id])
   useLayoutEffect(() => {
     const el = ref.current
-    if (!host || !id || typeof el?.showPopover !== 'function') return
+    if (!host || host.matches('.side-drawer') || !id || typeof el?.showPopover !== 'function') return
     let shown = false
     try { shown = el.matches(':popover-open') } catch { /* an engine without the selector */ }
     if (!shown) try { el.showPopover() } catch { /* not in the document */ }
@@ -483,6 +512,33 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
       setVar(line, '--toast-overflow', '')
       setVar(host, '--toast-clearance', '')
     }
+  }, [host, id])
+
+  // In a dialog whose foot reaches its place, the line shows above that foot: its buttons stay to the pointer
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!host || !id || !el) return undefined
+    let sized = null
+    let followed = null
+    const place = () => {
+      el.style.removeProperty('bottom')
+      const actions = [...host.querySelectorAll('.modal-actions')].filter((a) => a.offsetParent).pop()
+      // The foot grows (an error in it) without the dialog changing size once at its full height
+      if (sized && actions !== followed) {
+        if (followed) sized.unobserve(followed)
+        if (actions) sized.observe(actions)
+        followed = actions
+      }
+      const foot = actions?.getBoundingClientRect()
+      // Its own place, whatever its opening or a swipe moves it by
+      const top = el.offsetTop
+      if (foot && foot.top < top + el.offsetHeight + FOOT_GAP && foot.bottom > top) el.style.bottom = `${window.innerHeight - foot.top + FOOT_GAP}px`
+    }
+    if (typeof ResizeObserver !== 'undefined') sized = new ResizeObserver(place)
+    place()
+    window.addEventListener('resize', place)
+    sized?.observe(host)
+    return () => { window.removeEventListener('resize', place); sized?.disconnect(); el.style.removeProperty('bottom') }
   }, [host, id])
 
   // Escape outside a dialog or a menu closes the message shown; one typed in a dialog stays the dialog's.
@@ -570,7 +626,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   // In a dialog the line is moved, so its own live region would be new: the announcement says it
   const line = (
       <div id="toast" ref={ref} role={host ? undefined : 'status'} aria-live={host ? 'off' : toast?.type === 'error' ? 'assertive' : 'polite'} className={cls}
-        popover={host && canPopover() ? 'manual' : undefined}
+        popover={host && !host.matches('.side-drawer') && canPopover() ? 'manual' : undefined}
         tabIndex={-1} aria-keyshortcuts="F8"
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={stopSwipe}
         onPointerLeave={() => onPause('hover', false)}
@@ -605,7 +661,7 @@ function ToastLine({ toast, onClose, onPause, closeLabel }) {
   )
   return (
     <div className="atl atl-island">
-      {host ? createPortal(line, host) : line}
+      {host ? createPortal(line, host.matches('.side-drawer') ? host.querySelector('.side-menu') || host : host) : line}
       {announce && <Announce key={announce.id} host={announce.host} text={announce.text} assertive={announce.assertive} onDone={endAnnounce} />}
     </div>
   )

@@ -67,9 +67,9 @@ describe('step 4: the check', () => {
     mount(PkiSetupWizard, state, { resume: { step: 1, rootId: 1, issuingId: 5 } })
     await atStep('stepRoot')
     fireEvent.click(document.getElementById('pki-wizard-root-aia'))
-    fireEvent.click(screen.getByRole('button', { name: 'atelier.wizard.next' }))
+    fireEvent.click(screen.getByRole('button', { name: /^atelier\.wizard\.(next|act\.\w+)$/ }))
     await atStep('stepIssuing')
-    fireEvent.click(screen.getByRole('button', { name: 'atelier.wizard.next' }))
+    fireEvent.click(screen.getByRole('button', { name: /^atelier\.wizard\.(next|act\.\w+)$/ }))
     await atStep('stepCheck')
     await waitFor(() => expect(row('aia').dataset.state).toBe('notRequested'))
     expect(row('aia').querySelector('.badge.muted')).not.toBeNull()
@@ -92,7 +92,7 @@ describe('step 4: the check', () => {
   it('offers the ways on, the delegated responder of the root among them', async () => {
     await atCheck({})
     const links = [...screen.getByTestId('pki-wizard-next-steps').querySelectorAll('a')].map((a) => a.getAttribute('href'))
-    expect(links).toEqual(['/certificates?action=create', '/acme?tab=config', '/cas?authority=1', '/crl-ocsp?item=1&section=ocsp'])
+    expect(links).toEqual(['/guide/cas#cas-have-the-root-trusted', '/certificates?action=create', '/acme?tab=config', '/cas?authority=1', '/crl-ocsp?item=1&section=ocsp'])
     expect(screen.getByTestId('pki-wizard-crl').querySelector('a').getAttribute('href')).toBe('/crl-ocsp')
   })
 

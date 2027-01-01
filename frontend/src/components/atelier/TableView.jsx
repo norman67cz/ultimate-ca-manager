@@ -11,6 +11,7 @@ import { useComfortable, setComfortable } from './density'
 import { DataTable } from './DataTable'
 import { useColumnWidths } from './columnWidths'
 import { Toolbar, ToolsDivider, ColumnsButton, DensityButton } from './Toolbar'
+import { ActionMenu } from './ActionMenu'
 import { IconBtn } from './Btn'
 import { AtelierDialog } from './AtelierDialog'
 
@@ -20,6 +21,8 @@ import { AtelierDialog } from './AtelierDialog'
  * @param {string} [p.tableLabel]  accessible name of the table's scrolling region
  * @param {import('react').ReactNode} p.search  the toolbar's search field and selects (SearchField, FilterSelect)
  * @param {import('react').ReactNode} [p.tools]  more tools after the divider (a page's own)
+ * @param {Array<{ id, icon, label, onClick }>} [p.moreTools]  icon tools, last; with the columns, the density and the export they go in one
+ *   « … » beside the panel, when the toolbar is short of room
  * @param {import('react').ReactNode} [p.applied]  AppliedFilters
  * @param {import('react').ReactNode} [p.batch]  BatchBar, while rows are ticked
  * @param {string} [p.storageKey]  keeps the hidden columns and their widths (`-columns`, `-widths`); without it the
@@ -27,10 +30,9 @@ import { AtelierDialog } from './AtelierDialog'
  * @param {{ note: string }} [p.columnsDialog]  offers the Colonnes dialog; columns with `always` stay shown
  * @param {boolean} [p.density]  offers the density toggle, which sets every list's
  * @param {{ label: string, onClick }} [p.exporter]  the export icon of the toolbar
- * @param {string} [p.captionNote]  first half of the caption under the table
  */
 export function TableView({
-  label, tableLabel, search, tools, applied, batch, storageKey, columnsDialog, density = false, exporter, captionNote, busy, columns, ...table
+  label, tableLabel, search, tools, moreTools = [], applied, batch, storageKey, columnsDialog, density = false, exporter, busy, columns, ...table
 }) {
   const { t } = useTranslation()
   const comfortable = useComfortable()
@@ -39,35 +41,43 @@ export function TableView({
   const [widths, setWidth, clearWidths] = useColumnWidths(storageKey ? `${storageKey}-widths` : null)
   const [dialog, setDialog] = useState(false)
   const hiddenSet = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : [])
-  const shown = columns.filter((c) => c.always || !hiddenSet.has(c.id))
+  // `dropEmpty`: a column without a single value in the rows shown takes no room, unless it orders them
+  const { rows = [], sort } = table
+  const empty = (c) => c.dropEmpty && rows.length > 0 && sort?.key !== c.sort && !rows.some((r) => c.cell(r))
+  const shown = columns.filter((c) => c.always || (!hiddenSet.has(c.id) && !empty(c)))
   const toggleColumn = (id) => setPrefs((prev) => {
     const list = Array.isArray(prev?.hidden) ? prev.hidden : []
     return { hidden: list.includes(id) ? list.filter((x) => x !== id) : [...list, id] }
   })
-  // The mockup counts the data columns, not the checkbox and the actions
-  const count = shown.length
+
+  const icons = [
+    density && { id: 'density', icon: 'rows', label: t('table.densityComfortable'), checked: !!comfortable, onClick: () => setComfortable(!comfortable) },
+    exporter && { id: 'export-list', icon: 'download', label: exporter.label, onClick: exporter.onClick },
+    ...moreTools,
+  ].filter(Boolean)
 
   return (
     <section className="table-workspace" aria-label={label} aria-busy={busy || undefined}>
-      <Toolbar>
+      <Toolbar tools={(folded) => {
+        const all = [columnsDialog && { id: 'columns', icon: 'columns', label: t('table.columns'), onClick: () => setDialog(true) }, ...icons].filter(Boolean)
+        if (folded && all.length > 1) return <><ActionMenu quiet={false} label={t('table.moreTools')} items={all} />{tools}</>
+        return (
+          <>
+            {(columnsDialog || icons.length > 0 || tools) && <ToolsDivider />}
+            {columnsDialog && <ColumnsButton label={t('table.columns')} onClick={() => setDialog(true)} />}
+            {icons.map((a) => (a.id === 'density'
+              ? <DensityButton key={a.id} label={a.label} title={t('table.changeDensity')} pressed={a.checked} onClick={a.onClick} />
+              : <IconBtn key={a.id} icon={a.icon} label={a.label} data-action={a.id} onClick={a.onClick} />))}
+            {tools}
+          </>
+        )
+      }}>
         {search}
-        {(columnsDialog || density || exporter || tools) && <ToolsDivider />}
-        {columnsDialog && <ColumnsButton label={t('table.columns')} onClick={() => setDialog(true)} />}
-        {density && (
-          <DensityButton label={t('table.densityComfortable')} title={t('table.changeDensity')} pressed={!!comfortable}
-            onClick={() => setComfortable(!comfortable)} />
-        )}
-        {exporter && <IconBtn icon="download" label={exporter.label} data-action="export-list" onClick={exporter.onClick} />}
-        {tools}
       </Toolbar>
       {applied}
       {batch}
       {/* Réinitialiser les colonnes is in the footer, the Colonnes dialog keeps its own */}
       <DataTable label={tableLabel} columns={shown} {...(storageKey ? { columnWidths: widths, onColumnWidth: setWidth } : {})} {...table} />
-      <div className="table-caption">
-        <span>{captionNote}</span>
-        <span>{t('table.rowsNote', { px: comfortable ? 44 : 36, count })}</span>
-      </div>
       {dialog && (
         <AtelierDialog title={t('table.columnsDialogTitle')} size="narrow" onClose={() => setDialog(false)}>
           {columnsDialog.note && <p className="small muted" style={{ marginBottom: 17 }}>{columnsDialog.note}</p>}
@@ -76,6 +86,7 @@ export function TableView({
               <label key={c.id} className="checkbox-line">
                 {/* The dialog has room for a short header's whole label */}
                 <input type="checkbox" data-column={c.id} checked={!hiddenSet.has(c.id)} onChange={() => toggleColumn(c.id)} />{c.labelFull || c.label}
+                {!hiddenSet.has(c.id) && empty(c) && <span className="muted small">{t('table.columnEmpty')}</span>}
               </label>
             ))}
           </div>

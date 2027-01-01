@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction, panelActions } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', () => ({
@@ -35,7 +36,7 @@ vi.mock('../../services', () => ({
 
 import { renderAtUrl } from '../../test/dockUrl'
 import { sortKeys, sortedHeaders, absorbing, numberHeads, recordFacts } from '../../test/listColumns'
-import { PATHS } from '../../components/atelier/icons'
+import { PRODUCT_PATHS as PATHS } from '../../components/atelier/productIcons'
 import SSHCAsPage from '../SSHCAsPage'
 
 const USERS = { id: 1, refid: 'r-users', descr: 'Users CA', ca_type: 'user', key_type: 'ssh-ed25519', fingerprint: 'SHA256:aaa', cert_count: 7,
@@ -59,7 +60,7 @@ describe('the SSH CA list', () => {
     expect([...document.querySelectorAll('.module-table thead th')].map((h) => h.textContent))
       .toEqual(['atelier.name', 'sshCas.caType', 'sshCas.keyType', 'sshCas.stats.certificates', 'certificates.creationColumn', 'common.actions'])
     const chips = screen.getByRole('group', { name: 'sshCas.filterByType' })
-    expect([...chips.querySelectorAll('.view-btn')].map((b) => b.textContent)).toEqual(['common.all2', 'sshCas.typeUser1', 'sshCas.typeHost1'])
+    expect([...chips.querySelectorAll('.state-chip')].map((b) => b.textContent)).toEqual(['common.all2', 'sshCas.typeUser1', 'sshCas.typeHost1'])
     // an HSM key says so beside its type
     const hosts = screen.getByRole('button', { name: 'Hosts CA' }).closest('tr')
     expect(within(hosts).getByText('HSM')).toBeInTheDocument()
@@ -129,24 +130,15 @@ describe('the SSH CA list', () => {
     expect(recordFacts(record)).toContain('sshCas.stats.certificates 7')
   })
 
-  it('links to the SSH certificates at their registered address', async () => {
-    page()
-    await screen.findByRole('button', { name: 'Users CA' })
-    expect(screen.getByRole('link', { name: 'sshCertificates.title' })).toHaveAttribute('href', '/ssh/certificates')
-  })
-
-  it('keeps the link to the certificates and Importer on a phone, in the page actions menu', async () => {
+  it('keeps Importer on a phone, in the page actions menu', async () => {
     m.mobile = true
-    const at = renderAtUrl(<SSHCAsPage />, '/ssh/cas')
+    page()
     await screen.findAllByRole('button', { name: 'Users CA' })
     fireEvent.click(screen.getByRole('button', { name: 'atelier.pageActions' }))
-    const menu = screen.getByTestId('inspector-actions-dialog')
-    expect(within(menu).getAllByRole('button').map((b) => b.textContent).filter(Boolean)).toEqual(['sshCertificates.title', 'common.import'])
-    fireEvent.click(within(menu).getByRole('button', { name: 'common.import' }))
+    const menu = screen.getByTestId('action-menu')
+    expect(within(menu).getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['common.import'])
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'common.import' }))
     expect(await screen.findByText('sshCas.importCA')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'atelier.pageActions' }))
-    fireEvent.click(within(screen.getByTestId('inspector-actions-dialog')).getByRole('button', { name: 'sshCertificates.title' }))
-    expect(at.where()).toBe('/ssh/certificates')
   })
 
   it('gives a reader no create, import, edit or delete', async () => {
@@ -155,10 +147,11 @@ describe('the SSH CA list', () => {
     page()
     const row = (await screen.findByRole('button', { name: 'Users CA' })).closest('tr')
     expect(screen.queryByText('sshCas.createCA')).toBeNull()
-    expect(screen.queryByText('common.import')).toBeNull()
-    expect(within(row).queryByTitle('common.edit')).toBeNull()
-    expect(within(row).queryByTitle('common.delete')).toBeNull()
-    expect(within(row).getByTitle('sshCas.downloadPublicKey')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'atelier.pageActions' })).toBeNull()
+    // The one action left stays in the row's menu: it is not what the page is for
+    expect(within(row).queryByRole('button', { name: 'table.rowAction' })).toBeNull()
+    fireEvent.click(within(row).getByRole('button', { name: 'inspector.moreActions' }))
+    expect(within(await screen.findByTestId('action-menu')).getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['sshCas.downloadPublicKey'])
   })
 })
 
@@ -194,27 +187,29 @@ describe('the SSH CA dock', () => {
     for (const id of ['#ssh-ca-krl', '#ssh-ca-edit', '#ssh-ca-delete']) expect(dock.querySelector(id)).toBeNull()
     expect(dock.querySelector('.btn.danger')).toBeNull()
     fireEvent.click(dock.querySelector('[data-ssh-ca-menu]'))
-    const menu = await screen.findByTestId('inspector-actions-dialog')
-    const items = [...menu.querySelectorAll('.columns-list > .btn')]
-    expect(items.map((b) => b.dataset.action)).toEqual(['cert-krl', 'cert-edit', 'cert-delete'])
+    const menu = await screen.findByTestId('action-menu')
+    const items = [...menu.querySelectorAll('[data-action]')]
+    expect(panelActions(dock)).toEqual(['krl', 'edit', 'delete'])
     expect(items.at(-1)).toHaveClass('danger')
   })
 
-  it('draws a deletion with one icon, the cross of the CSR and template menus, not the « revoked » sign', async () => {
+  it('draws a deletion with one icon in the row and in the panel, neither the cross that closes nor the « revoked » sign', async () => {
     const { container } = page()
     const row = (await screen.findByRole('button', { name: 'Users CA' })).closest('tr')
     const drawing = (name) => { const div = document.createElement('div'); div.innerHTML = `<svg>${PATHS[name]}</svg>`; return div.querySelector('svg').innerHTML }
-    expect(within(row).getByTitle('common.delete').querySelector('svg').innerHTML).toBe(drawing('close'))
+    fireEvent.click(within(row).getByRole('button', { name: 'inspector.moreActions' }))
+    expect(screen.getByRole('menuitem', { name: 'common.delete' }).querySelector('svg').innerHTML).toBe(drawing('trash'))
+    fireEvent.keyDown(document.activeElement, { key: 'Escape' })
     fireEvent.click(await screen.findByRole('button', { name: 'Users CA' }))
     fireEvent.click(container.querySelector('aside#inspector [data-ssh-ca-menu]'))
-    const remove = (await screen.findByTestId('inspector-actions-dialog')).querySelector('[data-action="cert-delete"]')
-    expect(remove.querySelector('svg').innerHTML).toBe(drawing('close'))
+    const remove = (await screen.findByTestId('action-menu')).querySelector('[data-action="delete"]')
+    expect(remove.querySelector('svg').innerHTML).toBe(drawing('trash'))
   })
 
   it('opens the import dialog in the mockup frame, its key in monospace', async () => {
     page()
     await screen.findByRole('button', { name: 'Users CA' })
-    fireEvent.click(screen.getByRole('button', { name: 'common.import' }))
+    pickAction(/^atelier\.pageActions/, 'common.import')
     const dialog = document.querySelector('dialog')
     expect(dialog).toHaveClass('wide')
     expect(within(dialog).getByLabelText('sshCas.privateKey')).toHaveClass('mono')

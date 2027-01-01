@@ -1,6 +1,8 @@
 /** The Devices view of the ACME page (#515): the list, the settings, the import and the removal. */
+import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { pickAction } from '../../../test/moreActions'
 
 const mocks = vi.hoisted(() => ({
   service: Object.fromEntries(['getDeviceSettings', 'updateDeviceSettings', 'getDevices', 'getDevice', 'createDevice',
@@ -44,6 +46,11 @@ const openSettings = async () => {
   return screen.findByTestId('acme-device-settings-dialog')
 }
 
+// The page holds the head's button: its click opens the form, the form's close puts it back
+function Held() {
+  const [creating, setCreating] = useState(false)
+  return <><button type="button" onClick={() => setCreating(true)}>head add</button><DevicesTab cas={cas} canWrite canDelete creating={creating} onCreating={setCreating} /></>
+}
 const show = (props = {}) => render(
   <WithDockSlot><DevicesTab cas={cas} profileNames={['phones']} canWrite canDelete {...props} /></WithDockSlot>)
 
@@ -126,9 +133,9 @@ describe('DevicesTab', () => {
   })
 
   it('adds a device, a refused value on its field', async () => {
-    const view = show({ createSignal: 0 })
+    render(<WithDockSlot><Held /></WithDockSlot>)
     await screen.findAllByText('C02ABC')
-    view.rerender(<WithDockSlot><DevicesTab cas={cas} canWrite canDelete createSignal={1} /></WithDockSlot>)
+    fireEvent.click(screen.getByRole('button', { name: 'head add' }))
     const dialog = await screen.findByTestId('acme-device-dialog')
     const submit = within(dialog).getByRole('button', { name: 'acme.devices.add' })
     fireEvent.click(submit)
@@ -149,9 +156,9 @@ describe('DevicesTab', () => {
   })
 
   it('counts the bytes of a name, not its characters', async () => {
-    const view = show({ createSignal: 0 })
+    render(<WithDockSlot><Held /></WithDockSlot>)
     await screen.findAllByText('C02ABC')
-    view.rerender(<WithDockSlot><DevicesTab cas={cas} canWrite canDelete createSignal={1} /></WithDockSlot>)
+    fireEvent.click(screen.getByRole('button', { name: 'head add' }))
     const dialog = await screen.findByTestId('acme-device-dialog')
     const submit = within(dialog).getByRole('button', { name: 'acme.devices.add' })
     const name = within(dialog).getByLabelText('acme.devices.name')
@@ -182,7 +189,7 @@ describe('DevicesTab', () => {
   const openRemoval = async () => {
     show()
     await screen.findAllByText('C02ABC')
-    fireEvent.click(screen.getAllByTitle('acme.devices.remove')[0])
+    pickAction(document.querySelector('tbody [aria-haspopup="menu"]'), 'acme.devices.remove')
     const dialog = await screen.findByTestId('acme-device-remove-dialog')
     await within(dialog).findByTestId('acme-device-removal-certs')
     return dialog

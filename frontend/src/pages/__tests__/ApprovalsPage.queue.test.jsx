@@ -60,14 +60,15 @@ beforeEach(() => {
       approvals: [{ ...apiContract('approvals_detail').approvals[0], username: 'bob', action: 'reject', comment: 'Mauvais modèle', timestamp: at(-30) }] }),
   ]
   api.list.mockImplementation(async () => ({ data: rows }))
+  api.getById.mockImplementation(async (id) => ({ data: rows.find((r) => r.id === id) }))
 })
 
 describe('ApprovalsPage queue', () => {
-  it('heads the page like the mockup: title, pending count, intent', async () => {
+  it('heads the page with its title alone: the groups count the requests', async () => {
     renderPage()
-    expect(await screen.findByText('3 en attente')).toBeInTheDocument()
+    await screen.findByText('CSR à signer : payments.example.com')
     expect(screen.getByRole('heading', { level: 1, name: 'Approbations' })).toBeInTheDocument()
-    expect(screen.getByText('Demandes en attente de validation.')).toBeInTheDocument()
+    expect(document.querySelector('.page-head .total, .page-head p')).toBeNull()
   })
 
   it('groups the open requests by their real deadline, soonest first', async () => {
@@ -135,6 +136,7 @@ describe('ApprovalsPage queue', () => {
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText('Approuver les demandes')).toBeInTheDocument()
     expect(within(dialog).getAllByRole('listitem')).toHaveLength(3)
+    await waitFor(() => expect(within(dialog).getByTestId('decision-confirm')).toBeEnabled())
     fireEvent.click(within(dialog).getByTestId('decision-confirm'))
     const outcome = await within(dialog).findByTestId('bulk-outcome')
     expect(api.approve.mock.calls.map((c) => c[0])).toEqual([120, 118, 119])
@@ -166,7 +168,7 @@ describe('ApprovalsPage queue', () => {
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText('2 demandes')).toBeInTheDocument()
     // The notice is the one sentence of the decision, as the mockup's
-    expect(dialog.querySelector('.notice')).toHaveTextContent(/^Les demandes quittent la file, la barre d’état et la carte À traiter\.$/)
+    expect(dialog.querySelector('.notice')).toHaveTextContent(/^Les demandes quittent la file et la carte À traiter\.$/)
     fireEvent.change(within(dialog).getByLabelText('Motif'), { target: { value: 'Mauvais modèle' } })
     fireEvent.click(within(dialog).getByTestId('decision-confirm'))
     await waitFor(() => expect(success).toHaveBeenCalledWith('2 demandes refusées'))
@@ -184,12 +186,146 @@ describe('ApprovalsPage queue', () => {
     renderPage()
     fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
     const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(dialog).getByTestId('decision-confirm')).toBeEnabled())
     fireEvent.click(within(dialog).getByTestId('decision-confirm'))
     await waitFor(() => expect(confirm).toHaveBeenCalled())
     expect(confirm.mock.calls[0][0].props.refusal.violations).toEqual([violation])
     expect(error).not.toHaveBeenCalled()
     confirm.mockRestore()
     error.mockRestore()
+  })
+
+  const TERMS = {
+    digest: 'd1', kind: 'ca', cert_type: 'intermediate_ca', path_length: 0, name_constraints: null, subject: 'CN=payments.example.com',
+    key_type: 'EC-P256', key_usage: ['keyCertSign', 'cRLSign'], key_usage_as_usual: true, ocsp_nocheck: false, validity_seconds: 30 * 86400,
+    extended_key_usage: [{ oid: '1.3.6.1.5.5.7.3.9', name: 'OCSPSigning', sensitive: true }], extensions: [],
+  }
+  const withTerms = (terms, more = {}) => ({ data: { ...rows[0], request_summary: { ...rows[0].request_summary, terms, terms_error: null, terms_changed: [], ...more } } })
+
+  it('approves nothing before the terms are read, then sends the ones read', async () => {
+    let answer
+    api.getById.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    api.approve.mockResolvedValue({ data: { certificate_issued: true, certificate: { ca_id: 9 } } })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByTestId('decision-confirm')).toBeDisabled()
+    expect(within(dialog).getByText('Lecture de ce qui sera émis…')).toBeInTheDocument()
+    answer(withTerms(TERMS))
+    // The CA first, then its duration, its authority and the usage that stands out
+    const terms = await within(dialog).findByTestId('decision-terms')
+    await waitFor(() => expect(within(terms).getByTestId('terms-ca')).toHaveTextContent('certificat d’AC intermédiaire'))
+    expect(terms.firstElementChild).toBe(within(terms).getByTestId('terms-ca'))
+    expect(terms).toHaveTextContent('Services CA G2')
+    expect(within(terms).getByText('Signature des réponses OCSP')).toHaveClass('badge', 'warn')
+    expect(terms).toHaveTextContent(/Validité30 jours/)
+    await waitFor(() => expect(within(dialog).getByTestId('decision-confirm')).toBeEnabled())
+    fireEvent.click(within(dialog).getByTestId('decision-confirm'))
+    await waitFor(() => expect(api.approve).toHaveBeenCalledWith(118, undefined, 'd1'))
+  })
+
+  it('reads again, in the same dialog, terms that changed meanwhile', async () => {
+    const error = vi.spyOn(stable.notify, 'showError')
+    api.getById.mockResolvedValueOnce(withTerms(TERMS)).mockResolvedValue(withTerms({ ...TERMS, digest: 'd2', kind: 'leaf' }, { terms_changed: ['kind'] }))
+    api.approve.mockRejectedValueOnce(Object.assign(new Error('changed'), { status: 409, data: { type: 'urn:ucm:problem:approval-terms-changed' } }))
+      .mockResolvedValue({ data: { certificate_issued: true, certificate: { id: 7 } } })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
+    const dialog = await screen.findByRole('dialog')
+    const confirm = within(dialog).getByTestId('decision-confirm')
+    await waitFor(() => expect(confirm).toBeEnabled())
+    fireEvent.click(confirm)
+    expect(await within(dialog).findByTestId('terms-changed')).toHaveTextContent('nature')
+    expect(error).toHaveBeenCalledWith('Ce que cette demande émettrait a changé : relisez, puis décidez.')
+    await waitFor(() => expect(confirm).toBeEnabled())
+    fireEvent.click(confirm)
+    await waitFor(() => expect(api.approve).toHaveBeenLastCalledWith(118, undefined, 'd2'))
+    error.mockRestore()
+  })
+
+  it('names what a decision bears on, the first ones at once, the others a click away', async () => {
+    const names = ['CN:payments.example.com', ...[1, 2, 3, 4, 5, 6].map((n) => `DNS:n${n}.example.com`)]
+    api.getById.mockResolvedValue(withTerms(TERMS, { names, trigger_names: ['DNS:n6.example.com'] }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
+    const box = await within(await screen.findByRole('dialog')).findByTestId('decision-names')
+    expect(box).toHaveTextContent('Noms (7)')
+    // The one its policy covers first
+    expect(box.querySelector('.mono').textContent).toMatch(/^DNS.*n6\.example\.com/)
+    const folded = box.querySelector('details')
+    expect(folded.open).toBe(false)
+    expect(folded.querySelector('summary').textContent).toMatch(/2/)
+    expect(folded).toHaveTextContent('n5.example.com')
+    expect(box.querySelector('.mono')).not.toHaveTextContent('n5.example.com')
+  })
+
+  it('says before the decision which previous versions fall with it', async () => {
+    api.getById.mockResolvedValue(withTerms(TERMS, { previous_certificates: [{ serial_number: '26', valid_to: '2030-01-01T00:00:00Z' }] }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
+    expect(await within(await screen.findByRole('dialog')).findByTestId('approval-previous-versions')).toHaveTextContent('1A')
+  })
+
+  it('warns of each request of a grouped decision, with its names', async () => {
+    api.getById.mockImplementation(async (id) => {
+      const row = rows.find((r) => r.id === id)
+      return { data: { ...row, request_summary: { ...row.request_summary, names: [`CN:${row.request_summary.cn}`], terms_error: null, terms_changed: [],
+        terms: id === 118 ? TERMS : { ...TERMS, kind: 'leaf', names: ['CN:issued.example.com'], extended_key_usage: [{ oid: '2.5.29.37.0', name: 'anyExtendedKeyUsage', sensitive: true }] } } } }
+    })
+    renderPage()
+    await screen.findByText('CSR à signer : payments.example.com')
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Tout sélectionner : À traiter sous 48 h' }))
+    fireEvent.click(within(screen.getByRole('group', { name: 'Actions groupées' })).getByRole('button', { name: /Approuver…/ }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(dialog).getByTestId('decision-confirm')).toBeEnabled())
+    const lines = within(dialog).getByTestId('decision-list').children
+    const of = (id) => [...lines].find((li) => li.querySelector('strong').textContent === `#${id}`)
+    expect(within(of(118)).getByTestId('terms-ca')).toBeInTheDocument()
+    expect(within(of(120)).queryByTestId('terms-ca')).toBeNull()
+    expect(of(120).querySelector('.badge.warn')).not.toBeNull()
+    expect(within(of(120)).getByTestId('decision-names')).toHaveTextContent('issued.example.com')
+  })
+
+  it('says of each request of a group that could not be told that nothing was read', async () => {
+    api.getById.mockImplementation(async (id) => {
+      const row = rows.find((r) => r.id === id)
+      return { data: { ...row, request_summary: { ...row.request_summary, terms: id === 118 ? TERMS : null, terms_error: id === 118 ? null : 'offline', terms_changed: [] } } }
+    })
+    api.approve.mockResolvedValue({ data: { certificate_issued: true, certificate: { id: 7 } } })
+    renderPage()
+    await screen.findByText('CSR à signer : payments.example.com')
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Tout sélectionner : À traiter sous 48 h' }))
+    fireEvent.click(within(screen.getByRole('group', { name: 'Actions groupées' })).getByRole('button', { name: /Approuver…/ }))
+    const confirm = within(await screen.findByRole('dialog')).getByTestId('decision-confirm')
+    await waitFor(() => expect(confirm).toBeEnabled())
+    fireEvent.click(confirm)
+    await waitFor(() => expect(api.approve).toHaveBeenCalledTimes(2))
+    expect(api.approve).toHaveBeenCalledWith(118, undefined, 'd1')
+    expect(api.approve).toHaveBeenCalledWith(120, undefined, '')
+  })
+
+  it('takes the rights of the open request from its own reading, not from the list', async () => {
+    const vote = { ...apiContract('approvals_detail').approvals[0], username: 'zoe', action: 'approve', timestamp: at(-1) }
+    Object.assign(rows[0], { approvals: [vote], required_approvals: 2, decision_rights: { approve: 'already_voted', reject: 'already_voted' } })
+    let answer
+    api.getById.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    renderPage()
+    fireEvent.click((await screen.findAllByText('CSR à signer : payments.example.com'))[0])
+    const dock = () => document.querySelector('.module-detail').closest('aside, [role=region], section.dock, .dock')
+    await waitFor(() => expect(dock()).not.toBeNull())
+    expect(dock().querySelector('[data-decision="approve"]')).toBeNull()
+    answer({ data: { ...withTerms(TERMS).data, approvals: [{ ...vote, outdated: true }], decision_rights: { approve: null, reject: null } } })
+    await waitFor(() => expect(dock().querySelector('[data-decision="approve"]')).not.toBeNull())
+    expect(dock()).toHaveTextContent('0 approbation sur 2')
+  })
+
+  it('does not approve what could not be read', async () => {
+    api.getById.mockRejectedValue(new Error('Refusé'))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Approuver CSR à signer : payments.example.com' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText(/n’a pas pu être lu.*Refusé/)).toBeInTheDocument()
+    expect(within(dialog).getByTestId('decision-confirm')).toBeDisabled()
   })
 
   it('says which request a single rejection was for', async () => {

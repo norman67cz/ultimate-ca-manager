@@ -175,7 +175,7 @@ export function CRLDeploySection({ ca, hasCRL }) {
                 extra={<>
                   {binding.reload_command && (
                     <span className="rl-meta" title={binding.reload_command}>
-                      {t('deploy.reloadCommand', 'Reload command')}: <span className="mono">{binding.reload_command}</span>
+                      {t('table.filterChip', { label: t('deploy.reloadCommand', 'Reload command'), value: '' })}<span className="mono">{binding.reload_command}</span>
                     </span>
                   )}
                   {binding.last_delivery?.delivered_at && (
@@ -196,13 +196,13 @@ export function CRLDeploySection({ ca, hasCRL }) {
                 action={(canWriteDeploy || canDeleteDeploy) && (
                   <>
                     {canWriteDeploy && (
-                      <IconBtn quiet icon="settings" write data-deploy-binding-edit="crl" label={t('common.edit')} onClick={() => edit(binding)} />
+                      <IconBtn quiet icon="edit" write data-deploy-binding-edit="crl" label={t('common.edit')} onClick={() => edit(binding)} />
                     )}
                     {canWriteDeploy && (
                       <IconBtn quiet icon="upload" write label={t('crlDeploy.deployNow', 'Deploy now')}
                         disabled={deploying === binding.id || undefined} onClick={() => deployNow(binding)} />
                     )}
-                    {canDeleteDeploy && <IconBtn quiet icon="close" write label={t('common.remove')} onClick={() => remove(binding)} />}
+                    {canDeleteDeploy && <IconBtn quiet icon="unlink" write label={t('common.remove')} onClick={() => remove(binding)} />}
                   </>
                 )} />
             ))}

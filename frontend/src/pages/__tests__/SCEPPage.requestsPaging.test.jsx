@@ -9,6 +9,7 @@ import './pageRenderingSetup.jsx'
 import { scepService } from '../../services/scep.service'
 import { casService } from '../../services/cas.service'
 import SCEPPage from '../SCEPPage'
+import './protocolViews'
 
 const TOTAL = 80
 const row = (id) => ({ id, transaction_id: `tx${id}`, subject: `CN=dev${id}`, status: 'pending', created_at: '2026-01-01T00:00:00Z' })
@@ -47,6 +48,22 @@ describe('SCEPPage requests paging', () => {
     expect(scepService.getRequests).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }))
     await waitFor(() => expect(scepService.getRequests).toHaveBeenCalledTimes(2))
+  })
+
+  it('lists every name of the open request, and the policy that holds it', async () => {
+    const names = ['CN:dev1', 'DNS:db.prod.test', 'IP:192.0.2.1']
+    scepService.getRequests = vi.fn(async () => ({ meta: { total: 2 }, data: [
+      { ...row(1), names, held_by: { approval_id: 7, policy_name: 'Production', trigger_names: ['DNS:db.prod.test'] } }, { ...row(2), names: ['CN:dev2'], held_by: null }] }))
+    scepService.getRequest = vi.fn(async () => ({ data: { terms: null, terms_error: null } }))
+    render(<MemoryRouter initialEntries={['/scep-config?tab=requests']}><SCEPPage /></MemoryRouter>)
+    fireEvent.click((await screen.findAllByText('dev1'))[0])
+    const drawn = () => [...document.querySelectorAll('[data-name]')].map((n) => n.dataset.name)
+    await waitFor(() => expect(drawn()).toEqual(['DNS:db.prod.test', 'CN:dev1', 'IP:192.0.2.1']))
+    expect(screen.getByText('Production')).toBeInTheDocument()
+    fireEvent.click(screen.getAllByText('dev2')[0])
+    await waitFor(() => expect(drawn()).toEqual(['CN:dev2']))
+    expect(screen.queryByText('Production')).toBeNull()
+    expect(screen.queryByTestId('approval-names-note')).toBeNull()
   })
 
   it('sends the typed search to the server', async () => {

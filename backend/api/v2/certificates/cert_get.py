@@ -4,13 +4,14 @@ import logging
 import json
 
 from cryptography import x509
-from flask import request
+from flask import g, request
 from auth.ca_scope import ALL, certificate_for, covers_certificate, scope_of
 from auth.unified import require_auth
 from utils.response import success_response
 from models import CA, Certificate, db
 from models.truststore import TrustedCertificate
 from services.compliance_service import calculate_compliance_score
+from services.cert.related_pair import revocation_partner
 from utils.cert_issuer import signing_ca_for
 from . import bp
 
@@ -48,6 +49,18 @@ def certificate_detail(cert):
     # A noRevAvail revocation reaches no CRL, but the responder of a CA UCM signs for answers it
     data['ocsp_answers_revocation'] = responder_answers(cert)
     data['local_revocation_lift'] = local_lift_state(cert)
+    # Where the revocation stands now: published, or what stops it and what to do
+    from services.revocation_publication import as_data, publication_of_certificate
+    data['revocation_publication'] = as_data(publication_of_certificate(cert))
+
+    data.update(_versions_view(cert))
+
+    # Its client keeps the key and renews it (ACME, the ACME proxy, SCEP, EST, WSTEP); what replaced it
+    from services.dashboard_aggregates import client_renews, replacement_of
+    # A previous version is renewed by nobody, and names its current certificate (current_version)
+    data['client_renews'] = not cert.version_of_id and client_renews(cert)
+    newer = None if cert.version_of_id else replacement_of(cert)
+    data['replaced_by_id'] = newer.id if newer is not None and covers_certificate(newer, 'read:certificates') else None
 
     from utils.cert_extensions import load_certificate
     data.update(certificate_content(load_certificate(cert.crt)))
@@ -74,8 +87,34 @@ def certificate_detail(cert):
 
 
 # Keys of the detail that describe a stored row rather than its certificate (null for a file's prefill)
-RECORD_FIELDS = ('related_on_hold_id', 'revocation_published', 'ocsp_answers_revocation',
-                 'local_revocation_lift', 'chain_status', 'ct_scts')
+RECORD_FIELDS = ('related_on_hold_id', 'revocation_published', 'revocation_publication', 'ocsp_answers_revocation',
+                 'local_revocation_lift', 'client_renews', 'replaced_by_id', 'chain_status', 'ct_scts',
+                 'current_version', 'previous_versions', 'old_certificate_default')
+
+
+def _versions_view(cert):
+    """The certificate that replaced this one, how many earlier ones it has (and how many still valid),
+    and what its next renewal does with it unless told otherwise."""
+    from services.cert import versions
+    current = db.session.get(Certificate, cert.version_of_id) if cert.version_of_id else None
+    if current is not None and not covers_certificate(current, 'read:certificates'):
+        current = None
+    return {
+        'current_version': current and {'id': current.id, 'descr': current.descr,
+                                        'common_name': current.common_name},
+        'previous_versions': {'total': len(versions.versions_of(cert.id)), 'valid': len(versions.live_versions(cert.id))},
+        'old_certificate_default': None if cert.version_of_id else _renewal_default(cert),
+    }
+
+
+def _renewal_default(cert):
+    """What a renewal by the caller does with this certificate unless told otherwise; ``held_by``: the policy
+    that submits its revocation to approval, which leaves ``keep`` alone."""
+    from services.approval_gate import renewal_choice
+    from services.cert import versions
+    choice, policy = renewal_choice(getattr(g, 'current_user', None), cert, partner=revocation_partner(cert))
+    return {**(choice or versions.default_choice()).as_data(), 'deployment': versions.deployment_proof(cert.id),
+            'held_by': policy.name if policy is not None else None}
 
 
 def certificate_content(parsed):

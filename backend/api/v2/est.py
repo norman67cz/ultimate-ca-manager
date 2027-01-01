@@ -8,9 +8,13 @@ from api.est_protocol import EST_OPERATIONS, _est_label_map, est_validity
 from flask import Blueprint, request, g
 from auth.unified import require_auth
 from utils.response import success_response, error_response
+from utils.cert_status import current_condition, holds_certificate
 from utils.db_transaction import safe_commit
-from models import db, SystemConfig, CA, AuditLog
+from utils.request_fields import BOOL, CHECKED, OPTIONAL_ID, Body, accepts, choice, nullable, text
+from models import db, SystemConfig, CA, AuditLog, Certificate
 from services.audit_service import AuditService
+from services.est_presented import ANY, CERTIFICATE_NAMES_KEY, OWN, certificate_names_policy
+from services.protocol_activity import EST_REFUSALS, protocol_activity
 import json
 import logging
 import re
@@ -75,6 +79,7 @@ def get_est_config():
         'csrattrs_legacy_encoding': get_config('est_csrattrs_legacy_encoding', 'false') == 'true',
         'allow_empty_username': get_config('est_allow_empty_username', 'false') == 'true',
         'ignore_challenge_password': get_config('est_ignore_challenge_password', 'false') == 'true',
+        'certificate_names': certificate_names_policy(),
         'labels': labels,
     })
 
@@ -108,16 +113,20 @@ def _basic_auth_refusal(data):
 
 @bp.route('/api/v2/est/config', methods=['PATCH'])
 @require_auth(['write:est'])
+@accepts(Body({
+    **{key: BOOL for key in ('enabled', 'response_include_chain', 'csrattrs_legacy_encoding',
+                             'allow_empty_username', 'ignore_challenge_password')},
+    'ca_id': OPTIONAL_ID, 'ca_refid': nullable(text()), 'username': CHECKED,
+    'password': nullable(text(secret=True)), 'validity_days': CHECKED, 'validity_seconds': CHECKED,
+    'labels': CHECKED, 'certificate_names': choice(OWN, ANY),
+}, read_only=('ca_name', 'password_set')))
 def update_est_config():
     """Update EST configuration in database"""
     data = request.json or {}
-    # These turn a check off: a JSON "false" is truthy, so only a boolean is taken
-    for field in ('csrattrs_legacy_encoding', 'allow_empty_username', 'ignore_challenge_password'):
-        if field in data and not isinstance(data[field], bool):
-            return error_response(f'{field} must be a boolean', 400)
     refused = _basic_auth_refusal(data)
     if refused:
         return refused
+    names_before = certificate_names_policy()
 
     if 'enabled' in data:
         set_config('est_enabled', 'true' if data['enabled'] else 'false')
@@ -178,6 +187,9 @@ def update_est_config():
         if field in data:
             set_config(f'est_{field}', 'true' if data[field] else 'false')
 
+    if 'certificate_names' in data:
+        set_config(CERTIFICATE_NAMES_KEY, data['certificate_names'])
+
     if 'labels' in data:
         # RFC 7030 §3.2.2 CA labels. Accepts {label: ca_refid} or the enriched
         # {label: {ca_refid: ...}} shape the GET returns, so a client can round
@@ -226,11 +238,14 @@ def update_est_config():
     if not ok:
         return _err
 
+    names_after = certificate_names_policy()
     AuditService.log_action(
         action='est_config_update',
         resource_type='est',
         resource_name='EST Configuration',
-        details='Updated EST configuration',
+        details='Updated EST configuration' + (
+            f": names a certificate may request, '{names_before}' to '{names_after}'"
+            if names_after != names_before else ''),
         success=True
     )
 
@@ -240,35 +255,12 @@ def update_est_config():
 @bp.route('/api/v2/est/stats', methods=['GET'])
 @require_auth(['read:est'])
 def get_est_stats():
-    """Get EST enrollment statistics from audit logs"""
-    try:
-        total = AuditLog.query.filter(
-            AuditLog.action.like('est.%') | AuditLog.details.like('%EST enrollment%')
-        ).count()
-        successful = AuditLog.query.filter(
-            (AuditLog.action.like('est.%') | AuditLog.details.like('%EST enrollment%')),
-            AuditLog.success == True
-        ).count()
-        failed = AuditLog.query.filter(
-            (AuditLog.action.like('est.%') | AuditLog.details.like('%EST enrollment%')),
-            AuditLog.success == False
-        ).count()
-
-        # Also count certificate.issued with EST details
-        est_issued = AuditLog.query.filter(
-            AuditLog.action == 'certificate.issued',
-            AuditLog.details.like('%EST%')
-        ).count()
-
-        return success_response(data={
-            'total': total + est_issued,
-            'successful': successful + est_issued,
-            'failed': failed,
-        })
-    except Exception as e:
-        logger.error(f"Failed to get EST stats: {e}")
-        return success_response(data={
-            'total': 0,
-            'successful': 0,
-            'failed': 0,
-        })
+    """Certificates issued over EST, refusals recorded, and the last of each"""
+    issued = Certificate.query.filter(Certificate.source == 'est', holds_certificate(), current_condition()).count()
+    refused = AuditLog.query.filter(AuditLog.action.in_(EST_REFUSALS), AuditLog.success.is_(False)).count()
+    return success_response(data={
+        'total': issued + refused,
+        'successful': issued,
+        'failed': refused,
+        **protocol_activity('est'),
+    })

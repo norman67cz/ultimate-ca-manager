@@ -59,6 +59,9 @@ def get_queue():
     """Items to act on, ``{kind, tier, id, label, due_at, href_hint}``, critical first then
     by ``due_at``, at most ``limit``; ``counts`` holds the full total per kind. A repeated
     ``kind`` restricts the items to those kinds (an unknown one is refused with 400).
+    A ``crl_due`` or ``crl_missing`` row adds ``can_publish``: false for an offline CA or one without a key.
+    An ``approval_pending`` row adds ``decidable``: whether the caller may approve it; ``decidable`` beside
+    ``counts`` is their number, as ``GET /approvals/stats`` counts it.
 
     critical: ``acme_order_failed`` (last 7 days), ``acme_client_renewal_failed``,
     ``approval_pending`` expiring within 24 h, ``crl_due`` stale, ``crl_missing``, ``crl_refused``,
@@ -69,17 +72,26 @@ def get_queue():
     certificate without a stored key, 7 days out), ``renewal_declined``, ``ca_expiring``
     within a year. ``truststore_expiring``, one per trust anchor expiring within 90 days
     (warning) or already expired (critical), only for a caller holding ``read:truststore``
-    (otherwise neither listed nor counted). ``manual_renewal_due`` leaves out what auto-renewal, the enrolling
+    (otherwise neither listed nor counted). ``hsm_provider_suspended`` (the module refused its PIN) and
+    ``hsm_provider_failing`` (unreachable, or too slow), critical, dated from when it began, for
+    ``read:hsm``. ``manual_renewal_due`` leaves out what auto-renewal, the enrolling
     client, UCM's ACME client or the OCSP responder task renews, and what a later
-    identical certificate supersedes.
+    identical certificate supersedes. Critical too, what UCM gave up on, with its ``cause``:
+    ``auto_renewal_failed``, ``deploy_failed``, ``crl_deploy_failed``, ``acme_client_order_failed``;
+    ``alert_email_failing`` says alerts reach nobody (critical) or not everybody.
     """
     limit = parse_request_limit(DASHBOARD_MAX_ROWS, DASHBOARD_MAX_ROWS)
     kinds = [k for k in request.args.getlist('kind') if k] or None
     unknown = sorted(set(kinds or ()) - set(dashboard_aggregates.QUEUE_KINDS))
     if unknown:
         return error_response(f"unknown kind: {', '.join(unknown)}", 400)
-    return success_response(data=dashboard_aggregates.work_queue(
-        db.session, limit, kinds=kinds, scope=ca_scope.scope_of))
+    data = dashboard_aggregates.work_queue(db.session, limit, kinds=kinds, scope=ca_scope.scope_of)
+    from api.v2.policies import decidable_approvals
+    able = decidable_approvals() if data['counts'].get('approval_pending') else set()
+    for item in data['items']:
+        if item['kind'] == 'approval_pending':
+            item['decidable'] = item['id'] in able
+    return success_response(data={**data, 'decidable': len(able)})
 
 
 @bp.route('/api/v2/dashboard/health', methods=['GET'])
@@ -110,7 +122,8 @@ def get_compliance():
 @require_auth(['read:dashboard'], ca_scoped=True)
 def get_expirations():
     """Per UTC day from today over ``days`` (1-365, 90 by default): certificates expiring,
-    split manual and automatic by source, the signers and active CAs expiring that day."""
+    split manual and automatic by source, those to renew by hand now (``to_renew``, the queue's
+    ``manual_renewal_due``), the signers and active CAs expiring that day."""
     from services.dashboard_horizon import expirations
     days = _days(EXPIRATIONS_MAX_DAYS, '90')
     if days is None:

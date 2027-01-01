@@ -1,12 +1,12 @@
 /**
  * CAs page: the side panel of the selected authority, the mockup's caSide() (head, notices, Identité,
- * Clé, Émission, Révocation, actions) on the API's data. The product's own rows follow the mockup's
- * rows of each section; its other details and actions come after (folded sections, « Autres actions »).
+ * Clé, Émission, Révocation) on the API's data, its actions in a bar under the name. The product's own
+ * rows follow the mockup's rows of each section; its other details come after (folded sections).
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
-import { Icon, AtelierDialog, Facts, FactsGroup } from '../../components/atelier'
+import { ActionMenu, Icon, Btn, Facts, FactsGroup } from '../../components/atelier'
 import { usePermission } from '../../hooks'
 import { useEntityActions } from '../../hooks/useEntityActions'
 import { casService, certificatesService, crlService } from '../../services'
@@ -26,25 +26,21 @@ import { CALabelField } from '../../components/cas/CALabelField'
 import { ParentConfirmationSection } from '../../components/cas/ParentConfirmationSection'
 import { SerialConformitySection } from '../../components/cas/SerialConformitySection'
 import { CrossCertificatesSection } from '../../components/cas/CrossCertificatesSection'
+import { LeftValidNotice, ReplacedCertificatesSection } from '../../components/cas/KeyCertificatesSection'
 import { ChainUsageSection } from '../../components/cas/ChainUsageSection'
 import { CabfModeSection } from '../../components/cas/CabfModeSection'
 import { SideAction } from '../../components/cas/SideField'
 import { UploadCRLModal } from './UploadCRLModal'
+import { PublicationNotice } from '../../components/PublicationNotice'
 import { CASideDetails } from './CASideDetails'
 import { tagsOf } from '../../lib/caTags'
+import { TrustRootLink } from './TrustRootLink'
 import { CAStatePill, CAMarks } from './CAState'
 import { nameOfCA, issueBlockReason } from './caTree'
 
 const DAY = 86400000
 
-// The icon of each action of « Autres actions » (useEntityActions ids)
-const ACTION_ICONS = {
-  export: 'download', downloadCsr: 'download', uploadCertificate: 'upload', renewCsr: 'refresh', pins: 'pin',
-  duplicate: 'copy', revoke: 'block', offline: 'lock', restore: 'refresh', delete: 'close',
-}
-// Reading actions: the others write and wait in maintenance or offline (data-write)
-const READS = new Set(['export', 'downloadCsr'])
-const DANGER = new Set(['revoke', 'delete'])
+const dataChanged = () => window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'ca' } }))
 
 /** The detail of the authority (extensions, fingerprints), its CRL and its revoked certificates. */
 function useSideData(ca, { readCrl, readCerts }) {
@@ -82,6 +78,18 @@ function useSideData(ca, { readCrl, readCerts }) {
   return { detail: detail?.id === id ? detail : null, setDetail, crl, revoked }
 }
 
+/** Keeps --side-top on the panel at the height of its sticky name and actions, for the focus to stop under them. */
+function useStickyHeight(ref) {
+  useEffect(() => {
+    const top = ref.current
+    if (!top || typeof ResizeObserver !== 'function') return undefined
+    const measure = () => top.parentElement?.style.setProperty('--side-top', `${Math.ceil(top.getBoundingClientRect().height)}px`)
+    const sizes = new ResizeObserver(measure)
+    sizes.observe(top)
+    return () => sizes.disconnect()
+  }, [ref])
+}
+
 /**
  * onDetach: opens the authority in a detached window (a tool of the head); idPrefix: the window's own ids.
  * onCreated(id): shows a CA this panel created (a duplicate) before the list holds it; onPick otherwise.
@@ -98,8 +106,9 @@ export function CASide({ ca: listed, cas, forest, crossLinks = [], ocsp, onPick,
   const issues = onThis('write:certificates')
   const { detail, setDetail, crl, revoked } = useSideData(listed, { readCrl, readCerts })
   const ca = useMemo(() => ({ ...listed, ...(detail || {}) }), [listed, detail])
-  const [menuOpen, setMenuOpen] = useState(false)
   const [crlUpload, setCrlUpload] = useState(false)
+  const topRef = useRef(null)
+  useStickyHeight(topRef)
 
   // A duplicate's creation form lists the same CAs as parents; the CA it creates is then selected
   const { actions, modals, handler } = useEntityActions({
@@ -121,9 +130,8 @@ export function CASide({ ca: listed, cas, forest, crossLinks = [], ocsp, onPick,
   const nextAt = crl?.next_update ? serverMs(crl.next_update) : null
   const crlDue = !revokedCa && nextAt && nextAt - Date.now() < DAY
   const ocspActive = !!(ca.ocsp_enabled && ocsp?.enabled)
-  const crlEligible = !ca.pending && (ca.offline || !ca.has_private_key)
+  const crlEligible = !ca.pending && (ca.offline || !ca.has_private_key || crl?.signing_block === 'crl_unreadable')
   const storage = ca.uses_hsm ? 'hsm' : ca.offline ? 'offline' : ca.has_private_key ? 'software' : 'none'
-  const menu = actions.filter((a) => a.visible && a.inBar !== false)
   const signature = ca.signature_algorithm || ca.hash_algorithm
   const serial = ca.serial_number || ca.serial
   const pick = (id) => onPick?.(id)
@@ -137,41 +145,68 @@ export function CASide({ ca: listed, cas, forest, crossLinks = [], ocsp, onPick,
     }
   }
 
-  const runAction = (action) => {
-    setMenuOpen(false)
-    // After the menu dialog gave the focus back: the action's own dialog then keeps it
-    requestAnimationFrame(() => requestAnimationFrame(() => action.onClick()))
-  }
+  // The bar: what the state of the authority calls for, then its certificates; the rest is under « ⋯ », nothing is lost
+  const pending = !!ca.pending || ca.status === 'Pending'
+  const offered = actions.filter((a) => a.visible && a.inBar !== false)
+  const lead = ca.offline ? offered.find((a) => a.id === 'restore')
+    : pending ? offered.find((a) => a.id === 'uploadCertificate')
+      : issues && !reason ? { id: 'issue', icon: 'plus', write: true, label: t('certificates.issue'), onClick: () => onIssue?.(ca) } : null
+  const certificates = readCerts && { id: 'certificates', icon: 'cert', label: t('common.certificates'), onClick: () => navigate(`/certificates?ca_id=${ca.id}`) }
+  const chain = !ca.pending && { id: 'chain', icon: 'download', label: t('cas.side.downloadChain'), onClick: downloadChain }
+  const bar = [lead, !(lead && pending && !ca.offline) && certificates].filter(Boolean)
+  if (!bar.length && chain) bar.push(chain)
+  const menu = [chain, certificates, ...offered].filter((a) => a && !bar.includes(a))
+  // The reason no other notice of the panel gives (an expired authority)
+  const untold = issues && reason && !pending && !revokedCa && !ca.revoked_in_chain && !ca.offline && !holdsNoKey(ca)
+  const barButton = (action) => (
+    <Btn key={action.id} icon={action.icon} tone={action === bar[0] ? 'primary' : undefined}
+      write={Boolean(action.write)} data-action={action.id} disabled={action.disabled} onClick={action.onClick}>{action.label}</Btn>
+  )
 
   const importKey = handler('importKey')
   const attachHsmKey = handler('attachHsmKey')
 
   return (
     <aside className="panel ca-side" aria-labelledby={`${idPrefix}ca-side-title`} data-testid="ca-side" ref={asideRef}>
-      <header className="ca-side-head">
-        <Icon name={root ? 'shield' : 'branch'} />
-        <div>
-          <h2 id={`${idPrefix}ca-side-title`}>{name}</h2>
-          <p>{ca.organization || t(root ? 'common.rootCA' : 'common.intermediateCA')}</p>
-          <div className="ca-badges"><CAStatePill ca={ca} t={t} /><CAMarks ca={ca} t={t} /></div>
-        </div>
-        {onDetach && (
-          <button type="button" className="icon-btn quiet" data-action="ca-detach" style={{ marginLeft: 'auto' }}
-            aria-label={t('inspector.detach')} title={t('inspector.detach')} onClick={onDetach}>
-            <Icon name="layers" />
-          </button>
+      <div className="ca-side-top" ref={topRef}>
+        <header className="ca-side-head">
+          <Icon name={root ? 'shield' : 'branch'} />
+          <div>
+            <h2 id={`${idPrefix}ca-side-title`} title={name}>{name}</h2>
+            <p>{ca.organization || t(root ? 'common.rootCA' : 'common.intermediateCA')}</p>
+            <div className="ca-badges"><CAStatePill ca={ca} t={t} /><CAMarks ca={ca} t={t} /></div>
+          </div>
+          {onDetach && (
+            <button type="button" className="icon-btn quiet" data-action="ca-detach" style={{ marginLeft: 'auto' }}
+              aria-label={t('inspector.detach')} title={t('inspector.detach')} onClick={onDetach}>
+              <Icon name="layers" />
+            </button>
+          )}
+        </header>
+        {(bar.length > 0 || menu.length > 0) && (
+          <div className="ca-side-bar" role="group" aria-label={t('cas.side.actionsTitle')}>
+            {bar.slice(0, -1).map(barButton)}
+            {/* The last button and « ⋯ » wrap together: « ⋯ » is never alone on its line */}
+            <span className="ca-side-bar-end">
+              {bar.slice(-1).map(barButton)}
+              <ActionMenu label={t('cas.side.moreActions')} name={name} items={menu} id={`${idPrefix}ca-more-actions`} />
+            </span>
+          </div>
         )}
-      </header>
+      </div>
 
-      {(ca.pending || ca.status === 'Pending') && <p className="notice warn"><Icon name="clock" />{t('cas.awaitingBannerText')}</p>}
+      {pending && <p className="notice warn"><Icon name="clock" />{t('cas.awaitingBannerText')}</p>}
       {revokedCa && (
         <p className="notice bad"><Icon name="block" />{t('cas.revokedBanner', {
           date: ca.revoked_at ? formatDate(ca.revoked_at) : '-',
           reason: t(`revocation.reasons.${ca.revoke_reason || 'unspecified'}`),
         })}</p>
       )}
+      {revokedCa && <PublicationNotice publication={ca.revocation_publication} />}
+      {revokedCa && <LeftValidNotice ca={ca} canWrite={canWrite('cas')} onChanged={dataChanged} />}
       {ca.revoked_in_chain && !revokedCa && <p className="notice bad"><Icon name="block" />{t(ca.on_hold_in_chain ? 'cas.side.blocked.chainOnHold' : 'cas.chainRevokedBanner')}</p>}
       {ca.offline && <p className="notice warn"><Icon name="lock" />{t('cas.side.offlineNote')}</p>}
+      {untold && <p className="notice"><Icon name="help" />{reason}</p>}
       <SerialConformitySection ca={ca} canWrite={canWrite('cas')} onChanged={setDetail} />
       <ParentConfirmationSection ca={ca} canWrite={canWrite('cas')} onChanged={setDetail} />
       {holdsNoKey(ca) && (
@@ -202,6 +237,7 @@ export function CASide({ ca: listed, cas, forest, crossLinks = [], ocsp, onPick,
                 <>
                   {parent ? <button type="button" className="text-link" data-ca-pick={parent.id} onClick={() => pick(parent.id)}>{nameOfCA(parent)}</button>
                     : root ? t('cas.side.selfSigned') : (ca.issuer || '—')}
+                  {root && !revokedCa && !pending && <span className="sub"><TrustRootLink /></span>}
                   {crossFrom.map((c) => <span key={c.id} className="sub">{t('cas.side.crossIssuedBy', { name: nameOfCA(c) })}</span>)}
                 </>
               )],
@@ -286,59 +322,15 @@ export function CASide({ ca: listed, cas, forest, crossLinks = [], ocsp, onPick,
       {/* The product's own section, on the panel's whole width: the four of the mockup keep their two columns */}
       <CabfModeSection ca={ca} parent={parent} canWrite={canWrite('cas')} onChanged={setDetail} />
 
-      <div className="ca-actions">
-        {readCerts && (
-          <button type="button" className="btn primary" data-ca-certs={ca.id} onClick={() => navigate(`/certificates?ca_id=${ca.id}`)}>
-            <Icon name="cert" />{t('cas.side.viewCertificates')}
-          </button>
-        )}
-        {issues && (
-          <button type="button" className="btn" data-issue-ca={ca.id} data-write="" disabled={!!reason}
-            aria-describedby={reason ? `${idPrefix}issue-blocked` : undefined} onClick={() => onIssue?.(ca)}>
-            <Icon name="plus" />{t('cas.side.issueWith')}
-          </button>
-        )}
-        {issues && reason && <p className="notice" id={`${idPrefix}issue-blocked`}><Icon name="help" />{reason}</p>}
-        {!ca.pending && (
-          <button type="button" className="btn" data-chain-download={ca.id} onClick={downloadChain}>
-            <Icon name="download" />{t('cas.side.downloadChain')}
-          </button>
-        )}
-        {menu.length > 0 && (
-          <button type="button" className="btn" id={`${idPrefix}ca-more-actions`} aria-haspopup="dialog" onClick={() => setMenuOpen(true)}>
-            <Icon name="more" />{t('cas.side.moreActions')}
-          </button>
-        )}
-      </div>
-
       <CrossCertificatesSection ca={ca} canWrite={canWrite('cas')} />
+      <ReplacedCertificatesSection ca={ca} canWrite={canWrite('cas')} onChanged={dataChanged} />
       <ChainUsageSection ca={ca} />
       <CASideDetails ca={ca} t={t} />
 
-      {menuOpen && (
-        <CAActionsDialog name={name} actions={menu} onRun={runAction} onClose={() => setMenuOpen(false)} t={t} />
-      )}
       {crlUpload && <UploadCRLModal open onClose={() => setCrlUpload(false)} ca={ca}
         onSuccess={() => window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'crl' } }))} />}
       {modals}
     </aside>
-  )
-}
-
-/** « Actions de l'autorité », the mockup's certMenu(): the authority's name, then one button per action. */
-function CAActionsDialog({ name, actions, onRun, onClose, t }) {
-  return (
-    <AtelierDialog title={t('cas.side.actionsTitle')} size="narrow" onClose={onClose} testId="ca-actions-dialog">
-      <p className="muted" style={{ marginBottom: 20 }}>{name}</p>
-      <div className="columns-list">
-        {actions.map((a) => (
-          <button key={a.id} type="button" className={DANGER.has(a.id) ? 'btn danger' : 'btn'} data-action={a.id}
-            data-write={READS.has(a.id) ? undefined : ''} disabled={a.disabled} onClick={() => onRun(a)}>
-            <Icon name={ACTION_ICONS[a.id] || 'more'} />{a.label}{DANGER.has(a.id) || a.id === 'offline' ? '…' : ''}
-          </button>
-        ))}
-      </div>
-    </AtelierDialog>
   )
 }
 

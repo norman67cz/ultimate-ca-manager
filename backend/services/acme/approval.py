@@ -8,10 +8,13 @@ issuance itself refuses (CAA, bad CSR) closes with that refusal's error.
 """
 import logging
 
+from cryptography import x509
+
 from models import db
 from models.acme_models import AcmeOrder
 from services import protocol_approval
 from services.protocol_approval import ProtocolRequestGone
+from utils.sqlite_wait import is_locked
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,30 @@ def _issue(approval, data):
             'protocol': 'acme'}
 
 
+def _rehearse(approval, data):
+    """The signature finalize asks for, refused as its approval would be, whatever the state of the order.
+    The CAA records are looked up at the issuance alone."""
+    from services.acme.devices.issuance import CHANGED_SINCE_REQUEST
+    order = AcmeOrder.query.filter_by(order_id=str(data.get('order_id'))).first()
+    if order is None:
+        raise ProtocolRequestGone(_GONE)
+    service = _service(data)
+    refusal = service.csr_refusal(order, x509.load_pem_x509_csr(data['csr'].encode())) or service.order_refusal(order)
+    if not refusal and order.device_identifier is not None and service._changed_since_request(order, approval):
+        refusal = CHANGED_SINCE_REQUEST
+    if not refusal:
+        _signed, _id, refusal = service._sign_certificate_with_ca(order, data['csr'], data.get('ca_refid'))
+        met = getattr(service, '_last_signing_exception', None)
+        if met is not None and is_locked(met):
+            raise met  # another writer holds the database: to be read again, not a refusal
+    raise ValueError(f'The ACME order was refused: {refusal}')
+
+
+def _dates_asked(data):
+    order = AcmeOrder.query.filter_by(order_id=str(data.get('order_id'))).first()
+    return {'fixed_start': bool(order and order.not_before), 'fixed_end': bool(order and order.not_after)}
+
+
 def _closed(approval, data):
     order = _held_order(data)
     if order is None:
@@ -95,7 +122,7 @@ def _gone(approval, data):
     return None if _held_order(data) is not None else _GONE
 
 
-protocol_approval.register('acme_order', _issue, closed=_closed, gone=_gone)
+protocol_approval.register('acme_order', _issue, closed=_closed, gone=_gone, rehearse=_rehearse, dates_asked=_dates_asked)
 
 
 def held_by_approval(order) -> bool:

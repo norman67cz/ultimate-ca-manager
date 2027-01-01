@@ -117,8 +117,8 @@ def _split_unescaped(text: str, separators: str) -> list[str]:
 
 
 def stored_dn_common_name(dn) -> str | None:
-    """The first CN of a DN kept as text (for a stored `rfc4514_string()`, the most
-    specific one), or None. Reads what `get_dn_attribute` reads, and also what RFC 4514
+    """The first CN of a DN kept as text (for a stored `rfc4514_string()`, the one
+    `most_specific_common_name` gives), or None. Reads what `get_dn_attribute` reads, and also what RFC 4514
     allows and ldap3 refuses: a numeric OID type, an unescaped '=', an empty value."""
     return stored_dn_attribute(dn, ('cn', '2.5.4.3'))
 
@@ -126,13 +126,19 @@ def stored_dn_common_name(dn) -> str | None:
 def stored_dn_attribute(dn, types) -> str | None:
     """The first value, in the string, of an attribute named in `types` (any case),
     read as `stored_dn_common_name` reads a CN; None when there is none."""
+    return next(iter(stored_dn_attributes(dn, types)), None)
+
+
+def stored_dn_attributes(dn, types) -> list[str]:
+    """Every value `stored_dn_attribute` chooses from, in the order of the string."""
     if not dn:
-        return None
+        return []
     wanted = {t.casefold() for t in types}
     try:
         dn = _normalize_quoted_values(dn)
     except ValueError:
         pass
+    values = []
     for ava in _split_unescaped(dn, ',+'):
         attribute, sep, value = ava.partition('=')
         if not sep or attribute.strip().casefold() not in wanted:
@@ -141,10 +147,10 @@ def stored_dn_attribute(dn, types) -> str | None:
         while value.endswith(' ') and not value.endswith('\\ '):
             value = value[:-1]
         try:
-            return _unescape_value(value)
+            values.append(_unescape_value(value))
         except ValueError:
-            return value
-    return None
+            values.append(value)
+    return values
 
 
 def get_parent_dn(dn: str) -> str:
@@ -156,35 +162,24 @@ def get_parent_dn(dn: str) -> str:
     )
 
 
-def subject_common_name(subject) -> str | None:
-    """The FIRST commonName of an x509 subject, or None.
-
-    Use this whenever an x509 Name object is in hand. Do NOT derive a CN by
-    splitting `subject.rfc4514_string()` on ',' and taking the first "CN="
-    token, which is what several call sites did: RFC 4514 s2.1 emits RDNs in
-    REVERSE order, so that token is the LAST commonName. A subject of
-    `CN=web.example.com, CN=admin.example.com` recorded `admin.example.com`
-    as the certificate's identity, while ACME finalize validated
-    `web.example.com` -- the name checked and the name recorded disagreed
-    precisely when a subject carried more than one CN. Splitting on ',' is
-    independently wrong because RFC 4514 escapes a comma inside a value as
-    "\\,", which a plain split does not honour.
-
-    `get_dn_attribute()` above is the counterpart for when only the STRING
-    exists (an LDAP DN, or a subject already persisted as text); it unescapes
-    correctly but cannot recover the original ordering, so prefer this one
-    whenever the object is available.
-    """
-    attrs = subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-    return attrs[0].value if attrs else None
+def common_names(subject) -> list[str]:
+    """Every commonName of an x509 subject, the most specific first: those `stored_dn_attributes`
+    reads in the stored subject, in the same order. The RDNs are read from the last (RFC 4514 s2.1),
+    and an RDN holding several CNs in its own order."""
+    return [str(a.value) for rdn in reversed(subject.rdns) for a in rdn if a.oid == NameOID.COMMON_NAME]
 
 
 def most_specific_common_name(subject) -> str | None:
-    """The LAST commonName of an x509 subject (the leaf of a directory path), or None.
+    """The CN of the last RDN of an x509 subject that holds one (the leaf of a directory path; the
+    first of that RDN when it holds several), or None: the name a certificate bears wherever one is
+    stored or shown (RFC 2818 s3.1). `stored_dn_common_name` reads the same one in a stored subject."""
+    return next(iter(common_names(subject)), None)
 
-    Directory subjects (EST, WSTEP, import) take this one; paths where an operator
-    chooses or a CN is verified (ACME, CSR signing, SCEP, completion of an external
-    certificate) take `subject_common_name`.
-    """
-    attrs = subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-    return attrs[-1].value if attrs else None
+
+def certificate_name_over(current, subject) -> str | None:
+    """The `subject_cn` of a row holding a certificate of *subject*: its most specific CN over an
+    empty name or another of its CNs; any other *current* name stays."""
+    names = common_names(subject)
+    if current and (not names or not names[0] or current not in names):
+        return current
+    return (names[0] if names else '')[:255] or None

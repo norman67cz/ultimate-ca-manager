@@ -11,6 +11,8 @@ const RESTORE = /backup-restore\.spec\.ts/
 // The overview lists the six latest operations: its tests need to be the only ones acting
 const OVERVIEW = /overview\.spec\.ts/
 const NOTICES = /@notices/
+// Saving mTLS settings reloads the TLS listener under every other test, and it switches services off
+const MTLS = /settings-mtls-ca\.spec\.ts/
 const LAB = lab ? [] : ['lab/**']
 
 export default defineConfig({
@@ -29,6 +31,8 @@ export default defineConfig({
   use: {
     baseURL: process.env.UCM_E2E_BASE_URL,
     ignoreHTTPSErrors: true,
+    // By exception, Chromium replays each pending connection and may drop a request (ERR_TOO_MANY_RETRIES)
+    launchOptions: { args: ['--ignore-certificate-errors'] },
     locale: 'en-US',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
@@ -36,13 +40,15 @@ export default defineConfig({
     navigationTimeout: 30_000,
   },
   projects: [
-    { name: 'chromium', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW], grepInvert: NOTICES },
-    // Exact-message cases run only after all concurrent Chromium sources have finished.
-    // A project worker limit applies across files, unlike fullyParallel: false alone.
-    { name: 'notices', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW], grep: NOTICES,
+    { name: 'chromium', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW, MTLS], grepInvert: NOTICES },
+    // Exact-message cases run only after concurrent Chromium sources have finished.
+    { name: 'notices', use: desktop, testIgnore: [...LAB, RESTORE, OVERVIEW, MTLS], grep: NOTICES,
       dependencies: ['chromium'], workers: 1, fullyParallel: false },
     { name: 'overview', use: desktop, testMatch: [OVERVIEW], dependencies: ['notices'], fullyParallel: false },
-    // A restore replaces the database under every other test: it runs alone, last
-    ...(managed ? [{ name: 'restore', use: desktop, testMatch: [RESTORE], dependencies: ['overview'], fullyParallel: false }] : []),
+    // Instance-wide mTLS changes and database replacement run serially only on a managed instance.
+    ...(managed ? [
+      { name: 'mtls', use: desktop, testMatch: [MTLS], dependencies: ['overview'], fullyParallel: false },
+      { name: 'restore', use: desktop, testMatch: [RESTORE], dependencies: ['mtls'], fullyParallel: false },
+    ] : []),
   ],
 })

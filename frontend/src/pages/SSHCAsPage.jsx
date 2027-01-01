@@ -7,9 +7,8 @@
  */
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router'
 import {
-  Zone, Btn, IconBtn, Pill, PageHead, Toolbar, SearchField, ListView, Dock, DockBody,
+  Zone, ActionMenu, Btn, IconBtn, Pill, PageHead, Toolbar, SearchField, FilterChips, ListView, Dock, DockBody,
   Section, Facts, EmptyBlock, NoMatch, Input, Select, Textarea, ChoiceField, FormModal, Notice,
   useClientList, useSortParam,
 } from '../components/atelier'
@@ -18,14 +17,14 @@ import { useNotification } from '../contexts'
 import { usePermission, useClipboard, useCRUDPage } from '../hooks'
 import { useDockSelection } from '../components/atelier/useDockParam'
 import { copyRow, fact } from '../components/atelier/facts'
-import { PhoneMoreActions } from './pki/PhoneMoreActions'
-import { CertMenu } from './certificates/inspector/CertMenu'
 import { formatDate, downloadBlob, extractData } from '../lib/utils'
 import { SSH_EDDSA_KEY_TYPES, SSH_FIPS_DEFAULT_KEY_TYPE, sshEddsaRefused, sshKeyOptions, useKeyPlatform } from '../lib/policyAlgorithms'
 import { findAlgorithm, isUsable, GROUP_RSA, GROUP_NIST } from '../lib/keyAlgorithms'
 import { sanitizeFilename } from '../lib/exportDownload'
 import { HsmNoProviders, HsmProviderState } from '../components/cas/HsmProviderState'
 import { hsmConnected, hsmProviderLabel, initialHsmProviderId } from '../lib/hsmProviders'
+import { askDeletion } from '../lib/confirmDeletion'
+import { titleKey } from '../navigation/registry'
 
 const KEY_ALGORITHM_OPTIONS = [
   { value: 'ed25519', label: 'Ed25519' },
@@ -96,7 +95,6 @@ const SSH_CA_SECTIONS = ['overview', 'install', 'config', 'key']
 
 export default function SSHCAsPage() {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   const { showSuccess, showError, showConfirm } = useNotification()
   const { canWrite, canDelete } = usePermission()
   const { copy: clipboardCopy, isCopied } = useClipboard()
@@ -117,7 +115,6 @@ export default function SSHCAsPage() {
   const [importPrivateKey, setImportPrivateKey] = useState('')
   const [query, setQuery] = useState('')
   const [typeView, setTypeView] = useState('')
-  const [menuOpen, setMenuOpen] = useState(false)
   // The open authority and its section live in the URL (`item`, `section`); found in the full list, not the page
   const { selected: selectedCA, select: setSelectedCA, section, setSection } = useDockSelection(sshCas, { ready: !loading, sections: SSH_CA_SECTIONS })
 
@@ -170,9 +167,7 @@ export default function SSHCAsPage() {
   }
 
   const handleDelete = async (ca) => {
-    const confirmed = await showConfirm(t('messages.confirm.delete.sshCa'), {
-      title: t('sshCas.deleteCA'), confirmText: t('common.delete'), variant: 'danger',
-    })
+    const confirmed = await askDeletion(showConfirm, t, 'sshCa', ca.descr)
     if (!confirmed) return
     try {
       await sshCasService.delete(ca.id)
@@ -251,9 +246,9 @@ export default function SSHCAsPage() {
   }, [sshCas, query])
   const shown = searched.filter((ca) => !typeView || ca.ca_type === typeView)
   const views = [
-    { id: '', label: t('common.all'), count: searched.length },
-    { id: 'user', label: t('sshCas.typeUser'), count: searched.filter((ca) => ca.ca_type === 'user').length },
-    { id: 'host', label: t('sshCas.typeHost'), count: searched.filter((ca) => ca.ca_type === 'host').length },
+    { id: '', label: t('common.all'), count: sshCas.length },
+    { id: 'user', label: t('sshCas.typeUser'), count: sshCas.filter((ca) => ca.ca_type === 'user').length },
+    { id: 'host', label: t('sshCas.typeHost'), count: sshCas.filter((ca) => ca.ca_type === 'host').length },
   ]
   // Sorted in memory (the API sends every authority), the sort in the address
   const sortParam = useSortParam(BY_NAME, SSH_CA_SORT_KEYS)
@@ -279,8 +274,8 @@ export default function SSHCAsPage() {
   // The panel keeps its two everyday actions; the others, deletion last, in its « ⋯ » menu (CSR, templates)
   const menuItems = open ? [
     { id: 'krl', icon: 'download', label: t('sshCas.downloadKrl'), onClick: () => handleDownloadKRL(open) },
-    canWrite('ssh_cas') && { id: 'edit', icon: 'settings', label: t('common.edit'), write: true, onClick: () => openEdit(open) },
-    canDelete('ssh_cas') && { id: 'delete', icon: 'close', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) },
+    canWrite('ssh_cas') && { id: 'edit', icon: 'edit', label: t('common.edit'), write: true, onClick: () => openEdit(open) },
+    canDelete('ssh_cas') && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) },
   ].filter(Boolean) : []
 
   const dock = open && (
@@ -294,7 +289,7 @@ export default function SSHCAsPage() {
           <Btn icon={isCopied('publicKey') ? 'check' : 'copy'} id="ssh-ca-copy" onClick={() => handleCopyPublicKey(open)}>
             {isCopied('publicKey') ? t('sshCas.publicKeyCopied') : t('sshCas.copyPublicKey')}
           </Btn>
-          <IconBtn quiet icon="more" title={false} label={t('sshCas.moreActions', { name: open.descr || '' })} data-ssh-ca-menu={open.id} onClick={() => setMenuOpen(true)} />
+          <ActionMenu label={t('sshCas.moreActions', { name: open.descr || '' })} name={open.descr || t('common.unnamed')} items={menuItems} data-ssh-ca-menu={open.id} />
         </>}>
         {section === 'overview' && (
           <div className="module-detail">
@@ -377,7 +372,6 @@ export default function SSHCAsPage() {
 
   return (
     <Zone dock={dock} after={<>
-      {menuOpen && open && <CertMenu title={t('sshCas.actionsTitle')} name={open.descr || t('common.unnamed')} items={menuItems} onClose={() => setMenuOpen(false)} />}
       {showModal && (
         <SSHCAModal ca={editingCA} onSave={editingCA ? handleUpdate : handleCreate} onClose={() => { setShowModal(false); setEditingCA(null) }} />
       )}
@@ -391,23 +385,17 @@ export default function SSHCAsPage() {
         <Input label={t('common.notes')} name="comment" full />
       </FormModal>
     </>}>
-      <PageHead title={t('sshCas.title')} total={t('sshCas.subtitle', { count: sshCas.length })} intent={t('sshCas.intent')}
-        actions={<>
-          <Btn tone="quiet" icon="terminal" id="ssh-switch" to="/ssh/certificates">{t('sshCertificates.title')}</Btn>
-          {canWrite('ssh_cas') && <Btn tone="quiet" icon="upload" id="ssh-ca-import" write onClick={() => setShowImportModal(true)}>{t('common.import')}</Btn>}
-          <PhoneMoreActions title={t('sshCas.title')} items={[
-            { id: 'ssh-switch', icon: 'terminal', label: t('sshCertificates.title'), onClick: () => navigate('/ssh/certificates') },
-            canWrite('ssh_cas') && { id: 'import', icon: 'upload', label: t('common.import'), write: true, onClick: () => setShowImportModal(true) },
-          ]} />
-          {create && <Btn tone="primary" icon="plus" id="ssh-ca-new" onClick={create.onClick}>{create.label}</Btn>}
-        </>} />
+      <PageHead title={t(titleKey('ssh-cas'))}
+        more={[
+          canWrite('ssh_cas') && { id: 'import', icon: 'upload', label: t('common.import'), write: true, group: 'use', onClick: () => setShowImportModal(true) },
+        ]}
+        actions={create && <Btn tone="primary" icon="plus" id="ssh-ca-new" onClick={create.onClick}>{create.label}</Btn>} />
       <ListView label={t('sshCas.title')} caption={t('sshCas.caption')} icon="terminal" list={list} nameSort="name" loading={loading && !sshCas.length}
-        filters={{ views, active: typeView, onChange: setTypeView, label: t('sshCas.filterByType'),
-          aside: <span id="ssh-cert-total" className="phone-aside">{t('sshCas.certTotal')} {sshCas.reduce((n, ca) => n + (ca.cert_count || 0), 0)}</span> }}
         toolbar={(
           <Toolbar>
             <SearchField id="ssh-ca-search" name="q" label={t('sshCas.searchPlaceholder')} placeholder={t('sshCas.searchPlaceholder')} value={query}
               onChange={setQuery} />
+            <FilterChips views={views} active={typeView} onChange={setTypeView} label={t('sshCas.filterByType')} />
           </Toolbar>
         )}
         title={(ca) => ca.descr || t('common.unnamed')} status={() => null} openedId={open?.id} onOpen={openCA}
@@ -419,9 +407,9 @@ export default function SSHCAsPage() {
           { id: 'created', label: t('certificates.creationColumn'), cell: (ca) => formatDate(ca.created_at), kind: 'fit', priority: 3, labelled: true, muted: true, sort: 'created' },
         ]}
         rowActions={(ca) => [
-          ...(canWrite('ssh_cas') ? [{ icon: 'settings', label: t('common.edit'), write: true, onClick: openEdit }] : []),
+          ...(canWrite('ssh_cas') ? [{ icon: 'edit', label: t('common.edit'), write: true, onClick: openEdit }] : []),
           { icon: 'download', label: t('sshCas.downloadPublicKey'), onClick: handleDownloadPublicKey },
-          ...(canDelete('ssh_cas') ? [{ icon: 'close', label: t('common.delete'), write: true, onClick: () => handleDelete(ca) }] : []),
+          ...(canDelete('ssh_cas') ? [{ icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(ca) }] : []),
         ]}
         empty={narrowed && sshCas.length ? (
           <NoMatch title={t('table.noResults')} text={t('table.adjustFilters')} resetLabel={t('table.clearFilters')} onReset={() => { setQuery(''); setTypeView('') }} />

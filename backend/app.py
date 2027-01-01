@@ -948,6 +948,26 @@ def create_app(config_name=None):
                 description="Refresh the SQLite planner statistics (PRAGMA optimize from 3.46, bounded ANALYZE before)"
             )
 
+        # Leader-only; each certificate is decided again under its row's lock
+        from services.cert.versions import process_previous_versions
+        scheduler.register_task(
+            name="previous_certificates",
+            func=process_previous_versions,
+            interval=300,
+            description="Revoke replaced certificates once their replacement is deployed or their delay is over"
+        )
+
+        # HA: dates a node still on the former version shifted during a rolling update (step 211)
+        from utils.ha import ha_enabled
+        if ha_enabled():
+            from utils.certificate_dates import recheck_after_rolling_update
+            scheduler.register_task(
+                name="certificate_dates_recheck",
+                func=recheck_after_rolling_update,
+                interval=300,
+                description="Compare the stored certificate dates once more after a rolling update"
+            )
+
         # Register discovery scheduler task (checks every 60s for due profiles)
         try:
             from services.discovery_scheduler_task import DiscoverySchedulerTask
@@ -1225,6 +1245,10 @@ def create_app(config_name=None):
             app.logger.warning(f"Approval cancellation audit failed: {e}")
         return response
 
+    # An API route that failed on an HSM answers with the cause, whatever generic 500 it built
+    from services.hsm.provider_guard import answer_hsm_500
+    app.after_request(answer_hsm_500)
+
     @app.after_request
     def add_security_headers(response):
         """Add security headers and fix deprecated headers"""
@@ -1457,6 +1481,13 @@ def create_app(config_name=None):
             if isinstance(e, CabfRefused):
                 response = flask_jsonify(build_problem(
                     str(e), 400, details=e.as_details(), problem_type=CABF_PROBLEM))
+                response.mimetype = PROBLEM_CONTENT_TYPE
+                return response, 400
+            from services import compromised_keys
+            if isinstance(e, compromised_keys.CompromisedKey):
+                response = flask_jsonify(build_problem(
+                    compromised_keys.told(e), 400, details=compromised_keys.named(e),
+                    problem_type=compromised_keys.PROBLEM_TYPE))
                 response.mimetype = PROBLEM_CONTENT_TYPE
                 return response, 400
             if isinstance(e, UnsupportedForKeyAlgorithm):

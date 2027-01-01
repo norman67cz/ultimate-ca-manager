@@ -71,6 +71,17 @@ def est_config(app, create_ca):
         db.session.commit()
 
 
+@pytest.fixture
+def any_names(app):
+    """What a client certificate may obtain is not the subject: it may ask for any name."""
+    with app.app_context():
+        _set_config('est_certificate_names', 'any')
+    yield
+    with app.app_context():
+        SystemConfig.query.filter_by(key='est_certificate_names').delete()
+        db.session.commit()
+
+
 def _basic_auth():
     token = base64.b64encode(f'{EST_USER}:{EST_PASSWORD}'.encode()).decode()
     return {'Authorization': f'Basic {token}'}
@@ -172,16 +183,16 @@ class TestSimpleEnroll:
         # RFC 7030 identity match must not depend on GeneralName order or
         # extension criticality; a CSR without SAN renews the certificate's own
         from cryptography import x509
-        from api.est_protocol import _reenroll_san_matches
+        from services.cert.issued_lookup import san_identity_matches
 
         cert_csr, _ = _make_csr(san_names=('a.test', 'b.test'))
         reordered_csr, _ = _make_csr(san_names=('b.test', 'a.test'))
         no_san_csr, _ = _make_csr()
         other_csr, _ = _make_csr(san_names=('a.test', 'c.test'))
 
-        assert _reenroll_san_matches(cert_csr, reordered_csr) is True
-        assert _reenroll_san_matches(cert_csr, no_san_csr) is True
-        assert _reenroll_san_matches(cert_csr, other_csr) is False
+        assert san_identity_matches(cert_csr, reordered_csr) is True
+        assert san_identity_matches(cert_csr, no_san_csr) is True
+        assert san_identity_matches(cert_csr, other_csr) is False
 
     def test_accepts_pem_csr_body(self, client, est_config):
         # Legacy clients post the CSR as PEM instead of base64 DER
@@ -375,7 +386,7 @@ class TestServerKeygen:
         assert generated_key.public_key().public_numbers() == certs[0].public_key().public_numbers()
 
     def test_mtls_ignores_invalid_csr_pop_preserves_san_and_returns_cms(self, client,
-                                                                       est_config):
+                                                                       est_config, any_names):
         # The transport certificate must be one the EST CA issued and still
         # holds (a self-signed one is refused since the presented-certificate
         # rule): enrol it first

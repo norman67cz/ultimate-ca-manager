@@ -10,6 +10,7 @@ import { casService } from '../../services'
 import { useNotification } from '../../contexts'
 import { extractData } from '../../lib/utils'
 import { certificateFileToPem } from '../../lib/crossCertificates'
+import { showWarnings } from '../../lib/notices'
 
 export function RestorePrimaryModal(props) {
   if (!props.open) return null
@@ -30,7 +31,7 @@ function RestoreBody({ onClose, ca, onDone }) {
     try {
       const certificate = file ? await certificateFileToPem(file) : pem.trim()
       const res = await casService.restorePrimary(ca.id, certificate)
-      for (const w of extractData(res)?.warnings || []) showWarning(w)
+      showWarnings(extractData(res)?.warnings || [], showWarning)
       showSuccess(t('crossCerts.restored'))
       onDone?.()
       onClose()
@@ -42,7 +43,7 @@ function RestoreBody({ onClose, ca, onDone }) {
   const close = () => { if (!busy) onClose() }
 
   return (
-    <AtelierDialog title={`${t('crossCerts.restorePrimary')}: ${ca?.name || ca?.descr || ''}`} size="narrow" onClose={close} testId="restore-primary-dialog">
+    <AtelierDialog title={t('table.filterChip', { label: t('crossCerts.restorePrimary'), value: ca?.name || ca?.descr || '' })} size="narrow" onClose={close} testId="restore-primary-dialog">
       <form onSubmit={submit}>
         <p className="notice"><Icon name="cert" /><span>{t('crossCerts.restoreHint')}</span></p>
         <div className="form-fields">

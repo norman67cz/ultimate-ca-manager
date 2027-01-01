@@ -9,8 +9,10 @@ from auth import ca_scope
 from auth.unified import has_permission, require_auth
 from models import CA, db
 from models.ca_cross_certificate import CACrossCertificate
+from services.approval_names import comment_error
 from services.audit_service import AuditService
-from services.ca import cross_certs
+from services import approval_gate
+from services.ca import ca_approval, cross_certs
 from services.ca.chain_usage import chain_usage
 from services.ca.cross_certs import CrossCertError
 from utils.response import created_response, error_response, no_content_response, success_response
@@ -44,7 +46,9 @@ def list_cross_certificates(ca_id):
     ca, _, err = _ca_and_row(ca_id, readable=True)
     if err:
         return err
-    return success_response(data=[row.to_dict() for row in cross_certs.list_for(ca)])
+    with cross_certs.without_storing():
+        return success_response(data=[{**row.to_dict(), 'issuer_held': cross_certs.issuer_of(row) is not None}
+                                      for row in cross_certs.list_for(ca)])
 
 
 @bp.route('/api/v2/cas/<int:ca_id>/chain-variants', methods=['GET'])
@@ -93,7 +97,7 @@ def attach_cross_certificate(ca_id):
         row, warnings = cross_certs.attach_certificate(ca, cert, _username(), served=served)
     except CrossCertError as e:
         db.session.rollback()
-        return error_response(e.message, e.status, details={'code': e.code})
+        return error_response(e.message, e.status, details=e.details, problem_type=e.problem_type)
     cross_certs.announce(ca, 'attached', row, _username())
     return created_response({**row.to_dict(), 'warnings': warnings}, 'Cross-certificate attached')
 
@@ -121,7 +125,7 @@ def update_cross_certificate(ca_id, xid):
         cross_certs.set_served(ca, row, data['served'])
     except CrossCertError as e:
         db.session.rollback()
-        return error_response(e.message, e.status, details={'code': e.code})
+        return error_response(e.message, e.status, details=e.details, problem_type=e.problem_type)
     cross_certs.announce(ca, 'served' if row.served else 'unserved', row, _username())
     return success_response(data=row.to_dict())
 
@@ -160,6 +164,9 @@ def revoke_cross_certificate(ca_id, xid):
         data = {}
     if not isinstance(data, dict):
         return error_response('JSON body must be an object', 400)
+    refused = comment_error(data)
+    if refused:
+        return error_response(refused, 400)
     reason = normalize_revocation_reason(data.get('reason', 'unspecified'))
     if reason is None:
         return error_response(invalid_reason_message(data.get('reason')), 400)
@@ -202,7 +209,11 @@ def revoke_cross_certificate(ca_id, xid):
         db.session.rollback()
         return error_response(e.message, e.status, details={'code': e.code})
     cross_certs.announce(ca, 'revoked', row, _username(), {'reason': reason})
-    return success_response(data={**row.to_dict(), 'warnings': warnings}, message='Cross-certificate revoked')
+    from services.revocation_publication import as_data, publication_of_cross_certificate, with_publication
+    publication = publication_of_cross_certificate(row)
+    return success_response(
+        data={**row.to_dict(), 'warnings': warnings, 'revocation_publication': as_data(publication)},
+        message=with_publication('Cross-certificate revoked', publication, 'Cross-certificate revoked in UCM'))
 
 
 def _give_reason(ca, row, reason, data):
@@ -279,8 +290,19 @@ def cross_sign(ca_id):
         args['validity_days'] = data['validity_days']
     if 'path_length' in data:
         args['path_length'] = data['path_length']
+    refused = comment_error(data)
+    if refused:
+        return error_response(refused, 400)
     try:
+        policy, approval = ca_approval.queue_cross_signing(
+            g.current_user, issuer, subject, args, data.get('approval_comment'))
+        if approval is not None:
+            return success_response(data=approval_gate.approval_payload(policy, approval),
+                                    message='Cross-signing waiting for approval')
         row, warnings = cross_signing.cross_sign(issuer, subject, username=_username(), **args)
+    except approval_gate.PairApprovalConflict as e:
+        db.session.rollback()
+        return approval_gate.new_request_conflict(e)
     except CrossCertError as e:
         db.session.rollback()
         return error_response(e.message, e.status, details={'code': e.code})

@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useId } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMobile } from '../../contexts/MobileContext'
 import { Icon } from './Icon'
+import { ActionMenu } from './ActionMenu'
 import { FilterSelect } from './Toolbar'
 import { SkeletonRows, SkeletonCards } from './Skeleton'
 import { columnKind, checkColumns, layoutColumns, columnBounds, NAME_TEXT_FLOOR, RESIZE } from './columnShare'
@@ -84,8 +85,9 @@ function headerWidth(th) {
 /**
  * A name's floor: its marks beside it whole and NAME_TEXT_FLOOR of its own text, or the widest badge of a group
  * under it (.ca-badges, whose box spans the cell: its content counts, an empty group nothing), plus the cell's padding.
+ * By word, the marks go under the name.
  */
-function nameFloor(rows, index) {
+function nameFloor(rows, index, byWord) {
   return Math.max(0, ...rows.map((tr) => {
     const td = tr.children[index]
     const line = td?.querySelector('.entity-line')
@@ -95,6 +97,7 @@ function nameFloor(rows, index) {
     for (const el of line.children) {
       if (el.classList.contains('entity-name')) continue
       if (el.classList.contains('ca-badges')) under = Math.max(under, ...[...el.children].map((b) => b.offsetWidth))
+      else if (byWord) under = Math.max(under, el.offsetWidth)
       else {
         const ms = getComputedStyle(el)
         beside += el.offsetWidth + px(ms.marginLeft) + px(ms.marginRight)
@@ -102,7 +105,7 @@ function nameFloor(rows, index) {
     }
     const gap = px(getComputedStyle(line).columnGap) * [...line.children].filter((el) => !el.classList.contains('ca-badges')).slice(1).length
     const cs = getComputedStyle(td)
-    return Math.max(beside + gap + NAME_TEXT_FLOOR, under) + px(cs.paddingLeft) + px(cs.paddingRight)
+    return Math.max(byWord ? NAME_TEXT_FLOOR : beside + gap + NAME_TEXT_FLOOR, under) + px(cs.paddingLeft) + px(cs.paddingRight)
   }))
 }
 
@@ -120,7 +123,11 @@ function useColumnLayout(scrollRef, columns, { lead, trail, rowsKey, sortKey, ac
   // A content that changes under the same key (a state, a cell resolved later) and overflows measures once more
   const [again, setAgain] = useState(null)
   const [, setGrown] = useState(0)
-  const key = again === base ? `${base}|again` : base
+  // Every column folded and still no room (a short-lived date and a revoked chain beside the dock): the cells go on
+  // several lines, by their parts (1), then by their words (2)
+  const [lines, setLines] = useState({ base: null, level: 0 })
+  const tight = lines.base === base ? lines.level : 0
+  const key = `${base}${again === base ? '|again' : ''}${tight ? `|tight${tight}` : ''}`
   const measuring = active && layout?.key !== key
   useEffect(() => {
     const el = scrollRef.current
@@ -160,18 +167,24 @@ function useColumnLayout(scrollRef, columns, { lead, trail, rowsKey, sortKey, ac
       measures[c.id] = {
         natural: th.getBoundingClientRect().width,
         header: headerWidth(th),
-        floor: columnKind(c) === 'entity' ? nameFloor(rows, lead + i) : 0,
+        floor: columnKind(c) === 'entity' ? nameFloor(rows, lead + i, tight > 1) : 0,
       }
     })
-    setLayout({ key, measures, room: el.clientWidth - sides, wide: window.innerWidth >= 1800 })
+    const room = el.clientWidth - sides
+    const wide = window.innerWidth >= 1800
+    if (tight < 2 && !layoutColumns(columns, measures, room, { sortKey, wide }).fits) setLines({ base, level: tight + 1 })
+    else setLayout({ key, measures, room, wide })
   }, [measuring, key]) // eslint-disable-line react-hooks/exhaustive-deps -- the key names everything the measure reads
   const shown = (ids) => Object.fromEntries(Object.entries(fixed).filter(([id]) => ids.includes(id)))
   // The widths set by hand give way only once the layout measured again finds no room for them
   const settled = !active || !layout?.measures || again === base
-  if (measuring) return { measuring, width, folded: [], caps: {}, held: {}, settled }
+  if (measuring) return { measuring, tight, width, folded: [], caps: {}, held: {}, settled }
   if (!active || !layout?.measures) return { measuring, width, folded: [], caps: {}, held: shown(columns.map((c) => c.id)), settled }
-  const out = layoutColumns(columns, layout.measures, layout.room, { sortKey, wide: layout.wide, fixed })
-  return { measuring, width, folded: out.folded, caps: out.caps, held: out.fixed, widths: out.widths, absorber: out.absorber, measures: layout.measures, wide: layout.wide, settled }
+  const out = layoutColumns(columns, layout.measures, layout.room, { sortKey, wide: layout.wide, fixed, tight: tight > 0 })
+  // By word, the name keeps its floor and the room left spares the other cells a line
+  const name = tight > 1 && columns.find((c) => columnKind(c) === 'entity')
+  if (name && !out.fixed[name.id]) out.caps[name.id] = { max: columnBounds(name, layout.measures[name.id], { wide: layout.wide }).min }
+  return { measuring, tight, width, folded: out.folded, caps: out.caps, held: out.fixed, widths: out.widths, absorber: out.absorber, measures: layout.measures, wide: layout.wide, settled }
 }
 
 /** The sign of a sortable column that is not the sorted one: two solid triangles in the label's colour. */
@@ -207,7 +220,8 @@ const labelled = (col) => typeof col.label === 'string' || Boolean(col.labelFull
  * @param {(row) => string} p.rowLabel  names a row in the labels of its checkbox, actions and chevron
  * @param {(row) => void} [p.onOpen]  the entity button, the chevron and a click anywhere else on the row open it; `rowOpens={false}` keeps the row inert
  * @param {{ selection: Set, onToggle(id), onTogglePage(on) }} [p.selection]
- * @param {(row) => Array<{icon,label,onClick,write,spare,disabled}>} [p.rowActions]  icon buttons before the chevron; `spare`: hidden short of room
+ * @param {(row) => Array<{icon,label,onClick,write,danger,main,disabled}>} [p.rowActions]  before the chevron, in the row's « … » menu; one at
+ *   most is a named button, the `main` one: only where it is what the page is for, for it is repeated on every line
  * @param {{key, asc}} [p.sort]  with onSort the sortable headers are buttons; without it the sorted header only shows its arrow
  * @param {(row) => {description?, meta?: Array, status?, end?, note?}} [p.card]  the phone record
  * @param {boolean} [p.cardActions]  the phone record carries the row actions, for a list whose detail does not hold them
@@ -242,7 +256,7 @@ export function DataTable({
   const [draft, setDraft] = useState(null)
   const live = draft ? { ...widths, [draft.id]: draft.w } : widths
   const liveKey = Object.entries(live).sort().join(';')
-  const { measuring, width: regionWidth, folded, caps, held: laid, widths: laidWidths, absorber: laidAbsorber, measures, wide, settled } = useColumnLayout(scrollRef, allColumns, {
+  const { measuring, tight, width: regionWidth, folded, caps, held: laid, widths: laidWidths, absorber: laidAbsorber, measures, wide, settled } = useColumnLayout(scrollRef, allColumns, {
     lead: selection ? 1 : 0, trail: hasActions ? 1 : 0, rowsKey: rows.map(rowKey).join(','), sortKey: sort?.key, active: Boolean(k.share && !cards),
     observe: !cards, fixed: live, lang: i18n?.language,
   })
@@ -334,13 +348,24 @@ export function DataTable({
       <Icon name="right" />
     </button>
   )
-  const actionButtons = (row) => (rowActions?.(row) || []).map((a, i) => (
-    <button key={i} type="button" className="icon-btn" aria-label={t('table.rowAction', { action: a.label, name: rowLabel(row) })}
-      title={a.label} disabled={locked || a.disabled || undefined} data-write={a.write ? '' : undefined} data-spare={a.spare ? '' : undefined}
-      onClick={(e) => { e.stopPropagation(); a.onClick?.(row) }}>
-      <Icon name={a.icon} />
-    </button>
-  ))
+  const actionButtons = (row) => {
+    const list = rowActions?.(row) || []
+    if (!list.length) return null
+    const named = list.find((a) => a.main)
+    const menu = list.filter((a) => a !== named).map((a, i) => ({ ...a, id: a.id || i, onClick: () => a.onClick?.(row) }))
+    return (
+      <>
+        {named && (
+          <button type="button" className="btn-sm" aria-label={t('table.rowAction', { action: named.label, name: rowLabel(row) })}
+            disabled={locked || named.disabled || undefined} data-write={named.write ? '' : undefined}
+            onClick={(e) => { e.stopPropagation(); named.onClick?.(row) }}>
+            {named.label}
+          </button>
+        )}
+        <ActionMenu label={t('inspector.moreActions', { name: rowLabel(row) })} name={rowLabel(row)} items={menu} disabled={locked || undefined} />
+      </>
+    )
+  }
   const sortables = allColumns.filter((c) => c.sort)
 
   return (
@@ -369,7 +394,7 @@ export function DataTable({
           </div>
         ) : (
           <div className="table-scroll" ref={scrollRef} id={scrollId} role="region" tabIndex={0} aria-label={label}>
-            <table className={join(k.table, measuring && 'measuring')}>
+            <table className={join(k.table, measuring && 'measuring', tight > 0 && 'tight', tight > 1 && 'by-word')}>
               {(caption || sortable) && <caption className="sr-only">{[caption, sortable && t('table.sortHint')].filter(Boolean).join(' ')}</caption>}
               <thead>
                 <tr>
@@ -615,10 +640,10 @@ export function MobileRecord({ row, id, name, card, selection, checked, opened, 
       </div>
       {card.description && <p className="row-description">{card.description}</p>}
       {(meta.length > 0 || card.note) && <div className="row-meta">{meta.map((m, i) => <span key={i}>{m}</span>)}{card.note}</div>}
-      {(card.status || card.end || actions?.length > 0) && (
+      {(card.status || card.end || actions) && (
         <div className="row-status">
           {card.status}{card.end !== undefined && <span className="remaining">{card.end}</span>}
-          {actions?.length > 0 && <span className="row-actions">{actions}</span>}
+          {actions && <span className="row-actions">{actions}</span>}
         </div>
       )}
     </article>

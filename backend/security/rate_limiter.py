@@ -274,6 +274,14 @@ class RateLimitConfig:
             'whitelist': list(cls._whitelist)
         }
     
+    @classmethod
+    def is_current(cls, config: Any) -> bool:
+        """Whether *config* is ``get_config`` as read, the order of the whitelist aside."""
+        def comparable(value):
+            return {**value, 'whitelist': sorted(value.get('whitelist') or [], key=str)}
+        return isinstance(config, dict) and isinstance(config.get('whitelist', []), list) \
+            and comparable(config) == comparable(cls.get_config())
+
     @staticmethod
     def validate_update(data: Any) -> Optional[str]:
         """Error naming the first field of a settings request that cannot be stored, else None."""
@@ -288,6 +296,9 @@ class RateLimitConfig:
             for path, limit in limits.items():
                 if not isinstance(limit, dict):
                     return f'custom_limits[{path}] must be an object with rpm and burst'
+                unknown = [name for name in limit if name not in ('rpm', 'burst')]
+                if unknown:
+                    return f'Unknown field: custom_limits[{path}].{str(unknown[0])[:40]} (one of: rpm, burst)'
                 for name, required in (('rpm', True), ('burst', False)):
                     value = limit.get(name)
                     if value is None and not required:

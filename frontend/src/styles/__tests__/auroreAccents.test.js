@@ -8,7 +8,7 @@
 import { describe, it, expect } from 'vitest'
 import fs from 'fs'
 import path from 'path'
-import { parseRules, splitSelectors, declarations } from './atelierCopy'
+import { parseRules, splitSelectors, declarations } from './cssRules'
 import { GROUPS } from '../../navigation/registry'
 import { parseTokens, contrast } from '../../lib/__tests__/themeTokensParser'
 import { glowSpots, glowAt, viewportToLayer, hex } from './auroreGlow'
@@ -89,12 +89,11 @@ describe('Aurore set apart from Atelier', () => {
       it(aurore ? 'underlines the inspector\'s tab and tops the dock\'s tab with a 3 px gradient' : 'keeps the accent rules of the inspector and the dock', () => {
         const tabs = matching(family, mode, /\.detail-tabs button\[aria-selected=true\]$/)
         const dock = matching(family, mode, /\.open-tab\.active$/)
-        const bar = matching(family, mode, /\.main-nav \.active:after$/)
-        if (!aurore) return expect([...tabs, ...dock, ...bar]).toEqual([])
+        const menu = matching(family, mode, /\.side-link\[aria-current\]:before$/)
+        if (!aurore) return expect([...tabs, ...dock, ...menu]).toEqual([])
         expect(value(tabs, 'background')).toMatch(new RegExp(`^${esc(GRADIENT)} left bottom/100% 3px no-repeat`))
         expect(value(dock, 'background')).toMatch(new RegExp(`^${esc(GRADIENT)} left top/100% 3px no-repeat`))
-        expect(value(bar, 'height')).toBe('3px')
-        expect(value(bar, 'background')).toBe(GRADIENT)
+        expect(value(menu, 'background')).toBe(GRADIENT.replace('90deg', '180deg'))
       })
 
       it(aurore ? 'adds a --glow to the focus ring and keeps the outline' : 'draws the focus ring without a glow', () => {
@@ -107,14 +106,16 @@ describe('Aurore set apart from Atelier', () => {
         expect(Number(shadow.match(/0 0 (\d+)px \d+px var\(--glow\)/)[1])).toBeLessThanOrEqual(mode === 'dark' ? 18 : 10)
       })
 
-      it(aurore ? 'tints the module icons by family in the bar, the Modules menu and the palette' : 'leaves the module icons untinted', () => {
+      it(aurore ? 'tints the module icons by family in the side menu and the palette' : 'leaves the module icons untinted', () => {
         const families = matching(family, mode, /\[data-family=\w+\]$/)
         if (!aurore) return expect(families).toEqual([])
         expect(families.map((r) => r.sel.match(/\[data-family=(\w+)\]$/)[1]).sort()).toEqual(GROUPS.map((g) => g.id).sort())
-        for (const r of families) expect(value([r], '--fam')).toBe(`var(--fam-${r.sel.match(/\[data-family=(\w+)\]$/)[1]})`)
+        // SSH keeps the colour its icons had among Administration's: no colour of its own
+        const token = (id) => (id === 'ssh' ? 'admin' : id)
+        for (const r of families) expect(value([r], '--fam')).toBe(`var(--fam-${token(r.sel.match(/\[data-family=(\w+)\]$/)[1])})`)
         const icons = matching(family, mode, /\[data-family\]>\.icon$/)
         expect(icons.map((r) => r.sel.replace(/^:root\[data-theme\|=aurore\] \.atl /, ''))).toEqual(
-          expect.arrayContaining(['.main-nav a[data-family]>.icon', '.menu-item a[data-family]>.icon', '.command-result[data-family]>.icon']))
+          expect.arrayContaining(['.side-link[data-family]>.icon', '.command-result[data-family]>.icon']))
         for (const r of icons) expect(value([r], 'color')).toBe('var(--fam)')
       })
 
@@ -214,8 +215,8 @@ describe('Aurore set apart from Atelier', () => {
     }
   })
 
-  it('draws the bars\' edge in a full gradient that glows', () => {
-    const edge = rulesFor('aurore', 'dark').filter((r) => /:is\(\.masthead,\.statusbar\):after$/.test(r.sel))
+  it('draws the bar\'s edge in a full gradient that glows', () => {
+    const edge = rulesFor('aurore', 'dark').filter((r) => /\.masthead:after$/.test(r.sel))
     const bg = value(edge, 'background')
     for (const token of ['--grad-a', '--grad-b', '--fam-governance']) expect(bg).toContain(`var(${token})`)
     expect(value(edge, 'box-shadow')).toMatch(/^0 0 \d+px/)

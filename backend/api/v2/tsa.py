@@ -7,8 +7,10 @@ from utils.signing_ca import signing_ca_problem
 from flask import Blueprint, request, g
 from auth.unified import require_auth
 from utils.response import success_response, error_response
+from utils.request_fields import BOOL, CHECKED, OPTIONAL_ID, Body, accepts, nullable, text
 from models import db, SystemConfig, CA, Certificate, AuditLog
 from services.audit_service import AuditService
+from services.protocol_activity import protocol_activity
 from utils.datetime_utils import utc_isoformat
 from services.settings_registry import effective
 from services.tsa_service import (
@@ -226,6 +228,10 @@ def get_tsa_config():
 
 @bp.route('/api/v2/tsa/config', methods=['PATCH'])
 @require_auth(['write:settings'])
+@accepts(Body({
+    'enabled': BOOL, 'ca_refid': nullable(text()), 'ca_id': OPTIONAL_ID, 'policy_oid': CHECKED,
+    'require_dedicated_cert': BOOL, 'signer_cert_refid': nullable(text()),
+}, read_only=('ca_name', 'signer')))
 def update_tsa_config():
     """Update TSA configuration in database"""
     data = request.json or {}
@@ -253,9 +259,9 @@ def update_tsa_config():
             if err:
                 return error_response(err, 400)
         elif stored_signer and 'ca_refid' not in data and 'ca_id' not in data:
-            # Dropping the dedicated signer hands the tokens to the configured CA
+            # Dropping the dedicated signer hands the tokens, or its issuance, to the configured CA
             ca = CA.query.filter_by(refid=get_config('tsa_ca_refid', '')).first()
-            problem = _ca_signer_refusal(ca) if ca is not None and not strict else None
+            problem = ca and (_cabf_refusal(ca) if strict else _ca_signer_refusal(ca))
             if problem:
                 return error_response(problem, 400)
         set_config('tsa_signer_cert_refid', refid)
@@ -450,6 +456,7 @@ def get_tsa_stats():
             'total': total,
             'successful': successful,
             'failed': failed,
+            **protocol_activity('tsa'),
         })
     except Exception as e:
         logger.error(f"Failed to get TSA stats: {e}")

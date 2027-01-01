@@ -29,6 +29,8 @@ from utils.revocation_reasons import HOLD_REASONS
 # of per-item transactions and audit entries. 100 is the cap the CA bulk routes
 # have always published; the other bulk routes had none at all.
 MAX_BULK_IDS = 100
+# An export only reads: one file holds what the lists export at most (EXPORT_MAX of the interface)
+MAX_EXPORT_IDS = 10_000
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,8 @@ def first_blocker(blockers: Iterator[DeletionBlocker]) -> Optional[DeletionBlock
     return next(iter(blockers), None)
 
 
-def parse_bulk_ids(data):
-    """Validate the `{ids: [...]}` body shared by every bulk route.
+def parse_bulk_ids(data, most=MAX_BULK_IDS):
+    """Validate the `{ids: [...]}` body shared by every bulk route, of *most* ids.
 
     Returns `(ids, None)` or `(None, flask_response)`. The messages are the
     ones the CA bulk routes already returned -- the other routes accepted
@@ -67,9 +69,9 @@ def parse_bulk_ids(data):
     ids = data['ids']
     if not isinstance(ids, list):
         return None, error_response('ids must be an array', 400)
-    if len(ids) > MAX_BULK_IDS:
+    if len(ids) > most:
         return None, error_response(
-            f'Too many ids (max {MAX_BULK_IDS} per request)', 400)
+            f'Too many ids (max {most} per request)', 400)
     return ids, None
 
 
@@ -257,8 +259,8 @@ CA_SETTING_WORDING = {
     'acme.issuing_ca_id': ('the default ACME issuing CA', 'the ACME settings'),
     'acme.device.issuing_ca_refid': ('the issuing CA of ACME device certificates', 'the Devices tab of the ACME page'),
     'est_ca_refid': ('the default EST CA', 'the EST settings'),
-    'tsa_ca_refid': ('the timestamping (TSA) CA', 'the TSA settings'),
-    'mtls_trusted_ca_id': ('the trusted CA of mTLS client certificates', 'the mTLS settings'),
+    'tsa_ca_refid': ('the timestamping (TSA) CA', 'the Timestamping settings'),
+    'mtls_trusted_ca_id': ('the trusted CA of mTLS client certificates', 'Settings > Security, under mTLS Authentication'),
 }
 
 
@@ -270,10 +272,8 @@ def setting_names_ca(value, ca, by_number=True) -> bool:
 
 def _int_or_none(value):
     """The number the readers' int() takes from a setting ('05' and ' +5' are 5), or None."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    from services.settings_registry import stored_id
+    return stored_id(value)
 
 
 def _ca_setting_blockers(ca) -> Iterator[DeletionBlocker]:
@@ -475,35 +475,48 @@ def purge_ca_dependents(ca) -> str:
 
 
 def acme_account_deletion_blockers(acct, deactivate=False) -> Iterator[DeletionBlocker]:
-    """Why this ACME CA account may not be deleted, or deactivated: issued orders it renews.
+    """Why this ACME CA account may not be deleted, or deactivated: issued orders it renews,
+    or the ACME proxy set to use it (#524).
 
-    Deactivation acts at the CA on ``account_url``, so it also counts the orders that
-    renew through another row holding the same account."""
+    Deactivation acts at the CA on ``account_url``, so it also counts what reaches the
+    account through another row holding it."""
     from sqlalchemy import false, or_
     from models.acme_client_account import AcmeClientAccount
     from models.acme_models import AcmeClientOrder
     from services.acme.acme_client_service import AcmeClientService
+    from services.acme.acme_proxy_account import chosen_account_id
 
-    same_account = {acct.id}
+    verb = 'deactivate' if deactivate else 'delete'
+    same_account = {acct.id: acct.label}
     if deactivate and acct.account_url:
-        same_account |= {row.id for row in AcmeClientAccount.query.filter_by(account_url=acct.account_url)}
+        same_account |= {row.id: row.label for row in AcmeClientAccount.query.filter_by(account_url=acct.account_url)}
     names = AcmeClientOrder.account_url == acct.account_url if acct.account_url else false()
     candidates = AcmeClientOrder.query.filter(
         AcmeClientOrder.status == 'issued',
         AcmeClientOrder.renewal_enabled == True,  # noqa: E712
-        or_(AcmeClientOrder.acme_client_account_id.in_(same_account), names),
+        or_(AcmeClientOrder.acme_client_account_id.in_(list(same_account)), names),
     ).order_by(AcmeClientOrder.id).all()
     # The account each order renews under, resolved as the renewal resolves it
     domains = [o.primary_domain or f'order {o.id}' for o in candidates
                if getattr(AcmeClientService.order_account(o), 'id', None) in same_account]
     if domains:
-        verb = 'deactivate' if deactivate else 'delete'
         shown = ', '.join(domains[:5]) + (f' and {len(domains) - 5} more' if len(domains) > 5 else '')
         yield DeletionBlocker(
             409,
             f'Cannot {verb} the ACME account: {len(domains)} issued order(s) renew through it '
             f'({shown}). Turn off their automatic renewal in the order list, or delete them, first.',
             f'{len(domains)} issued order(s) renew through it',
+        )
+    chosen = chosen_account_id()
+    if chosen in same_account:
+        used = 'the ACME proxy uses it'
+        if chosen != acct.id:
+            used = f'the ACME proxy uses the same account at the CA, through "{same_account[chosen]}"'
+        yield DeletionBlocker(
+            409,
+            f'Cannot {verb} the ACME account: {used}. Choose another upstream CA account, '
+            'or none, in Public certificates > ACME Proxy first.',
+            used,
         )
 
 

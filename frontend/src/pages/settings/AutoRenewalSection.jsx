@@ -4,11 +4,12 @@
  */
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { SkeletonPanel } from '../../components/atelier'
 import { NumberInput, ToggleSwitch, SegmentedField, ListInput } from '../../components/atelier/Form'
 import { SettingsGroup, SettingsTest } from '../../components/atelier/SettingsView'
 import { useRefocusAfter } from '../../hooks/useRefocus'
 import { shownNumber, typedNumber } from './numberFields'
+import { OldCertificateChoice } from '../certificates/previous/OldCertificateChoice'
+import { oldChoiceOf } from '../../lib/previousVersions'
 
 // approval: certificates an approval issued (#510), ticked by the administrator only
 const SOURCES = ['manual', 'scep', 'acme', 'est', 'approval']
@@ -18,7 +19,6 @@ export default function AutoRenewalSection({
   arSettings,
   setArSettings,
   fieldErrors = {},
-  arLoading,
   arRunning,
   arRunResult,
   handleArRunNow,
@@ -39,8 +39,6 @@ export default function AutoRenewalSection({
     })
   }
 
-  if (arLoading) return <SkeletonPanel label={t('common.loading')} />
-
   return (
     <>
       <SettingsGroup legend={t('settings.autoRenewal')}>
@@ -52,6 +50,9 @@ export default function AutoRenewalSection({
         <SegmentedField id="set-ar_sources" label={t('settings.autoRenewalSources')} hint={t('settings.autoRenewalSourcesHelp')}
           options={SOURCES.map((src) => ({ value: src, label: t(`settings.autoRenewalSource_${src}`) }))}
           pressed={(src) => arSettings.renewal_sources.includes(src)} onPick={toggleSource} />
+        <OldCertificateChoice id="set-ar_old_certificate" t={t} error={fieldErrors['ar.old_certificate_days']}
+          value={{ ...oldChoiceOf(arSettings), days: shownNumber(arSettings.old_certificate_days) }}
+          onChange={({ policy, days }) => setArSettings((prev) => ({ ...prev, old_certificate: policy, old_certificate_days: days === '' ? '' : Number(days) }))} />
       </SettingsGroup>
 
       <SettingsGroup legend={t('settings.autoRenewalNotifications')}>
@@ -62,7 +63,7 @@ export default function AutoRenewalSection({
         <ListInput id="set-ar_notify_emails" full label={t('settings.autoRenewalNotifyEmails')} value={arSettings.notify_emails || []}
           onChange={(list) => setArSettings((prev) => ({ ...prev, notify_emails: list }))} validate={(v) => EMAIL.test(v)}
           invalidMessage={(bad) => t('settings.alertRecipientsInvalid', { list: bad.join(', ') })}
-          placeholder="ops@example.com" hint={t('settings.autoRenewalNotifyEmailsHelp')} />
+          placeholder="ops@example.com" hint={t('settings.autoRenewalNotifyEmailsHint')} />
       </SettingsGroup>
 
       {/* Run now as the mockup's test zone, last in the frame: the button, then its result on the line */}

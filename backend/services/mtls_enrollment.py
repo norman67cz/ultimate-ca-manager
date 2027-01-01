@@ -470,6 +470,27 @@ def enrolments_for_certificate(certificate) -> list:
             if getattr(certificate_row_for(row), 'id', None) == certificate.id]
 
 
+def account_refusal(cert: x509.Certificate) -> Optional[str]:
+    """Why the account ``cert`` signs in to may not act, for a protocol that takes it as proof: the
+    account or the enrolment is disabled. None too for a certificate no account enrolled."""
+    from models import User, db
+    der = cert.public_bytes(serialization.Encoding.DER)
+    for row in enrolments_of(cert.serial_number, cert.issuer):
+        enrolled = _load(row.cert_pem)
+        stored = normalized_fingerprint(row.cert_fingerprint)
+        if enrolled is not None:
+            if enrolled.public_bytes(serialization.Encoding.DER) != der:
+                continue
+        elif stored is not None and _fingerprint(der, stored[0]) != stored[1]:
+            continue
+        user = db.session.get(User, row.user_id)
+        if user is None or not user.active:
+            return 'The account of this client certificate is disabled'
+        if not row.enabled:
+            return 'This client certificate is disabled'
+    return None
+
+
 def enrolment_revoked(auth_cert) -> bool:
     """Whether the certificate an enrolment names is revoked here: by its row, or by its CA's
     record of its serial when the row is gone."""
@@ -632,11 +653,11 @@ def removal_check(auth_cert, actor=None):
             policy = revocation_policy_for(certificate)
         except Exception as error:
             logger.error('Enrolment %s: policy evaluation failed: %s', auth_cert.id, error)
-            return None, False, ('Policy evaluation failed; the enrolment was not removed', 500)
+            return None, False, ('Policy evaluation failed; the enrollment was not removed', 500)
         if policy is not None:
             return None, False, (
                 f'Revoking this certificate requires approval per policy "{policy.name}": '
-                'request its revocation, then remove the enrolment once it is revoked', 409)
+                'request its revocation, then remove the enrollment once it is revoked', 409)
     return certificate_id, needs_revoking, None
 
 
@@ -746,9 +767,9 @@ def remove_enrolment(auth_cert, username: str = 'system', actor=None):
                                 cert_serial=auth_cert.cert_serial, cert_subject=auth_cert.cert_subject)
     db.session.delete(auth_cert)
     committed, _failure = safe_commit(
-        logger, 'Failed to delete the certificate enrolment')
+        logger, 'Failed to delete the certificate enrollment')
     if not committed:
-        return False, removal_failure('Failed to delete the certificate enrolment', 500, upstream)
+        return False, removal_failure('Failed to delete the certificate enrollment', 500, upstream)
     from auth.certificate_sessions import close_certificate_sessions
     close_certificate_sessions([withdrawn], 'enrolment removed', username=username)
 
@@ -757,6 +778,6 @@ def remove_enrolment(auth_cert, username: str = 'system', actor=None):
         # The access is withdrawn either way; saying it all worked would put
         # a success in the ledger for a certificate that is still there.
         return False, removal_failure(
-            'The enrolment was removed but its certificate could not be '
+            'The enrollment was removed but its certificate could not be '
             'deleted; it is still listed under Certificates', 500, upstream)
     return True, removal_answer(upstream)

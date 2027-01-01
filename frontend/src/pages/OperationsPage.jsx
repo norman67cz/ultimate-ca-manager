@@ -33,6 +33,7 @@ import { Input, NumberInput, Notice, SecretInput, Select, ToggleSwitch } from '.
 import { useSectionParam } from '../components/atelier/useSectionParam'
 import { ROLE_KEYS } from './users/userFacts'
 import { keepDraft, readDraft } from '../lib/draftMemory'
+import { titleKey } from '../navigation/registry'
 
 // The tab keeps the connection only; the API key and secret stay in memory (draftMemory), dropped at sign-out
 const STORAGE_KEY = 'opnsense_connection'
@@ -414,6 +415,7 @@ export default function OperationsPage() {
     type: bulkResourceType,
     nameOf: (item) => rowName(bulkResourceType, item, t),
     lookup: (id) => seenItemsRef.current.get(id),
+    canRevoke: ACTIONS[bulkResourceType].includes('revoke'),
     onDone: () => { setBulkAction(null); setSelectedIds(new Set()); loadBulkData() },
   })
   const selectedItems = () => [...selectedIds].map((id) => seenItemsRef.current.get(id) || { id })
@@ -568,7 +570,7 @@ export default function OperationsPage() {
 
   const renderBulkTab = () => (
     <>
-      <StateFilters label={t('operations.selectResource')} active={bulkResourceType} onChange={chooseType}
+      <StateFilters choice label={t('operations.selectResource')} active={bulkResourceType} onChange={chooseType}
         views={TYPES.map((type) => ({ id: type, label: t(`common.${type}Short`), count: resourceCounts[type] }))} />
       <TableView label={t('operations.bulkListLabel')} tableLabel={t('operations.bulkTableLabel')} kind="module" scrollId="ops-scroll"
         storageKey="ucm-operations" density
@@ -599,10 +601,10 @@ export default function OperationsPage() {
           // Every bulk route here is admin-only, and so is the page: the bar keeps the same check
           <BatchBar count={t('table.selectedCount', { count: n })} onClear={() => { setSelectedIds(new Set()); setSelectionOnly(false) }}>
             {actions.includes('revoke') && <Btn tone="danger" icon="block" onClick={() => bulk.ask('revoke', selectedItems())}>{t('common.revoke')}</Btn>}
-            {actions.includes('renew') && <Btn write icon="refresh" onClick={() => bulk.ask('renew', selectedItems())}>{t('common.renew')}</Btn>}
+            {actions.includes('renew') && <Btn write icon="renew" onClick={() => bulk.ask('renew', selectedItems())}>{t('common.renew')}</Btn>}
             {actions.includes('sign') && <Btn write icon="stamp" onClick={() => setBulkAction('sign')}>{t('common.sign')}</Btn>}
             {actions.includes('export') && <Btn icon="download" onClick={exportSelection}>{t('operations.exportPem')}</Btn>}
-            {actions.includes('delete') && <Btn tone="danger" icon="close" onClick={() => bulk.ask('delete', selectedItems())}>{t('common.delete')}</Btn>}
+            {actions.includes('delete') && <Btn tone="danger" icon="trash" onClick={() => bulk.ask('delete', selectedItems())}>{t('common.delete')}</Btn>}
           </BatchBar>
         )}
         columns={columns} rows={rows} rowKey={(r) => r.id} rowLabel={(r) => rowName(bulkResourceType, r, t)}
@@ -652,7 +654,7 @@ export default function OperationsPage() {
   return (
     <>
       <Zone testId="operations-page" after={dialogs}>
-        <PageHead title={t('operations.title')} total={t('sectioned.sectionCount', { count: TABS.length })} intent={t('shell.moduleDesc.operations')} />
+        <PageHead title={t(titleKey('operations'))} />
         <SettingsLayout
           toc={<SettingsToc label={t('operations.tocLabel')} sections={TABS} current={activeTab}
             hrefFor={(id) => (id === 'import' ? '/operations' : `/operations?tab=${id}`)} onJump={setActiveTab} />}

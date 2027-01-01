@@ -2,7 +2,7 @@ export default {
   helpContent: {
     title: "Actividad",
     subtitle: "El registro de auditoría de cada operación",
-    overview: "Cada operación realizada en UCM, del certificado al registro: quién hizo qué, cuándo, desde dónde y con qué resultado. La lista lee el servidor página a página; los filtros, la exportación, la comprobación de integridad y la limpieza actúan sobre todo el registro.",
+    overview: "Cada operación realizada en UCM, del certificado al registro: quién hizo qué, cuándo, desde dónde y con qué resultado. La lista lee el servidor página a página; los filtros, la exportación, la comprobación de integridad y la limpieza actúan sobre todo el registro. Los administradores tienen además la pestaña Registros del sistema, el registro propio del servidor.",
     sections: [
       {
         title: "Encontrar una entrada",
@@ -47,7 +47,7 @@ Cada fila muestra la hora (y también el día cuando no es hoy), la operación (
 - **Acción**: el código tal como lo almacena el servidor
 - **Dirección IP** y **Cliente** (user agent), cuando se registraron
 
-Cuando la entrada nombra un certificado o una autoridad, **Inspeccionar el certificado** (o **Ver la autoridad**) lo abre en el inspector.
+Cuando la entrada nombra un certificado o una autoridad, **Inspeccionar el certificado** (o **Ver la autoridad**) lo abre en el panel de detalle.
 
 En un teléfono cada entrada es una tarjeta con los mismos datos: un toque en cualquier punto, o en su flecha, abre el detalle.
 

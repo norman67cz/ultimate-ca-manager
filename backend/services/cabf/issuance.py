@@ -60,7 +60,11 @@ def _dns_names(certificate) -> List[str]:
 
 
 def operator_command() -> bool:
-    """An operator's session is behind this signature: not an API key, a protocol or the scheduler (BR 4.3.1.1)."""
+    """An operator's session is behind this signature: not an API key, a protocol or the scheduler (BR 4.3.1.1).
+    Read for an approver, whoever reads: the command is the approval."""
+    from utils.signature_watch import rehearsing
+    if rehearsing():
+        return True
     try:
         from flask import g, has_request_context
     except Exception:  # noqa: BLE001
@@ -108,7 +112,7 @@ def _onion_violations(certificate) -> List[Requirement]:
 
 
 def compromised_key_violations(public_key) -> List[Requirement]:
-    from services.acme.compromised_keys import key_revoked_as_compromised
+    from services.compromised_keys import key_revoked_as_compromised
     if key_revoked_as_compromised(public_key):
         return [Requirement('6.1.1.3', 'cabf.compromised_key',
                             'the key was revoked as compromised: the subscriber sends a new key')]
@@ -146,6 +150,7 @@ def caa_violations(names) -> List[Requirement]:
     """E1 for each name (RFC 8659), a lookup failure included: in the mode it never permits."""
     from services.acme.caa_identities import configured_caa_identities
     from utils.caa_checker import check_caa
+    from utils.signature_watch import rehearsing
     names = [n for n in names if not context.is_caa_checked(n)]
     if not names:
         return []
@@ -153,6 +158,8 @@ def caa_violations(names) -> List[Requirement]:
     issuers = configured_caa_identities()
     if not issuers:
         return [CAA_IDENTITY_MISSING]
+    if rehearsing():
+        return []  # read for an approver: the records are looked up when the certificate is signed
     out = []
     for name in names:
         try:

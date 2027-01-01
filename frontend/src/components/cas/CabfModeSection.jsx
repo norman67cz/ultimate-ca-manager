@@ -16,7 +16,7 @@ const SEVERITIES = [['blocker', 'bad'], ['warning', 'warn'], ['info', 'muted']]
 
 // The page where an operator corrects what a finding names; codes absent here have no setting to open
 const FIXES = {
-  'cabf.protocol_base_url_missing': ['generalSettings', () => '/settings?tab=general'],
+  'cabf.protocol_base_url_missing': ['generalSettings', () => '/settings#set-protocol_base_url'],
   'cabf.caa_identity_missing': ['caaIdentity', () => '/acme?tab=config'],
   'cabf.cdp_not_http': ['distribution', (id) => `/crl-ocsp?item=${id}&section=distribution`],
   'cabf.ocsp_not_http': ['distribution', (id) => `/crl-ocsp?item=${id}&section=distribution`],
@@ -26,7 +26,7 @@ const FIXES = {
   'cabf.delta_crl': ['crlPublication', (id) => `/crl-ocsp?item=${id}&section=publication`],
   'cabf.crl_not_published': ['crlPublication', (id) => `/crl-ocsp?item=${id}&section=publication`],
   // The OCSP response validity is a global setting, in the security settings
-  'cabf.ocsp_validity': ['securitySettings', () => '/settings?tab=security'],
+  'cabf.ocsp_validity': ['securitySettings', () => '/settings?tab=security#set-ocsp_response_validity_hours'],
   'cabf.certificate_hold': ['certificates', (id) => `/certificates?ca_id=${id}`],
   'cabf.weak_key_list_unavailable': ['guide', () => '/guide/cas#cas-debian-weak-key-lists'],
   'cabf.bound_acme': ['acme', () => '/acme?tab=config'],
@@ -35,7 +35,7 @@ const FIXES = {
   'cabf.bound_est': ['est', () => '/est-config'],
   'cabf.bound_est_validity': ['est', () => '/est-config'],
   'cabf.bound_scep': ['scep', () => '/scep-config'],
-  'cabf.bound_wstep': ['wstep', () => '/settings?tab=xcepWstep'],
+  'cabf.bound_wstep': ['wstep', () => '/windows'],
   'cabf.bound_tsa': ['tsa', () => '/tsa-config'],
 }
 
@@ -195,7 +195,7 @@ function ActivateDialog({ ca, onClose, onDone }) {
           <div className="ca-badges" style={{ marginTop: 16 }} data-testid="cabf-verdict">
             <Pill tone={canEnable ? 'good' : 'bad'} label={t(canEnable ? 'cas.cabf.ready' : 'cas.cabf.blocked')} />
             {SEVERITIES.map(([s, tone]) => (
-              <Pill key={s} tone={tone} label={`${t(`settings.fipsPreflight.severity.${s}`)}: ${counts[s]}`} />
+              <Pill key={s} tone={tone} label={t('table.filterChip', { label: t(`settings.fipsPreflight.severity.${s}`), value: counts[s] })} />
             ))}
             {report.br_version && <span className="muted small">{t('cas.cabf.brVersion', { version: report.br_version })}</span>}
           </div>

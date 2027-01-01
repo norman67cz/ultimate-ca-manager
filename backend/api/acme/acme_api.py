@@ -528,8 +528,9 @@ def directory():
     eab_required = (eab_config.value if eab_config else 'false').lower() == 'true'
     
     # Add metadata
+    from services.acme import terms
     directory_data['meta'] = {
-        'termsOfService': f'{service.base_url}/acme/terms',
+        **terms.directory_meta(service.base_url),
         'website': 'https://github.com/NeySlim/ultimate-ca-manager',
         'caaIdentities': directory_caa_identities(request),
         'externalAccountRequired': eab_required
@@ -549,23 +550,13 @@ def directory():
 def terms_of_service():
     """Serve ACME Terms of Service content (RFC 8555 Section 7.1.1).
     
-    Returns HTML-rendered terms stored in SystemConfig.
+    Returns the terms of the ACME settings, rendered as HTML.
     Format: plain text with paragraph breaks (double newline).
     """
-    from models import SystemConfig
-    
-    tos_cfg = SystemConfig.query.filter_by(key='acme.terms_of_service').first()
-    
-    if tos_cfg and tos_cfg.value:
-        try:
-            data = json.loads(tos_cfg.value)
-        except (json.JSONDecodeError, TypeError):
-            data = {'title': '', 'body': ''}
-    else:
-        data = {'title': '', 'body': ''}
-    
-    title = data.get('title', '')
-    body = data.get('body', '')
+    from services.acme import terms
+
+    held = terms.terms_of_service()
+    title, body = held['title'], held['body']
     
     # Render body: paragraphs separated by double newline,
     # auto-linkify URLs and email addresses

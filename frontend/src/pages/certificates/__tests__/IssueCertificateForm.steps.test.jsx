@@ -3,11 +3,11 @@
  * step reading exactly the request, the draft kept per operation, errors kept in their step.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { LABEL, P, choose, field, openAdvanced, reviewAndIssue, toReview, type } from './issueFormTestUtils'
-import { DRAFT_FIELDS, keepDraft, takeDraft } from '../issue/issueDrafts'
-import { certificateKeyLabel } from '../../../lib/certificateDetail'
+import { clearDrafts, DRAFT_FIELDS, keepDraft, takeDraft } from '../issue/issueDrafts'
 import { apiContract } from '../../../test/apiContract'
+import { blockedWhileSuspended } from '../../../components/shell/__tests__/writeGuardProbe'
 
 const mocks = vi.hoisted(() => ({ getEffective: vi.fn(), decodeCsr: vi.fn(), templates: [] }))
 
@@ -57,6 +57,38 @@ describe('IssueCertificateForm steps', () => {
     mocks.getEffective.mockResolvedValue({ data: { allowed_key_types: null, default_key_type: 'EC-P256' } })
   })
 
+  it('shows the DNS name a one-label server name gives, in the form then in the review, and sends it', async () => {
+    const { onSubmit } = renderForm()
+    choose(LABEL.ca, '3')
+    type(LABEL.cn, 'nas')
+    expect(screen.getByTestId('auto-sans')).toHaveTextContent('DNS nas')
+    const review = await toReview()
+    expect(review.querySelector('[data-row="sans"]')).toHaveTextContent('DNS : nas')
+    fireEvent.click(screen.getByTestId('issue-submit'))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0].san_dns).toEqual(['nas'])
+  })
+
+  it('gives a one-label name no DNS name beside a name typed, or under a template without DNS names', async () => {
+    renderForm()
+    choose(LABEL.ca, '3')
+    type(LABEL.cn, 'nas')
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(`${P}addSan`) }))
+    fireEvent.change(document.querySelector('[id$="san-value-0"]'), { target: { value: 'nas.example.com' } })
+    expect(screen.queryByTestId('auto-sans')).toBeNull()
+    // The template of these tests, without its DNS type
+    cleanup()
+    mocks.templates = [{ ...TEMPLATE, extensions_template: { ...TEMPLATE.extensions_template, san_types: ['ip'] } }]
+    clearDrafts()
+    renderForm()
+    choose(LABEL.ca, '3')
+    type(LABEL.cn, 'nas')
+    expect(screen.getByTestId('auto-sans')).toBeInTheDocument()
+    await waitFor(() => expect(within(field(LABEL.template)).getAllByRole('option').map((o) => o.value)).toContain('7'))
+    choose(LABEL.template, '7')
+    expect(screen.queryByTestId('auto-sans')).toBeNull()
+  })
+
   it('reviews before issuing: Issue exists only in the Review step, and going back keeps the entry', async () => {
     const { onSubmit } = renderForm()
     expect(screen.queryByTestId('issue-submit')).toBeNull()
@@ -69,6 +101,19 @@ describe('IssueCertificateForm steps', () => {
     expect(field(LABEL.cn).value).toBe('service.example.com')
     expect(field(new RegExp(`^${P}description`)).value).toBe('Front door')
     expect(field(LABEL.ca).value).toBe('3')
+  })
+
+  it('tells an administrator that no approval is asked, and the others that one may be', async () => {
+    const { unmount } = renderForm()
+    fill()
+    await toReview()
+    expect(screen.getByText(`${P}reviewNote`)).toBeInTheDocument()
+    unmount()
+    renderForm({ administrator: true })
+    fill()
+    await toReview()
+    expect(screen.queryByText(`${P}reviewNote`)).toBeNull()
+    expect(screen.getByText(`${P}reviewNoteAdmin`)).toBeInTheDocument()
   })
 
   it('marks the current step on the step bar, and goes back to Configure from it', async () => {
@@ -101,6 +146,8 @@ describe('IssueCertificateForm steps', () => {
     type(`${P}extValue`, '0500')
     const review = await toReview()
     const shown = review.dataset.fields.split(' ')
+    // The one button of the wizard that writes waits while writes are suspended
+    expect(blockedWhileSuspended(screen.getByTestId('issue-submit'))).toBe(true)
     fireEvent.click(screen.getByTestId('issue-submit'))
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
     const body = onSubmit.mock.calls[0][0]
@@ -183,6 +230,26 @@ describe('IssueCertificateForm steps', () => {
     expect(screen.queryByTestId('issue-error')).toBeNull()
   })
 
+  it.each([
+    ['of the server', new Error('CA is offline'), 'issue-error'],
+    ['of the CA/Browser Forum mode', Object.assign(new Error('Refused'), {
+      status: 400, data: { type: 'urn:ucm:problem:cabf-refused', details: { br_version: '2.3.2', violations: [{ section: '6.3.2', code: 'cabf.validity', message: 'at most 199 days' }] } },
+    }), 'cabf-refusal'],
+  ])('brings the refusal %s into view, above the buttons of the foot', async (_name, error, testid) => {
+    const seen = []
+    const real = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = function (options) { seen.push([this, options]) }
+    try {
+      const onSubmit = vi.fn().mockRejectedValueOnce(error)
+      renderForm({ onSubmit })
+      fill()
+      await reviewAndIssue(onSubmit)
+      const refusal = await screen.findByTestId(testid)
+      expect(seen.at(-1)[0].contains(refusal)).toBe(true)
+      expect(seen.at(-1)[1]).toEqual({ block: 'center' })
+    } finally { Element.prototype.scrollIntoView = real }
+  })
+
   it('keeps its buttons in place while sending and gives the focus back to Issue after a refusal', async () => {
     let refuse
     const onSubmit = vi.fn(() => new Promise((_, reject) => { refuse = reject }))
@@ -235,14 +302,27 @@ describe('IssueCertificateForm steps', () => {
     expect(field(LABEL.cn).value).toBe('')
   })
 
-  it('keeps one draft per operation', async () => {
-    const certificate = { id: 12, cn: 'old.example.com', valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z' }
-    const { unmount } = renderForm({ mode: 'renew', certificate })
-    type(LABEL.days, '30')
-    unmount()
-    renderForm()
-    expect(screen.queryByTestId('draft-note')).toBeNull()
-    expect(takeDraft('renew:12')).toMatchObject({ validity_days: '30' })
+  it('shows the usages a TLS server gets, ticked and in the review; unticking one sets the list', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined)
+    renderForm({ onSubmit })
+    fill()
+    openAdvanced()
+    const ticked = () => within(screen.getByRole('group', { name: `${P}keyUsage` })).getAllByRole('checkbox')
+      .filter((c) => c.checked).map((c) => c.closest('label').textContent)
+    // The default key is EC, which transports no key
+    await waitFor(() => expect(ticked()).toEqual(['digitalSignature']))
+    choose(LABEL.key, 'RSA-2048')
+    expect(ticked()).toEqual(['digitalSignature', 'keyEncipherment'])
+    const review = await toReview()
+    expect(review.querySelector('[data-row="keyUsage"] dd').textContent).toBe('digitalSignaturekeyEncipherment')
+    expect(review.querySelector('[data-row="ekus"] dd').textContent).toBe(`${P}eku.serverAuth`)
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(`${P}back`) }))
+    const box = () => screen.getByLabelText('keyEncipherment')
+    fireEvent.click(box())
+    expect(ticked()).toEqual(['digitalSignature'])
+    fireEvent.click(box())
+    // Back to what applies by itself: nothing is asked for
+    expect((await reviewAndIssue(onSubmit))).not.toHaveProperty('key_usage')
   })
 
   it('never keeps a private key or a password in a draft', () => {
@@ -250,26 +330,6 @@ describe('IssueCertificateForm steps', () => {
     const kept = takeDraft('issue')
     expect(kept).toEqual({ cn: 'a.example.com' })
     expect(DRAFT_FIELDS.some((f) => /key_pem|private|password|passphrase/i.test(f))).toBe(false)
-  })
-
-  it('renews in two steps: only the duration can change, and an unchanged one is not sent', async () => {
-    const certificate = {
-      id: 12, cn: 'old.example.com', issuer_name: 'Services CA', key_algorithm: 'ECDSA P-256',
-      valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z', san_dns: '["old.example.com"]',
-    }
-    const onSubmit = vi.fn().mockResolvedValue(undefined)
-    renderForm({ mode: 'renew', certificate, onSubmit })
-    expect(field(LABEL.cn).readOnly).toBe(true)
-    expect(field(LABEL.days).value).toBe('90')
-    expect(await reviewAndIssue(onSubmit)).toEqual({})
-    expect(onSubmit.mock.calls[0][1]).toMatchObject({ kind: 'renew' })
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(`${P}back`) }))
-    type(LABEL.days, '30')
-    const review = await toReview()
-    expect(review.textContent).toContain('DNS : old.example.com')
-    fireEvent.click(screen.getByTestId('issue-submit'))
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2))
-    expect(onSubmit.mock.calls[1][0]).toEqual({ validity_days: 30 })
   })
 
   it('signs a provided CSR: the card shows for an operator who may, the CSR is read before the review', async () => {
@@ -296,68 +356,6 @@ describe('IssueCertificateForm steps', () => {
     expect(body).not.toHaveProperty('key_type')
     expect(body).not.toHaveProperty('cn')
     for (const key of Object.keys(body)) expect(review.dataset.fields.split(' ')).toContain(key)
-  })
-
-  it('shows a renewal as the issue form, every value read-only: SAN rows, Add a name, EKU and extensions', () => {
-    const certificate = {
-      id: 15, cn: 'web.example.com', issuer_name: 'Services CA', key_type: 'RSA 2048', signature_algorithm: 'SHA256-RSA',
-      valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z', san_dns: '["web.example.com","alt.example.com"]',
-      extensions: {
-        extended_key_usage: { usages: [{ name: 'serverAuth', oid: '1.3.6.1.5.5.7.3.1' }, { name: '1.3.6.1.4.1.311.20.2.2', oid: '1.3.6.1.4.1.311.20.2.2' }] },
-        other_extensions: [{ oid: '1.3.6.1.4.1.32473.1', name: null, critical: true, value_hex: '0c0161' }],
-      },
-    }
-    renderForm({ mode: 'renew', certificate })
-    // The name that equals the common name is not repeated as a row, as in the Atelier
-    const values = screen.getAllByLabelText(new RegExp(`${P}sanValue`))
-    expect(values.map((v) => v.value)).toEqual(['alt.example.com'])
-    expect(values[0].readOnly).toBe(true)
-    expect(screen.getByRole('button', { name: `${P}removeSan` })).toBeDisabled()
-    expect(screen.getByRole('button', { name: new RegExp(`${P}addSan`) })).toBeDisabled()
-    expect(screen.getByRole('button', { name: new RegExp(`${P}advanced`) }).textContent).toContain(`${P}advancedHintRenew`)
-    openAdvanced()
-    expect(field(`${P}hash`).value).toBe('SHA-256')
-    expect(field(`${P}hash`).readOnly).toBe(true)
-    const ekus = within(screen.getByRole('group', { name: `${P}ekus` })).getAllByRole('checkbox')
-    expect(ekus.filter((c) => c.checked).map((c) => c.value)).toEqual(['1.3.6.1.5.5.7.3.1', '1.3.6.1.4.1.311.20.2.2'])
-    expect(ekus.every((c) => c.getAttribute('aria-disabled') === 'true')).toBe(true)
-    fireEvent.click(ekus[1])
-    expect(ekus[1].checked).toBe(false)
-    const extensions = screen.getByRole('group', { name: 'customExtensions.title' })
-    expect(within(extensions).getByDisplayValue('1.3.6.1.4.1.32473.1').readOnly).toBe(true)
-    expect(within(extensions).getByDisplayValue('0c0161').readOnly).toBe(true)
-    expect(within(extensions).getByRole('button', { name: /customExtensions.add/ })).toBeDisabled()
-  })
-
-  it('shows the common name as its row when it is the only name, as the review does', async () => {
-    const certificate = { id: 16, cn: 'fw.lan', valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z', san_dns: '["fw.lan"]' }
-    renderForm({ mode: 'renew', certificate, onSubmit: vi.fn().mockResolvedValue(undefined) })
-    const values = screen.getAllByLabelText(new RegExp(`${P}sanValue`))
-    expect(values.map((v) => [v.value, v.readOnly])).toEqual([['fw.lan', true]])
-    expect(screen.getAllByLabelText(new RegExp(`${P}sanType`)).map((v) => v.value)).toEqual(['DNS'])
-    const review = await toReview()
-    expect(review.querySelector('[data-row="sans"] dd').textContent).toBe('DNS : fw.lan')
-  })
-
-  it('keeps the empty SAN row of the Atelier for a certificate without any name', () => {
-    const certificate = { id: 17, cn: 'bare', valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z' }
-    renderForm({ mode: 'renew', certificate })
-    const values = screen.getAllByLabelText(new RegExp(`${P}sanValue`))
-    expect(values.map((v) => [v.value, v.readOnly])).toEqual([['', true]])
-  })
-
-  it('names the key of a renewed certificate as the list and the inspector do', async () => {
-    const certificate = {
-      id: 14, cn: 'ec.example.com', issuer_name: 'Services CA', key_type: 'EC secp256r1', key_algorithm: 'EC',
-      valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-04-01T00:00:00Z',
-    }
-    const onSubmit = vi.fn().mockResolvedValue(undefined)
-    renderForm({ mode: 'renew', certificate, onSubmit })
-    expect(field(LABEL.key).value).toBe(certificateKeyLabel(certificate, t))
-    expect(field(LABEL.key).value).toBe('ECDSA P-256')
-    expect(screen.getByTestId('issue-hint').textContent).toContain('ECDSA P-256')
-    const review = await toReview()
-    expect(review.querySelector('[data-row="key"] dd').textContent).toBe('ECDSA P-256')
   })
 
   it('counts the authorities once: the field hint and the column agree, hidden ones included', () => {

@@ -58,7 +58,8 @@ describe('queue ceiling and folded total', () => {
     show(<QueueCard />)
     await screen.findByText('cert-1')
     expect(document.querySelector('#card-queue-title .counter').textContent).toBe('140')
-    expect(screen.getByText('overview.queue.group.renew').closest('button').textContent).toContain('140')
+    // One type only: no chip to choose from
+    expect(document.querySelector('.queue-filters')).toBeNull()
     expect(screen.getByText('overview.queue.partial')).toBeTruthy()
   })
 
@@ -113,9 +114,21 @@ describe('exact links', () => {
   })
 })
 
+describe('revocation coverage', () => {
+  it('flags the authority whose CRL lacks a revocation, its dates good', async () => {
+    api.can.mockReturnValue(true)
+    api.getRevocation.mockResolvedValue({ data: { total: 1, current: 0, stale: 0, missing: 0, incomplete: 1, no_cdp: 0,
+      items: [{ ca_id: 5, name: 'Root', state: 'incomplete', next_update: '2030-01-01T00:00:00Z', can_publish: false, offline: true }] } })
+    show(<RevocationCard />)
+    const row = (await screen.findByText('Root')).closest('li')
+    expect(row.textContent).toContain('overview.tiles.crlIncomplete')
+    expect(row.querySelectorAll('.bad').length).toBeGreaterThan(0)
+  })
+})
+
 describe('empty state is not the error state', () => {
   const cards = [
-    ['queue', QueueCard, api.getQueue, { items: [], counts: {}, total: 0 }, 'overview.queue.emptyTitle'],
+    ['queue', QueueCard, api.getQueue, { items: [], counts: {}, total: 0 }, 'overview.queue.none'],
     ['health', HealthCard, api.getHealth, { protocols: {} }, 'overview.state.empty'],
     ['hierarchy', HierarchyCard, api.getAll, [], 'overview.hierarchy.emptyTitle'],
     ['horizon', HorizonCard, api.getExpirations, { from: '2026-11-23', total: 0, periods: [{ date: '2026-11-23', total: 0 }] }, 'overview.horizon.quiet'],

@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { pickAction } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 const stable = vi.hoisted(() => ({
@@ -60,7 +61,6 @@ describe('the role list', () => {
   it('draws the columns and filters by type', async () => {
     const { container } = page()
     await screen.findByRole('button', { name: 'Cert Team' })
-    expect(container.querySelector('.page-head .total')).toHaveTextContent('rbac.unit {"count":2}')
     expect(screen.getAllByRole('columnheader').map((h) => h.textContent))
       .toEqual(['atelier.name', 'common.description', 'rbac.inheritsFrom', 'rbac.columns.permissions', 'rbac.columns.users', 'common.type', 'common.actions'])
     fireEvent.click(within(screen.getByRole('group', { name: 'rbac.filterByType' })).getByRole('button', { name: /common\.custom/ }))
@@ -103,7 +103,7 @@ describe('the role dock', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'common.viewer' }))
     expect(within(dock()).getByText('rbac.systemRoleWarning')).toBeTruthy()
     expect(within(dock()).queryByRole('button', { name: 'common.saveChanges' })).toBeNull()
-    expect(within(dock()).queryByRole('button', { name: 'common.delete' })).toBeNull()
+    expect(within(dock()).queryByRole('button', { name: /^inspector\.moreActions/ })).toBeNull()
     fireEvent.click(within(dock()).getByRole('tab', { name: 'common.permissions' }))
     const boxes = within(dock()).getAllByRole('checkbox')
     expect(boxes.length).toBeGreaterThan(0)
@@ -165,10 +165,10 @@ describe('the role dock', () => {
     stable.notify.showConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     page()
     fireEvent.click(await screen.findByRole('button', { name: 'Cert Team' }))
-    fireEvent.click(within(dock()).getByRole('button', { name: 'common.delete' }))
+    pickAction(within(dock()).getByRole('button', { name: /^inspector\.moreActions/ }), 'common.delete')
     await waitFor(() => expect(stable.notify.showConfirm).toHaveBeenCalledTimes(1))
     expect(stable.remove).not.toHaveBeenCalled()
-    fireEvent.click(within(dock()).getByRole('button', { name: 'common.delete' }))
+    pickAction(within(dock()).getByRole('button', { name: /^inspector\.moreActions/ }), 'common.delete')
     await waitFor(() => expect(stable.remove).toHaveBeenCalledWith(2))
   })
 })

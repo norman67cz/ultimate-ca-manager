@@ -73,6 +73,8 @@ vi.mock('../../services/cas.service', () => ({
 
 import TSAPage from '../TSAPage'
 import { tsaService } from '../../services/tsa.service'
+import './protocolViews'
+import { apiContract } from '../../test/apiContract'
 
 const STRICT_NO_SIGNER = {
   enabled: true, ca_refid: 'ca-tsa-probe', policy_oid: '1.3.6.1.4.1.55555.1',
@@ -99,20 +101,18 @@ describe('TSAPage strict mode by default', () => {
     expect(screen.getByRole('button', { name: /tsa.signerGenerate/ })).not.toBeDisabled()
   })
 
-  it('reads a missing field as strict, the API default', async () => {
-    const { require_dedicated_cert: _omitted, ...rest } = STRICT_NO_SIGNER
-    config.current = rest
+  it('shows it on before any save, as the server answers', async () => {
+    config.current = { ...apiContract('settings_defaults').tsa, ca_refid: 'ca-tsa-probe' }
     await openSettingsTab()
     expect(strictToggle().checked).toBe(true)
   })
 
-  it('keeps the strict mode on when a signer is picked', async () => {
+  it('says nothing of the strict mode when only a signer is picked', async () => {
     config.current = STRICT_NO_SIGNER
     await openSettingsTab()
     fireEvent.change(screen.getByRole('combobox', { name: 'tsa.signingCert' }), { target: { value: 'cert-ts-1' } })
     fireEvent.click(screen.getByText('common.save'))
     await waitFor(() => expect(tsaService.updateConfig).toHaveBeenCalled())
-    expect(tsaService.updateConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({ signer_cert_refid: 'cert-ts-1', require_dedicated_cert: true }))
+    expect(tsaService.updateConfig).toHaveBeenLastCalledWith({ signer_cert_refid: 'cert-ts-1' })
   })
 })

@@ -18,6 +18,7 @@ from sqlalchemy import or_ as db_or
 
 from .parser import ParsedObject, ObjectType
 from .chain_builder import ChainInfo, find_ca_by_ski
+from utils.cooperative import give_turn
 from utils.csr_diagnostics import weak_csr_hash_error
 from utils.key_type import unsignable_csr_key
 
@@ -52,8 +53,9 @@ def _compute_cert_fingerprint(pem_or_b64: Optional[str]) -> Optional[str]:
 
 
 def find_existing_cert_by_identity(model_cls, serial_number: Optional[str],
-                                   issuer: Optional[str], new_pem: Optional[str]):
-    """Find an existing cert/CA record matching the given identity.
+                                   issuer: Optional[str], new_pem: Optional[str], candidates=None):
+    """Find an existing cert/CA record matching the given identity, among *candidates* (the rows
+    of this serial) when the caller read them already.
 
     Strategy (issue #85):
       1. Pre-filter on serial_number (fast, indexed). Per RFC 5280, serial+issuer
@@ -69,7 +71,8 @@ def find_existing_cert_by_identity(model_cls, serial_number: Optional[str],
     from utils.serial_format import canonical_serial
     if model_cls is Certificate:
         serial_number = canonical_serial(serial_number)
-    candidates = model_cls.query.filter_by(serial_number=serial_number).all()
+    if candidates is None:
+        candidates = model_cls.query.filter_by(serial_number=serial_number).all()
     if not candidates:
         return None
 
@@ -141,10 +144,12 @@ class ImportValidator:
         result = ValidationResult()
         
         for obj in objects:
+            give_turn()
             self._validate_object(obj, result, check_duplicates)
         
         if chains:
             for chain in chains:
+                give_turn()
                 self._validate_chain(chain, result)
         
         return result

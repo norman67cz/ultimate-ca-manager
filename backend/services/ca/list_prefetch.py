@@ -10,6 +10,9 @@ from typing import Dict, Iterable, Optional
 
 from models import db, CA, Certificate
 from models.ca_cross_certificate import CACrossCertificate
+from services.compromised_keys import compromised_among
+from utils.cert_status import current_condition
+from utils.spki_digest import certificate_key_sha256
 
 
 def build(cas: Iterable[CA]) -> Dict[str, dict]:
@@ -27,7 +30,7 @@ def build(cas: Iterable[CA]) -> Dict[str, dict]:
     cert_counts: Dict[str, int] = {}
     for caref, total in _in_chunks(
             lambda part: db.session.query(Certificate.caref, db.func.count(Certificate.id))
-            .filter(Certificate.caref.in_(part)).group_by(Certificate.caref).all(), refids):
+            .filter(Certificate.caref.in_(part), current_condition()).group_by(Certificate.caref).all(), refids):
         cert_counts[caref] = total
 
     cross_totals: Dict[int, int] = {}
@@ -39,12 +42,12 @@ def build(cas: Iterable[CA]) -> Dict[str, dict]:
     # served_for(): the first served row, by id, that is still servable
     cross_served = set()
     with_cross = [i for i, total in cross_totals.items() if total]
-    for row in _in_chunks(
+    served = {row: certificate_key_sha256(row.crt) for row in _in_chunks(
             lambda part: CACrossCertificate.query.filter(
                 CACrossCertificate.ca_id.in_(part), CACrossCertificate.served.is_(True))
-            .order_by(CACrossCertificate.id).all(), with_cross):
-        if row.servable:
-            cross_served.add(row.ca_id)
+            .order_by(CACrossCertificate.id).all(), with_cross) if row.presentable}
+    compromised = compromised_among(served.values())
+    cross_served.update(row.ca_id for row, digest in served.items() if digest not in compromised)
 
     return {'parent_ids': parent_ids, 'cert_counts': cert_counts,
             'cross_totals': cross_totals, 'cross_served': cross_served}
@@ -79,7 +82,7 @@ def prime_chains(page: Iterable[CA], every_ca: Iterable[CA]) -> None:
     """Fill the request caches of CA.issuing_ca and CA.persisted_revocation for *page* and
     the ancestors of its rows, from *every_ca* (the whole table, loaded) and one query for
     the revocation records: the chain walks of to_dict then run no query of their own."""
-    from models.ca import _request_cache
+    from models.ca import _request_cache, record_precedence
     from models.revoked_serial import RevokedSerial
     issuers, revocations = _request_cache('_ucm_issuing_ca'), _request_cache('_ucm_persisted_revocation')
     if issuers is None or revocations is None:
@@ -101,17 +104,19 @@ def prime_chains(page: Iterable[CA], every_ca: Iterable[CA]) -> None:
               if key not in revocations}
     serials = {k[1] for k in wanted.values() if k is not None}
     found = {}
-    for row in _in_chunks(lambda part: RevokedSerial.query.filter(RevokedSerial.serial_number.in_(part))
-                          .order_by(RevokedSerial.id).all(), serials):
+    for row in sorted(_in_chunks(lambda part: RevokedSerial.query.filter(
+            RevokedSerial.serial_number.in_(part)).all(), serials), key=record_precedence):
         found.setdefault((row.caref, row.serial_number), row)
     for key, record_key in wanted.items():
         revocations[key] = None if record_key is None else found.get(record_key)
+    # Every walked CA's record is read: whether one holds it asks no statement of its own
+    _request_cache('_ucm_external_hold')['_holds'] = True
 
 
 def issuer_counts() -> Dict[str, int]:
     """Number of certificates per stored issuer string, for the CN fallback."""
     return {issuer: total for issuer, total in db.session.query(
-        Certificate.issuer, db.func.count(Certificate.id)).group_by(Certificate.issuer).all() if issuer}
+        Certificate.issuer, db.func.count(Certificate.id)).filter(current_condition()).group_by(Certificate.issuer).all() if issuer}
 
 
 def count_by_issuer_cn(counts: Dict[str, int], cn: str) -> int:

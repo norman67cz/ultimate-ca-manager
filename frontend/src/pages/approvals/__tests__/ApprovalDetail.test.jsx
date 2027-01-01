@@ -49,12 +49,160 @@ const show = (req, section = 'request', props = {}) => render(
 
 beforeEach(() => { vi.clearAllMocks(); stable.canWrite = true; stable.scoped = false; stable.approvesSomewhere = true })
 
+// A decided request shows its terms as listed
+const LEAF = {
+  digest: 'd', kind: 'leaf', cert_type: 'server_cert', path_length: null, name_constraints: null, subject: 'CN=www.test', key_type: 'EC-P256',
+  key_usage: ['digitalSignature'], key_usage_as_usual: true, ocsp_nocheck: false, tls_features: [], policies: [], crl_distribution_points: [],
+  authority_info_access: [], extensions: [], critical: [], validity_seconds: 90 * 86400, no_expiry: false, ends_with_ca: false, fixed_end: false,
+  extended_key_usage: [{ oid: '1.3.6.1.5.5.7.3.1', name: 'serverAuth', sensitive: false }],
+}
+const withTerms = (terms, over = {}, more = {}) => ({ ...PROTOCOL, status: 'approved', ...over, request_summary: { cn: 'www.test', terms, terms_error: null, terms_changed: [], ...more } })
+
+describe('what will be issued', () => {
+  it('stays sober for an ordinary certificate', () => {
+    show(withTerms(LEAF))
+    const rows = [...screen.getByTestId('issued-terms').querySelectorAll('.row')].map((r) => r.querySelector('dt').textContent)
+    expect(rows).toEqual(['Nature', 'Validité', 'Type de clé', 'Usages étendus de la clé'])
+    expect(screen.getByRole('heading', { name: 'Ce qui a été émis' })).toBeInTheDocument()
+    expect(screen.queryByTestId('terms-ca')).toBeNull()
+  })
+
+  it('tells the approver of a renewal what becomes of the old certificate', () => {
+    const { unmount } = show(withTerms({ ...LEAF, renewal_changes: [], old_certificate: { policy: 'now', days: null } }))
+    expect(screen.getByTestId('issued-terms')).toHaveTextContent('La révoquer maintenant')
+    unmount()
+    show(withTerms({ ...LEAF, renewal_changes: [], old_certificate: { policy: 'after_days', days: 14 } }))
+    expect(screen.getByTestId('issued-terms')).toHaveTextContent(/14 jours/)
+  })
+
+  it('names the signature algorithm, a start asked for by date and the request agent usage', () => {
+    show(withTerms({ ...LEAF, signature_algorithm: 'sha384_rsassa_pss', fixed_start: true, not_before: '2027-03-01T08:00:00Z',
+      extended_key_usage: [{ oid: '1.3.6.1.4.1.311.20.2.1', name: 'msCertificateRequestAgent', sensitive: true }] }))
+    const row = (label) => [...screen.getByTestId('issued-terms').querySelectorAll('.row')].find((r) => r.querySelector('dt').textContent === label)
+    expect(row('Algorithme de signature')).toHaveTextContent('SHA384 RSASSA PSS')
+    expect(row('Valide à partir du')).toHaveTextContent(/2027/)
+    expect(screen.getByText('Agent de demande de certificat')).toHaveClass('badge', 'warn')
+  })
+
+  it('says a CA first, with its limits, and everything the request brought', () => {
+    show(withTerms({
+      ...LEAF, kind: 'ca', cert_type: 'intermediate_ca', path_length: 0, name_constraints: { permitted: ['DNS:corp.test'], excluded: ['DNS:x.test'] },
+      ocsp_nocheck: true, key_usage: ['keyCertSign', 'nonRepudiation'], key_usage_as_usual: false, tls_features: ['status_request'],
+      policies: [{ oid: '1.2.3', name: null, cps: ['https://their.test/cps'] }], crl_distribution_points: ['http://their.test/x.crl'],
+      authority_info_access: ['OCSP:http://their.test/ocsp'], critical: ['TLSFeature'], ends_with_ca: true, not_after: '2027-06-01T00:00:00Z',
+      extensions: [{ oid: '1.2.3.4', name: null, critical: true, value: '0c01' }],
+      extended_key_usage: [{ oid: '2.5.29.37.0', name: 'anyExtendedKeyUsage', sensitive: true }],
+    }))
+    const text = document.querySelector('.module-detail').textContent
+    expect(document.querySelector('.module-detail section .notice')).toBe(screen.getByTestId('terms-ca'))
+    for (const said of ['Aucun : certificats finaux seulement', 'corp.test', 'x.test', 'ocsp-nocheck', 'keyCertSign, nonRepudiation', '1.2.3', 'https://their.test/cps',
+      'http://their.test/x.crl', 'http://their.test/ocsp', 'TLSFeature', '1.2.3.4', '0c01', 'Aussi longtemps que son autorité']) expect(text).toContain(said)
+    expect(screen.getByText('Tout usage')).toHaveClass('badge', 'warn')
+  })
+
+  it('says what changed, what a renewal changes and why terms cannot be told, read by the request itself', async () => {
+    const pending = withTerms(null, { status: 'pending' })
+    api.getById.mockResolvedValueOnce({ data: withTerms({ ...LEAF, renewal_changes: [] }, { status: 'pending' }, { terms_changed: ['validity', 'extended_key_usage'] }) })
+    const { unmount } = show(pending)
+    expect(await screen.findByTestId('terms-changed')).toHaveTextContent('validité, usages étendus')
+    expect(screen.getByTestId('terms-renewal')).toHaveTextContent('Identique au certificat renouvelé')
+    unmount()
+    api.getById.mockResolvedValueOnce({ data: withTerms(null, { status: 'pending' }, { terms_error: 'The template holds invalid extensions' }) })
+    show(pending)
+    expect(await screen.findByTestId('terms-error')).toHaveTextContent('The template holds invalid extensions')
+  })
+
+  it('lists the names issued, read now, over those of the request made', async () => {
+    const asked = withTerms(null, { status: 'pending' }, { names: ['CN:old.test'] })
+    api.getById.mockResolvedValueOnce({ data: withTerms({ ...LEAF, names: ['CN:www.test', 'DNS:new.test'], related: { ...LEAF, names: ['CN:www.test', 'DNS:pair.test'] } },
+      { status: 'pending' }, { names: ['CN:old.test'] }) })
+    show(asked)
+    const list = await screen.findByRole('list', { name: 'Noms (3)' })
+    for (const name of ['DNS : new.test', 'DNS : pair.test']) expect(within(list).getByText(name)).toBeInTheDocument()
+    expect(screen.queryByText('CN : old.test')).toBeNull()
+  })
+
+  it('keeps apart the names of a second certificate of another authority', () => {
+    show(withTerms({ ...LEAF, names: ['CN:www.test'], related: { ...LEAF, names: ['CN:pair.test'] } }, {},
+      { names: ['CN:www.test'], related_certificate: { names: ['CN:pair.test'], trigger_names: [] } }))
+    expect(screen.getByRole('list', { name: 'Noms (1)' })).toHaveTextContent('www.test')
+  })
+
+  it('reads alone a request decided before its terms were kept, no other', async () => {
+    api.getById.mockClear()
+    const told = show(withTerms(LEAF))
+    expect(screen.getByTestId('issued-terms')).toBeInTheDocument()
+    expect(api.getById).not.toHaveBeenCalled()
+    told.unmount()
+    api.getById.mockResolvedValueOnce({ data: withTerms(LEAF) })
+    show(withTerms(null))
+    expect(await screen.findByTestId('issued-terms')).toBeInTheDocument()
+  })
+
+  it('writes an approval of earlier terms as one that no longer counts', () => {
+    show({ ...PROTOCOL, required_approvals: 2, approvals: [vote({ action: 'approve', outdated: true })] }, 'log')
+    expect(screen.getByText('Approuvé sur des termes antérieurs : ne compte plus')).toBeInTheDocument()
+  })
+})
+
 describe('ApprovalDetail', () => {
   it('says a request that only gives a reason to a revoked CA is that, not a revocation', () => {
     show({ ...PROTOCOL, id: 52, request_type: 'ca_revocation', requester_username: 'alice',
       request_summary: { cn: 'Sub CA', ca_id: 1, reason: 'cessationOfOperation', reason_only: true } })
     expect(screen.getByRole('heading', { level: 2, name: 'Raison d’une AC révoquée : Sub CA' })).toBeInTheDocument()
     expect(screen.getByText(/^Déjà révoqué : approuver donne cette raison/)).toBeInTheDocument()
+  })
+
+  it('lists every name asked for, first the one that brought the policy, marked', () => {
+    show({ ...PROTOCOL, request_summary: { cn: 'bob.sandbox.test', label: 'bob.sandbox.test, db.prod.test +4', trigger_names: ['DNS:db.prod.test'],
+      names: ['CN:bob.sandbox.test', 'IP:2001:db8::1', 'Email:a@b.test', 'URI:https://b.test/', 'UPN:bob@corp.test', 'DirName:CN=x', 'DNS:db.prod.test'] } })
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('bob.sandbox.test, db.prod.test +4')
+    const list = screen.getByRole('list', { name: 'Noms (7)' })
+    expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'DNS : db.prod.testCouvert par la politique', ...['CN : bob.sandbox.test', 'IP : 2001:db8::1', 'E-mail : a@b.test',
+        'URI : https://b.test/', 'UPN : bob@corp.test', 'DirName : CN=x'].map((n) => `${n}Non couvert par la politique`)])
+    expect(screen.getByTestId('approval-names-note')).toHaveTextContent('Équipements')
+  })
+
+  const pair = (related) => show({ ...PROTOCOL, request_type: 'revocation', request_summary: { cn: 'a.test', names: ['CN:a.test'], related_certificate: related } })
+
+  it('names the second certificate of a pair to who may read it', () => {
+    pair({ names: ['CN:b.prod.test', 'DNS:c.test'], trigger_names: ['CN:b.prod.test'] })
+    const list = screen.getByRole('list', { name: 'Noms du second certificat (2)' })
+    expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['CN : b.prod.testCouvert par la politique', 'DNS : c.testNon couvert par la politique'])
+    expect(within(screen.getByRole('list', { name: 'Noms (1)' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['CN : a.test'])
+    expect(screen.queryByTestId('approval-related-hidden')).toBeNull()
+  })
+
+  it('says a second certificate is concerned to who may not read it', () => {
+    pair({ names: null, trigger_names: [] })
+    expect(screen.getByTestId('approval-related-hidden')).toHaveTextContent('porte aussi sur un second certificat')
+    expect(screen.queryByRole('list', { name: /second certificat/ })).toBeNull()
+  })
+
+  it('shows what else the certificate would be, and only what was asked', () => {
+    const terms = ['Modèle', 'Type de clé', 'Organisation', 'Unité d’organisation', 'Extensions personnalisées', 'OCSP Must-Staple', 'Sujet unique']
+    const term = (name) => screen.queryByText(name, { selector: 'dt' })
+    const { unmount } = show({ ...PROTOCOL, request_summary: { cn: 'a.test', template_id: 4, template_name: 'Web', key_type: 'EC-P384',
+      organization: ['Example'], organizational_unit: ['Ops', 'Web'], ocsp_must_staple: true, override_unique_subject: true,
+      custom_extensions: [{ oid: '1.2.3.4', critical: true, value: '0500' }, { oid: '1.2.3.5', critical: false, value: '0101ff' }] } })
+    expect(terms.map((name) => term(name)?.nextElementSibling.textContent)).toEqual(['Web', 'EC-P384', 'Example', 'Ops, Web',
+      '1.2.3.4 (critique) : 05001.2.3.5 : 0101ff', 'Oui', expect.stringContaining('Exemption demandée')])
+    unmount()
+    show({ ...PROTOCOL, request_summary: { cn: 'a.test', template_id: null, template_name: null, key_type: null, organization: [],
+      organizational_unit: [], custom_extensions: [], ocsp_must_staple: false, override_unique_subject: false, related_certificate: null } })
+    expect(terms.filter(term)).toEqual([])
+    expect(screen.queryByTestId('approval-related-hidden')).toBeNull()
+  })
+
+  it('draws a thousand names by steps, the one that brought the policy always first', () => {
+    const names = Array.from({ length: 1000 }, (_, i) => `DNS:n${i}.test`)
+    show({ ...PROTOCOL, request_summary: { cn: 'n0.test', names, trigger_names: ['DNS:n900.test'] } })
+    const list = screen.getByRole('list', { name: 'Noms (1000)' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(100)
+    expect(within(list).getAllByRole('listitem')[0]).toHaveTextContent('n900.test')
+    fireEvent.click(document.querySelector('[data-action="records-more"]'))
+    expect(within(list).getAllByRole('listitem')).toHaveLength(200)
   })
 
   it('shows the protocol, its identity and the CSR of a held enrolment', () => {
@@ -70,15 +218,14 @@ describe('ApprovalDetail', () => {
 
   it('shows the names UCM sets for an attested device, and that the CSR gives its key alone', () => {
     show({ ...PROTOCOL, id: 53, request_type: 'acme_order', request_summary: { ...PROTOCOL.request_summary, protocol: 'acme', cn: 'alice iphone',
-      posed_names: ['CN=alice iphone', 'DNS:alice.example.test', 'permanent-identifier'] } })
-    const value = screen.getByText('Noms posés par UCM').nextElementSibling
-    for (const name of ['CN=alice iphone', 'DNS:alice.example.test', 'permanent-identifier']) expect(within(value).getByText(name)).toBeInTheDocument()
+      names: ['CN:alice iphone', 'DNS:alice.example.test', 'permanent-identifier'], posed_names: ['CN=alice iphone', 'DNS:alice.example.test', 'permanent-identifier'] } })
+    const list = screen.getByRole('list', { name: 'Noms (3)' })
+    for (const name of ['CN : alice iphone', 'DNS : alice.example.test', 'permanent-identifier']) expect(within(list).getByText(name)).toBeInTheDocument()
     expect(screen.getByTestId('approval-posed-names')).toHaveTextContent('seule la clé publique est reprise')
   })
 
   it('says nothing of names UCM sets for another request', () => {
     show({ ...PROTOCOL, request_summary: { ...PROTOCOL.request_summary, posed_names: [] } })
-    expect(screen.queryByText('Noms posés par UCM')).toBeNull()
     expect(screen.queryByTestId('approval-posed-names')).toBeNull()
   })
 
@@ -178,7 +325,7 @@ describe('ApprovalDetail', () => {
     expect(screen.getByRole('button', { name: /^Refuser/ })).toBeInTheDocument()
     expect(screen.getByText(/ne pouvez pas approuver votre propre demande/)).toBeInTheDocument()
     unmount()
-    for (const code of ['not_in_group', 'already_voted', 'no_permission', 'not_in_scope']) {
+    for (const code of ['unreadable', 'not_in_group', 'already_voted', 'no_permission', 'not_in_scope']) {
       // every refusal the server may give has its sentence, never the bare key
       expect(frI18n.t(`approvals.work.cannot.${code}`), code).not.toBe(`approvals.work.cannot.${code}`)
       const view = show({ ...PROTOCOL, decision_rights: { approve: code, reject: code } })
@@ -219,5 +366,83 @@ describe('ApprovalDetail', () => {
     stable.approvesSomewhere = false
     show({ ...PROTOCOL, decision_rights: { approve: 'no_permission', reject: 'no_permission' } })
     expect(document.querySelector('[data-refusal]')).toBeNull()
+  })
+})
+
+describe('the revocation of a renewed certificate', () => {
+  it('names the previous versions that fall with it, those of the second certificate too', () => {
+    const version = (serial) => ({ serial_number: serial, valid_to: '2030-01-01T00:00:00Z' })
+    show({ ...PROTOCOL, request_type: 'revocation', request_summary: { cn: 'a.test', previous_certificates: [version('26')],
+      related_certificate: { names: ['CN:b.test'], trigger_names: [], previous_certificates: [version('27')] } } })
+    const told = screen.getByTestId('approval-previous-versions')
+    expect(told).toHaveTextContent('1A')
+    expect(told).toHaveTextContent('1B')
+  })
+
+  it('says nothing when there is none', () => {
+    show({ ...PROTOCOL, request_type: 'revocation', request_summary: { cn: 'a.test', previous_certificates: [] } })
+    expect(screen.queryByTestId('approval-previous-versions')).toBeNull()
+  })
+})
+
+describe('the revocation of a CA', () => {
+  const certificate = { kind: 'cross', serial_number: '17', issuer: 'CN=Root B', valid_to: '2030-01-01T00:00:00Z', action: 'revoke' }
+
+  it('names the other certificates of its key revoked with it, and those left valid', () => {
+    show({ ...PROTOCOL, request_type: 'ca_revocation', request_summary: {
+      cn: 'Sub', target_ca_id: 4, reason: 'keyCompromise', others_only: true,
+      other_certificates: [{ ...certificate, fingerprint_sha256: 'a' }],
+      certificates_left: [{ ...certificate, fingerprint_sha256: 'b', issuer: 'CN=Outside', action: 'at_issuer' }],
+    } })
+    expect(screen.getByTestId('otherCertificates')).toHaveTextContent('Root B')
+    expect(screen.getByTestId('certificatesLeft')).toHaveTextContent('Outside')
+    expect(screen.getByTestId('approval-others-only')).toBeInTheDocument()
+  })
+})
+
+describe('a CA certificate signed by a CA of the instance', () => {
+  const CA_TERMS = { ...LEAF, kind: 'ca', cert_type: 'intermediate_ca', path_length: 0, extended_key_usage: [], key_usage: ['keyCertSign', 'cRLSign'] }
+
+  it('says where the key of a CA to create is', () => {
+    show(withTerms(CA_TERMS, { request_type: 'ca_creation' }, { key_origin: 'hsm', hsm: { provider: 'Vault', key: 'plant' }, description: 'Plant' }))
+    expect(screen.getByTestId('issued-terms')).toHaveTextContent('Vault')
+    expect(screen.getByTestId('issued-terms')).toHaveTextContent('plant')
+    expect(screen.getByText('Plant')).toBeInTheDocument()
+  })
+
+  it('shows the fingerprint of the key a cross-certificate certifies, and says when it is not in UCM', () => {
+    const cross = (key_origin) => withTerms({ ...CA_TERMS, public_key: 'ab12' }, { request_type: 'cross_signing' }, { key_origin, target_ca_id: 4, ca_id: 1 })
+    const { unmount } = show(cross('outside'))
+    expect(screen.getByTestId('issued-terms')).toHaveTextContent('ab12')
+    expect(screen.getByTestId('terms-ca')).toHaveTextContent('n’est pas détenue dans UCM')
+    unmount()
+    show(cross('here'))
+    expect(screen.getByTestId('terms-ca')).not.toHaveTextContent('n’est pas détenue dans UCM')
+    expect(screen.getByRole('button', { name: '#4' })).toBeInTheDocument()
+  })
+})
+
+describe('the votes and the ends of a request', () => {
+  it('does not count an approval whose author may no longer vote, and says why', () => {
+    const held = { ...PROTOCOL, required_approvals: 2, approvals: [vote({ action: 'approve', void: 'account_disabled' })] }
+    api.getById.mockResolvedValue({ data: held })
+    const { unmount } = show(held)
+    expect(screen.getByText(/^0 /)).toBeInTheDocument()
+    unmount()
+    show(held, 'log')
+    expect(screen.getByText('Approbation qui ne compte plus')).toBeInTheDocument()
+    expect(screen.getByText('Le compte a été désactivé après cette approbation.')).toBeInTheDocument()
+  })
+
+  it('tells once, with its reason, a request cancelled with its account', () => {
+    show({ ...PROTOCOL, status: 'cancelled', resolved_at: '2026-12-01T00:00:00Z',
+      approvals: [vote({ action: 'cancel', username: 'admin', comment: 'The account that made this request was deleted' })] }, 'log')
+    expect(document.querySelectorAll('.record-row, .rl-row, li')).toHaveLength(2)
+    expect(screen.getByText('The account that made this request was deleted')).toBeInTheDocument()
+  })
+
+  it('names a certificate deleted since, without a link', () => {
+    show({ ...PROTOCOL, status: 'approved', certificate_id: null, deleted_certificate: { serial_number: '255', name: 'www' } })
+    expect(screen.getByText(/Supprimé depuis \(numéro de série FF\)/i)).toBeInTheDocument()
   })
 })

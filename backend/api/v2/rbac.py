@@ -5,6 +5,7 @@ Custom roles and fine-grained permissions
 
 from flask import Blueprint, request
 from auth.unified import require_auth
+from utils.request_fields import CHECKED, Body, accepts, nullable, text
 from utils.response import success_response, error_response
 from auth.permissions import (
     BUILTIN_ROLES, CUSTOM_ROLE_GRANTABLE_PERMISSIONS, INHERITABLE_BUILTIN_ROLES, ROLE_SCOPABLE_PERMISSIONS,
@@ -13,6 +14,7 @@ from auth.permissions import (
 from services import rbac_scope
 from models import db
 from models.rbac import CustomRole, RolePermission
+from services.audit.changes import changes, content
 from services.audit_service import AuditService
 import logging
 
@@ -54,6 +56,11 @@ def list_custom_roles():
 # missing here, so a custom role could take the name of a built-in one
 # while the other three were refused with a 409.
 RESERVED_ROLE_NAMES = frozenset(BUILTIN_ROLES)
+_ROLE_BODY = Body({
+    'name': nullable(text()), 'description': CHECKED, 'permissions': CHECKED, 'inherits_from': CHECKED,
+    'scoped_permissions': CHECKED, 'ca_ids': CHECKED,
+}, read_only=('id', 'all_permissions', 'inherited_permissions', 'inherited_scopes', 'parent_name', 'is_system',
+              'user_count', 'created_at', 'updated_at'))
 MAX_ROLE_NAME_LEN = 64
 MAX_ROLE_DESC_LEN = 500
 MAX_ROLE_PERMS = 200
@@ -87,6 +94,10 @@ def _overlap_side(permissions, sent):
     if sent or not rbac_scope.holds_write_cas(permissions):
         return permissions
     return [p for p in permissions if p != 'read:cas']
+
+
+def _state(role) -> dict:
+    return {'name': role.name, 'description': role.description, 'permissions': list(role.permissions or [])}
 
 
 def _scope_details(role, before=None) -> str:
@@ -183,6 +194,7 @@ def _validate_role_payload(data, *, partial=False, role_id=None, stored=(), curr
 
 @bp.route('/api/v2/rbac/roles', methods=['POST'])
 @require_auth(['admin:users'])
+@accepts(_ROLE_BODY)
 def create_custom_role():
     """Create a custom role"""
     data = request.get_json() or {}
@@ -218,7 +230,8 @@ def create_custom_role():
         resource_type='rbac_role',
         resource_id=role.id,
         resource_name=role.name,
-        details=f'Created custom role: {role.name}; {_scope_details(role)}; {_parent_details(role)}',
+        details=f'Created custom role: {role.name}; {content(_state(role))}; {_scope_details(role)}; '
+                f'{_parent_details(role)}',
         success=True
     )
     
@@ -233,6 +246,7 @@ def get_custom_role(role_id):
 
 @bp.route('/api/v2/rbac/roles/<int:role_id>', methods=['PUT'])
 @require_auth(['admin:users'])
+@accepts(_ROLE_BODY)
 def update_custom_role(role_id):
     """Update a custom role"""
     role = db.get_or_404(CustomRole, role_id)
@@ -248,7 +262,7 @@ def update_custom_role(role_id):
     err = _validate_scope(data, cleaned, role)
     if err:
         return err
-    scope_before, parent_before = _scope_details(role), _parent_name(role)
+    before, scope_before, parent_before = _state(role), _scope_details(role), _parent_name(role)
 
     if 'name' in cleaned and cleaned['name'].lower() != role.name.lower():
         clash = CustomRole.query.filter(
@@ -291,7 +305,8 @@ def update_custom_role(role_id):
         resource_type='rbac_role',
         resource_id=role.id,
         resource_name=role.name,
-        details=f'Updated custom role: {role.name}; {_scope_details(role, scope_before)}; '
+        details=f'Updated custom role: {role.name}; {changes(before, _state(role))}; '
+                f'{_scope_details(role, scope_before)}; '
                 f'{_parent_details(role, parent_before)}',
         success=True
     )
@@ -321,7 +336,7 @@ def delete_custom_role(role_id):
             f"Role is used by the role mapping of SSO provider(s): {', '.join(cited)}. "
             "Update the mapping first.", 409, details={'providers': cited})
     
-    role_name = role.name
+    role_name, state = role.name, _state(role)
     rbac_scope.drop_holder('rbac_role', role_id)
     db.session.delete(role)
     try:
@@ -336,7 +351,7 @@ def delete_custom_role(role_id):
         resource_type='rbac_role',
         resource_id=role_id,
         resource_name=role_name,
-        details=f'Deleted custom role: {role_name}',
+        details=f'Deleted custom role: {role_name}; {content(state)}',
         success=True
     )
     

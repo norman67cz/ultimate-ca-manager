@@ -65,15 +65,23 @@ describe('GuideSearch', () => {
     expect(results()[0].querySelectorAll('mark.guide-hit').length).toBeGreaterThan(0)
   })
 
+  it('finds a chapter by the name on its page, first, and by its former one', async () => {
+    show()
+    for (const name of ['shell.moduleLabel.tsa', 'common.tsa']) {
+      type(name)
+      await waitFor(() => expect(results()[0]?.querySelector('.name')).toHaveTextContent('shell.moduleLabel.tsa'))
+    }
+  })
+
   it('folds the accents of the query and of the text, in the reading language', async () => {
     h.load.mockImplementation((lang, key) => (key === 'cas'
-      ? Promise.resolve({ default: { helpGuides: { title: 'Autorités', content: '## Révocation\nLa liste de révocation que publie l’autorité, mise à jour chaque nuit.' } } })
+      ? Promise.resolve({ default: { helpGuides: { content: '## Révocation\nLa liste de révocation que publie l’autorité, mise à jour chaque nuit.' } } })
       : Promise.reject(new Error('none'))))
     show('fr')
     type('revocation AUTORITE')
     await waitFor(() => expect(results()).toHaveLength(1))
     const [r] = results()
-    expect(r.closest('.guide-results-group').querySelector('.guide-results-head').textContent).toBe('Autorités')
+    expect(r.closest('.guide-results-group').querySelector('.guide-results-head').textContent).toBe('shell.bar.cas')
     expect(r.querySelector('.name').textContent).toBe('Révocation')
     expect([...r.querySelectorAll('mark')].map((m) => m.textContent)).toEqual(['Révocation', 'révocation', 'autorité'])
     expect(r.querySelector('.guide-excerpt').textContent).toContain('liste de révocation')

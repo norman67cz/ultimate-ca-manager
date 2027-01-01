@@ -26,7 +26,7 @@ test.describe('Set up a PKI', () => {
     await dialog.getByLabel('Protocol address (http://)').fill(ADDRESS_SAME)
     // The server stores the address normalized: the request the step sent is what proves the write
     const saved = page.waitForRequest((r) => r.method() === 'PATCH' && r.url().endsWith('/api/v2/settings/general'))
-    await dialog.getByRole('button', { name: 'Next' }).click()
+    await dialog.getByRole('button', { name: 'Save the address' }).click()
     expect((await saved).postDataJSON()).toEqual({ protocol_base_url: ADDRESS_SAME })
     await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Root')
 
@@ -38,14 +38,14 @@ test.describe('Set up a PKI', () => {
     await dialog.getByLabel('Organization (O)').fill('Example')
     await dialog.getByLabel('Country (C)').fill('fr')
     await dialog.getByLabel('Key Algorithm').selectOption('EC-P256')
-    await dialog.getByRole('button', { name: 'Next' }).click()
+    await dialog.getByRole('button', { name: 'Create the root CA' }).click()
     await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Issuing CA', { timeout: 30_000 })
 
     // 3. The issuing CA under it
     const issuingName = uid('pki-issuing')
     await expect(dialog.getByLabel('Organization (O)')).toHaveValue('Example')
     await dialog.getByLabel('Common name (CN)').fill(issuingName)
-    await dialog.getByRole('button', { name: 'Next' }).click()
+    await dialog.getByRole('button', { name: 'Create the issuing CA' }).click()
     await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Check', { timeout: 30_000 })
 
     // 4. Read from the certificate the server parsed
@@ -60,7 +60,7 @@ test.describe('Set up a PKI', () => {
     await expect(dialog).toBeHidden()
     await expect(page.getByRole('complementary', { name: issuingName })).toBeVisible()
 
-    const list = await api.get('/cas?per_page=500')
+    const list = await api.get('/cas')
     const cas = (Array.isArray(list) ? list : list.items || list.cas) as any[]
     const root = cas.find((c) => c.common_name === rootName)
     expect(root.ocsp_enabled && root.aia_ca_issuers_enabled && root.cdp_enabled).toBeTruthy()
@@ -81,6 +81,8 @@ test.describe('Set up a PKI', () => {
       await page.goto('/cas?action=setup-pki')
       const dialog = page.getByRole('dialog', { name: 'Set up a PKI' })
       await expect(dialog.getByTestId('pki-wizard-forms')).toBeVisible()
+      // The messages of the CAs other tests make pass over the foot of the dialog: kept out of the taps
+      await page.addStyleTag({ content: '#toast { display: none !important }' })
 
       const fit = async () => dialog.evaluate((d) => {
         // One line: every step overlaps the first one vertically (a step done is a taller button)
@@ -96,14 +98,14 @@ test.describe('Set up a PKI', () => {
       })
       expect(await fit()).toEqual({ lines: 1, overflow: 0, outside: 0 })
 
-      await dialog.getByRole('button', { name: 'Next' }).click()
+      await dialog.locator('#pki-wizard-next').click()
       await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Root')
       // Other specs may have made a newer root meanwhile: this one is chosen by its id
       await dialog.getByLabel('Root', { exact: true }).selectOption(String(root.id))
       expect((await fit()).lines).toBe(1)
-      await dialog.getByRole('button', { name: 'Next' }).click()
+      await dialog.locator('#pki-wizard-next').click()
       await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Issuing CA')
-      await dialog.getByRole('button', { name: 'Next' }).click()
+      await dialog.locator('#pki-wizard-next').click()
       await expect(dialog.locator('#pki-wizard-step-title')).toHaveText('Check', { timeout: 30_000 })
       await expect(dialog.getByTestId('pki-wizard-report-ocsp')).toHaveAttribute('data-state', 'present')
       expect(await fit()).toEqual({ lines: 1, overflow: 0, outside: 0 })

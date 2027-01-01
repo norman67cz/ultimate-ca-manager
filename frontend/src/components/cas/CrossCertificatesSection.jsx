@@ -4,6 +4,8 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { ApprovalSent } from '../approvals/ApprovalSent'
+import { heldBy } from '../approvals/held'
 import { Icon } from '../atelier/Icon'
 import { AtelierDialog } from '../atelier/AtelierDialog'
 import { IconBtn } from '../atelier/Btn'
@@ -17,8 +19,11 @@ import { certificateFileToPem, commonNameOf, crossStateOf } from '../../lib/cros
 import { signingCas, withLevels } from '../../lib/caSelection'
 import { sanitizeDownloadName } from '../../lib/filename'
 import { reportFailure } from '../../lib/cabfReport'
+import { useCaRevocation } from '../../hooks/useCaRevocation'
+import { RevokeDialog } from '../../pages/certificates/dialogs/RevokeDialog'
+import { showWarnings } from '../../lib/notices'
 
-const STATE_TONE = { revoked: 'bad', expired: 'bad', notYetValid: 'warn' }
+const STATE_TONE = { revoked: 'bad', expired: 'bad', notYetValid: 'warn', caRevoked: 'warn', keyCompromised: 'bad' }
 
 function AttachModal({ open, onClose, ca, onDone }) {
   const { t } = useTranslation()
@@ -34,7 +39,7 @@ function AttachModal({ open, onClose, ca, onDone }) {
     try {
       const certificate = file ? await certificateFileToPem(file) : pem.trim()
       const res = await casService.attachCrossCertificate(ca.id, certificate, { served })
-      for (const w of extractData(res)?.warnings || []) showWarning(w)
+      showWarnings(extractData(res)?.warnings || [], showWarning)
       showSuccess(t('crossCerts.attached'))
       setPem(''); setFile(null); setServed(false)
       onDone()
@@ -85,6 +90,7 @@ function CrossSignModal({ open, onClose, ca, onDone }) {
   const [validityDays, setValidityDays] = useState('')
   const [pathLength, setPathLength] = useState('')
   const [busy, setBusy] = useState(false)
+  const [held, setHeld] = useState(null)
 
   useEffect(() => {
     if (!open) return undefined
@@ -109,7 +115,8 @@ function CrossSignModal({ open, onClose, ca, onDone }) {
         validityDays: validityDays ? Number(validityDays) : undefined,
         pathLength: pathLength === '' ? undefined : Number(pathLength),
       })
-      for (const w of extractData(res)?.warnings || []) showWarning(w)
+      if (heldBy(res)) { setHeld(heldBy(res)); return }
+      showWarnings(extractData(res)?.warnings || [], showWarning)
       showSuccess(t('crossCerts.signed'))
       onDone()
       onClose()
@@ -121,6 +128,14 @@ function CrossSignModal({ open, onClose, ca, onDone }) {
   }
 
   if (!open) return null
+  if (held) {
+    const done = () => { setHeld(null); onClose() }
+    return (
+      <AtelierDialog title={t('crossCerts.signTitle')} size="narrow" onClose={done} testId="cross-sign-dialog">
+        <ApprovalSent held={held} name={ca.name || ca.common_name} copy="cross" onClose={done} />
+      </AtelierDialog>
+    )
+  }
   return (
     <AtelierDialog title={t('crossCerts.signTitle')} size="narrow" onClose={() => !busy && onClose()} testId="cross-sign-dialog">
       <form onSubmit={submit}>
@@ -155,12 +170,35 @@ function CrossSignModal({ open, onClose, ca, onDone }) {
   )
 }
 
+/** Detaching a cross-certificate still accepted: it changes nothing for the clients, revoking it does. */
+function DetachDialog({ row, onClose, onDetach, onRevoke }) {
+  const { t } = useTranslation()
+  const issuer = commonNameOf(row.issuer)
+  return (
+    <AtelierDialog title={t('crossCerts.detachTitle')} size="narrow" onClose={onClose} testId="cross-detach-dialog">
+      <div className="notice warn"><Icon name="warning" />
+        <div className="notice-lines">
+          <p>{t('crossCerts.detachStillValid', { issuer, date: formatDate(row.valid_to, { time: false }) })}</p>
+          <p>{t(row.issuer_held ? 'crossCerts.detachRevokeFirst' : 'crossCerts.detachRevokeOutside', { issuer })}</p>
+        </div>
+      </div>
+      <div className="modal-actions">
+        <button type="button" className="btn" onClick={onClose}>{t('common.cancel')}</button>
+        <button type="button" className="btn" data-write="" onClick={onDetach}>{t('crossCerts.detachOnly')}</button>
+        {row.issuer_held && <button type="button" className="btn danger" data-write="" onClick={onRevoke}>{t('common.revoke')}</button>}
+      </div>
+    </AtelierDialog>
+  )
+}
+
 export function CrossCertificatesSection({ ca, canWrite }) {
   const { t } = useTranslation()
   const { showSuccess, showError, showConfirm } = useNotification()
   const [rows, setRows] = useState(null)
   const [attachOpen, setAttachOpen] = useState(false)
   const [signOpen, setSignOpen] = useState(false)
+  const [detaching, setDetaching] = useState(null)
+  const [revoking, setRevoking] = useState(null)
 
   const load = useCallback(async () => {
     try {
@@ -179,6 +217,7 @@ export function CrossCertificatesSection({ ca, canWrite }) {
     load()
     window.dispatchEvent(new CustomEvent('ucm:data-changed', { detail: { type: 'ca' } }))
   }
+  const { busy, submit } = useCaRevocation(changed)
 
   if (ca.pending || rows === null) return null
   if (rows.length === 0 && !canWrite) return null
@@ -203,10 +242,18 @@ export function CrossCertificatesSection({ ca, canWrite }) {
   }
 
   const detach = async (row) => {
+    if (!row.revoked && !row.expired) {
+      setDetaching(row)
+      return
+    }
     const confirmed = await showConfirm(t('crossCerts.detachConfirm', { issuer: commonNameOf(row.issuer) }), {
       title: t('crossCerts.detach'), variant: 'danger', confirmText: t('crossCerts.detach'),
     })
-    if (!confirmed) return
+    if (confirmed) await detachNow(row)
+  }
+
+  const detachNow = async (row) => {
+    setDetaching(null)
     try {
       await casService.detachCrossCertificate(ca.id, row.id)
       showSuccess(t('crossCerts.detached'))
@@ -214,6 +261,12 @@ export function CrossCertificatesSection({ ca, canWrite }) {
     } catch (err) {
       showError(err?.message || t('crossCerts.updateFailed'))
     }
+  }
+
+  const revoke = (reason) => {
+    const row = revoking
+    setRevoking(null)
+    submit(() => casService.revokeCrossCertificate(ca.id, row.id, { reason }), t('crossCerts.revoked'))
   }
 
   // A section of the side panel: the record list of the mockup, one row per cross-certificate
@@ -242,7 +295,10 @@ export function CrossCertificatesSection({ ca, canWrite }) {
                         <button type="button" className="btn" data-write="" onClick={() => toggleServed(row)} disabled={!row.served && !!state}>
                           {row.served ? t('crossCerts.stopServing') : t('crossCerts.serve')}
                         </button>
-                        <IconBtn icon="close" quiet write label={t('crossCerts.detach')} onClick={() => detach(row)} />
+                        {row.issuer_held && !row.revoked && !row.expired && (
+                          <button type="button" className="btn danger" data-write="" disabled={busy || undefined} onClick={() => setRevoking(row)}>{t('common.revoke')}</button>
+                        )}
+                        <IconBtn icon="unlink" quiet write label={t('crossCerts.detach')} onClick={() => detach(row)} />
                       </>
                     )}
                   </>
@@ -258,6 +314,13 @@ export function CrossCertificatesSection({ ca, canWrite }) {
           </div>
         )}
       </section>
+      {detaching && (
+        <DetachDialog row={detaching} onClose={() => setDetaching(null)} onDetach={() => detachNow(detaching)}
+          onRevoke={() => { setRevoking(detaching); setDetaching(null) }} />
+      )}
+      <RevokeDialog open={!!revoking} onClose={() => setRevoking(null)} onConfirm={revoke} allowHold={false} caCertificate
+        title={t('crossCerts.revokeTitle')} certificate={revoking && { name: ca.name || ca.common_name, caref: revoking.issuer_caref ?? undefined }}
+        warning={revoking ? t('crossCerts.revokeWarning', { issuer: commonNameOf(revoking.issuer) }) : undefined} />
       {canWrite && <AttachModal open={attachOpen} onClose={() => setAttachOpen(false)} ca={ca} onDone={changed} />}
       {canWrite && <CrossSignModal open={signOpen} onClose={() => setSignOpen(false)} ca={ca} onDone={changed} />}
     </>

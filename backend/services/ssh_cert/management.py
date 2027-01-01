@@ -4,11 +4,21 @@ from sqlalchemy import or_, update
 from sqlalchemy.orm.attributes import set_committed_value
 
 from models import db
+from models.compromised_key import remember_if_compromised
 from models.ssh import SSHCertificateAuthority, SSHCertificate
 from services.ssh_ca_service import SSHCAService
 from utils.datetime_utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+
+def tombstone_of(cert):
+    """The KRL line of a revoked certificate whose row goes: the KRL does not change."""
+    from models.ssh import SSHRevocationTombstone
+    from services.ssh_krl_service import _revocation_line
+    return SSHRevocationTombstone(
+        ssh_ca_id=cert.ssh_ca_id, serial=cert.serial or 0, key_id=cert.key_id, line=_revocation_line(cert),
+        revoked_at=cert.revoked_at, revoke_reason=cert.revoke_reason, deleted_at=utc_now())
 
 
 class SSHCertificateManagementMixin:
@@ -40,6 +50,7 @@ class SSHCertificateManagementMixin:
             raise ValueError("Certificate is already revoked")
         for name, value in (('revoked', True), ('revoked_at', now), ('revoke_reason', reason)):
             set_committed_value(cert, name, value)
+        remember_if_compromised(cert)
         # The KRL revokes a non-zero serial, and the key ID of a serial 0 certificate under its CA
         # (ssh-keygen -k): every certificate it revokes is revoked; `revoked_with` names only those
         # this revocation turned from valid to revoked, `revoked_through` the KRL entry of each
@@ -97,14 +108,10 @@ class SSHCertificateManagementMixin:
 
         cert_name = cert.key_id
         try:
-            from models.ssh import SSHHost, SSHRevocationTombstone
+            from models.ssh import SSHHost
             SSHHost.query.filter_by(certificate_id=cert.id).update({'certificate_id': None})
             if cert.revoked and cert.no_expiry:  # its KRL line stays: the KRL does not change
-                from services.ssh_krl_service import _revocation_line
-                db.session.add(SSHRevocationTombstone(
-                    ssh_ca_id=cert.ssh_ca_id, serial=cert.serial or 0, key_id=cert.key_id,
-                    line=_revocation_line(cert), revoked_at=cert.revoked_at,
-                    revoke_reason=cert.revoke_reason, deleted_at=utc_now()))
+                db.session.add(tombstone_of(cert))
             db.session.delete(cert)
             db.session.commit()
         except Exception as e:

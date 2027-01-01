@@ -19,6 +19,8 @@ import { certificatesService, deployService, settingsService } from '../../servi
 import { isConnectionTestFailure, testFailureReason } from '../../services/connectionTest'
 import { usePermission } from '../../hooks'
 import { autoRenewalCoverage } from '../../lib/autoRenewalCoverage'
+import { MAX_OLD_DAYS, oldChoiceBody, oldChoiceOf, oldDaysValid } from '../../lib/previousVersions'
+import { OldCertificateChoice } from '../../pages/certificates/previous/OldCertificateChoice'
 import { fetchChainVariants } from '../../lib/crossCertificates'
 import { useFipsMode } from '../../lib/policyAlgorithms'
 import { serverMs } from '../../lib/serverTime'
@@ -45,7 +47,7 @@ function retryIn(at, now = Date.now()) {
   return minutes > 0 ? `${minutes}m ${String(seconds % 60).padStart(2, '0')}s` : `${seconds}s`
 }
 
-export default function DeployWizard({ certificate = null, resume = {}, onResume, onClose, onFinish, onAutoRenewalChanged }) {
+export default function DeployWizard({ certificate = null, resume = {}, onResume, onClose, onFinish }) {
   const { t } = useTranslation()
   const { hasPermission } = usePermission()
   const fips = useFipsMode()
@@ -84,6 +86,7 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
   const [pinnedAtDelivery, setPinnedAtDelivery] = useState(null)
   const [renewal, setRenewal] = useState(null)
   const [enableRenewal, setEnableRenewal] = useState(false)
+  const [old, setOld] = useState(null)
 
   const target = targets.find((x) => sameId(x.id, targetId)) || null
   const isHttp = target?.kind === 'http'
@@ -329,7 +332,7 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
     setRenewal(null)
     setEnableRenewal(false)
     settingsService.getAutoRenewalSettings()
-      .then((res) => { if (!off) setRenewal({ settings: dataOf(res) || {} }) })
+      .then((res) => { if (!off) { setRenewal({ settings: dataOf(res) || {} }); setOld(oldChoiceOf(dataOf(res))) } })
       .catch((e) => { if (!off) setRenewal({ settings: null, message: e?.message || '' }) })
     return () => { off = true }
   }, [step])
@@ -349,14 +352,16 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
   const coverage = renewal ? autoRenewalCoverage(cert, renewal.settings) : null
   const offerRenewal = coverage?.reason === 'disabled' && hasPermission('write:settings')
 
-  const finish = () => run(async () => {
+  const oldInvalid = old?.policy === 'after_days' && !oldDaysValid(old.days)
+  const finish = () => (offerRenewal && enableRenewal && oldInvalid ? undefined : run(async () => {
     if (offerRenewal && enableRenewal) {
-      // A global setting: only `enabled` is sent, every other key stays as stored
-      await settingsService.updateAutoRenewalSettings({ enabled: true })
-      onAutoRenewalChanged?.()
+      // Global settings: only `enabled`, and the fate of the old certificates when changed here, are sent
+      const stored = oldChoiceOf(renewal.settings)
+      const changed = old && (old.policy !== stored.policy || (old.policy === 'after_days' && Number(old.days) !== stored.days))
+      await settingsService.updateAutoRenewalSettings({ enabled: true, ...(changed && oldChoiceBody(old)) })
     }
     onFinish?.()
-  })
+  }))
 
   // ── Bodies ──
   const targetLabel = (x) => {
@@ -501,7 +506,7 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
         <p>
           {renewalText()}
           {coverage.reason === 'source_excluded' && (
-            <>{' '}<TextLink to="/settings?tab=autoRenewal" onClick={close}>{t(`${P}renewalSettings`)}</TextLink></>
+            <>{' '}<TextLink to="/deployment?tab=renewal" onClick={close}>{t(`${P}renewalSettings`)}</TextLink></>
           )}
         </p>
       )}
@@ -514,6 +519,10 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
           </label>
           <small id="deploy-wizard-enable-renewal-hint">{t(`${P}enableRenewalHint`)}</small>
         </div>
+      )}
+      {offerRenewal && enableRenewal && old && (
+        <OldCertificateChoice id="deploy-wizard-old" value={old} onChange={setOld} disabled={busy} t={t}
+          error={oldInvalid ? t('previousVersions.choice.daysInvalid', { max: MAX_OLD_DAYS }) : ''} />
       )}
     </div>
   )
@@ -540,6 +549,16 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
   const bodies = [renderTarget, renderAccess, renderFiles, renderSend]
   const nexts = [nextTarget, nextAccess, nextFiles]
   const filesPending = step === 2 && pair && checkedPair !== pair
+  const changed = step === 2 && binding && Object.keys(changedBindingFields(bindingPayload(form, { httpTarget: isHttp, editing: binding }), binding)).length > 0
+  const nextAct = [
+    mode === 'new' ? (createdTargetId ? 'saveTarget' : 'createTarget') : undefined,
+    'test',
+    !binding ? 'queue' : changed ? 'saveDeliver' : undefined,
+  ][step]
+  // A delivery still waiting, or failed, is not a finished deployment
+  const finishAct = offerRenewal && enableRenewal ? 'enableRenewal'
+    : queuedNone || last?.status === 'delivered' ? undefined
+      : last?.status === 'failed' || last?.last_error ? 'closeFailed' : 'closeWaiting'
 
   return (
     <>
@@ -548,8 +567,8 @@ export default function DeployWizard({ certificate = null, resume = {}, onResume
         onGo={(i) => goTo(i)} onClose={close} titleId="deploy-wizard-step-title" intro={ready ? intro : undefined}
         carried={carried} carriedTone="success" error={error} errorId="deploy-wizard-error"
         problem={verdictBody} problemKeys={[verdict]} problemTestId="deploy-wizard-problem"
-        onPrevious={() => goTo(step - 1)} onNext={nexts[step]} nextId="deploy-wizard-next" nextDisabled={!ready || Boolean(filesPending)}
-        onFinish={finish} finishId="deploy-wizard-finish" finishWrite={offerRenewal && enableRenewal}>
+        onPrevious={() => goTo(step - 1)} onNext={nexts[step]} nextAct={nextAct} nextId="deploy-wizard-next" nextDisabled={!ready || Boolean(filesPending)}
+        onFinish={finish} finishId="deploy-wizard-finish" finishAct={finishAct} finishWrite={offerRenewal && enableRenewal}>
         {ready ? bodies[step]() : <p className="small muted" role="status">{t('common.loading')}</p>}
       </WizardDialog>
       <CertificatePickerModal isOpen={pickerOpen} onClose={() => setPickerOpen(false)} onSelect={pickCertificate}

@@ -19,9 +19,9 @@ from services import compliance_signer
 from services.hsm import HsmService, key_binding
 from utils.process_lock import LockBusyError
 from services.hsm.base_provider import (
-    HsmError, HsmKeyExistsError, HsmConnectionError, HsmOperationError, HsmConfigError, HsmSecretUnreadable)
+    HsmError, HsmKeyExistsError, HsmConfigError, HsmSecretUnreadable, call_seconds_error)
 from models import db
-from models.hsm import HsmProvider, HsmKey
+from models.hsm import TARGET_DEFAULTS, HsmProvider, HsmKey
 from services.audit_service import AuditService
 import logging
 
@@ -100,6 +100,8 @@ def create_provider():
     
     if not isinstance(config, dict):
         return error_response('Config must be an object', 400)
+    if timeout_error := call_seconds_error(config):
+        return error_response(timeout_error, 400)
 
     if cert_error:
         return error_response(cert_error, 400)
@@ -187,9 +189,10 @@ def _hsm_retarget_error(provider, config):
 
 
 def _hsm_targets(provider, existing, config):
-    current = {k: existing.get(k) for k in _HSM_TARGET_FIELDS.get(provider.type, ())}
-    # The config is replaced whole: a target left out is a target cleared
-    return current, {k: config.get(k) for k in current}
+    # The config is replaced whole: a target left out is a target cleared, or its default
+    defaults = TARGET_DEFAULTS.get(provider.type, {})
+    return tuple({k: defaults.get(k) if values.get(k) in (None, '') else values[k]
+                  for k in _HSM_TARGET_FIELDS.get(provider.type, ())} for values in (existing, config))
 
 
 def _hsm_target_moved(provider, config):
@@ -233,6 +236,8 @@ def update_provider(provider_id):
     
     if config is not None and not isinstance(config, dict):
         return error_response('Config must be an object', 400)
+    if timeout_error := call_seconds_error(config):
+        return error_response(timeout_error, 400)
     err = _hsm_retarget_error(provider, config)
     if err:
         return err
@@ -347,20 +352,35 @@ def delete_provider(provider_id):
 @bp.route('/api/v2/hsm/providers/<int:provider_id>/test', methods=['POST'])
 @require_auth(['write:hsm'])
 def test_provider(provider_id):
-    """Test connection to an HSM provider"""
+    """Test connection to an HSM provider; a suspended one is not asked (retry does)"""
+    return _tested(provider_id, 'hsm_provider_tested', 'HSM test', retry=False)
+
+
+@bp.route('/api/v2/hsm/providers/<int:provider_id>/retry', methods=['POST'])
+@require_auth(['write:hsm'])
+def retry_provider(provider_id):
+    """
+    One login attempt on a provider suspended after a refused PIN
+
+    The module counts it: most lock, or erase their keys, after a few refusals.
+    """
+    return _tested(provider_id, 'hsm_provider_retried', 'HSM retry', retry=True)
+
+
+def _tested(provider_id, action, what, retry):
     provider = HsmService.get_provider(provider_id)
     if not provider:
         return error_response('Provider not found', 404)
     
     try:
-        result = HsmService.test_provider(provider_id)
+        result = HsmService.test_provider(provider_id, retry=retry)
         
         AuditService.log_action(
-            action='hsm_provider_tested',
+            action=action,
             resource_type='hsm_provider',
             resource_id=provider_id,
             resource_name=provider.name,
-            details=f"HSM test: {'success' if result.get('success') else 'failed'}",
+            details=f"{what}: {'success' if result.get('success') else 'failed'}",
             success=result.get('success', False),
             user_id=_audit_user()[0],
             username=_audit_user()[1],

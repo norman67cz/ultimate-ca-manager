@@ -160,29 +160,45 @@ describe('LoginPage form', () => {
   })
 
   it.each([
-    ['TimeoutError', 'auth.securityKeyTimeout'],
-    ['AbortError', 'auth.securityKeyInterrupted'],
-    ['NotAllowedError', 'auth.securityKeyNotCompleted'],
-  ])('reports %s on key login and allows another attempt', async (name, message) => {
+    ['TimeoutError'],
+    ['AbortError'],
+    ['NotAllowedError'],
+  ])('shows the common key refusal after %s and allows a deliberate retry', async (name) => {
     s.authenticateWebAuthn.mockRejectedValueOnce(new DOMException('browser message', name))
     renderLogin()
     fireEvent.change(await screen.findByLabelText('auth.page.username'), { target: { value: 'alice' } })
-    fireEvent.click(screen.getByText('auth.page.keyButton'))
-    await waitFor(() => expect(s.showInfo).toHaveBeenCalledWith(message))
+    const button = screen.getByText('auth.page.keyButton').closest('button')
+    fireEvent.click(button)
+    const refusal = document.getElementById('login-key-error')
+    await waitFor(() => expect(refusal.textContent).toBe('auth.page.keyRefused|alice'))
+    expect(refusal).toHaveAttribute('aria-live', 'assertive')
+    expect(button).toHaveAttribute('aria-describedby', 'login-key-error')
+    expect(refusal).not.toHaveTextContent('browser message')
+    expect(s.showInfo).not.toHaveBeenCalled()
+    expect(s.authenticateWebAuthn).toHaveBeenCalledTimes(1)
     expect(s.login).not.toHaveBeenCalled()
+
     const user = { user: { username: 'alice' } }
     s.authenticateWebAuthn.mockResolvedValueOnce(user)
-    fireEvent.click(screen.getByText('auth.page.keyButton'))
+    fireEvent.click(button)
     await waitFor(() => expect(s.login).toHaveBeenCalledWith('alice', null, user))
+    expect(s.authenticateWebAuthn).toHaveBeenCalledTimes(2)
+    expect(s.login).toHaveBeenCalledTimes(1)
   })
 
-  it('does not describe a server refusal containing "aborted" as user cancellation', async () => {
+  it('shows the common key refusal for an HTTP 401 containing "aborted", without treating it as cancellation', async () => {
     s.authenticateWebAuthn.mockRejectedValue(Object.assign(new Error('Verification aborted by server'), { status: 401 }))
     renderLogin()
     fireEvent.change(await screen.findByLabelText('auth.page.username'), { target: { value: 'alice' } })
-    fireEvent.click(screen.getByText('auth.page.keyButton'))
-    expect(await findAlert()).toHaveTextContent('Verification aborted by server')
+    const button = screen.getByText('auth.page.keyButton').closest('button')
+    fireEvent.click(button)
+    const refusal = document.getElementById('login-key-error')
+    await waitFor(() => expect(refusal.textContent).toBe('auth.page.keyRefused|alice'))
+    expect(refusal).toHaveAttribute('aria-live', 'assertive')
+    expect(button).toHaveAttribute('aria-describedby', 'login-key-error')
+    expect(refusal).not.toHaveTextContent('Verification aborted by server')
     expect(s.showInfo).not.toHaveBeenCalled()
+    expect(s.authenticateWebAuthn).toHaveBeenCalledTimes(1)
     expect(s.login).not.toHaveBeenCalled()
   })
 

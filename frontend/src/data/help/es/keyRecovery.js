@@ -11,7 +11,7 @@ export default {
           { label: 'Aprobación (cuatro ojos)', text: 'Un administrador revisa y aprueba; con el control dual activado (por defecto), el solicitante no puede aprobar su propia solicitud' },
           { label: 'Descarga', text: 'Una vez aprobada, la clave se entrega como un paquete PKCS#12 protegido con contraseña' },
           { label: 'Expiración (v3.12)', text: 'Una aprobación vale durante el tiempo fijado en Configuración › Seguridad (siete días por defecto). Pasado ese plazo, la solicitud queda Expirada y la clave no se entrega, ni siquiera a un administrador: abra una nueva solicitud' },
-          { label: 'Certificado sustituido (v2.251)', text: 'La aprobación y la recuperación responden 410 salvo que el certificado de la solicitud siga siendo aquel sobre el que se abrió. Una restauración que reemplaza cancela las solicitudes abiertas sobre los certificados que elimina' },
+          { label: 'Certificado sustituido (v2.251)', text: 'Una solicitud abre una sola clave: cuando el certificado se renueva entretanto, sigue entregando la clave para la que se hizo. Una restauración que reemplaza cancela las solicitudes abiertas sobre los certificados que elimina' },
         ]
       },
       {
@@ -52,9 +52,11 @@ Una vez aprobada, la clave archivada se entrega como un paquete **PKCS#12 proteg
 
 Una aprobación vale por un tiempo limitado, siete días por defecto. Pasado ese plazo, la solicitud queda **Expirada** y la clave no se entrega, ni siquiera a un administrador: abra una nueva solicitud sobre el certificado.
 
+Una solicitud abre una sola clave: cuando el certificado se renueva entretanto, sigue entregando la clave para la que se hizo.
+
 ## La cola
 
-La página lista las solicitudes **por aprobar** (con el control dual activado, **por aprobar por otro administrador**) y después las claves **por recuperar**, cada una con la fecha en que expira su aprobación; las solicitudes cerradas (recuperadas, expiradas, rechazadas, canceladas) quedan plegadas bajo **Tramitadas recientemente**. Una fila ofrece solo lo que el servidor aceptaría de usted: **Aprobar…** y **Rechazar…** con admin:key_recovery, nunca la aprobación de su propia solicitud mientras el control dual esté activado; **Recuperar…** para el solicitante o un administrador de la recuperación de claves. Varias solicitudes pueden aprobarse o rechazarse a la vez: cada una se resuelve por turno; un solo mensaje indica cuándo han pasado todas; si no, el resultado las enumera una por una. Un rechazo exige un motivo de al menos cinco caracteres, una aprobación una nota opcional; ambos se conservan con la decisión. El nombre de un certificado abre la solicitud en el inspector, con sus secciones **Solicitud** y **Registro**.
+La página lista las solicitudes **por aprobar** (con el control dual activado, **por aprobar por otro administrador**) y después las claves **por recuperar**, cada una con la fecha en que expira su aprobación; las solicitudes cerradas (recuperadas, expiradas, rechazadas, canceladas) quedan plegadas bajo **Tramitadas recientemente**. Una fila ofrece solo lo que el servidor aceptaría de usted: **Aprobar…** y **Rechazar…** con admin:key_recovery, nunca la aprobación de su propia solicitud mientras el control dual esté activado; **Recuperar…** para el solicitante o un administrador de la recuperación de claves. Varias solicitudes pueden aprobarse o rechazarse a la vez: cada una se resuelve por turno; un solo mensaje indica cuándo han pasado todas; si no, el resultado las enumera una por una. Un rechazo exige un motivo de al menos cinco caracteres, una aprobación una nota opcional; ambos se conservan con la decisión. El nombre de un certificado abre la solicitud en el panel de detalle, con sus secciones **Solicitud** y **Registro**.
 
 ## Requisitos
 

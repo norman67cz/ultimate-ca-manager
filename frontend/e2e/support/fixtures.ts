@@ -1,4 +1,4 @@
-import { test as base, expect, type Browser, type Page, type TestInfo } from '@playwright/test'
+import { test as base, expect, type Browser, type BrowserContext, type Page, type TestInfo } from '@playwright/test'
 import { Api, ADMIN_USER, ADMIN_PASSWORD, dismissSupportCard } from './api'
 
 export * from './api'
@@ -19,6 +19,7 @@ export const test = base.extend<Fixtures>({
     await forceEnglish(page)
     await use(page)
     await dumpOnFailure(page, testInfo)
+    await releaseRoutes(page.context())
   },
   signIn: async ({ browser }, use, testInfo) => {
     const opened: Awaited<ReturnType<Browser['newContext']>>[] = []
@@ -33,6 +34,7 @@ export const test = base.extend<Fixtures>({
     })
     for (const context of opened) {
       for (const page of context.pages()) await dumpOnFailure(page, testInfo)
+      await releaseRoutes(context)
       await context.close()
     }
   },
@@ -57,6 +59,14 @@ async function dumpOnFailure(page: Page, testInfo: TestInfo) {
   console.log(`--- page at failure (${page.url()})\n` + await page.locator('body').ariaSnapshot().catch(e => String(e)))
 }
 
+// A request the console sends as the test ends (its polling) finds the context closing under its
+// route handler ("Response has been disposed"): the routes leave before the context does
+async function releaseRoutes(context: BrowserContext) {
+  for (const page of context.pages()) await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {})
+  // A test may have closed its context itself: nothing is left to release
+  await context.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {})
+}
+
 // English unless a test chooses otherwise; the choice is kept across reloads
 async function forceEnglish(page: Page) {
   await page.addInitScript(() => {
@@ -64,19 +74,21 @@ async function forceEnglish(page: Page) {
   })
 }
 
+/** The messages of the other tests (a CA created) pass over the bottom of the page: kept out of the way, once it is open. */
+export const quietMessages = (page: Page) => page.addStyleTag({ content: '#toast { display: none !important }' })
+
 /** Opens `path` and waits for its page heading. */
 export async function open(page: Page, path: string) {
   await page.goto(path)
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
 }
 
-/** Settings: each section loads when it comes into view; scrolls the page through until all of them have. */
-export async function showEverySection(page: Page) {
-  const view = page.locator('#view-scroll')
-  await expect.poll(() => view.evaluate((el) => {
-    const end = el.scrollTop + el.clientHeight >= el.scrollHeight - 1
-    el.scrollTop = end ? 0 : el.scrollTop + el.clientHeight
-    return el.querySelectorAll('.settings-section > .settings-body > .sk-panel').length
-  }), { timeout: 30_000, intervals: [150] }).toBe(0)
-  await view.evaluate((el) => { el.scrollTop = 0 })
+/** The sections of the settings, in the order of their menu: one per screen. */
+export const SETTINGS_SECTIONS = ['general', 'appearance', 'https', 'security', 'sso', 'email', 'webhooks', 'audit', 'ct', 'backup', 'scheduler', 'database', 'updates']
+
+/** Opens one of them and waits for its content. */
+export async function openSection(page: Page, id: string) {
+  await open(page, `/settings?tab=${id}`)
+  await expect(page.locator(`#set-sec-${id}`)).toBeVisible()
+  await expect(page.locator('.settings-body .sk-panel')).toHaveCount(0)
 }

@@ -34,16 +34,16 @@ test.describe('phone', () => {
       await page.goto(path)
       const head = page.locator('.page-head')
       await expect(head.locator('.btn.primary')).toBeVisible()
-      const more = head.locator('[data-action="page-actions"]')
+      const more = head.getByRole('button', { name: 'Other actions' })
       await expect(more).toBeVisible()
       await more.click()
-      await expect(page.getByRole('dialog').getByRole('button', { name, exact: true })).toBeVisible()
+      await expect(page.getByRole('menuitem', { name, exact: true })).toBeVisible()
     })
   }
 
   test('ACME EAB: the « require EAB » box stays on the page', async ({ page, api }) => {
     await page.goto('/acme?tab=eab')
-    const box = page.locator('label.eab-required')
+    const box = page.locator('.eab-required')
     await expect(box).toBeVisible()
     const b = await box.boundingBox()
     expect(b!.width).toBeGreaterThan(40)
@@ -52,7 +52,7 @@ test.describe('phone', () => {
 
   test('ACME client: the proxy card is no wider than the page, its URLs and lists whole', async ({ page, api }) => {
     await feedProxy(page)
-    await page.goto('/acme?tab=letsencrypt')
+    await page.goto('/acme-client?tab=proxy')
     const card = page.locator('#set-sec-proxy')
     await card.scrollIntoViewIfNeeded()
     await expect(card.locator('.acme-proxy')).toBeVisible()
@@ -101,6 +101,13 @@ test.describe('phone, PKI', () => {
       total: 20, counts: { manual_renewal_due: 16, ca_expiring: 4 },
       items: Array.from({ length: 10 }, (_, i) => ({ kind: 'ca_expiring', tier: 'critical', id: 900 + i, label: `CA ${i}`, due_at: null, href_hint: '/cas' })),
     } } }))
+    // The figure is drawn while the queue card, which says its own count, is hidden
+    await page.route('**/api/v2/auth/verify', async (route) => {
+      const response = await route.fetch()
+      const body = await response.json()
+      if (body?.data) body.data.preferences = { ...(body.data.preferences || {}), dashboard: { hidden: ['queue'] } }
+      await route.fulfill({ response, json: body })
+    })
     await page.goto('/')
     await expect(page.locator('.metric-strip [data-metric="queue"] small')).toContainText('critical')
     await expect(page.locator('.metric-strip .metric').first()).toBeVisible()
@@ -130,6 +137,10 @@ test.describe('desktop, PKI and protocols', () => {
     await createCA(api)
     await createCA(api)
     await page.goto('/')
+    // Folded until asked for
+    const unfold = page.locator('#card-unfold-hierarchy')
+    await expect(unfold.or(page.locator('#card-hierarchy'))).toBeVisible()
+    if (await unfold.count()) await unfold.click()
     const trees = page.locator('.hier-columns > .hier-tree')
     await expect(trees.nth(1)).toBeVisible()
     const gaps = await trees.evaluateAll((els) => {
@@ -146,15 +157,19 @@ test.describe('desktop, PKI and protocols', () => {
     expect(gaps.every((g) => g <= 16)).toBe(true)
   })
 
-  test('ACME: the filters rows have one height, with counters, without, or with the EAB setting', async ({ page, api }) => {
+  test('ACME: the row of views keeps its height and place, whatever the view', async ({ page, api }) => {
     expect(api).toBeTruthy()
     const heights: number[] = []
     for (const tab of ['accounts', 'history', 'eab']) {
       await page.goto(`/acme?tab=${tab}`)
-      const row = page.locator('.filters-row').first()
+      const row = page.locator('.page-views')
       await expect(row).toBeVisible()
-      heights.push(Math.round((await row.boundingBox())!.height))
+      // Once the state line is read and the tabs count
+      await expect(page.getByRole('region', { name: 'ACME server' })).toBeVisible()
+      const b = (await row.boundingBox())!
+      heights.push(Math.round(b.y), Math.round(b.height))
     }
-    expect(new Set(heights).size).toBe(1)
+    // One place and one height, three times
+    expect(heights).toEqual([...heights.slice(0, 2), ...heights.slice(0, 2), ...heights.slice(0, 2)])
   })
 })

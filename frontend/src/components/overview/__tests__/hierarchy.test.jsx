@@ -27,6 +27,9 @@ vi.mock('../../../hooks/useWebSocket', () => ({
 vi.mock('../../../hooks/usePermission', () => ({ usePermission: () => ({ hasPermission: () => true }) }))
 
 import { HierarchyCard } from '..'
+import { Icon } from '../../atelier/Icon'
+
+const drawing = (name) => render(<Icon name={name} />).container.firstChild.innerHTML
 
 // A loaded machine slows the first render past the default second
 configure({ asyncUtilTimeout: 5000 })
@@ -49,6 +52,21 @@ describe('hierarchy card states', () => {
   })
 })
 
+describe('what an authority does not publish', () => {
+  it('is a dash, not the crossed circle of a revocation', async () => {
+    api.getIssuance.mockResolvedValue({ data: { by_ca: [] } })
+    api.getAll.mockResolvedValue({ data: [
+      { id: 1, refid: 'a', descr: 'Quiet Root', status: 'Active', cdp_enabled: false },
+      { id: 2, refid: 'b', descr: 'Quiet Issuer', status: 'Active', parent_id: 1, cdp_enabled: false, ocsp_enabled: false },
+    ], meta: { total: 2 } })
+    render(<MemoryRouter><HierarchyCard /></MemoryRouter>)
+    await screen.findByText('Quiet Issuer')
+    const icons = [...document.querySelectorAll('.hier-meta .icon')].map((i) => i.innerHTML)
+    expect(icons).not.toContain(drawing('block'))
+    expect(icons.filter((i) => i === drawing('none'))).toHaveLength(3)
+  })
+})
+
 describe('hierarchy card bounds', () => {
   const ca = (id, parent) => ({ id, refid: `r${id}`, descr: `Authority ${id}`, parent_id: parent ?? null, cdp_enabled: id % 2 === 0, ocsp_enabled: false })
 
@@ -63,10 +81,21 @@ describe('hierarchy card bounds', () => {
     expect(document.querySelectorAll('a[href^="/cas/"]')).toHaveLength(10)
     expect([...document.querySelectorAll('a[href="/cas"]')].map((a) => a.textContent.trim())).toEqual(['Explorer'])
     const sub = document.querySelector('#card-hierarchy .panel-heading p').textContent
-    expect(sub).toContain('139 autorités sous 45 racines.')
-    expect(sub).toContain('10 autorités affichées sur 139')
+    // Under the title, only that the tree is not whole; the rest is in the help
+    expect(sub).toMatch(/^10 autorités affichées sur 139/)
+    expect(document.getElementById('card-hierarchy-help').textContent).toContain('139 autorités sous 45 racines.')
     // A node whose children were cut says how many are below
     expect(document.querySelectorAll('[data-hidden-below]').length).toBeGreaterThan(0)
+  })
+
+  it('an offline root has one state: Offline, not Active too', async () => {
+    api.getIssuance.mockResolvedValue({ data: { by_ca: [] } })
+    api.getAll.mockResolvedValue({ data: [{ ...ca(1), offline: true, status: 'Active' }], meta: { total: 1 } })
+    render(<MemoryRouter><HierarchyCard /></MemoryRouter>)
+    const head = (await screen.findByText('Authority 1')).closest('.hier-card')
+    expect(head.querySelector('.badge.muted')).not.toBeNull()
+    expect(head.querySelectorAll('.hier-head .sr-only')).toHaveLength(0)
+    expect([...head.querySelectorAll('svg')].filter((x) => x.closest('.hier-meta')?.textContent.includes(head.querySelector('.badge').textContent))).toHaveLength(0)
   })
 
   it('a small hierarchy shows whole, nested under its root', async () => {
@@ -75,7 +104,7 @@ describe('hierarchy card bounds', () => {
     render(<MemoryRouter><HierarchyCard /></MemoryRouter>)
     await screen.findByText('Authority 1')
     expect(document.querySelectorAll('a[href^="/cas/"]')).toHaveLength(3)
-    expect(document.querySelector('#card-hierarchy .panel-heading p').textContent).not.toContain('affichées')
+    expect(document.querySelector('#card-hierarchy .panel-heading p')).toBeNull()
     expect(document.querySelector('[data-hidden-below]')).toBeNull()
     const tree = document.querySelector('.hier-tree')
     expect(tree.getAttribute('aria-label')).toBe('Branche Authority 1')

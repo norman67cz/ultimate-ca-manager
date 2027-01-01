@@ -106,7 +106,7 @@ class TestRenewCertificate:
     def test_success_calls_the_routine_with_the_scheduler_contract(self, app, svc, cert_id, monkeypatch):
         calls = []
         monkeypatch.setattr(svc, 'renew_certificate_in_place',
-                            lambda cert, **kw: calls.append((cert.id, kw)) or {'cert_id': cert.id})
+                            lambda cert, **kw: calls.append((cert.id, kw)) or {'cert_id': cert.id, 'revoked_versions': []})
         marker = object()
         with app.app_context():
             cert = db.session.get(Certificate, cert_id)
@@ -220,8 +220,7 @@ class TestConfig:
         monkeypatch.setattr(svc.AutoRenewalService, '_held_for_approval',
                             staticmethod(lambda cert, already_queued: None))
         monkeypatch.setattr(svc.AutoRenewalService, 'renew_certificate',
-                            staticmethod(lambda cert, regenerate_crl=True, known_serial=None: (True, cert.id)))
-        monkeypatch.setattr(svc.AutoRenewalService, '_publish_crls', staticmethod(lambda carefs: None))
+                            staticmethod(lambda cert, regenerate_crl=True, known_serial=None, **_kw: (True, cert.id)))
         sent = []
         monkeypatch.setattr('services.email_service.EmailService.send_email',
                             lambda **kw: sent.append(kw['to']))
@@ -259,6 +258,22 @@ class TestConfig:
             assert svc.AutoRenewalService.get_renewal_config()['notify_on_renewal'] is False
 
 
+def _mails(monkeypatch, refused=None, answer=(True, 'sent')):
+    """(recipient, subject, html, text) of each mail, through the signature send_email really has."""
+    from unittest.mock import create_autospec
+    from services.email_service import EmailService
+    sent = []
+
+    def send(recipients, subject, body_html, body_text=None, **_kw):
+        assert isinstance(recipients, list)
+        if refused in recipients:
+            raise RuntimeError('smtp down')
+        sent.extend((to, subject, body_html, body_text) for to in recipients)
+        return answer
+    monkeypatch.setattr(EmailService, 'send_email', staticmethod(create_autospec(EmailService.send_email, side_effect=send)))
+    return sent
+
+
 class TestNotifications:
 
     def _run(self, app, svc, monkeypatch, cert_id, *, flags):
@@ -270,10 +285,9 @@ class TestNotifications:
                             staticmethod(lambda stats: sent.append('failure')))
         monkeypatch.setattr(svc.AutoRenewalService, '_held_for_approval',
                             staticmethod(lambda cert, already_queued: None))
-        monkeypatch.setattr(svc.AutoRenewalService, '_publish_crls', staticmethod(lambda carefs: None))
         outcomes = iter([(True, cert_id), (False, 'nope')])
         monkeypatch.setattr(svc.AutoRenewalService, 'renew_certificate',
-                            staticmethod(lambda cert, regenerate_crl=True, known_serial=None: next(outcomes)))
+                            staticmethod(lambda cert, regenerate_crl=True, known_serial=None, **_kw: next(outcomes)))
         with app.app_context():
             cert = db.session.get(Certificate, cert_id)
             monkeypatch.setattr(svc.AutoRenewalService, 'get_certificates_for_renewal',
@@ -292,9 +306,9 @@ class TestNotifications:
 
     @pytest.mark.parametrize('raw', ['not json', '"admin@example.test"', '{"to": "a@example.test"}'])
     def test_malformed_recipients_send_nothing(self, app, svc, settings, monkeypatch, raw):
-        sent = []
-        monkeypatch.setattr('services.email_service.EmailService.send_email',
-                            lambda **kw: sent.append(kw['to']))
+        sent = _mails(monkeypatch)
+        # A failure falls back to the alert recipients, which another test may have saved
+        monkeypatch.setattr('services.notification.recipients.alert_recipients', lambda _kind: [])
         stats = {'renewed': 1, 'failed': 1, 'errors': [{'cert_id': 1, 'common_name': 'x', 'error': 'e'}]}
         with app.app_context():
             _set_raw('auto_renewal_notify_emails', raw)
@@ -303,17 +317,33 @@ class TestNotifications:
         assert sent == []
 
     def test_one_failing_recipient_does_not_stop_the_others(self, app, svc, settings, monkeypatch):
-        sent = []
-
-        def send(**kw):
-            if kw['to'] == 'bad@example.test':
-                raise RuntimeError('smtp down')
-            sent.append(kw['to'])
-        monkeypatch.setattr('services.email_service.EmailService.send_email', send)
+        sent = _mails(monkeypatch, refused='bad@example.test')
         with app.app_context():
             _set_raw('auto_renewal_notify_emails', '["bad@example.test", "ok@example.test"]')
             svc.AutoRenewalService._send_renewal_notification({'renewed': 1})
-        assert sent == ['ok@example.test']
+        assert [to for to, *_ in sent] == ['ok@example.test']
+
+    def test_each_recipient_is_told_what_was_renewed_and_what_failed(self, app, svc, settings, monkeypatch):
+        sent = _mails(monkeypatch)
+        stats = {'renewed': 2, 'failed': 1, 'errors': [{'cert_id': 7, 'common_name': '<b>web</b>', 'error': 'no & key'}]}
+        with app.app_context():
+            _set_raw('auto_renewal_notify_emails', '["a@example.test", "b@example.test"]')
+            svc.AutoRenewalService._send_renewal_notification(stats)
+            svc.AutoRenewalService._send_failure_notification(stats)
+        assert [(to, subject) for to, subject, *_ in sent] == [
+            (to, subject) for subject in ('UCM: 2 certificates auto-renewed', 'UCM: 1 certificate renewals FAILED')
+            for to in ('a@example.test', 'b@example.test')]
+        _, _, html, text = sent[-1]
+        assert '- <b>web</b> (ID: 7): no & key' in text
+        # A name is text in the HTML part, whatever it holds
+        assert '- &lt;b&gt;web&lt;/b&gt; (ID: 7): no &amp; key' in html and '<b>' not in html
+
+    def test_a_mail_that_is_not_sent_leaves_a_line_in_the_log(self, app, svc, settings, monkeypatch, caplog):
+        _mails(monkeypatch, answer=(False, 'SMTP is not configured or disabled'))
+        with app.app_context():
+            _set_raw('auto_renewal_notify_emails', '["a@example.test"]')
+            svc.AutoRenewalService._send_failure_notification({'failed': 1, 'errors': []})
+        assert 'SMTP is not configured or disabled' in caplog.text
 
 
 class TestPublishCrls:
@@ -351,18 +381,25 @@ class TestPublishCrls:
             return svc.AutoRenewalService.run_auto_renewal()
 
     def test_one_crl_after_a_batch_of_two(self, app, svc, settings, create_ca, monkeypatch, spy):
+        """Of the replaced certificates the setting revokes at once; those kept change no CRL."""
         from models.crl import CRLMetadata
         ca_id, _ = self._ca(app, create_ca, 'b5 cdp CA', True)
         ids = [_cert_row(app, ca_id, f'b5-cdp-{i}.example.test') for i in (1, 2)]
         try:
             with app.app_context():
                 before = CRLMetadata.query.filter_by(ca_id=ca_id).count()
+            assert self._batch(app, svc, monkeypatch, ids)['renewed'] == 2 and spy == []
+            with app.app_context():
+                _set_raw('renewal_old_certificate', 'now')
             stats = self._batch(app, svc, monkeypatch, ids)
             assert stats['renewed'] == 2, stats
             assert spy == [(ca_id, 'auto-renewal')]
             with app.app_context():
                 assert CRLMetadata.query.filter_by(ca_id=ca_id).count() == before + 1
         finally:
+            with app.app_context():
+                SystemConfig.query.filter_by(key='renewal_old_certificate').delete()
+                db.session.commit()
             _drop(app, *ids)
 
     def test_no_crl_for_a_ca_without_cdp(self, app, svc, settings, create_ca, monkeypatch, spy):
@@ -376,24 +413,22 @@ class TestPublishCrls:
             _drop(app, *ids)
 
     def test_a_failure_does_not_stop_the_others(self, app, svc, create_ca, monkeypatch):
+        from services.cert.versions import publish_crls
         from services.crl import CRLService
-        first, ref1 = self._ca(app, create_ca, 'b5 crl-fail CA', True)
-        second, ref2 = self._ca(app, create_ca, 'b5 crl-ok CA', True)
+        first, _ = self._ca(app, create_ca, 'b5 crl-fail CA', True)
+        second, _ = self._ca(app, create_ca, 'b5 crl-ok CA', True)
+        ids = [_cert_row(app, ca_id, f'b5-fail-{ca_id}.example.test') for ca_id in (first, second)]
         calls = []
 
         def generate(ca_id, validity_days=None, username='system'):
             calls.append(ca_id)
             if len(calls) == 1:
                 raise RuntimeError('HSM unavailable')
-        monkeypatch.setattr(CRLService, 'generate_crl', staticmethod(generate))
-        with app.app_context():
-            svc.AutoRenewalService._publish_crls({ref1, ref2, 'no-such-ca'})
-        assert sorted(calls) == sorted([first, second])
-
-    def test_empty_set_publishes_nothing(self, app, svc, monkeypatch):
-        from services.crl import CRLService
-        calls = []
-        monkeypatch.setattr(CRLService, 'generate_crl', staticmethod(lambda *a, **k: calls.append(a)))
-        with app.app_context():
-            svc.AutoRenewalService._publish_crls(set())
-        assert calls == []
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(CRLService, 'generate_crl', staticmethod(generate))
+                with app.app_context():
+                    publish_crls([*ids, 10 ** 9], 'auto-renewal')
+            assert calls == [first, second]
+        finally:
+            _drop(app, *ids)

@@ -7,7 +7,7 @@ export const skWidth = (i, base, spread) => `${base + ((i * 37) % spread)}%`
 /** A column's skeleton bar: { width } fixed, or { base, spread } varying from row to row. */
 export const barOf = (sk, i) => (sk?.base !== undefined ? skWidth(i, sk.base, sk.spread) : sk?.width)
 
-export const TONE_ICONS = { good: 'check', warn: 'clock', bad: 'warning', muted: 'block' }
+export const TONE_ICONS = { good: 'check', warn: 'clock', bad: 'warning', muted: 'none' }
 
 /**
  * The bottom dock keeps 210 to 450 px, never more than 60 % of the window height nor than `room`
@@ -50,10 +50,6 @@ export function listRoom(dock) {
 
 export const focusMainTitle = () => requestAnimationFrame(() => document.getElementById('main-title')?.focus())
 
-/** A jump to a settings section: the contents that follow the reading keep it marked until its scroll ends. */
-export const SECTION_JUMP = 'ucm:section-jump'
-export const holdSection = (id) => window.dispatchEvent(new CustomEvent(SECTION_JUMP, { detail: id }))
-
 /**
  * Scrolls to a settings section and gives its title the focus without moving the page again.
  * `quiet` (a link landing, no key pressed) keeps the focus without its keyboard outline until the title loses it.
@@ -61,7 +57,6 @@ export const holdSection = (id) => window.dispatchEvent(new CustomEvent(SECTION_
 export function jumpTo(id, { quiet = false } = {}) {
   const sec = document.getElementById(`set-sec-${id}`)
   if (!sec) return
-  holdSection(id)
   sec.scrollIntoView?.({ block: 'start' })
   const title = document.getElementById(`set-title-${id}`)
   if (!title) return

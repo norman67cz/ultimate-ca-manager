@@ -5,14 +5,17 @@
  * when the sections hold forms of their own (a form cannot nest one), a `<form>` otherwise.
  * SettingsView draws the whole form from data, as the mockup's settingsFields does.
  */
-import { Component, useEffect, useId, useRef, useState } from 'react'
+import { Component, useEffect, useId, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from './Icon'
 import { CodeValue } from './Detail'
-import { jumpTo, SECTION_JUMP } from './helpers'
+import { jumpTo } from './helpers'
 import { DurationField } from './DurationField'
 import { HelpTip, WithTip } from './HelpTip'
 import { hintAsTip } from './hintRule'
+import { HeadBar, useFocusKept } from './HeadBar'
+import { PendingLeave } from './LeaveQuestion'
+import { useSharedRun } from '../../hooks/useSaveParts'
 
 /** A field's error under it: the warning icon and the words, named by aria-describedby. */
 export function FieldError({ id, message }) {
@@ -203,114 +206,22 @@ const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: redu
 
 const plainClick = (e) => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
 
-// A section has begun once its top (less its scroll margin) is within a line of the top of the scroll area, as in the guide
-const READ_LINE = 34
-const BY_HAND = ['wheel', 'touchstart', 'keydown', 'pointerdown']
-// A jump ends at its scrollend, or once its scroll has paused this long (no scrollend, or a jump that moved nothing)
-const SETTLE_MS = 150
-const SETTLE_SCROLLEND_MS = 1000
-
-/** What scrolls the page: its scroll area when that scrolls, the document otherwise. */
-function scrollerOf(from) {
-  const view = from?.closest('.scroll-view')
-  const own = !!view && view.scrollHeight > view.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(view).overflowY)
-  return { view, own, box: own ? view : document.scrollingElement || document.documentElement }
-}
-
-const atFoot = (box) => box.scrollTop > 0 && box.scrollTop + box.clientHeight >= box.scrollHeight - 2
-
-/** The section being read: the last one begun, or the last of all once the page is scrolled to its foot. */
-function sectionAt(ids, from) {
-  const { view, own, box } = scrollerOf(from)
-  if (atFoot(box)) return ids[ids.length - 1]
-  const top = (own ? view.getBoundingClientRect().top : 0) + (parseFloat(getComputedStyle(box).scrollPaddingTop) || 0)
-  let at = ids[0]
-  for (const id of ids) {
-    const node = document.getElementById(`set-sec-${id}`)
-    if (!node) continue
-    if (node.getBoundingClientRect().top - (parseFloat(getComputedStyle(node).scrollMarginTop) || 0) > top + READ_LINE) break
-    at = id
-  }
-  return at
-}
+// Consecutive sections of one `group` (its title) together; those of no group in a run without a title
+const runsOf = (sections) => sections.reduce((runs, s) => {
+  const last = runs.at(-1)
+  if (last && last.title === s.group) last.items.push(s)
+  else runs.push({ title: s.group, items: [s] })
+  return runs
+}, [])
 
 /**
- * With `follow`, the section to mark: the section being read, measured once a frame on a scroll, a resize or a change of
- * the page's height, and only while `ref` is shown. A jump (holdSection) is held through its own scroll, and stays marked
- * after it until the next scroll. The address is not touched.
- */
-function useSectionInView(ref, sections, current, follow) {
-  const [shown, setShown] = useState(current)
-  const jump = useRef({ held: false, pinned: false, timer: 0 })
-  const last = useRef(current)
-  useEffect(() => {
-    if (last.current === current) return
-    last.current = current
-    jump.current.pinned = true
-    setShown(current)
-  }, [current])
-  const ids = sections.map((s) => s.id).join('\n')
-  useEffect(() => {
-    if (!follow) return undefined
-    const list = ids.split('\n')
-    const j = jump.current
-    const settle = 'onscrollend' in window ? SETTLE_SCROLLEND_MS : SETTLE_MS
-    let frame = 0
-    const release = () => { clearTimeout(j.timer); j.held = false }
-    // A jump over: a scroll the hold swallowed (scroll bar, reader) has moved the page off it, so the mark follows again
-    const settled = () => {
-      release()
-      if (!j.pinned || !ref.current?.offsetParent || atFoot(scrollerOf(ref.current).box)) return
-      if (sectionAt(list, ref.current) !== j.id) { j.pinned = false; later() }
-    }
-    const arm = () => { clearTimeout(j.timer); j.timer = setTimeout(settled, settle) }
-    const mark = () => {
-      frame = 0
-      if (j.held || j.pinned || !ref.current?.offsetParent) return
-      setShown(sectionAt(list, ref.current))
-    }
-    const later = () => { if (!frame) frame = requestAnimationFrame(mark) }
-    const ours = (e) => e.target === document || e.target === ref.current?.closest('.scroll-view')
-    const onJump = (e) => { j.held = true; j.pinned = true; j.id = e.detail; setShown(e.detail); arm() }
-    const onScroll = (e) => {
-      if (!ours(e)) return
-      if (j.held) { arm(); return }
-      j.pinned = false
-      later()
-    }
-    const onEnd = (e) => { if (ours(e) && j.held) settled() }
-    const onResize = () => { if (!j.held) later() }
-    const area = ref.current?.closest('.settings-layout')
-    const observer = typeof ResizeObserver === 'undefined' || !area ? null : new ResizeObserver(onResize)
-    observer?.observe(area)
-    window.addEventListener(SECTION_JUMP, onJump)
-    window.addEventListener('resize', onResize)
-    BY_HAND.forEach((n) => window.addEventListener(n, release, { capture: true, passive: true }))
-    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
-    document.addEventListener('scrollend', onEnd, { capture: true, passive: true })
-    return () => {
-      observer?.disconnect()
-      if (frame) cancelAnimationFrame(frame)
-      clearTimeout(j.timer)
-      window.removeEventListener(SECTION_JUMP, onJump)
-      window.removeEventListener('resize', onResize)
-      BY_HAND.forEach((n) => window.removeEventListener(n, release, { capture: true }))
-      document.removeEventListener('scroll', onScroll, { capture: true })
-      document.removeEventListener('scrollend', onEnd, { capture: true })
-    }
-  }, [follow, ids, ref])
-  return follow ? shown : current
-}
-
-/**
- * The table of contents: a link per section, marked « À corriger » or « Modifié »; `current` is the
- * shown one, or with `follow` the one being read as the page scrolls. `hrefFor` gives a link that opens
+ * The table of contents: a link per section, under its group's title when the sections name one (`group`), marked « À corriger » or « Modifié »; `current` is the
+ * shown one. `hrefFor` gives a link that opens
  * the section in a new tab (the mockup's anchor otherwise).
  */
-export function SettingsToc({ sections, flags = {}, current, label, onJump, hrefFor, follow = false }) {
+export function SettingsToc({ sections, flags = {}, current, label, onJump, hrefFor }) {
   const { t } = useTranslation()
   const ref = useRef(null)
-  const marked = useSectionInView(ref, sections, current, follow)
   // Sticky at the top of the scroll area, never taller than what it shows: its last entries stay reachable
   useEffect(() => {
     const toc = ref.current
@@ -330,49 +241,60 @@ export function SettingsToc({ sections, flags = {}, current, label, onJump, href
   const first = useRef(true)
   useEffect(() => {
     const toc = ref.current
-    const link = marked && toc?.querySelector(`[data-jump="${attrValue(marked)}"]`)
+    const link = current && toc?.querySelector(`[data-jump="${attrValue(current)}"]`)
     const instant = first.current
     first.current = false
     if (!link || !toc.clientHeight) return
-    const top = link.offsetTop
-    const bottom = top + link.offsetHeight
+    // The first entry of a group comes with the group's title
+    const start = link.closest('li')?.previousElementSibling ? link : link.closest('.toc-group') || link
+    const top = start.offsetTop
+    const bottom = link.offsetTop + link.offsetHeight
     const to = top < toc.scrollTop + TOC_MARGIN ? top - TOC_MARGIN
       : bottom > toc.scrollTop + toc.clientHeight - TOC_MARGIN ? bottom - toc.clientHeight + TOC_MARGIN : null
     if (to !== null) toc.scrollTo?.({ top: Math.max(0, to), behavior: instant || reducedMotion() ? 'auto' : 'smooth' })
-  }, [marked, sections.length])
+  }, [current, sections.length])
+  const list = (items, labelledBy) => (
+    <ul aria-labelledby={labelledBy}>
+      {items.map((s) => (
+        <li key={s.id}>
+          <a href={hrefFor ? hrefFor(s.id) : `#set-sec-${s.id}`} data-jump={s.id} aria-current={current === s.id ? 'true' : undefined}
+            onClick={(e) => {
+              if (!plainClick(e)) return
+              e.preventDefault()
+              jumpTo(s.id)
+              onJump?.(s.id)
+            }}>
+            <Icon name={s.icon} /><span>{s.label}</span>
+            {flags[s.id] === 'error' ? <span className="toc-flag bad"><Icon name="warning" />{t('sectioned.flagError')}</span>
+              : flags[s.id] === 'modified' ? <span className="toc-flag">{t('sectioned.flagModified')}</span> : null}
+          </a>
+        </li>
+      ))}
+    </ul>
+  )
+  const runs = runsOf(sections)
   return (
     <nav className="settings-toc" id="settings-toc" aria-label={label} ref={ref}>
-      <ul>
-        {sections.map((s) => (
-          <li key={s.id}>
-            <a href={hrefFor ? hrefFor(s.id) : `#set-sec-${s.id}`} data-jump={s.id} aria-current={marked === s.id ? 'true' : undefined}
-              onClick={(e) => {
-                if (!plainClick(e)) return
-                e.preventDefault()
-                jumpTo(s.id)
-                onJump?.(s.id)
-              }}>
-              <Icon name={s.icon} /><span>{s.label}</span>
-              {flags[s.id] === 'error' ? <span className="toc-flag bad"><Icon name="warning" />{t('sectioned.flagError')}</span>
-                : flags[s.id] === 'modified' ? <span className="toc-flag">{t('sectioned.flagModified')}</span> : null}
-            </a>
-          </li>
-        ))}
-      </ul>
+      {runs.some((r) => r.title) ? runs.map((r, i) => (
+        <div key={r.items[0].id} className={r.title ? 'toc-group' : 'toc-group untitled'}>
+          {r.title && <h2 className="toc-group-head" id={`toc-group-${i}`}>{r.title}</h2>}
+          {list(r.items, r.title ? `toc-group-${i}` : undefined)}
+        </div>
+      )) : list(sections)}
     </nav>
   )
 }
 
-/** The table of contents of a phone: `.field.settings-jump`, a select that jumps to the section (`follow`: as SettingsToc). */
-export function SettingsJump({ sections, current, onJump, follow = false }) {
+/** The table of contents of a phone: `.field.settings-jump`, a select that jumps to the section. */
+export function SettingsJump({ sections, current, onJump }) {
   const { t } = useTranslation()
-  const ref = useRef(null)
-  const marked = useSectionInView(ref, sections, current, follow)
+  const option = (s) => <option key={s.id} value={s.id}>{s.label}</option>
   return (
-    <div className="field settings-jump" ref={ref}>
+    <div className="field settings-jump">
       <label htmlFor="settings-jump">{t('sectioned.jumpLabel')}</label>
-      <select id="settings-jump" value={marked || sections[0]?.id || ''} onChange={(e) => { jumpTo(e.target.value); onJump?.(e.target.value) }}>
-        {sections.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+      <select id="settings-jump" value={current || sections[0]?.id || ''} onChange={(e) => { jumpTo(e.target.value); onJump?.(e.target.value) }}>
+        {runsOf(sections).map((r) => (r.title
+          ? <optgroup key={r.items[0].id} label={r.title}>{r.items.map(option)}</optgroup> : r.items.map(option)))}
       </select>
     </div>
   )
@@ -381,25 +303,23 @@ export function SettingsJump({ sections, current, onJump, follow = false }) {
 /**
  * The save bar (settingsState() and its buttons), then the polite announcement. Pending fields
  * are named by `pending` (labels), else counted (`count`, `sections`); `failed` names the sections
- * whose save the server refused. `submit` makes Enregistrer the submit of an enclosing form.
+ * whose save the server refused. `submit` makes Enregistrer the submit of the form of SettingsLayout, wherever the bar stands.
  * `head`: drawn in the page head, its state cut to two lines and given whole as the title.
  */
-export function SettingsSaveBar({ dirty, pending = [], count = 0, sections = [], failed = [], lastSaved, saving = false, disabled = false,
+export function SettingsSaveBar({ dirty, pending = [], count = 0, sections = [], failed = [], saving = false, disabled = false,
   onReset, onSave, submit = false, stateRef, announce = '', head = false }) {
   const { t } = useTranslation()
-  const saved = lastSaved && (lastSaved.by
-    ? t('sectioned.lastSavedBy', { date: lastSaved.at, user: lastSaved.by }) : t('sectioned.lastSaved', { date: lastSaved.at }))
   const [icon, lead, rest] = failed.length ? ['warning', t('sectioned.saveFailedTitle'), t('sectioned.saveFailedIn', { sections: failed.join(', ') })]
     : dirty ? ['warning', t('sectioned.pendingTitle'), pending.length
       ? t('sectioned.pendingFields', { fields: pending.join(', ') })
       : t('sectioned.pendingCount', { count, sections: sections.join(', ') })]
-      : ['check', '', saved ? `${t('sectioned.nothingPending')} ${saved}` : t('sectioned.nothingPending')]
+      : ['check', '', t('sectioned.nothingPending')]
   const bar = ['settings-savebar', dirty && 'dirty', head && 'in-head'].filter(Boolean).join(' ')
   // In the head the two buttons wrap as one, under the state when it lacks room beside them
   const buttons = (
     <>
       <button type="button" className="btn" id="settings-reset" data-action="settings-reset" disabled={!dirty || saving} onClick={onReset}>{t('sectioned.undo')}</button>
-      <button type={submit ? 'submit' : 'button'} className="btn primary" id="settings-save" data-write="" disabled={!dirty || saving || disabled}
+      <button type={submit ? 'submit' : 'button'} form={submit ? 'settings-form' : undefined} className="btn primary" id="settings-save" data-write="" disabled={!dirty || saving || disabled}
         onClick={submit ? undefined : onSave}>
         <Icon name="check" />{saving ? t('sectioned.saving') : t('common.save')}
       </button>
@@ -413,9 +333,16 @@ export function SettingsSaveBar({ dirty, pending = [], count = 0, sections = [],
         </p>
         {head ? <span className="settings-save-buttons">{buttons}</span> : buttons}
       </div>
-      <p className="sr-only" id="settings-announce" role="status" aria-live="polite">{announce}</p>
+      {announce !== null && <p className="sr-only" id="settings-announce" role="status" aria-live="polite">{announce}</p>}
     </>
   )
+}
+
+/** The save bar of a SettingsView: there while a change waits. Its announcement outlives it, in the view. */
+function PendingBar(bar) {
+  const root = useRef(null)
+  useFocusKept(root)
+  return <div className="head-bar" ref={root}><SettingsSaveBar dirty submit announce={null} {...bar} /></div>
 }
 
 /** The history of changes under the form: `section.panel.settings-history`, its records in `.panel-content`. */
@@ -459,31 +386,39 @@ export function SettingsLayout({ toc, history, onSubmit, onKeyDown, children }) 
  * @param {object} p.errors  field key -> message
  * @param {string[]} p.changed  keys of the fields changed against the saved values
  * @param {(key, value) => void} p.onChange
- * @param {() => void} p.onSave  the form's submit (Enregistrer)
+ * @param {() => Promise<boolean>} p.onSave  the form's submit (Enregistrer): whether it was saved
  * @param {() => void} p.onReset  Annuler les modifications
- * @param {{ at, by }} [p.lastSaved]
  * @param {string[]} [p.failed]  sections whose save failed
  * @param {string} [p.announce]  the polite announcement after a save or a refusal
  * @param {{ title, text, children }} [p.history]
  * @param {import('react').Ref} [p.stateRef]  takes the focus after a save or a reset
  * @param {string} [p.current]  the section shown (a link that names one); `onJump` hears each jump, to keep it in the address
  */
-export function SettingsView({ sections, values, errors = {}, changed = [], onChange, onSave, onReset, lastSaved, saving = false, failed = [], announce = '', history, stateRef, current, tocLabel, onJump }) {
+export function SettingsView({ sections, values, errors = {}, changed = [], onChange, onSave, onReset, saving = false, failed = [], announce = '', history, stateRef, current, tocLabel, onJump }) {
   const labelOf = Object.fromEntries([...sections.flatMap((s) => s.groups.flatMap((g) => g.fields)).map((f) => [f.key, f.label]), ...sections.flatMap((s) => s.extraKeys || [])])
   const flags = Object.fromEntries(sections.map((s) => {
     const keys = keysOf(s)
     return [s.id, keys.some((k) => errors[k]) || s.error ? 'error' : keys.some((k) => changed.includes(k)) ? 'modified' : '']
   }))
+  const names = changed.map((k) => labelOf[k] || k)
+  const save = useSharedRun(() => onSave?.())
   return (
     <SettingsLayout
       toc={<SettingsToc sections={sections} flags={flags} current={current} label={tocLabel} onJump={onJump} />}
       history={history && <SettingsHistory title={history.title} text={history.text}>{history.children}</SettingsHistory>}
-      onSubmit={() => onSave?.()}
+      onSubmit={save}
     >
       <SettingsJump sections={sections} current={current} onJump={onJump} />
       {sections.map((s) => <SettingsSection key={s.id} section={s} values={values} errors={errors} onChange={onChange} />)}
-      <SettingsSaveBar dirty={changed.length > 0} pending={changed.map((k) => labelOf[k] || k)} failed={failed} lastSaved={lastSaved}
-        saving={saving} onReset={onReset} submit stateRef={stateRef} announce={announce} />
+      <HeadBar>
+        {(head) => (changed.length > 0 || saving) && (
+          <PendingBar head={head} pending={names} failed={failed}
+            saving={saving} onReset={onReset} stateRef={stateRef} />
+        )}
+      </HeadBar>
+      <p className="sr-only" id="settings-announce" role="status" aria-live="polite">{announce}</p>
+      {/* While a save runs too: a field put back is about to be stored as it was sent */}
+      {(changed.length > 0 || saving) && <PendingLeave labels={names} onSave={onSave && save} onDiscard={onReset} />}
     </SettingsLayout>
   )
 }

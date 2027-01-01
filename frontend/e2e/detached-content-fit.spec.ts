@@ -146,12 +146,53 @@ test.describe('an authority window in a browser of 1000 px', () => {
 
   test('stays in one column while the window is narrow, whatever the browser', async ({ page, api }) => {
     const ca = await createCA(api)
+    // A sheet loaded apart may fail and is never asked again: the windows are drawn by the entry's alone
+    await page.route(/\/assets\/(?!index-)[^/]*\.css/, (route) => route.abort())
     const win = await openWindow(page, '/cas', 'ca', [ca.id], { x: 40, y: 40, w: 520, h: 600 })
     const side = win.getByTestId('ca-side')
     await expect(side.getByRole('heading', { name: 'Revocation' })).toBeVisible()
     await expect(win.locator('.float-body')).toHaveCSS('container-type', 'size')
     expect(await side.evaluate((el) => getComputedStyle(el).display)).toBe('block')
   })
+})
+
+for (const [title, failures] of [['once is drawn on a second try', 1], ['at each try says so in the window, the console kept', Infinity]] as const) {
+  test(`a window whose code fails to load ${title}`, async ({ page, api }) => {
+    const ca = await createCA(api)
+    const win = await openWindow(page, '/cas', 'ca', [ca.id], { x: 40, y: 40, w: 520, h: 600 })
+    let asked = 0
+    await page.route('**/assets/CAFloat-*.js', (route) => (asked++ < failures ? route.abort() : route.continue()))
+    let loads = 0
+    page.on('load', () => { loads += 1 })
+    await page.reload()
+    if (failures === 1) await expect(win.getByTestId('ca-side').getByRole('heading', { name: 'Revocation' })).toBeVisible()
+    else {
+      await expect(win.getByRole('alert')).toBeVisible()
+    }
+    await expect(page.locator('#main-title')).toBeVisible()
+    expect([asked, loads]).toEqual([2, 1])
+    if (failures === 1) return
+    // Its button reloads the page, the window back with its content
+    await page.unroute('**/assets/CAFloat-*.js')
+    await win.getByRole('alert').getByRole('button').click()
+    await expect(win.getByTestId('ca-side').getByRole('heading', { name: 'Revocation' })).toBeVisible()
+  })
+}
+
+test('a page whose code never loads ends on the error, it does not reload in a loop', async ({ page, api: _signedIn }) => {
+  await page.goto('/certificates')
+  await page.route('**/assets/CAsPage-*.js', (route) => route.abort())
+  let loads = 0
+  page.on('load', () => { loads += 1 })
+  await page.goto('/cas').catch(() => {}) // the console's own reload may cut it
+  await expect(page.getByText('Something went wrong')).toBeVisible()
+  await expect(page.getByText(/reconnect|Service is back/)).toHaveCount(0)
+  const settled = loads
+  await page.waitForTimeout(4000)
+  expect([settled <= 2, loads]).toEqual([true, settled])
+  await page.unroute('**/assets/CAsPage-*.js')
+  await page.getByRole('button', { name: 'Try Again' }).click()
+  await expect(page.locator('#main-title')).toBeVisible()
 })
 
 // Where the authority's sections stand: how many in each half of the panel, and the top of the first one of each half
@@ -199,25 +240,45 @@ test('an authority window goes to two columns past 760 px, its sections shared b
     const halves = await sectionHalves(side)
     expect(halves, `sections at ${w}`).toMatchObject({ total: 4, left: 2, right: 2 })
     expect(Math.abs(halves.tops[0]! - halves.tops[1]!), `tops at ${w}`).toBeLessThanOrEqual(1)
-    const widths = await side.locator('.ca-actions .btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width))
+    const widths = await side.locator('.ca-side-bar .btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width))
+    expect(widths.length).toBeGreaterThan(0)
     for (const width of widths) expect(width).toBeLessThan(400)
+  }
+})
+
+test("an authority window keeps the actions at its top while it scrolls, in one column, two, and low", async ({ page, api }) => {
+  const ca = await createCA(api)
+  for (const [w, h] of [[520, 600], [900, 600], [360, 360]]) {
+    const win = await openWindow(page, '/cas', 'ca', [ca.id], { x: 20, y: 20, w, h })
+    const side = win.getByTestId('ca-side')
+    await expect(side.getByRole('heading', { name: 'Revocation' })).toBeVisible()
+    const body = win.locator('.float-body')
+    // The name stays with the actions where the window is tall enough, the actions alone in a low one
+    const bar = side.locator(h < 440 ? '.ca-side-bar' : '.ca-side-top')
+    const issue = side.getByRole('button', { name: 'Issue', exact: true })
+    // Under the name before any scroll, then held at the body's top to the last section
+    await expect(issue, `at ${w}`).toBeInViewport({ ratio: 1 })
+    expect((await box(bar)).y + (await box(bar)).height, `at ${w}`).toBeLessThanOrEqual((await box(body)).y + (await box(body)).height)
+    await body.evaluate((el) => { el.scrollTop = el.scrollHeight })
+    expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(200)
+    expect(Math.abs((await box(bar)).y - (await box(body)).y), `at ${w}`).toBeLessThanOrEqual(1)
+    await expect(issue, `at ${w}, scrolled`).toBeInViewport({ ratio: 1 })
+    if (h >= 440) await expect(side.locator('h2')).toBeInViewport({ ratio: 1 })
+    await issue.click()
+    await expect(page.locator('dialog[open]')).toBeVisible()
+    await page.keyboard.press('Escape')
   }
 })
 
 test('an authority window of 770 px folds its facts on their column, no word cut (de)', async ({ page, api }) => {
   await language(page, 'de')
   const ca = await createCA(api)
-  // The windows' own sheet slow to come, as on a loaded runner: the window waits for it before drawing its body
-  await page.route('**/assets/detached-*.css', async (route) => {
-    await new Promise((r) => setTimeout(r, 3000))
-    await route.continue().catch(() => {})
-  })
   const win = await openWindow(page, '/cas', 'ca', [ca.id], { x: 20, y: 20, w: 770, h: 700 })
   const side = win.getByTestId('ca-side')
   await expect(side.locator('.kvg dl.kv').first()).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
   expect(await brokenWords(side)).toEqual([])
-  // A column under 380 px puts a row's action under its value, as a narrow panel does
+  // A column under 410 px puts a row's action under its value, as a narrow panel does
   const rows = await side.locator('.kvg dl.kv > .row:has(> dd.act)').evaluateAll((els) => els.map((row) => {
     const v = row.querySelector(':scope > :is(dd.v, dd.absent)')!.getBoundingClientRect()
     const a = row.querySelector(':scope > dd.act')!.getBoundingClientRect()

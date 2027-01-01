@@ -92,7 +92,8 @@ def seeded(app):
         renewing = AcmeClientOrder(domains='["queue-acme-client.test"]', status='issued', renewal_enabled=True)
         not_renewing = AcmeClientOrder(domains='["queue-acme-off.test"]', status='issued', renewal_enabled=False)
         urgent = ApprovalRequest(request_type='certificate', status='pending', expires_at=now + timedelta(hours=2))
-        calm = ApprovalRequest(request_type='renewal', status='pending')
+        calm = ApprovalRequest(request_type='renewal', status='pending',
+                               request_data=json.dumps({'cn': 'queue-calm.test', 'requested_by': 'admin'}))
         done = ApprovalRequest(request_type='renewal', status='approved')
         scep = SCEPRequest(transaction_id='queue-txn', csr='-', status='pending', subject='CN=queue-scep')
         recovery = KeyRecoveryRequest(cert_id=1, reason='lost', requested_by='admin', cert_cn='queue-kr')
@@ -251,6 +252,25 @@ def _queue(client, *kinds):
     r = client.get(URL, query_string=[('kind', k) for k in kinds])
     assert r.status_code == 200, r.data
     return get_json(r)['data']
+
+
+@pytest.mark.parametrize('subject, label', [
+    ('O=Example Corp,CN=printer-07.example.com', 'printer-07.example.com'),
+    ('CN=Smith\\, Anna,O=Example', 'Smith, Anna'),
+    ('O=Example Corp', 'O=Example Corp'),
+])
+def test_a_scep_request_goes_by_its_common_name(app, auth_client, subject, label):
+    with app.app_context():
+        row = SCEPRequest(transaction_id=f'cn-{label}', csr='-', status='pending', subject=subject)
+        db.session.add(row)
+        db.session.commit()
+        row_id = row.id
+    try:
+        assert _item(auth_client, 'scep_request_pending', row_id)['label'] == label
+    finally:
+        with app.app_context():
+            db.session.delete(db.session.get(SCEPRequest, row_id))
+            db.session.commit()
 
 
 def _item(client, kind, item_id):

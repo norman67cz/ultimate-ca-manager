@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { panelActions } from '../../test/moreActions'
 import { MemoryRouter } from 'react-router'
 
 vi.mock('react-i18next', async () => {
@@ -54,7 +55,7 @@ import TrustStorePage from '../TrustStorePage'
 
 const ROWS = [
   { id: 1, name: 'Bank Root', subject: 'CN=Bank Root,O=Bank', description: 'Chain of the bank client', purpose: 'root_ca',
-    not_after: '2035-03-14T00:00:00Z', notes: 'Completes the imported chain', issuer: 'CN=Bank Root,O=Bank', serial_number: '0A0B',
+    not_after: '2035-03-14T00:00:00Z', notes: 'Completes the imported chain', issuer: 'CN=Bank Root,O=Bank', serial_number: '1234',
     key_type: 'RSA 4096', signature_algorithm: 'SHA256-RSA', fingerprint_sha256: 'abcd', certificate_pem: '-----BEGIN CERTIFICATE-----' },
   { id: 2, name: 'Old proxy', subject: 'CN=Old proxy', description: '', purpose: 'custom', not_after: '2020-09-01T00:00:00Z' },
 ]
@@ -104,14 +105,13 @@ describe('Trust Store list', () => {
   it('shows the subject, the description as the usage, the type, the expiry and the state', async () => {
     const { container } = renderPage()
     const row = (await screen.findByRole('button', { name: 'Bank Root' })).closest('tr')
-    expect(container.querySelector('.page-head .total')).toHaveTextContent('2 anchors')
     expect([...container.querySelectorAll('thead th')].map((th) => th.textContent).slice(1, 7)).toEqual(['Name', 'Subject', 'Usage', 'Type', 'Expiry', 'State'])
     expect(row).toHaveTextContent('CN=Bank Root,O=Bank')
     expect(row).toHaveTextContent('Chain of the bank client')
     expect(row).toHaveTextContent('Root CA')
     expect(row.querySelector('.badge.good')).toHaveTextContent('Valid')
     expect(screen.getByRole('button', { name: 'Old proxy' }).closest('tr').querySelector('.badge.bad')).toHaveTextContent('Expired')
-    expect([...container.querySelectorAll('.views .view-btn')].map((b) => b.textContent)).toEqual(['All2', 'Valid1', 'Expired1'])
+    expect([...container.querySelectorAll('.state-chips .state-chip')].map((b) => b.textContent)).toEqual(['All2', 'Valid1', 'Expired1'])
   })
 
   it('narrows by state chip and by type', async () => {
@@ -130,7 +130,8 @@ describe('Trust Store list', () => {
     const { container } = renderPage()
     await screen.findByRole('button', { name: 'Bank Root' })
     const head = container.querySelector('.page-head .actions')
-    expect([...head.querySelectorAll('button')].map((b) => b.id)).toEqual(['truststore-bundle'])
+    fireEvent.click(within(head).getByRole('button', { name: 'Other actions of Trust store' }))
+    expect(within(head).getAllByRole('menuitem').map((b) => b.dataset.action)).toEqual(['bundle'])
   })
 
   it('keeps Import (Smart Import) from a writer without read and write:certificates on every CA', async () => {
@@ -139,11 +140,9 @@ describe('Trust Store list', () => {
     const { container } = renderPage()
     await screen.findAllByText('Bank Root')
     const head = container.querySelector('.page-head .actions')
-    expect([...head.querySelectorAll('button[id]')].map((b) => b.id)).toEqual(['truststore-bundle', 'truststore-sync', 'truststore-add'])
-    fireEvent.click(head.querySelector('[data-action="page-actions"]'))
-    // The menu opened: Sync is there twice, in the head and in the menu
-    await waitFor(() => expect(screen.getAllByRole('button', { name: /Sync/ })).toHaveLength(2))
-    expect(screen.queryByRole('button', { name: /^Import$/ })).toBeNull()
+    expect([...head.querySelectorAll('button[id]')].map((b) => b.id)).toEqual(['truststore-add'])
+    fireEvent.click(head.querySelector('[data-action="page-more"]'))
+    expect(screen.getAllByRole('menuitem').map((b) => b.dataset.action)).toEqual(['sync', 'bundle'])
   })
 })
 
@@ -155,15 +154,15 @@ describe('Trust anchor dock', () => {
     expect([...dock.querySelectorAll('[role=tab]')].map((x) => x.textContent)).toEqual(['Overview', 'Details', 'PEM'])
     expect(dock.querySelector('.summary')).toHaveTextContent('Completes the imported chain')
     fireEvent.click(within(dock).getByRole('tab', { name: 'Details' }))
-    expect(dock).toHaveTextContent('0A:0B')
+    expect(dock).toHaveTextContent('12:34')
     expect(dock).toHaveTextContent('RSA 4096')
     fireEvent.click(within(dock).getByRole('tab', { name: 'PEM' }))
     expect(dock.querySelector('.code-preview')).toHaveTextContent('BEGIN CERTIFICATE')
     // Deletion is in the panel's « ⋯ » menu, last, in red, with the icon of every deletion
     expect(dock.querySelector('.btn.danger')).toBeNull()
     fireEvent.click(dock.querySelector('[data-truststore-menu]'))
-    const menu = await screen.findByTestId('inspector-actions-dialog')
-    const remove = menu.querySelector('[data-action="cert-delete"]')
+    const menu = await screen.findByTestId('action-menu')
+    const remove = menu.querySelector('[data-action="delete"]')
     expect(remove).toHaveClass('danger')
     fireEvent.click(remove)
     await waitFor(() => expect(del).toHaveBeenCalledWith(1))
@@ -188,7 +187,7 @@ describe('Trust anchor dock', () => {
     expect(dock.querySelector('dl.props')).toBeNull()
     expect(row('Issuer')).toHaveClass('long', 'wide')
     expect(row('Issuer').querySelector('.mono')).toBeNull()
-    expect(row('Serial Number').querySelector('dd.v .code-value.hex')).toHaveTextContent('0A:0B')
+    expect(row('Serial Number').querySelector('dd.v .code-value.hex')).toHaveTextContent('12:34')
     // the stored digest in pairs of the certificate's form, 4 lines of 8 bytes, copied whole
     const digest = row('SHA-256')
     expect(digest.querySelectorAll('dd.v .code-value.hex .line')).toHaveLength(4)
@@ -204,7 +203,7 @@ describe('Trust anchor dock', () => {
     const { container } = renderPage()
     fireEvent.click(await screen.findByRole('button', { name: 'Bank Root' }))
     const dock = await waitFor(() => { const d = container.querySelector('#inspector'); expect(d).toBeTruthy(); return d })
-    expect(dock.querySelector('[data-truststore-menu]')).toBeNull()
+    expect(panelActions(dock)).toEqual([])
     expect(dock.querySelector('#truststore-export')).toBeTruthy()
   })
 })

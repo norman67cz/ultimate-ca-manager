@@ -7,12 +7,11 @@ export default {
       {
         title: 'Pestañas',
         items: [
+          { label: 'Perfiles', text: 'La página se abre en los perfiles, bajo una línea que dice si SCEP responde, la CA y la dirección del perfil predeterminado y la última operación. Un nombre abre su detalle con Habilitar o Deshabilitar, Regenerar la contraseña… (el nuevo valor se muestra una sola vez, hay que copiarlo antes de cerrar), Editar y Eliminar. Mientras no hay nada configurado, la página propone el asistente SCEP en lugar de una lista vacía' },
+          { label: 'Perfil predeterminado', text: 'La dirección sin nombre de perfil, /scep/pkiclient.exe, atendida por la CA elegida en la configuración. Su detalle contiene la contraseña de desafío de esa CA: Mostrar, Copiar, Regenerar, y el ejemplo de Cisco IOS' },
           { label: 'Solicitudes', text: 'Solicitudes de inscripción SCEP pendientes, aprobadas y rechazadas, filtradas por los chips de estado, buscadas y paginadas por el servidor; una solicitud abre su detalle con Aprobar y Rechazar' },
-          { label: 'Configuración', text: 'Ajustes del servidor SCEP en un formulario con su barra de guardado: selección de CA, aprobación automática, validez del desafío (un valor fuera del rango del servidor se rechaza antes de guardar)' },
-          { label: 'Perfiles', text: 'La página se abre en los perfiles: chips por estado (Todos, Activos, Deshabilitados, Intune), luego Autoridad, Plantilla, Intune y Estado. Un nombre abre su detalle con Habilitar o Deshabilitar, Regenerar la contraseña… (el nuevo valor se muestra una sola vez, hay que copiarlo antes de cerrar), Editar y Eliminar' },
           { label: 'Registros de aplicación de Intune', text: 'Registros de aplicación en Entra (ID de inquilino, ID de cliente, secreto de cliente) compartidos por los perfiles que validan desafíos de Intune; un secreto vacío al editar conserva el actual, Probar conexión solicita un token y descubre el servicio sin consumir ningún desafío, y una app aún usada por un perfil no puede eliminarse' },
-          { label: 'Desafíos de las autoridades', text: 'La contraseña de desafío del endpoint de cada CA, en su detalle con Copiar y Regenerar' },
-          { label: 'Detalles de conexión', text: 'Al final de la configuración: la URL SCEP, las operaciones soportadas y el ejemplo de Cisco IOS' },
+          { label: 'Configuración', text: 'Ajustes del servidor SCEP en un formulario con su barra de guardado: selección de CA, aprobación automática, validez del desafío (un valor fuera del rango del servidor se rechaza antes de guardar)' },
         ]
       },
       {
@@ -35,10 +34,10 @@ export default {
           { label: 'Desafío por perfil', text: 'Cada perfil tiene su propia contraseña de desafío, almacenada cifrada, con la misma ventana de expiración que el desafío global' },
           { label: 'Endpoint por defecto', text: 'El endpoint /scep/pkiclient.exe sin segmento sigue sirviendo la configuración global' },
           { label: 'Validación de Microsoft Intune', text: 'Un perfil puede validarse contra el desafío SCEP propio de Intune por dispositivo en lugar de una contraseña estática: elija un registro de aplicación en la pestaña Registros de aplicación de Intune (permisos SCEP challenge validation + Application.Read.All), la aprobación automática sigue siendo obligatoria; al actualizar, cada perfil existente obtiene una app con su nombre, deduplicada por inquilino y cliente' },
-          { label: 'Aprobación manual', text: 'Una solicitud que llegó a través de un perfil se aprueba con la plantilla de ese perfil (validez, usos de clave), exactamente como la emitiría la aprobación automática' },
+          { label: 'Aprobación manual', text: 'Una solicitud que llegó a través de un perfil se aprueba con la plantilla de ese perfil (validez, usos de clave), exactamente como la emitiría la aprobación automática. Antes de aprobar, el detalle muestra todo lo que se emitirá; UCM no firma otra cosa' },
           { label: 'Propósitos que ningún inscrito puede tener', text: 'Una plantilla vinculada a un perfil no puede llevar firma OCSP, sellado de tiempo, cualquier uso ni Smartcard Logon, y una renovación SCEP nunca los traslada; Smartcard Logon se permite cuando el perfil valida contra Intune, que avala la identidad' },
           { label: 'Certificado RA', text: 'Desactivado por defecto. Activado, el perfil tiene su propio certificado de autoridad de registro, emitido por su CA al guardar el perfil: RSA-3072, digitalSignature y keyEncipherment, el EKU Certificate Request Agent, 365 días, sustituido con una clave nueva 30 días antes de su fin. GetCACert lo sirve con la cadena de CA hasta la raíz, los clientes cifran sus solicitudes para él y firma las respuestas. Windows lo necesita cuando el perfil de Intune indica la CA raíz; los dispositivos Apple aún no se han probado con él. Renovar certificado RA lo sustituye en el acto, y el anterior sigue descifrando hasta que caduca; una segunda renovación revoca el de antes. Su clave privada nunca se exporta ni se usa para otra función. En alta disponibilidad, se activa cuando todos los nodos ejecutan 3.7' },
-          { label: 'Asistente SCEP', text: 'El asistente SCEP (en la cabecera de los perfiles) conecta Microsoft Intune, otro MDM o un dispositivo de red por pasos: el registro de aplicación de Entra para Intune (creado y luego probado), el perfil (su CA, su plantilla y su contraseña de desafío, generada o escrita) y luego los valores a trasladar: la URL de cada plataforma (Windows sin /pkiclient.exe), el Root Certificate con su huella SHA-1, los usos de clave y la validez de la plantilla, los certificados de confianza para descargar en .cer y el fragmento Cisco IOS para un dispositivo. Cada paso se guarda con Siguiente: cerrar conserva lo guardado y la siguiente apertura lo retoma mientras la página siga abierta. Valores a trasladar, en el detalle de un perfil, los vuelve a mostrar' },
+          { label: 'Asistente SCEP', text: 'El asistente SCEP (en la cabecera de los perfiles) conecta Microsoft Intune, otro MDM o un dispositivo de red por pasos: el registro de aplicación de Entra para Intune (creado y luego probado), el perfil (su CA, su plantilla y su contraseña de desafío, generada o escrita) y luego los valores a trasladar: la URL de cada plataforma (Windows sin /pkiclient.exe), el Root Certificate con su huella SHA-1, los usos de clave y la validez de la plantilla, los certificados de confianza para descargar en .cer y el fragmento Cisco IOS para un dispositivo. El botón de cada paso dice lo que guarda: cerrar conserva lo guardado y la siguiente apertura lo retoma mientras la página siga abierta. Valores a trasladar, en el detalle de un perfil, los vuelve a mostrar' },
         ]
       },
     ],
@@ -66,6 +65,8 @@ Ver todas las solicitudes de inscripción SCEP:
 - **Pendientes**: a la espera de aprobación manual (si la aprobación automática está desactivada)
 - **Aprobadas**: emitidas correctamente
 - **Rechazadas**: denegadas por un administrador
+
+El detalle de una solicitud enumera todos los nombres que pide y, mientras una política la retiene, esa política y los nombres que cubre.
 
 ### Configuración
 Configurar el servidor SCEP:
@@ -100,15 +101,12 @@ Desactivado por defecto. Activado, el perfil recibe su propio certificado de aut
 - **Modo CA/Browser Forum**: el certificado RA no es un perfil de certificado de los Baseline Requirements (BR 7.1.2), por lo que no se activa en un perfil cuya CA está en el modo, y la comprobación previa nombra un perfil que ya lo tiene; SCEP sin RA sigue sirviendo
 
 ### Contraseñas de desafío
-La vista **Desafíos de las autoridades** muestra las contraseñas de desafío. Los dispositivos deben incluir una contraseña de desafío válida en su solicitud de inscripción para autenticarse.
+La contraseña de desafío de un perfil está en su detalle; la del perfil predeterminado, propia de cada CA, está en el detalle de **Perfil predeterminado** y bajo su CA en la **Configuración**. Los dispositivos deben incluir una contraseña de desafío válida en su solicitud de inscripción para autenticarse.
 
-- **Ver la contraseña**: mostrar el desafío actual de una CA
+- **Ver la contraseña**: mostrar el desafío actual del perfil predeterminado
 - **Regenerar**: crear una nueva contraseña de desafío (invalida la anterior para las nuevas inscripciones)
 
 Una renovación (RenewalReq) firmada por un certificado que emitió el mismo endpoint (perfil o global) se autentica con ese certificado: su contraseña de desafío no se comprueba, por lo que un secreto regenerado no impide renovar a los dispositivos inscritos (RFC 8894 §2.4). Un certificado emitido en otro lugar, por otro perfil, ACME, EST o la interfaz, sigue necesitando el desafío del endpoint. Un dispositivo EC envía igualmente una contraseña, que sirve de clave para cifrar su respuesta.
-
-### Información
-Muestra la URL del endpoint SCEP y las instrucciones de integración.
 
 ## Flujo de inscripción SCEP
 

@@ -15,19 +15,21 @@ from utils.cert_status import issued_certificates
 from utils.p7b import p7b_from_pems
 from utils.export_pems import readable_pems, skipped_headers, nothing_readable
 from services.cert_service import CertificateService
+from services.cert import same_key, versions
 from services.cert.renewal import (
     RenewalError, check_renewable, renew_certificate_in_place, renewal_partner,
 )
 from services.msca.propagation import propagate_revocation, PROPAGATED
 from services.acme.upstream_revocation import (
     NOT_ACME as ACME_NOT_ACME, REVOKED as ACME_REVOKED, propagate_acme_revocation, related_untold)
-from services.approval_gate import PairApprovalConflict, queue_revocation
+from services.approval_gate import PairApprovalConflict, RevocationHeld, queue_revocation, renewal_choice
 from services.cert.related_pair import revocation_partner
 from api.v2.certificates.cert_lifecycle import _related_choice_refusal
 from utils.export_options import json_boolean
 from services.audit_service import AuditService
+from services.compromised_keys import told
 from services.deletion_blockers import (
-    certificate_deletion_blockers, first_blocker, parse_bulk_ids,
+    MAX_EXPORT_IDS, certificate_deletion_blockers, first_blocker, parse_bulk_ids,
 )
 from utils.response import success_response, error_response
 from utils.datetime_utils import utc_now
@@ -79,6 +81,8 @@ def bulk_revoke_certificates():
     msca_local_only = []
     # Same for a certificate obtained over ACME: its CA publishes its status
     acme_local_only = []
+    # What became of the earlier certificates of each
+    previous_outcome = []
     for cert_id in ids:
         try:
             if cert_id in queued_with_pair:
@@ -107,9 +111,6 @@ def bulk_revoke_certificates():
                 policy, approval = queue_revocation(
                     g.current_user, cert, reason=reason,
                     partner=partner if revoke_related and partner_id else None)
-            except PairApprovalConflict as e:
-                results['failed'].append({'id': cert_id, 'error': str(e)})
-                continue
             except Exception as e:
                 db.session.rollback()
                 logger.error(f"Policy evaluation failed for revocation of {cert_id}: {e}", exc_info=True)
@@ -124,7 +125,9 @@ def bulk_revoke_certificates():
             related_acme = []
             cert = CertificateService.revoke_certificate(
                 cert_id=cert_id, reason=reason, username=username, revoke_related=revoke_related,
-                related_acme=related_acme)
+                related_acme=related_acme, previous_outcome=previous_outcome)
+            # Its earlier certificates fell with it: one of them later in the batch is done
+            revoked_with_pair.update(v.id for v in versions.versions_of(cert_id) if v.revoked)
             acme_local_only.extend(pid for pid, _o, _d in related_untold(related_acme))
             if revoke_related and partner_id:
                 left = db.session.get(Certificate, partner_id)
@@ -151,6 +154,16 @@ def bulk_revoke_certificates():
     if acme_local_only:
         results['acme_local_only'] = acme_local_only
 
+    unpublished = _unpublished(results['success'])
+    if unpublished:
+        results['unpublished'] = unpublished
+
+    results.update({field: rows for field, rows in versions.outcome_fields(previous_outcome).items() if rows})
+    # Asked once the batch is over: what it revoked further on is not left valid
+    left = same_key.still_valid(results['success'])
+    if left:
+        results['same_key_certificates'] = left
+
     AuditService.log_action(
         action='certificates_bulk_revoked',
         resource_type='certificate',
@@ -160,7 +173,25 @@ def bulk_revoke_certificates():
         success=True
     )
 
-    return success_response(data=results, message=f'{len(results["success"])} certificates revoked')
+    message = f'{len(results["success"])} certificates revoked'
+    if unpublished:
+        message += ''.join(f'. {len(group["ids"])} not published: {group["message"]}' for group in unpublished)
+    message = message.rstrip('.') + versions.outcome_sentence(
+        {'previous_revoked': [], 'previous_not_revoked': results.get('previous_not_revoked', [])}) + same_key.sentence(left)
+    return success_response(data=results, message=message)
+
+
+def _unpublished(cert_ids):
+    """The revoked certificates clients do not all learn of yet, one entry per CA and state."""
+    from services.revocation_publication import publication_of_certificate
+    groups, memo = {}, {}
+    for cert_id in cert_ids:
+        cert = db.session.get(Certificate, cert_id)
+        publication = publication_of_certificate(cert, memo) if cert is not None else None
+        if publication is not None and not publication.reaches_clients:
+            key = publication.ca.id, publication.status, publication.cause
+            groups.setdefault(key, {**publication.to_dict(), 'ids': []})['ids'].append(cert_id)
+    return list(groups.values())
 
 
 @bp.route('/api/v2/certificates/bulk/renew', methods=['POST'])
@@ -176,11 +207,15 @@ def bulk_renew_certificates():
     if isinstance(data, dict) and any(data.get(k) not in (None, '') for k in ('validity_days', 'validity_seconds')):
         return error_response('Bulk renewal keeps each certificate\'s duration; '
                               'renew a single certificate to choose one', 400)
+    try:
+        old_certificate = versions.parse_choice(data)
+    except ValueError as e:
+        return error_response(str(e), 400)
     results = {'success': [], 'failed': []}
     from api.v2.certificates.cert_renew import _actor, _approval_for_renewal
     username, actor_user_id = _actor()
-    # Renewed certificates: one CRL for each CA they name, after the loop
-    renewed_cert_ids = []
+    # Replaced certificates revoked at once: one CRL for each CA they name, after the loop
+    revoked_ids = []
     # Members of a related pair renewed with the other one earlier in the batch
     renewed_with_pair = set()
     # Partners covered by a request queued earlier in the batch: id -> that pending entry
@@ -204,8 +239,9 @@ def bulk_renew_certificates():
                 results['failed'].append({'id': cert_id, 'error': RELATED_OUT_OF_SCOPE})
                 continue
             try:
-                policy, approval = _approval_for_renewal(g.current_user, cert, data)
-            except PairApprovalConflict as e:
+                choice, _held = renewal_choice(g.current_user, cert, old_certificate, partner)
+                policy, approval = _approval_for_renewal(g.current_user, cert, data, old_certificate=choice)
+            except (PairApprovalConflict, RevocationHeld) as e:
                 results['failed'].append({'id': cert_id, 'error': str(e)})
                 continue
             except RenewalError:  # the pair could not be read: reported per item below
@@ -224,13 +260,13 @@ def bulk_renew_certificates():
                 continue
             outcome = renew_certificate_in_place(
                 cert, username=username, actor_user_id=actor_user_id, rekey=True,
-                regenerate_crl=False, trigger='bulk')
+                regenerate_crl=False, trigger='bulk', old_certificate=choice)
             results['success'].append(cert_id)
             if outcome.get('notices'):
                 results.setdefault('notices', []).append({'id': cert_id, 'notices': outcome['notices']})
             for done in [outcome] + list(outcome.get('related') or []):
                 renewed_with_pair.add(done['cert_id'])
-                renewed_cert_ids.append(done['cert_id'])
+            revoked_ids += outcome['revoked_versions']
         except RenewalError as refusal:
             db.session.rollback()
             logger.info("Bulk renewal of certificate %s refused: %s", cert_id, refusal.message)
@@ -238,13 +274,13 @@ def bulk_renew_certificates():
         except FipsRestricted as refusal:  # the CA/Browser Forum mode's text names each requirement
             db.session.rollback()
             logger.info("Bulk renewal of certificate %s refused: %s", cert_id, refusal)
-            results['failed'].append({'id': cert_id, 'error': str(refusal)})
+            results['failed'].append({'id': cert_id, 'error': told(refusal)})
         except Exception as e:
             db.session.rollback()
             logger.error("Bulk renewal of certificate %s failed: %s", cert_id, e, exc_info=True)
             results['failed'].append({'id': cert_id, 'error': 'Renewal failed'})
 
-    _publish_crls(renewed_cert_ids, username)
+    versions.publish_crls(revoked_ids, username)
 
     AuditService.log_action(
         action='certificates_bulk_renewed',
@@ -256,27 +292,6 @@ def bulk_renew_certificates():
     )
 
     return success_response(data=results, message=f'{len(results["success"])} certificates renewed')
-
-
-def _publish_crls(cert_ids, username):
-    """Regenerate once the CRL of each CA the renewed certificates name now, when its CDP is
-    enabled: the record a certificate was signed under may have been merged since. A failure
-    is logged and leaves the bulk answer unchanged."""
-    from services.cert.renewal import current_issuer
-    from services.crl import CRLService
-    seen = set()
-    for cert_id in cert_ids:
-        issuer = current_issuer(cert_id)
-        if issuer is None or issuer[0] in seen:
-            continue
-        seen.add(issuer[0])
-        if not issuer[2]:
-            continue
-        try:
-            CRLService.generate_crl(issuer[0], username=username)
-        except Exception as e:
-            db.session.rollback()
-            logger.error("CRL of CA %s not regenerated after bulk renewal: %s", issuer[0], e, exc_info=True)
 
 
 @bp.route('/api/v2/certificates/bulk/delete', methods=['POST'])
@@ -330,7 +345,7 @@ def bulk_delete_certificates():
 def bulk_export_certificates():
     """Export selected certificates"""
 
-    ids, ids_error = parse_bulk_ids(request.get_json())
+    ids, ids_error = parse_bulk_ids(request.get_json(), MAX_EXPORT_IDS)
     if ids_error:
         return ids_error
     data = request.get_json()
@@ -338,8 +353,8 @@ def bulk_export_certificates():
     export_format = data.get('format', 'pem').lower()
     # An id outside the caller's CAs is absent, as an id that names nothing
     certs = issued_certificates(
-        Certificate.query.filter(Certificate.id.in_(ids)), scope=scope_of('read:certificates')
-    ).all()
+        Certificate.query.filter(Certificate.id.in_(ids)), scope=scope_of('read:certificates'), versions=True
+    ).with_entities(Certificate.id, Certificate.crt).all()
 
     if not certs:
         return error_response('No certificates found', 404)

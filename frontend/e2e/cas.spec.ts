@@ -1,7 +1,7 @@
 import { test, expect, uid, createCA, issueCert } from './support/fixtures'
 
 async function listCAs(api) {
-  const data = await api.get('/cas?per_page=500')
+  const data = await api.get('/cas')
   return (Array.isArray(data) ? data : data.items || data.cas) as any[]
 }
 
@@ -83,10 +83,9 @@ test('the hierarchy is a tree driven by the keyboard, the filters and the search
   await page.getByRole('searchbox', { name: 'Search the authorities' }).fill(leaf.common_name)
   await expect(tree.getByRole('treeitem')).toHaveCount(3)
 
-  // The list view: one action on the row, next to the chevron that shows it
+  // The list view: the actions of a row in its menu, next to the chevron that shows it
   await page.getByRole('group', { name: 'Display' }).getByRole('button', { name: 'List' }).click()
   const row = page.getByRole('row', { name: new RegExp(leaf.common_name) })
-  await expect(row.getByRole('button', { name: /Download certificate/ })).toBeVisible()
   await expect(row.getByRole('button')).toHaveCount(3)
 })
 
@@ -97,12 +96,43 @@ test('an authority shows its CRL, its revoked count and its actions beside the t
   await expect(side.getByRole('heading', { name: 'Revocation' })).toBeVisible()
   await expect(side.getByText('Of which revoked')).toBeVisible()
   // A root that holds its key issues
-  await expect(side.getByRole('button', { name: 'Issue with this CA' })).toBeEnabled()
+  await expect(side.getByRole('button', { name: 'Issue', exact: true })).toBeEnabled()
   await side.getByRole('button', { name: 'Other actions' }).click()
-  const menu = page.getByRole('dialog', { name: 'Authority actions' })
-  await expect(menu.getByRole('button', { name: /Export/ })).toBeVisible()
+  const menu = page.getByTestId('action-menu')
+  // The chain first, then the actions of the authority
+  await expect(menu.getByRole('menuitem').first()).toHaveText('Download the chain')
+  await expect(menu.getByRole('menuitem', { name: /Export/ })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(menu).toHaveCount(0)
-  await side.getByRole('button', { name: 'View certificates' }).click()
+  await side.getByRole('button', { name: 'Certificates', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`/certificates\\?ca_id=${root.id}`))
+})
+
+test('a compromised authority is revoked with its cross-certificate, a detached one is named first', async ({ page, api }) => {
+  const root = await createCA(api)
+  const other = await createCA(api)
+  const sub = await createCA(api, { parentCAId: root.id })
+  await api.post(`/cas/${other.id}/cross-sign`, { subject_ca_id: sub.id })
+  await page.goto(`/cas?authority=${sub.id}`)
+  const side = page.getByRole('complementary', { name: sub.common_name })
+
+  // Detaching says what it does not do, and offers the revocation
+  await side.getByRole('button', { name: 'Detach', exact: true }).click()
+  let dialog = page.getByRole('dialog', { name: 'Detach the cross-certificate' })
+  await expect(dialog).toContainText('Detaching only removes it from UCM')
+  await expect(dialog.getByRole('button', { name: 'Revoke', exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await side.getByRole('button', { name: /^Other actions/ }).first().click()
+  await page.getByRole('menuitem', { name: 'Revoke CA' }).click()
+  dialog = page.getByRole('dialog', { name: 'Revoke CA' })
+  const box = dialog.getByRole('checkbox')
+  await expect(box).not.toBeChecked()
+  await dialog.getByTestId('revoke-reason').selectOption('keyCompromise')
+  await expect(box).toBeChecked()
+  await dialog.locator('[data-confirm-revoke]').click()
+  await expect(dialog).toBeHidden()
+  await expect(side).toContainText('Revoked')
+  const crosses = await api.get(`/cas/${sub.id}/cross-certificates`) as any[]
+  expect(crosses.map((row) => [row.revoked, row.revoke_reason])).toEqual([[true, 'keyCompromise']])
 })

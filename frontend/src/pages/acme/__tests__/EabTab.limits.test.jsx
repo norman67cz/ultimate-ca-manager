@@ -4,6 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { pickPanelAction } from '../../../test/moreActions'
 import en from '../../../i18n/locales/en.json'
 
 const mocks = vi.hoisted(() => ({
@@ -52,7 +53,7 @@ const cred = (id, extra = {}) => ({
 
 const renderTab = (props = {}) => render(
   <WithDockSlot>
-    <EabTab eabRequired={false} onToggleEabRequired={vi.fn()} showCreateModal={false} onCloseCreateModal={vi.fn()}
+    <EabTab eabRequired={false} onToggleEabRequired={vi.fn()} creating={false} onCreating={vi.fn()}
       canWrite canDelete profileNames={['web', 'mtls']} {...props} />
   </WithDockSlot>,
 )
@@ -93,7 +94,7 @@ describe('EabTab restrictions and quotas', () => {
 
   it('creates unrestricted by default: null types, profiles and quotas', async () => {
     mocks.list.mockResolvedValue({ data: [] })
-    renderTab({ showCreateModal: true })
+    renderTab({ creating: true })
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(within(dialog).getByRole('button', { name: en.acme.eab.generate }))
     await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -103,7 +104,7 @@ describe('EabTab restrictions and quotas', () => {
 
   it('creates with the chosen types, profile and a quota in seconds', async () => {
     mocks.list.mockResolvedValue({ data: [] })
-    renderTab({ showCreateModal: true })
+    renderTab({ creating: true })
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(within(dialog).getByRole('button', { name: /Restrictions and quotas/ }))
     // From « all », a press keeps the others: DV and OV left after IV, EV and No type are pressed off
@@ -126,7 +127,7 @@ describe('EabTab restrictions and quotas', () => {
 
   it('reads the quota window as a sliding window, not as a validity that ends', async () => {
     mocks.list.mockResolvedValue({ data: [] })
-    renderTab({ showCreateModal: true })
+    renderTab({ creating: true })
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(within(dialog).getByRole('button', { name: /Restrictions and quotas/ }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add a limit' }))
@@ -139,7 +140,7 @@ describe('EabTab restrictions and quotas', () => {
 
   it('refuses a quota of zero or beyond ten years before sending', async () => {
     mocks.list.mockResolvedValue({ data: [] })
-    renderTab({ showCreateModal: true })
+    renderTab({ creating: true })
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(within(dialog).getByRole('button', { name: /Restrictions and quotas/ }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add a limit' }))
@@ -160,7 +161,7 @@ describe('EabTab restrictions and quotas', () => {
     })] })
     renderTab()
     fireEvent.click(await screen.findByRole('button', { name: 'cred-7' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit restrictions and quotas' }))
+    pickPanelAction(await screen.findByRole('complementary'), 'Edit restrictions and quotas')
     const dialog = await screen.findByRole('dialog')
     const types = group(dialog, 'Validation types')
     expect(types.getByRole('button', { name: 'DV' })).toHaveAttribute('aria-pressed', 'true')

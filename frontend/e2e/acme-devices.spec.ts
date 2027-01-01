@@ -34,7 +34,8 @@ test('the service is turned on, a device is added, imported, disabled and remove
   await shoot(page, 'phone')
   await page.setViewportSize({ width: 1440, height: 900 })
 
-  await page.locator('#acme-device-add').click()
+  // An empty list offers the addition in its own block
+  await page.locator('#empty-acme-devices').getByRole('button', { name: 'Add a device' }).click()
   const dialog = page.getByTestId('acme-device-dialog')
   await dialog.getByLabel('Serial number or UDID').fill(`C02${label}`)
   await dialog.getByLabel('Name', { exact: true }).fill(`${label}-alice`)
@@ -60,11 +61,13 @@ test('the service is turned on, a device is added, imported, disabled and remove
   await page.getByRole('button', { name: `${label}-alice` }).first().click()
   await expect(page.getByText('This device holds no valid certificate.')).toBeVisible()
   await shoot(page, 'list')
-  await page.locator('#acme-device-toggle').click()
+  await page.locator('.dock-heading [aria-haspopup="menu"]').click()
+  await page.getByTestId('action-menu').locator('[data-action="toggle"]').click()
   const listed = async () => (await api.get(`/acme/devices?search=${label}`)).items
   await expect.poll(async () => (await listed()).find((d) => d.name === `${label}-alice`).enabled).toBe(false)
 
-  await page.locator('#acme-device-remove').click()
+  await page.locator('.dock-heading [aria-haspopup="menu"]').click()
+  await page.getByTestId('action-menu').locator('[data-action="remove"]').click()
   const removal = page.getByTestId('acme-device-remove-dialog')
   await shoot(page, 'remove')
   await removal.getByRole('button', { name: 'Remove the device' }).click()

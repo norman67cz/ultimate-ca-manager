@@ -9,7 +9,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { withLevels } from '../lib/caSelection'
 import {
-  Zone, Icon, Btn, Pill, PageHead, Toolbar, SearchField, FilterSelect, ListView, Dock, DockBody,
+  Zone, ActionMenu, Icon, Btn, Pill, PageHead, Toolbar, SearchField, FilterChips, FilterSelect, ListView, Dock, DockBody,
   Section, Facts, LoadError, LoadCause, EmptyBlock, NoMatch, AtelierDialog, useClientList, useSortParam,
 } from '../components/atelier'
 import { policiesService, casService, groupsService } from '../services'
@@ -24,6 +24,7 @@ import { daysDuration, daysView, durationErrorText, durationFromStored, duration
 import { formatDate } from '../lib/utils'
 import { useKeyPlatform } from '../lib/policyAlgorithms'
 import { KEY_ALGORITHMS, KEY_GROUPS, isBrainpool, isUsable } from '../lib/keyAlgorithms'
+import { titleKey } from '../navigation/registry'
 
 // Operations a policy governs
 const POLICY_TYPES = [
@@ -462,8 +463,8 @@ export default function PoliciesPage() {
     },
   })
   const views = [
-    { id: '', label: t('common.all'), count: searched.length },
-    ...present.map(s => ({ id: s, label: t(`policies.state.${s}`), count: searched.filter(p => stateOf(p) === s).length })),
+    { id: '', label: t('common.all'), count: policies.length },
+    ...present.map(s => ({ id: s, label: t(`policies.state.${s}`), count: policies.filter(p => stateOf(p) === s).length })),
   ]
   const narrowed = Boolean(query.trim() || type || active)
   const pill = (p) => (
@@ -482,13 +483,15 @@ export default function PoliciesPage() {
       <DockBody icon="policy" title={open.name} badge={pill(open)} section={section} onSection={setSection}
         sectionsLabel={t('atelier.sectionsOf', { name: open.name })} sections={[['overview', t('atelier.overview')]]}
         actions={<>
-          {canWrite('policies') && <Btn icon="settings" id="policy-edit" write onClick={() => setDialog({ kind: 'form', editing: open })}>{t('common.edit')}</Btn>}
+          {canWrite('policies') && <Btn icon="edit" id="policy-edit" write onClick={() => setDialog({ kind: 'form', editing: open })}>{t('common.edit')}</Btn>}
           {canWrite('policies') && (
-            <Btn icon={open.is_active ? 'block' : 'check'} id="policy-toggle" write disabled={busy || undefined} onClick={() => toggleActive(open)}>
+            <Btn icon={open.is_active ? 'pause' : 'play'} id="policy-toggle" write disabled={busy || undefined} onClick={() => toggleActive(open)}>
               {open.is_active ? t('policies.disable') : t('policies.enable')}
             </Btn>
           )}
-          {canDelete('policies') && <Btn tone="danger" icon="block" id="policy-delete" onClick={() => setDialog({ kind: 'delete', policy: open })}>{t('policies.deletePolicy')}…</Btn>}
+          <ActionMenu label={t('inspector.moreActions', { name: open.name })} name={open.name} items={[
+            canDelete('policies') && { id: 'delete', icon: 'trash', label: `${t('policies.deletePolicy')}…`, danger: true, write: true, onClick: () => setDialog({ kind: 'delete', policy: open }) },
+          ]} />
         </>}>
         <div className="module-detail">
           <Section title={t('atelier.properties')}>
@@ -545,24 +548,24 @@ export default function PoliciesPage() {
       )}
       {dialog?.kind === 'delete' && (
         <AtelierDialog title={t('policies.deletePolicy')} subtitle={dialog.policy.name} size="narrow" onClose={() => setDialog(null)} testId="policy-delete-dialog">
-          <div className="notice warn"><Icon name="warning" />{t('policies.deleteConfirm', { name: dialog.policy.name })}</div>
+          <div className="notice warn"><Icon name="warning" /><span>{t('policies.deleteConfirm', { name: dialog.policy.name })} {t('policies.deleteKeeps')}</span></div>
           <div className="modal-actions">
             <Btn data-action="close-modal" onClick={() => setDialog(null)}>{t('common.cancel')}</Btn>
-            <Btn tone="danger" icon="block" disabled={busy || undefined} onClick={() => remove(dialog.policy)}>{t('common.delete')}</Btn>
+            <Btn tone="danger" icon="trash" disabled={busy || undefined} onClick={() => remove(dialog.policy)}>{t('common.delete')}</Btn>
           </div>
         </AtelierDialog>
       )}
     </>}>
-      <PageHead title={t('common.policies')} total={t('policies.unit', { count: policies.length })} intent={t('shell.moduleDesc.policies')}
+      <PageHead title={t(titleKey('policies'))}
         actions={create && <Btn tone="primary" icon="plus" id="policy-new" onClick={create.onClick}>{create.label}</Btn>} />
       {platform.fips && (
         <div className="notice" role="note"><Icon name="shield" /><span><strong>{t('policies.fipsRulesTitle')}</strong> {t('policies.fipsRulesDesc')}</span></div>
       )}
       <ListView label={t('common.policies')} caption={t('policies.caption')} icon="policy" list={list} nameSort="name" loading={loading}
-        filters={{ views, active, onChange: setState, label: t('policies.filterByState') }}
         toolbar={(
           <Toolbar>
             <SearchField id="policy-search" name="q" label={t('policies.searchPlaceholder')} placeholder={t('policies.searchPlaceholder')} value={query} onChange={setQuery} />
+            <FilterChips views={views} active={active} onChange={setState} label={t('policies.filterByState')} />
             <FilterSelect id="policy-operation" label={t('policies.operations')} value={type} onChange={setType}
               options={[{ value: '', label: t('policies.allTypes') }, ...POLICY_TYPES.map(o => ({ value: o.value, label: t(o.labelKey) }))]} />
           </Toolbar>

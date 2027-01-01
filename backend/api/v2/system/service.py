@@ -51,6 +51,8 @@ _TASK_LABELS = {
     'update_check': 'Update check',
     'update_result': 'Update result',
     'files_reconcile': 'Certificate and key files',
+    'previous_certificates': 'Previous versions of certificates',
+    'certificate_dates_recheck': 'Certificate dates after a rolling update',
     'sqlite_statistics': 'Database statistics',
     'discovery_scan': 'Discovery scans',
     'scheduled_reports': 'Scheduled reports',

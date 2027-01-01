@@ -96,3 +96,59 @@ def test_legitimate_url_still_autolinks(app, client):
     assert 'rel="noopener"' in html
     # Paragraph split still works.
     assert html.count('<p>') == 2
+
+
+def test_the_terms_of_the_settings_are_the_terms_served(auth_client, client):
+    """Before any save too: what the settings show is what a client is asked to agree to."""
+    url = '/api/v2/acme/settings'
+    shown = auth_client.get(url).get_json()['data']['terms_of_service']
+    first = shown['body'].split('\n')[0]
+    page = client.get('/acme/terms').get_data(as_text=True)
+    assert shown['title'] and shown['title'] in page
+    assert first and first in page
+    # Emptied, both are empty: the default text does not come back
+    r = auth_client.patch(url, data=json.dumps({'terms_of_service': {'title': '', 'body': ''}}),
+                          content_type='application/json')
+    assert r.status_code == 200
+    assert auth_client.get(url).get_json()['data']['terms_of_service'] == {'title': '', 'body': ''}
+    assert first not in client.get('/acme/terms').get_data(as_text=True)
+
+
+DIRECTORIES = ['/acme/directory', '/acme/device/directory']
+
+
+@pytest.fixture
+def device_directory_on(monkeypatch):
+    from api.acme import device_api
+    monkeypatch.setattr(device_api, 'disabled_problem', lambda: None)
+
+
+@pytest.mark.parametrize('path', DIRECTORIES)
+def test_the_directory_names_terms_only_when_there_are_some(app, client, device_directory_on, path):
+    """RFC 8555 §7.1.1: termsOfService is optional, and an empty page is no terms to agree to."""
+    def announced():
+        r = client.get(path)
+        assert r.status_code == 200, r.data
+        return r.get_json()['meta'].get('termsOfService')
+
+    assert announced().endswith('/acme/terms')
+    _set_tos(app, '', title='')
+    assert announced() is None
+    _set_tos(app, ' \n', title=' ')
+    assert announced() is None
+    _set_tos(app, 'Be kind.', title='')
+    assert announced().endswith('/acme/terms')
+    _set_tos(app, '', title='Terms')
+    assert announced().endswith('/acme/terms')
+
+
+@pytest.mark.parametrize('path', ['/acme/new-account', '/acme/device/new-account'])
+@pytest.mark.parametrize('body', ['', 'Be kind.'], ids=['no terms', 'terms'])
+def test_an_account_that_agrees_to_nothing_is_not_refused_for_it(app, client, device_directory_on, path, body):
+    """RFC 8555 §7.3: agreement is the server's to require, and without terms there is none to give."""
+    from tests.test_acme_account_requests import _key, _post
+    _set_tos(app, body, title='')
+    key, jwk = _key()
+    r = _post(client, path, {}, key, jwk=jwk)
+    assert r.status_code == 201, r.data
+    assert r.get_json()['status'] == 'valid'

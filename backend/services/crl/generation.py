@@ -15,8 +15,11 @@ from utils.datetime_utils import utc_now
 from services.cert.serial_resolution import resolve_record_serial
 from utils.x509_aki import authority_key_identifier_from_issuer
 from ._constants import REASON_MAP
+from .failures import clear_failure, note_failure
 from .numbering import allocate_crl_number
 from .query import CRLQueryMixin
+from .kept import take_back
+from .register import record_pending_crls
 from services.cabf import revocation as cabf_revocation
 
 logger = logging.getLogger(__name__)
@@ -45,7 +48,11 @@ def _signing_key_for(ca, ca_cert):
     """The CA's signing key, read once, refused when it is not its certificate's key."""
     from services.hsm.ca_key_loader import get_ca_signing_key
     from utils.cert_issuer import private_key_matches
-    key = get_ca_signing_key(ca, allow_revoked=True)
+    from services.hsm.base_provider import HsmWrongKey
+    try:
+        key = get_ca_signing_key(ca, allow_revoked=True)
+    except HsmWrongKey as e:
+        raise CRLSigningKeyMismatch(str(e)) from e
     if not private_key_matches(key, ca_cert):
         message = f"CA {ca.descr}: its key is not the key of its certificate - no CRL signed"
         logger.error(message)
@@ -221,6 +228,15 @@ class CRLGenerationMixin:
         validity_days: int | None = None,
         username: str = 'system'
     ) -> CRLMetadata:
+        """Sign and serve the complete CRL of a CA; a failure is kept with its cause (services/crl/failures.py)."""
+        try:
+            return CRLGenerationMixin._sign_crl(ca_id, validity_days, username)
+        except Exception as e:
+            note_failure(ca_id, e)
+            raise
+
+    @staticmethod
+    def _sign_crl(ca_id, validity_days, username) -> CRLMetadata:
         ca = db.session.get(CA, ca_id)
         if not ca:
             raise ValueError(f"CA with id {ca_id} not found")
@@ -242,6 +258,9 @@ class CRLGenerationMixin:
 
         ca_private_key = _signing_key_for(ca, ca_cert)
 
+        # What an uploaded CRL revoked for this CA goes on the ones UCM signs (RFC 5280 §3.3)
+        take_back(ca)
+        record_pending_crls(ca, username)
         _run_housekeeping(ca_id)
 
         # Number and list under the lock, committed before signing: a higher number
@@ -251,12 +270,7 @@ class CRLGenerationMixin:
             revoked_certs = CRLQueryMixin.get_revoked_certificates(ca_id)
 
             now = utc_now()
-            builder = x509.CertificateRevocationListBuilder()
-            builder = builder.issuer_name(ca_cert.subject)
-            builder = builder.last_update(now)
-            builder = builder.next_update(now + timedelta(days=validity_days))
-
-            entries = 0
+            revoked = []
             with cabf_revocation.serials_read_once():  # one read of the CA serials per CRL
                 for cert in revoked_certs:
                     serial_int = _parse_revoked_serial(cert, context='CRL')
@@ -274,9 +288,14 @@ class CRLGenerationMixin:
                     )
                     if invalidity_at is not None:
                         revoked_builder = _apply_invalidity_date(revoked_builder, cert)
-                    builder = builder.add_revoked_certificate(revoked_builder.build())
-                    entries += 1
+                    revoked.append(revoked_builder.build())
+            entries = len(revoked)
 
+            # The entries at once: added one by one, the builder copies its list each time
+            builder = x509.CertificateRevocationListBuilder(revoked_certificates=revoked)
+            builder = builder.issuer_name(ca_cert.subject)
+            builder = builder.last_update(now)
+            builder = builder.next_update(now + timedelta(days=validity_days))
             builder = builder.add_extension(x509.CRLNumber(crl_number), critical=False)
             builder = builder.add_extension(
                 _authority_key_identifier_for_crl(ca_cert), critical=False
@@ -302,6 +321,7 @@ class CRLGenerationMixin:
                 base_crl_number=None
             )
             db.session.add(crl_metadata)
+            clear_failure(ca)
             db.session.commit()
         except Exception as _commit_err:
             db.session.rollback()
@@ -358,6 +378,17 @@ class CRLGenerationMixin:
         validity_hours: int = 24,
         username: str = 'system'
     ) -> CRLMetadata:
+        """Sign and serve the delta CRL of a CA; a refusal (ValueError) is not a failure to sign."""
+        try:
+            return CRLGenerationMixin._sign_delta_crl(ca_id, validity_hours, username)
+        except ValueError:
+            raise
+        except Exception as e:
+            note_failure(ca_id, e, delta=True)
+            raise
+
+    @staticmethod
+    def _sign_delta_crl(ca_id, validity_hours, username) -> CRLMetadata:
         ca = db.session.get(CA, ca_id)
         if not ca:
             raise ValueError(f"CA with id {ca_id} not found")
@@ -452,6 +483,7 @@ class CRLGenerationMixin:
             )
 
             db.session.add(crl_metadata)
+            clear_failure(ca, delta=True)
             db.session.commit()
         except Exception:
             db.session.rollback()

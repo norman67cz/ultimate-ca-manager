@@ -3,26 +3,20 @@ import { fireEvent, render, screen } from '@testing-library/react'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key) => key }),
+  initReactI18next: { type: '3rdParty', init: () => {} },
 }))
 
-vi.mock('../../../components', () => ({
-  Button: ({ children, ...props }) => <button {...props}>{children}</button>,
-  Input: ({ label }) => <label>{label}</label>,
-  FileUpload: () => <div />,
-  Badge: ({ children }) => <span>{children}</span>,
-}))
-
+vi.mock('../../../contexts', () => ({ useNotification: () => ({ showSuccess: vi.fn(), showError: vi.fn() }), useMobile: () => ({ isMobile: false }) }))
 
 import BackupSection from '../BackupSection'
+import { apiContract } from '../../../test/apiContract'
 
 const renderSection = (settings, hasPermission = () => true) => {
   const updateSetting = vi.fn()
   render(
     <BackupSection
-      settings={{ auto_backup_enabled: true, ...settings }}
+      settings={{ ...apiContract('settings_defaults').general, auto_backup_enabled: true, ...settings }}
       updateSetting={updateSetting}
-      handleSave={vi.fn()}
-      saving={false}
       hasPermission={hasPermission}
       backups={[]}
     />

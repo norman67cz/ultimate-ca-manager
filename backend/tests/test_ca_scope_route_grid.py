@@ -64,7 +64,7 @@ MODULES = frozenset({
     'api.v2.sso.saml_routes', 'api.v2.sso.saml_sp', 'api.v2.system.database', 'api.v2.system.https',
     'api.v2.system.security',
     'api.v2.templates', 'api.v2.truststore', 'api.v2.tsa', 'api.v2.user_certificates',
-    'api.v2.users.crud', 'api.v2.users.mtls', 'api.v2.windows_profiles',
+    'api.v2.users.crud', 'api.v2.users.mtls', 'api.v2.webhooks', 'api.v2.windows_profiles',
 })
 # Authenticated by their protocol, never by an account of UCM, or sign-in flows
 PROTOCOL_MODULES = frozenset({
@@ -88,6 +88,8 @@ ROWS = {
     'POST /api/v2/certificates/<int:cert_id>/unhold': SCOPED,
     'POST /api/v2/certificates/<int:cert_id>/lift-local-revocation': GLOBAL_ONLY,
     'POST /api/v2/certificates/<int:cert_id>/renew': SCOPED,
+    'GET /api/v2/certificates/<int:cert_id>/versions': SCOPED,
+    'DELETE /api/v2/certificates/<int:cert_id>/planned-revocation': SCOPED,
     'POST /api/v2/certificates/<int:cert_id>/submit-ct': SCOPED,
     'GET /api/v2/certificates/<int:cert_id>/lint': SCOPED,
     'GET /api/v2/certificates/lint/status': REFERENCE,
@@ -213,6 +215,8 @@ PROBES = {
                                                               {'reason': 'superseded'})],
     'POST /api/v2/certificates/<int:cert_id>/unhold': [_write('POST', '/api/v2/certificates/{cert}/unhold')],
     'POST /api/v2/certificates/<int:cert_id>/renew': [_write('POST', '/api/v2/certificates/{cert}/renew', {})],
+    'GET /api/v2/certificates/<int:cert_id>/versions': [_read('/api/v2/certificates/{cert}/versions')],
+    'DELETE /api/v2/certificates/<int:cert_id>/planned-revocation': [_write('DELETE', '/api/v2/certificates/{cert}/planned-revocation')],
     'POST /api/v2/certificates/<int:cert_id>/submit-ct': [_write('POST', '/api/v2/certificates/{cert}/submit-ct')],
     'GET /api/v2/certificates/<int:cert_id>/lint': [_read('/api/v2/certificates/{cert}/lint', in_status=(200, 422))],
     'GET /api/v2/certificates/lint/status': [_list('/api/v2/certificates/lint/status')],

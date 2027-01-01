@@ -153,7 +153,7 @@ TLS follows the host's configuration: with the FIPS crypto policy of RHEL 9 and 
 
 #### What FIPS mode allows on each installation
 
-In FIPS mode UCM asks the loaded module whether it approves ML-DSA, Ed25519 and Ed448, and allows them only when it does; RSA keys of an even length from 2048 to 16384 bits and ECDSA on P-256, P-384 and P-521 are allowed everywhere, at issuance, for HSM signatures and in the readiness check, though EST, SCEP and WSTEP enrolment caps RSA at 8192 bits in every mode. FIPS 186-5 approves every such RSA length, but the module validations test only 2048, 3072 and 4096 bits (the security policy of #5586 lists the others as approved and untested).
+In FIPS mode UCM asks the loaded module whether it approves ML-DSA, Ed25519 and Ed448, and allows them only when it does; RSA keys of an even length from 2048 to 16384 bits and ECDSA on P-256, P-384 and P-521 are allowed everywhere, at issuance, for HSM signatures and in the readiness check, though EST, SCEP and WSTEP enrollment caps RSA at 8192 bits in every mode. FIPS 186-5 approves every such RSA length, but the module validations test only 2048, 3072 and 4096 bits (the security policy of #5586 lists the others as approved and untested).
 
 | Installation | FIPS module (CMVP certificate) | ML-DSA-44/65/87 | Ed25519, Ed448 |
 |---|---|---|---|
@@ -315,11 +315,11 @@ After installation:
 
 1. **Log in and set your password**: see [First Access](#first-access); there is no default password
 2. **Configure HTTPS certificate**: upload a trusted certificate or use the auto-generated one
-3. **Create your first CAs**: **Set up a PKI**, on the Authorities page (top bar), builds a root and an issuing CA in one dialog
-4. **Configure email notifications** (optional): Settings → SMTP
-5. **Enable ACME/SCEP** (optional): ACME and SCEP pages; **Set up the proxy** on the ACME page puts UCM in front of a public ACME CA, **SCEP setup** on the SCEP page connects Intune, another MDM or a network device
-6. **Single sign-on** (optional): Settings → SSO → **Configure**
-7. **Windows enrollment** (optional): Settings → Windows Autoenrollment → **Add a forest**
+3. **Create your first CAs**: **Set up a PKI**, under Certificates → Authorities, builds a root and an issuing CA in one dialog
+4. **Configure email notifications** (optional): Settings → E-mail and alerts
+5. **Enable ACME/SCEP** (optional): the pages of the **Enrollment** group; **Set up the proxy** on Public certificates puts UCM in front of a public ACME CA, **SCEP setup** on SCEP and MDM connects Intune, another MDM or a network device
+6. **Single sign-on** (optional): **Configure**, in Settings → Single sign-on
+7. **Windows enrollment** (optional): **Add a forest**, in Enrollment → Windows
 
 ---
 

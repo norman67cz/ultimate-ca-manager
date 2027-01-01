@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next'
 import { EkuMultiSelect } from '../components'
 import { Input, Select, Textarea, ToggleSwitch, SegmentedField, SecretInput } from '../components/atelier/Form'
 import {
-  Zone, AtelierDialog, Icon, FieldError, Btn, IconBtn, PageHead, Toolbar, SearchField, ListView, Dock, DockBody, EmptyBlock, NoMatch, LoadError, LoadCause,
+  Zone, ActionMenu, AtelierDialog, Icon, FieldError, Btn, PageHead, Toolbar, SearchField, FilterChips, ListView, Dock, DockBody, EmptyBlock, NoMatch, LoadError, LoadCause,
   useSortParam,
 } from '../components/atelier'
 import { SmartImportModal } from '../components/SmartImport'
@@ -34,6 +34,7 @@ import {
 import { useKeyPlatform } from '../lib/policyAlgorithms'
 import { BrainpoolNotice } from '../components/BrainpoolNotice'
 import { useOpenEntity } from '../hooks/useOpenEntity'
+import { useChangeReload } from '../hooks/useChangeReload'
 import { useDockSelection, asId } from '../components/atelier/useDockParam'
 import { DurationField } from '../components/atelier/DurationField'
 import { DAY_UNITS, daysDuration, DURATION_UNITS, durationBody, durationErrorText } from '../lib/duration'
@@ -41,8 +42,8 @@ import { issueWithSubjectOverride } from '../lib/uniqueSubject'
 import { dateOf } from './admin/adminDates'
 import { CsrSections, csrSections, csrName as csrNameOf, csrSubject as csrSubjectOf, csrPill as csrPillOf, csrBadges, csrRequester, csrKey } from './csrs/CsrSections'
 import { useDetached } from '../components/detached/useDetached'
-import { CertMenu } from './certificates/inspector/CertMenu'
-import { PhoneMoreActions } from './pki/PhoneMoreActions'
+import { askDeletion } from '../lib/confirmDeletion'
+import { titleKey } from '../navigation/registry'
 
 const DEFAULT_CSR_KEY_TYPE = findAlgorithm(CSR_LABELS[0]).csr
 
@@ -229,7 +230,7 @@ export default function CSRsPage() {
   showErrorRef.current = showError
   const tRef = useRef(t)
   tRef.current = t
-  const loadLists = useCallback(async () => {
+  const readLists = useCallback(async () => {
     const seq = ++listSeq.current
     const fetchPending = (params) => csrsService.getAll(params)
     const fetchHistory = (params) => csrsService.getHistory(params)
@@ -269,6 +270,8 @@ export default function CSRsPage() {
       if (seq === listSeq.current) setLoading(false)
     }
   }, [activeTab, page, perPage, searchValue, sort])
+  // Read again when the change was made elsewhere
+  const loadLists = useChangeReload(readLists, 'certificate')
 
   useEffect(() => {
     loadLists()
@@ -304,13 +307,12 @@ export default function CSRsPage() {
 
   const loadData = () => Promise.all([loadLists(), loadAux()])
 
-  // Reload when the change was made elsewhere. The loader is read through a
-  // ref so the listener never holds the filters of the moment it registered.
-  const loadDataRef = useRef(loadData)
-  loadDataRef.current = loadData
+  // What the sign dialog offers is read again with the lists; through a ref, the listener never holds an old loader
+  const loadAuxRef = useRef(loadAux)
+  loadAuxRef.current = loadAux
   useEffect(() => {
     const handler = (e) => {
-      if (e.detail?.type === 'certificate') loadDataRef.current()
+      if (e.detail?.type === 'certificate') loadAuxRef.current()
     }
     window.addEventListener('ucm:data-changed', handler)
     return () => window.removeEventListener('ucm:data-changed', handler)
@@ -586,15 +588,11 @@ export default function CSRsPage() {
     setGenSans([{ type: 'DNS', value: '' }])
   }
 
-  const handleDelete = async (id) => {
-    const confirmed = await showConfirm(t('messages.confirm.delete.csr'), {
-      title: t('csrs.deleteCSR'),
-      confirmText: t('common.delete'),
-      variant: 'danger'
-    })
+  const handleDelete = async (csr) => {
+    const confirmed = await askDeletion(showConfirm, t, 'certificate', csr.common_name || csr.cn || csr.descr || `#${csr.id}`)
     if (!confirmed) return
     try {
-      await csrsService.delete(id)
+      await csrsService.delete(csr.id)
       showSuccess(t('messages.success.delete.csr'))
       loadData()
       setSelectedCSR(null)
@@ -942,7 +940,6 @@ export default function CSRsPage() {
 
   // The open request in the dock: what the list row holds, then its detail once read
   const { section, setSection } = csrDock
-  const [menuOpen, setMenuOpen] = useState(false)
   const openCSR = (row) => setSelectedCSR(row)
   const signed = activeTab === 'history'
   const csrName = (row) => csrNameOf(t, row)
@@ -967,8 +964,8 @@ export default function CSRsPage() {
     openSigned && canReadCertificates && { id: 'view', icon: 'cert', label: t('common.viewCertificate'), onClick: () => navigate(`/certificates?item=${open.id}`) },
     openSigned && write && canReadCertificates && { id: 'sign-again', icon: 'stamp', label: t('csrs.signAgain'), write: true, onClick: () => handleSignAgain(open) },
     // The id and keys stay 'rekey': tests and the certificate page's prefill source name it
-    write && { id: 'rekey', icon: 'copy', label: t('csrs.rekey'), write: true, onClick: () => handleRekey(open) },
-    !openSigned && any('delete:csrs') && { id: 'delete', icon: 'close', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open.id) },
+    write && { id: 'rekey', icon: 'duplicate', label: t('csrs.rekey'), write: true, onClick: () => handleRekey(open) },
+    !openSigned && any('delete:csrs') && { id: 'delete', icon: 'trash', label: t('common.delete'), danger: true, write: true, onClick: () => handleDelete(open) },
   ].filter(Boolean) : []
 
   const dock = open && (
@@ -987,9 +984,7 @@ export default function CSRsPage() {
               {write && <Btn tone="primary" icon="stamp" id="csr-sign" onClick={() => openModal('sign')}>{t('csrs.sign')}</Btn>}
             </>
           )}
-          {menuItems.length > 0 && (
-            <IconBtn quiet icon="more" title={false} label={t('csrs.module.moreActions', { name: csrName(open) })} data-csr-menu={open.id} onClick={() => setMenuOpen(true)} />
-          )}
+          <ActionMenu label={t('csrs.module.moreActions', { name: csrName(open) })} name={csrName(open)} items={menuItems} data-csr-menu={open.id} />
         </>}>
         <CsrSections csr={open} signed={openSigned} section={section} />
       </DockBody>
@@ -1005,29 +1000,24 @@ export default function CSRsPage() {
       action={pendingEmpty && importAnywhere ? { label: t('csrs.importCSR'), icon: 'upload', onClick: () => setShowImportModal(true), write: true, primary: true } : undefined} />
   )
 
+  const views = [
+    { id: 'pending', label: t('csrs.states.pending'), count: pendingTotal },
+    { id: 'history', label: t('csrs.states.signed'), count: historyTotal },
+  ]
+
   return (
     <Zone dock={dock} testId="csrs-zone" after={<>
-      {menuOpen && open && <CertMenu title={t('csrs.module.actionsTitle')} name={csrName(open)} items={menuItems} onClose={() => setMenuOpen(false)} />}
       {dialogs}
     </>}>
-      <PageHead title={t('common.csrs')} total={t('csrs.module.unit', { count: pendingTotal + historyTotal })} intent={t('shell.moduleDesc.csrs')}
-        actions={write && <>
-          {importAnywhere && <Btn tone="quiet" icon="upload" id="csr-import" write onClick={() => setShowImportModal(true)}>{t('common.import')}</Btn>}
-          {importAnywhere && <PhoneMoreActions title={t('common.csrs')} items={[{ id: 'import', icon: 'upload', label: t('common.import'), write: true, onClick: () => setShowImportModal(true) }]} />}
-          <Btn tone="primary" icon="plus" id="csr-generate" onClick={() => openModal('generate')}>{t('csrs.generateCSR')}</Btn>
-        </>} />
+      <PageHead title={t(titleKey('csrs'))}
+        more={[write && importAnywhere && { id: 'import', icon: 'upload', label: t('common.import'), write: true, button: { id: 'csr-import', tone: 'quiet' }, onClick: () => setShowImportModal(true) }]}
+        actions={write && <Btn tone="primary" icon="plus" id="csr-generate" onClick={() => openModal('generate')}>{t('csrs.generateCSR')}</Btn>} />
       <ListView label={t('common.csrs')} caption={t('csrs.module.caption')} icon="file" rows={rows} loading={loading}
-        filters={{
-          views: [
-            { id: 'pending', label: t('csrs.states.pending'), count: pendingTotal },
-            { id: 'history', label: t('csrs.states.signed'), count: historyTotal },
-          ],
-          active: activeTab, onChange: handleTabChange, label: t('csrs.module.filterByState'),
-        }}
         toolbar={(
           <Toolbar>
             <SearchField id="csr-search" name="q" label={signed ? t('csrs.searchSigned') : t('csrs.searchPending')}
               placeholder={signed ? t('csrs.searchSigned') : t('csrs.searchPending')} value={searchInput} onChange={setSearchInput} />
+            <FilterChips views={views} active={activeTab} onChange={handleTabChange} label={t('csrs.module.filterByState')} choice />
           </Toolbar>
         )}
         title={csrName} status={csrPill} openedId={open?.id} onOpen={openCSR}

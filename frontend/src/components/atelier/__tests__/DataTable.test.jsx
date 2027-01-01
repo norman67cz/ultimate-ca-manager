@@ -81,17 +81,38 @@ describe('the table', () => {
   it('holds the names, row actions and chevrons while rows are ticked', () => {
     const onOpen = vi.fn(); const act = vi.fn()
     const { rerender } = render(<DataTable columns={columns} rows={rows} rowLabel={(r) => r.name} selection={sel([1])} onOpen={onOpen}
-      rowActions={() => [{ icon: 'download', label: 'Exporter', onClick: act }]} />)
+      rowActions={() => [{ icon: 'download', label: 'Exporter', main: true, onClick: act }]} />)
     expect(screen.getByRole('button', { name: 'api.example.com' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'table.rowAction {"action":"Exporter","name":"api.example.com"}' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'table.openRow {"name":"api.example.com"}' })).toBeDisabled()
     rerender(<DataTable columns={columns} rows={rows} rowLabel={(r) => r.name} selection={sel([])} onOpen={onOpen}
-      rowActions={() => [{ icon: 'download', label: 'Exporter', onClick: act }]} />)
+      rowActions={() => [{ icon: 'download', label: 'Exporter', main: true, onClick: act }]} />)
     fireEvent.click(screen.getByRole('button', { name: 'api.example.com' }))
     fireEvent.click(screen.getByRole('button', { name: 'table.openRow {"name":"vpn.example.com"}' }))
     fireEvent.click(screen.getByRole('button', { name: 'table.rowAction {"action":"Exporter","name":"api.example.com"}' }))
     expect(onOpen.mock.calls.map(([r]) => r.id)).toEqual([2, 1])
     expect(act).toHaveBeenCalledWith(rows[1])
+  })
+  it('names at most one action on a row, the main one; the rest is in « … »', () => {
+    const offer = (list) => {
+      const { container, unmount } = render(<DataTable columns={columns} rows={rows.slice(0, 1)} rowLabel={(r) => r.name} rowActions={() => list} />)
+      const named = [...container.querySelectorAll('tbody .btn-sm')].map((b) => b.textContent)
+      const more = container.querySelector('tbody [aria-haspopup=menu]')
+      if (more) fireEvent.click(more)
+      const menu = screen.queryAllByRole('menuitem').map((b) => b.textContent)
+      unmount()
+      return [named, menu]
+    }
+    const read = { id: 'export', icon: 'download', label: 'Exporter' }
+    const edit = { id: 'edit', icon: 'edit', label: 'Modifier', write: true }
+    const del = { id: 'delete', icon: 'trash', label: 'Supprimer', write: true, danger: true }
+    expect(offer([read])).toEqual([[], ['Exporter']])
+    expect(offer([{ ...read, main: true }])).toEqual([['Exporter'], []])
+    expect(offer([edit])).toEqual([[], ['Modifier']])
+    expect(offer([del])).toEqual([[], ['Supprimer']])
+    expect(offer([del, edit, read])).toEqual([[], ['Exporter', 'Modifier', 'Supprimer']])
+    expect(offer([del, { ...edit, main: true }, read])).toEqual([['Modifier'], ['Exporter', 'Supprimer']])
+    expect(offer([])).toEqual([[], []])
   })
   it('opens from anywhere on the row, never from its controls twice', () => {
     const onOpen = vi.fn()
@@ -399,7 +420,7 @@ describe('the records on a phone', () => {
 describe('the list section', () => {
   const cols = [...columns.map((c, i) => (i === 0 ? { ...c, always: true } : c)), { id: 'grade', label: 'Conformité', defaultHidden: true, cell: () => 'A' }]
   const view = (extra = {}) => render(<TableView label="Liste" tableLabel="Tableau" storageKey="t-list" columns={cols} rows={rows} rowLabel={(r) => r.name}
-    search={<input aria-label="q" />} columnsDialog={{ note: 'Note' }} density exporter={{ label: 'Exporter la liste', onClick: extra.onExport }} captionNote="Ouverts" {...extra} />)
+    search={<input aria-label="q" />} columnsDialog={{ note: 'Note' }} density exporter={{ label: 'Exporter la liste', onClick: extra.onExport }} {...extra} />)
   it('hides and shows columns from the Colonnes dialog, keeps the choice, never lists those always shown', async () => {
     const { container, unmount } = view()
     expect(screen.queryByRole('columnheader', { name: 'Conformité' })).toBeNull()
@@ -410,12 +431,28 @@ describe('the list section', () => {
     fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Émetteur' }))
     expect(screen.getByRole('columnheader', { name: 'Conformité' })).toBeInTheDocument()
     expect(screen.queryByRole('columnheader', { name: 'Émetteur' })).toBeNull()
-    expect(container.querySelector('.table-caption')).toHaveTextContent('table.rowsNote {"px":36,"count":3}')
+    // No line about the table itself under it
+    expect(container.querySelector('.table-caption')).toBeNull()
     await new Promise((r) => setTimeout(r, 250))
     unmount()
     view()
     expect(screen.getByRole('columnheader', { name: 'Conformité' })).toBeInTheDocument()
     expect(screen.queryByRole('columnheader', { name: 'Émetteur' })).toBeNull()
+  })
+  it('leaves out a column that asks for it while no row fills it, saying so in the Colonnes dialog; the one that sorts stays', () => {
+    const sparse = [cols[0], { id: 'note', label: 'Note', sort: 'note', dropEmpty: true, cell: (r) => r.note || '' }]
+    const { unmount } = view({ columns: sparse })
+    expect(screen.queryByRole('columnheader', { name: 'Note' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'table.columns' }))
+    const box = within(screen.getByRole('dialog')).getByRole('checkbox', { name: /Note/ })
+    expect(box).toBeChecked()
+    expect(box.closest('label')).toHaveTextContent('table.columnEmpty')
+    unmount()
+    const filled = view({ columns: sparse, rows: [{ ...rows[0], note: 'x' }, ...rows.slice(1)] })
+    expect(screen.getByRole('columnheader', { name: 'Note' })).toBeInTheDocument()
+    filled.unmount()
+    view({ columns: sparse, sort: { key: 'note', asc: true }, onSort: () => {} })
+    expect(screen.getByRole('columnheader', { name: 'Note' })).toBeInTheDocument()
   })
   it('remembers that every column is shown, a default-hidden one included', async () => {
     const { unmount } = view()
@@ -445,7 +482,7 @@ describe('the list section', () => {
     expect(localStorage.getItem('t-list-widths')).toBeNull()
     expect(localStorage.getItem('t-list-columns') ?? '').not.toContain('description')
   })
-  it('toggles the comfortable density, says the row height, and exports from the toolbar', () => {
+  it('toggles the comfortable density and exports from the toolbar', () => {
     const onExport = vi.fn()
     const { container } = view({ onExport })
     const density = screen.getByRole('button', { name: 'table.densityComfortable' })
@@ -454,7 +491,6 @@ describe('the list section', () => {
     expect(density).toHaveAttribute('aria-pressed', 'true')
     // The class goes on the zone's #app, for every list (lists.test.jsx)
     expect(container.querySelector('section.table-workspace')).not.toHaveClass('comfortable')
-    expect(container.querySelector('.table-caption')).toHaveTextContent('"px":44')
     fireEvent.click(screen.getByRole('button', { name: 'Exporter la liste' }))
     expect(onExport).toHaveBeenCalled()
     expect(screen.getByRole('region', { name: 'Liste' })).toBeInTheDocument()

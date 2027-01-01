@@ -8,8 +8,8 @@ from auth.unified import require_auth
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
 from utils import issuance_defaults, key_algorithms, notices as notices_mod
-from models import db, CA, Certificate
-from models.policy import CertificatePolicy, ApprovalRequest, OPERATIONS, legacy_operations
+from models import db, CA, Certificate, User
+from models.policy import CertificatePolicy, ApprovalRequest, OPERATIONS, RELATED_REFUSED, legacy_operations
 from models.certificate_template import CertificateTemplate
 from datetime import datetime, timedelta
 import json
@@ -21,8 +21,12 @@ from utils.datetime_utils import cert_not_before, utc_isoformat, utc_now
 from utils.json_body import optional_json_text
 from utils.leaf_key_usage import (key_usage_for_key, key_usage_notice, requested_key_usage,
                                   template_key_usage_flags)
-from utils.revocation_reasons import revocable
+from utils.request_fields import BOOL, CHECKED, OBJECT, Body, nullable, number, text, whole_number
+from utils.revocation_reasons import normalize_revocation_reason, revocable
 from utils.serial_format import names_certificate
+from services.approval_gate import audit_entry, earlier_asked, record_cancellations, revocation_answered
+from services.audit.changes import changes, content, policy_state
+from services.audit.on_behalf import carrying_out
 from services.audit_service import AuditService
 from services.policy_notifications import validated_emails
 from security.encryption import encrypt_private_key
@@ -38,6 +42,11 @@ logger = logging.getLogger(__name__)
 bp = Blueprint('policies_pro', __name__)
 
 
+from services import approval_terms
+from services.ca import ca_approval
+from services.cert import same_key, versions
+from utils import signature_watch
+from utils.pending_decision import lock_pending
 from utils.signing_ca import chain_refusal
 from utils.validity import (SECONDS_PER_DAY as _DAY, coerce_validity_seconds, seconds_before_no_expiry,
                             seconds_rule, stored_validity, validity_seconds_in_range)
@@ -108,11 +117,16 @@ def _approval_is_expired(approval):
 
 def _expire_request(approval, notify=True):
     """Close a request found past its deadline; its protocol (if any) follows
-    (a read route passes *notify* False: no Intune call from a GET)."""
-    approval.status = 'expired'
-    approval.resolved_at = utc_now()
+    (a read route passes *notify* False: no Intune call from a GET). One decided since it was
+    read keeps its decision."""
+    if (lock_pending(ApprovalRequest, approval.id) or approval).status != 'pending':
+        db.session.commit()
+        return
+    from services.approval_gate import close_unvoted
+    close_unvoted(approval, 'expired')
     ok, _err = safe_commit(logger, "Failed to expire request")
     if ok:
+        record_cancellations()
         from services.protocol_approval import propagate_closed
         propagate_closed([approval], notify=notify)
 
@@ -133,19 +147,23 @@ def _link_approval(approval, certificate_id):
         raise RuntimeError('Failed to link approval to certificate')
 
 
-def _close_duplicate_requests(approval, key, target_id):
+def _close_duplicate_requests(approval, key, target_id, naming=None):
     """The other pending requests for the same target (another operator
     queued the same signing or renewal) are approved along with this one,
     by this approver (one past its deadline is closed as expired instead).
     They ride the issuance transaction, so a failed issuance leaves them
     pending, and are linked to the certificate by ``_link_duplicates`` once
     it exists. Returns the ids of the approved ones."""
+    if signature_watch.rehearsing():
+        return []
     from services.approval_gate import resolve_moot_requests
     user = getattr(g, 'current_user', None)
     duplicates = resolve_moot_requests(
         approval.request_type, key, target_id, outcome='approved',
         username=getattr(user, 'username', None) or 'system', user_id=getattr(user, 'id', None),
-        reason=f'Approved with request #{approval.id}', commit=False)
+        reason=f'Approved with request #{approval.id}', commit=False, naming=naming)
+    for duplicate in duplicates:  # what was issued is this request's certificate, not the one they asked for
+        approval_terms.keep(duplicate, approval_terms.stored(approval))
     return [dup.id for dup in duplicates]
 
 
@@ -162,9 +180,8 @@ def _link_duplicates(duplicate_ids, certificate_id):
 
 def _row(model, ref):
     """The row ``ref`` names, None when absent or not an id."""
-    if ref is None or not str(ref).isdecimal():
-        return None
-    return db.session.get(model, int(ref))
+    from utils.row_id import row_of
+    return row_of(model, ref)
 
 
 def _ca_for_request(data):
@@ -182,9 +199,11 @@ def _approval_target_gone(approval):
     if protocol_approval.is_protocol_request(approval):
         return protocol_approval.target_gone(approval)
     if approval.request_type not in ('certificate', 'csr', 'renewal', 'revocation', 'ca_revocation',
-                                     'cross_revocation'):
+                                     'cross_revocation', *ca_approval.REQUEST_TYPES):
         return None
     data = PolicyEvaluationService.get_request_data(approval) or {}
+    if approval.request_type in ca_approval.REQUEST_TYPES:
+        return ca_approval.target_gone(approval.request_type, data)
     if approval.request_type == 'certificate':
         names_ca = data.get('ca_id') is not None or data.get('ca_refid')
         return 'The signing CA no longer exists' if names_ca and _ca_for_request(data) is None else None
@@ -208,31 +227,55 @@ def _approval_target_gone(approval):
         ca = _row(CA, data.get('target_ca_id'))
         if ca is None:
             return 'The CA to revoke no longer exists'
-        if ca_certificate_serial(ca) != data.get('serial_number'):
+        # The other certificates of its key are named by fingerprint, whatever it holds now
+        if data.get('others_only') is not True and ca_certificate_serial(ca) != data.get('serial_number'):
             return 'The CA certificate changed since the request; request its revocation again'
         return None
     cert = _row(Certificate, data.get('certificate_id'))
     if cert is None or not cert.crt:
         return ('The certificate to revoke no longer exists' if approval.request_type == 'revocation'
                 else 'The certificate to renew no longer exists')
-    if approval.request_type == 'revocation' and not names_certificate(
-            data.get('serial_number'), cert, approval.created_at):
-        return 'The certificate was renewed since the request; request its revocation again'
+    if approval.request_type == 'revocation' and _certificate_to_revoke(approval, data, cert) is None:
+        return RENEWED_SINCE
     return None
+
+
+RENEWED_SINCE = 'The certificate was renewed since the request; request its revocation again'
+
+
+def _certificate_to_revoke(approval, data, cert):
+    """The certificate a revocation request names: *cert*, or the earlier one it holds since a renewal; None
+    when neither carries the serial, or when the compromised key went on to the renewed certificate."""
+    if names_certificate(data.get('serial_number'), cert, approval.created_at):
+        return cert
+    named = versions.holding(cert.id, data.get('serial_number'))
+    if named is None or (normalize_revocation_reason(data.get('reason') or '') == 'keyCompromise'
+                         and versions.same_key(named, cert)):
+        return None
+    return named
 
 
 # Carried out in the requester's name: refused once the requester no longer holds
 # write:certificates on the request's CA, a scope taken back meanwhile (Q8, #464)
 _DONE_FOR_REQUESTER = ('certificate', 'csr', 'renewal', 'revocation')
 REQUESTER_OUT_OF_SCOPE = 'The requester no longer holds write:certificates on this CA'
+REQUESTER_MANAGES_NO_CA = 'The requester no longer holds write:cas'
 
 
 def _requester_out_of_scope(approval):
     """REQUESTER_OUT_OF_SCOPE when the requester lost the right to the operation on its CA, else None."""
-    if approval.request_type not in _DONE_FOR_REQUESTER or approval.requester is None:
+    if approval.request_type not in (*_DONE_FOR_REQUESTER, *ca_approval.REQUEST_TYPES) or approval.requester is None:
         return None
     from services.policy_service import PolicyEvaluationService
     data = PolicyEvaluationService.get_request_data(approval) or {}
+    makes_a_ca = approval.request_type in ca_approval.REQUEST_TYPES
+    if makes_a_ca or (approval.request_type == 'csr' and data.get('cert_type') == 'intermediate_ca'):
+        from auth.permissions import get_access
+        from auth.unified import has_permission
+        if not has_permission('write:cas', get_access(approval.requester).global_perms):
+            return REQUESTER_MANAGES_NO_CA
+        if makes_a_ca:
+            return None
     if data.get('auth_certificate_id'):
         return None  # asked from the user certificates page, under write:user_certificates
     from auth.permissions import get_access
@@ -243,6 +286,16 @@ def _requester_out_of_scope(approval):
     if approval.ca_id is not None and approval.ca_id in access.scoped.get('write:certificates', ()):
         return None
     return REQUESTER_OUT_OF_SCOPE
+
+
+def _requested_template(data):
+    """The template a stored request names, by the id its policies are found by; raises when it is not usable."""
+    from services.template_service import requested_template
+    named = data.get('template_id')
+    template, refused = requested_template(data)
+    if refused:
+        raise ValueError(refused if template is not None else f'Template {named} not found')
+    return template
 
 
 class UnissuableRequest(ValueError):
@@ -261,7 +314,7 @@ def _close_request_target_gone(approval, reason, user_id, username):
     result['certificate_issued'] = False
     result['request_closed'] = True
     result['issue_error'] = reason
-    return success_response(data=result, message="Request closed")
+    return success_response(data=_without_hidden_ca(result), message="Request closed")
 
 
 def _issue_approved_csr(approval, data):
@@ -282,6 +335,7 @@ def _issue_approved_csr(approval, data):
     ca = _ca_for_request(data)
     if ca is None:
         raise ValueError('The signing CA no longer exists')
+    _requested_template(data)
     duplicate_ids = _close_duplicate_requests(approval, 'csr_id', cert.id)
     sign_notices = []
     from cryptography.x509 import load_pem_x509_certificate
@@ -305,7 +359,7 @@ def _issue_approved_csr(approval, data):
             cert_type=data.get('cert_type') or 'server_cert',
             extra_ekus=data.get('extra_ekus'),
             allow_sensitive_ekus=True,
-            username=approval.requester.username if approval.requester else 'system',
+            username=approval.requester_name() or 'system',
             extra_san=general_names_from_buckets(data['extra_san']) if data.get('extra_san') else None,
             policy_template_id=data.get('template_id'),
             notices=sign_notices,
@@ -332,35 +386,46 @@ def _issue_approved_csr(approval, data):
     }
 
 
+def approved_renewal(approval, data):
+    """``(certificate, scope, options)`` the renewal of *data* is performed with, inside *scope*();
+    the certificate None once renewed meanwhile."""
+    from services.cabf.context import requested_validity
+    cert = _row(Certificate, data.get('certificate_id'))
+    if cert is None or not cert.crt:
+        raise ValueError('The certificate to renew no longer exists')
+    # A renewal the scheduler queued is performed as the scheduler would
+    # have: the held key pair re-signed, recorded as an automatic renewal
+    scheduled = data.get('trigger') == 'auto'
+    # A duration the requester typed is refused beyond the CA/Browser Forum maximum, as the renew route does
+    typed = not scheduled and (data.get('validity_days') is not None or data.get('validity_seconds') is not None)
+    options = {'rekey': not scheduled, 'trigger': 'auto' if scheduled else 'manual',
+               'validity_days': data.get('validity_days'), 'validity_seconds': data.get('validity_seconds'),
+               # A request older than the choice revokes nothing: no setting changes what was read
+               'old_certificate': versions.parse_choice(data) or versions.Choice(versions.KEEP)}
+    renewed = cert.renewed_at and approval.created_at and cert.renewed_at > approval.created_at
+    return None if renewed else cert, lambda: requested_validity(typed), options
+
+
 def _issue_approved_renewal(approval, data):
     """Renew the certificate an approved 'renewal' request names, exactly as
     the renew route would have."""
     from services.cert.renewal import renew_certificate_in_place
     from utils.datetime_utils import utc_isoformat
-    cert = _row(Certificate, data.get('certificate_id'))
-    if cert is None or not cert.crt:
-        raise ValueError('The certificate to renew no longer exists')
-    if cert.renewed_at and approval.created_at and cert.renewed_at > approval.created_at:
+    renewable, scope, options = approved_renewal(approval, data)
+    cert = renewable or _row(Certificate, data.get('certificate_id'))
+    if renewable is None:
         # Renewed meanwhile: the approval is closed on the renewed certificate
         _link_approval(approval, cert.id)
         return {'id': cert.id, 'cn': data.get('cn'), 'serial_number': cert.serial_number,
                 'valid_from': utc_isoformat(cert.valid_from), 'valid_to': utc_isoformat(cert.valid_to),
                 'already_issued': True}
     duplicate_ids = _close_duplicate_requests(approval, 'certificate_id', cert.id)
-    # A renewal the scheduler queued is performed as the scheduler would
-    # have: the held key pair re-signed, recorded as an automatic renewal
-    scheduled = data.get('trigger') == 'auto'
-    # A duration the requester typed is refused beyond the CA/Browser Forum maximum, as the renew route does
-    from services.cabf.context import requested_validity
-    typed = not scheduled and (data.get('validity_days') is not None or data.get('validity_seconds') is not None)
-    with requested_validity(typed):
+    with scope():
         outcome = renew_certificate_in_place(
             cert,
             username=_requester_name(approval, data),
             actor_user_id=approval.requester_id,
-            rekey=not scheduled, regenerate_crl=True, trigger='auto' if scheduled else 'manual',
-            validity_days=data.get('validity_days'),
-            validity_seconds=data.get('validity_seconds'),
+            regenerate_crl=True, **options,
         )
     _link_duplicates(duplicate_ids, cert.id)
     _link_approval(approval, cert.id)
@@ -390,14 +455,14 @@ def _issue_approved_protocol_request(approval, data):
 
 def _requester_name(approval, data):
     """Who asked: the requester, the scheduler for its own requests."""
-    if approval.requester:
-        return approval.requester.username
-    return data.get('requested_by') or 'system'
+    if approval.requester_name():
+        return approval.requester_name()
+    from services.approval_names import shown_fields  # the issue form's body names nobody
+    return shown_fields(approval.request_type, data).get('requested_by') or 'system'
 
 
 def _approved_revocation_params(data):
     """``(reason, invalidity_at)`` stored with a revocation request, checked again."""
-    from utils.revocation_reasons import normalize_revocation_reason
     reason = normalize_revocation_reason(data.get('reason') or 'unspecified')
     if reason is None:
         raise ValueError('The revocation reason stored with the request is not valid')
@@ -416,21 +481,40 @@ def _revoke_approved_certificate(approval, data):
     cert = _row(Certificate, data.get('certificate_id'))
     if cert is None or not cert.crt:
         raise ValueError('The certificate to revoke no longer exists')
-    if not names_certificate(data.get('serial_number'), cert, approval.created_at):
-        raise ValueError('The certificate was renewed since the request; request its revocation again')
     reason, invalidity_at = _approved_revocation_params(data)
+    cert = _certificate_to_revoke(approval, data, cert)
+    if cert is None:
+        raise ValueError(RENEWED_SINCE)
+    # The earlier certificates the request named, and no other: the approvers read these
+    earlier = {row.id: (row.version_of_id if related else None) or cert.id
+               for row, related in earlier_asked(data) if revocable(row, reason)}
     # On hold, a definitive reason makes the hold final (RFC 5280 §5.2.4)
-    if not revocable(cert, reason):
+    already = not revocable(cert, reason)
+    if already and not earlier:
         # Revoked meanwhile: the approval is closed on the revoked certificate
         _link_approval(approval, cert.id)
         return {'id': cert.id, 'cn': data.get('cn'), 'serial_number': cert.serial_number,
                 'revoked': True, 'already_revoked': True}
-    duplicate_ids = _close_duplicate_requests(approval, 'certificate_id', cert.id)
-    related_acme = []
-    cert = CertificateService.revoke_certificate(
-        cert_id=cert.id, reason=reason, username=_requester_name(approval, data),
-        invalidity_at=invalidity_at, related_acme=related_acme)
-    cert_id, serial, msca = cert.id, cert.serial_number, cert.source == 'msca'
+    duplicate_ids = _close_duplicate_requests(approval, 'certificate_id', data.get('certificate_id'),
+                                              naming=revocation_answered(cert, lambda row: row.id in earlier))
+    related_acme, previous_outcome, username = [], [], _requester_name(approval, data)
+    cert_id = cert.id
+    if not already:
+        CertificateService.revoke_certificate(
+            cert_id=cert_id, reason=reason, username=username,
+            invalidity_at=invalidity_at, related_acme=related_acme, revoke_previous=False)
+    else:  # the vote is kept first: one of the earlier that fails is planned again, the request stays decided
+        _link_duplicates(duplicate_ids, cert_id)
+        _link_approval(approval, cert_id)
+    for row_id, with_id in earlier.items():  # each with the member of the pair it was replaced on
+        CertificateService.revoke_earlier(with_id, [_row(Certificate, row_id)], reason, username, invalidity_at,
+                                          previous_outcome)
+    previous = {**versions.outcome_fields(previous_outcome), 'same_key_certificates': same_key.still_valid([cert_id]) or None}
+    cert = _row(Certificate, cert_id)
+    if already:
+        return {'id': cert_id, 'cn': data.get('cn'), 'serial_number': cert.serial_number, 'revoked': True,
+                'already_revoked': True, **previous}
+    serial, msca = cert.serial_number, cert.source == 'msca'
     msca_local_only, acme_local_only, enrolment = False, False, None
     acme_pending, acme_message, related_local_only, related_pending = False, None, None, False
     if msca:
@@ -466,7 +550,8 @@ def _revoke_approved_certificate(approval, data):
               'revoked': True, 'reason': reason, 'msca_local_only': msca_local_only,
               'acme_local_only': acme_local_only, 'related_acme_local_only': related_local_only,
               'acme_upstream_pending': acme_pending, 'related_acme_upstream_pending': related_pending,
-              'acme_message': acme_message}
+              'acme_message': acme_message, **previous,
+              'revocation_publication': _publication_data('publication_of_certificate', _row(Certificate, cert_id))}
     if enrolment:
         # The direct route's entry, recorded by approve_request after its commit
         result['_audit'] = [dict(
@@ -478,8 +563,17 @@ def _revoke_approved_certificate(approval, data):
     return result
 
 
+def _publication_data(kind, holder):
+    """Where an approved revocation stands for clients, as the direct route answers it."""
+    from services import revocation_publication
+    return None if holder is None else revocation_publication.as_data(getattr(revocation_publication, kind)(holder))
+
+
 def _revoke_approved_ca(approval, data):
-    """Revoke the intermediate CA an approved 'ca_revocation' request names."""
+    """Revoke the intermediate CA an approved 'ca_revocation' request names, and the other certificates of
+    its key asked with it; those no longer held are left out."""
+    from services.approval_gate import nothing_left_to_revoke
+    from services.ca import key_certificates
     from services.ca_service import CAService
     from api.v2.cas.crud import announce_ca_revoked
     # The CA row is read afresh and locked (PostgreSQL): two approvals of
@@ -493,19 +587,35 @@ def _revoke_approved_ca(approval, data):
         reason, _ = _approved_revocation_params(data)
         ca = CAService.give_revocation_reason(ca.id, reason, username=_requester_name(approval, data))
         return {'id': None, 'ca_id': ca.id, 'cn': data.get('cn'), 'revoked': True, 'reason': reason}
-    if ca.is_revoked:
-        return {'id': None, 'ca_id': ca.id, 'cn': data.get('cn'),
-                'revoked': True, 'already_revoked': True}
     reason, invalidity_at = _approved_revocation_params(data)
-    _close_duplicate_requests(approval, 'target_ca_id', ca.id)
+    certificates = data.get('certificates')
     username = _requester_name(approval, data)
+    others_only = data.get('others_only') is True
+    if others_only or ca.is_revoked:
+        # Revoked meanwhile: what the request asked beside it is still revoked
+        if certificates is None:
+            certificates = [entry.get('fingerprint_sha256') for entry in data.get('other_certificates') or []]
+        chosen, left = key_certificates.choose(ca, reason, certificates, tolerant=True)
+        if not chosen and not key_certificates.missing_reasons(ca, reason, certificates):
+            return {'id': None, 'ca_id': ca.id, 'cn': data.get('cn'),
+                    'revoked': True, 'already_revoked': True}
+        _close_duplicate_requests(approval, 'target_ca_id', ca.id,
+                                  naming=nothing_left_to_revoke(left, ca_revoked=ca.is_revoked))
+        ca, warnings = CAService.revoke_key_certificates(ca.id, certificates, reason, username, invalidity_at,
+                                                         tolerant=True)
+        logger.info(f"Certificates of the key of CA {ca.id} revoked via approval #{approval.id}")
+        return {'id': None, 'ca_id': ca.id, 'cn': data.get('cn'), 'revoked': True, 'reason': reason,
+                'warnings': warnings, 'key_certificates': ca.key_certificates}
+    _chosen, left = key_certificates.choose(ca, reason, certificates, tolerant=True)
+    _close_duplicate_requests(approval, 'target_ca_id', ca.id, naming=nothing_left_to_revoke(left))
     ca, warnings = CAService.revoke_ca(ca.id, reason=reason, username=username,
-                                       invalidity_at=invalidity_at)
-    ca_id = ca.id
+                                       invalidity_at=invalidity_at, certificates=certificates, tolerant=True)
+    ca_id, outcome = ca.id, ca.key_certificates
     announce_ca_revoked(ca, username, reason)
     logger.info(f"CA {ca_id} revoked via approval #{approval.id}")
     return {'id': None, 'ca_id': ca_id, 'cn': data.get('cn'), 'revoked': True,
-            'reason': reason, 'warnings': warnings}
+            'reason': reason, 'warnings': warnings, 'key_certificates': outcome,
+            'revocation_publication': _publication_data('publication_of_ca', ca)}
 
 
 def _revoke_approved_cross_certificate(approval, data):
@@ -536,7 +646,8 @@ def _revoke_approved_cross_certificate(approval, data):
         raise ValueError(e.message) from e
     cross_certs.announce(row.ca, 'revoked', row, username, {'reason': reason})
     return {'id': None, 'ca_id': row.ca_id, 'cn': data.get('cn'), 'revoked': True,
-            'reason': reason, 'warnings': warnings}
+            'reason': reason, 'warnings': warnings,
+            'revocation_publication': _publication_data('publication_of_cross_certificate', row)}
 
 
 def _issue_approved_certificate(approval):
@@ -562,6 +673,8 @@ def _issue_approved_certificate(approval):
         return _issue_approved_renewal(approval, data)
     if approval.request_type == 'revocation':
         return _revoke_approved_certificate(approval, data)
+    if approval.request_type in ca_approval.REQUEST_TYPES:
+        return ca_approval.issue_approved(approval.request_type, data, _requester_name(approval, data))
     if approval.request_type == 'ca_revocation':
         return _revoke_approved_ca(approval, data)
     if approval.request_type == 'cross_revocation':
@@ -570,18 +683,18 @@ def _issue_approved_certificate(approval):
     if protocol_approval.is_protocol_request(approval):
         return _issue_approved_protocol_request(approval, data)
 
+    # As the issue form reads them: a field left null, or an empty text kept by 3.12, names nothing
+    from utils.san_parse import SAN_FIELDS, coerce_san_list
+    for field in SAN_FIELDS:
+        data[field] = coerce_san_list(data.get(field))
+
     # Resolve the template the request was made against (issue #226 semantics:
     # templates govern issuance — KU/EKU, digest, and the defaults for key
     # type / validity). Without this, approved requests silently degraded to
     # the legacy hardcoded profile and produced certs that were NOT what the
     # template promised.
-    template = None
-    if data.get('template_id'):
-        template = db.session.get(CertificateTemplate, data['template_id'])
-        if not template:
-            raise ValueError(f"Template {data['template_id']} not found")
-        if not template.is_active:
-            raise ValueError(f"Template '{template.name}' is disabled")
+    template = _requested_template(data)
+    if template is not None:
         from services.template_service import bucket_san_refusal
         san_refusal = bucket_san_refusal(template, data)
         if san_refusal:
@@ -659,12 +772,12 @@ def _issue_approved_certificate(approval):
     # Policy Rules (#335), re-checked at issuance time against every policy in
     # scope (the approving policy included): key type, DNS SAN cap, validity cap.
     from services.policy_service import PolicyViolation
-    from utils.san_parse import auto_san_buckets_from_cn as _implicit_sans
+    from utils.san_parse import auto_san_buckets_from_cn as _implicit_sans, gives_sans
     _requested_dns = list(data.get('san_dns') or [])
     from services.template_service import allowed_implicit_buckets
     _implicit_dns = allowed_implicit_buckets(template, _implicit_sans(
         data.get('cn') or '', data.get('cert_type', 'server'),
-        subject_email=data.get('email'),
+        subject_email=data.get('email'), sans_given=gives_sans(data),
     )).get('san_dns') or []
     _policies = PolicyEvaluationService.applicable_policies(
         data['ca_id'], data.get('template_id'), data.get('cn'), _requested_dns)
@@ -818,10 +931,11 @@ def _issue_approved_certificate(approval):
             san_list.append(build_upn_other_name(upn))
     
     cn = data['cn']
-    from utils.san_parse import auto_san_buckets_from_cn
+    from utils.san_parse import auto_san_buckets_from_cn, gives_sans
 
     implicit = allowed_implicit_buckets(
-        template, auto_san_buckets_from_cn(cn, cert_type, subject_email=data.get('email')))
+        template, auto_san_buckets_from_cn(cn, cert_type, subject_email=data.get('email'),
+                                           sans_given=gives_sans(data)))
     for dns in implicit.get('san_dns') or []:
         if dns not in data.get('san_dns', []):
             san_list.insert(0, x509.DNSName(dns))
@@ -890,7 +1004,7 @@ def _issue_approved_certificate(approval):
     from services.cert.unique_subject import refuse_taken_subject
     if data.get('override_unique_subject') is not True:  # before the CT logs, again under the lock
         refuse_taken_subject(ca, new_cert, source='approval', locked=False,
-                             requester=approval.requester.username if approval.requester else 'system')
+                             requester=approval.requester_name() or 'system')
     new_cert, _ = apply_ct_policy(new_cert, ca_cert, ca_key)
     cert_pem = new_cert.public_bytes(serialization.Encoding.PEM).decode('utf-8')
     key_pem = private_key_to_pem(new_key).decode('utf-8')
@@ -924,7 +1038,7 @@ def _issue_approved_certificate(approval):
     ) if template else None
     db_cert = Certificate(
         refid=str(uuid.uuid4())[:8],
-        descr=data.get('description', data['cn']),
+        descr=data.get('description') or data['cn'],
         caref=ca.refid,
         crt=base64.b64encode(cert_pem.encode()).decode(),
         prv=prv_encoded,
@@ -934,18 +1048,19 @@ def _issue_approved_certificate(approval):
         serial_number=new_cert.serial_number,
         aki=cert_aki,
         ski=cert_ski,
-        valid_from=now,
+        valid_from=cert_not_before(now),
         valid_to=not_after,
-        san_dns=json.dumps(data.get('san_dns', [])),
-        san_ip=json.dumps(data.get('san_ip', [])),
-        san_email=json.dumps(data.get('san_email', [])),
-        san_uri=json.dumps(data.get('san_uri', []) or []),
-        san_upn=json.dumps(data.get('san_upn', []) or []),
+        # Those signed, the names the CN and the e-mail bring included, as the issue form stores them
+        san_dns=json.dumps([s.value for s in san_list if isinstance(s, x509.DNSName)]),
+        san_ip=json.dumps([str(s.value) for s in san_list if isinstance(s, x509.IPAddress)]),
+        san_email=json.dumps([s.value for s in san_list if isinstance(s, x509.RFC822Name)]),
+        san_uri=json.dumps([s.value for s in san_list if isinstance(s, x509.UniformResourceIdentifier)]),
+        san_upn=json.dumps(data['san_upn']) if data['san_upn'] else None,
         ocsp_must_staple=bool(data.get('ocsp_must_staple')),
         source='approval',
         template_id=template.id if template else None,
         template_overrides=template_overrides,
-        created_by=approval.requester.username if approval.requester else 'system'
+        created_by=approval.requester_name() or 'system'
     )
     db.session.add(db_cert)
     # Counted in the same transaction: a lost claim below rolls the count back too
@@ -978,6 +1093,7 @@ def _issue_approved_certificate(approval):
 
     if overridden is not None:
         audit_override(ca, db_cert, overridden, db_cert.created_by)
+    AuditService.log_created(db_cert, ca, data['cn'])
     # The event the issue form fires, once the row is committed
     from services.webhook_service import emit_cert_issued
     emit_cert_issued(db_cert.to_dict(), ca_refid=ca.refid, actor=db_cert.created_by)
@@ -988,7 +1104,7 @@ def _issue_approved_certificate(approval):
         'id': db_cert.id,
         'cn': data['cn'],
         'serial_number': db_cert.serial_number,
-        'valid_from': utc_isoformat(now),
+        'valid_from': utc_isoformat(cert_not_before(now)),
         'valid_to': utc_isoformat(not_after),
         'notices': _notices,
     }
@@ -1106,6 +1222,13 @@ def _validated_dns_pattern(rules):
         return 'dns_pattern must be a string'
     if ',' in pattern or any(c.isspace() for c in pattern.strip()):
         return 'dns_pattern holds a single pattern: create one policy per domain'
+    if not pattern.isascii():
+        # Stored as certificates write it, whatever form a request uses
+        from utils.request_names import a_labels
+        plain = a_labels(pattern.strip())
+        if not plain.isascii():
+            return f'dns_pattern {pattern!r} is not a domain name'
+        rules['san_restrictions'] = {**san, 'dns_pattern': plain}
     return None
 
 
@@ -1123,13 +1246,19 @@ def _validated_max_seconds(rules):
     return None
 
 
-def _validated_rules(rules):
-    """``(rules, error)``: key-type, digest, scheme and date rules normalised,
-    unknown values refused."""
-    from services.policy_service import strip_dead_rules
-    if not isinstance(rules, dict):
-        return None, 'rules must be an object'
-    rules = strip_dead_rules(rules)
+def _validated_rules(rules, stored=None):
+    """``(rules, refusal)``: key-type, digest, scheme and date rules normalised; unknown rules and
+    values refused (400), except an unknown rule the policy already *stored*, dropped."""
+    from services.policy_service import rules_refusal, strip_dead_rules, without_unknown_rules
+    rules = without_unknown_rules(strip_dead_rules(rules), stored)
+    refused = rules_refusal(rules)
+    if refused:
+        return None, error_response(refused[0], 400, details=refused[1])
+    # 60.0 is a whole number, stored as the evaluation reads it
+    if rules.get('max_validity_days') is not None:
+        rules['max_validity_days'] = whole_number(rules['max_validity_days'])
+    if (rules.get('san_restrictions') or {}).get('max_dns_names') is not None:
+        rules['san_restrictions']['max_dns_names'] = whole_number(rules['san_restrictions']['max_dns_names'])
     error = (_validated_algorithm_rules(rules) or _validated_dns_pattern(rules)
              or _validated_max_seconds(rules))
     for key in ('require_hsm_ca_key', 'pq_standalone'):
@@ -1148,7 +1277,7 @@ def _validated_rules(rules):
                 error = _validated_algorithm_rules(advisories, fips_check=False)
                 rules['advisories'] = advisories
     if error:
-        return None, error
+        return None, error_response(error, 400)
     return rules, None
 
 
@@ -1175,8 +1304,8 @@ def effective_policy_algorithms():
     leave for a CA and template, so a form offers only what issuance will accept
     (null = unrestricted)."""
     from services.policy_service import PolicyEvaluationService, PolicyViolation
-    ca_id = request.args.get('ca_id', type=int)
-    template_id = request.args.get('template_id', type=int)
+    from utils.row_id import row_id
+    ca_id, template_id = row_id(request.args.get('ca_id')), row_id(request.args.get('template_id'))
     key_types, digests = PolicyEvaluationService.effective_algorithms(ca_id, template_id)
     data = {'allowed_key_types': key_types, 'allowed_digests': digests,
             **PolicyEvaluationService.effective_signature_rules(ca_id, template_id),
@@ -1194,6 +1323,15 @@ def effective_policy_algorithms():
         data['default_key_error'] = str(exc)
     return success_response(data=data)
 
+# The approval, scope and rule fields keep their own checks, and their own reasons
+_POLICY_BODY = Body({
+    'name': text(100), 'description': nullable(text()), 'rules': nullable(OBJECT),
+    'notify_on_violation': BOOL, 'is_active': BOOL, 'priority': number(0, 1000000),
+    **{key: CHECKED for key in (
+        'policy_type', 'operations', 'ca_id', 'template_id', 'requires_approval', 'approval_group_id',
+        'min_approvers', 'acme_renewal_without_approval', 'notification_emails')},
+}, read_only=('id', 'ca_name', 'approval_group_name', 'eligible_approvers', 'created_at', 'created_by',
+              'updated_at', 'warnings'))
 MIN_APPROVERS_BOUNDS = (1, 10)
 # The fields that decide whether a policy can be approved at all
 _APPROVAL_STATE = ('requires_approval', 'min_approvers', 'approval_group_id', 'is_active', 'ca_id')
@@ -1231,6 +1369,20 @@ def _approval_fields_refusal(data, policy=None):
         from models.group import Group
         if not _is_int(group_id) or db.session.get(Group, group_id) is None:
             return _refusal('Approval group not found', 'approval_group_not_found', 'approval_group_id')
+    return None
+
+
+def _scope_refusal_of(data, policy=None):
+    """400 for a ``ca_id`` or a ``template_id`` that names nothing, else None; each becomes the row's own id."""
+    for field, model, label in (('ca_id', CA, 'CA'), ('template_id', CertificateTemplate, 'Template')):
+        if data.get(field) in (None, ''):
+            if field in data:
+                data[field] = None
+        elif not _as_stored(data, policy, field):
+            row = _row(model, data[field])
+            if row is None:
+                return _refusal(f'{label} not found', f"{field.removesuffix('_id')}_not_found", field)
+            data[field] = row.id
     return None
 
 
@@ -1288,6 +1440,11 @@ def get_policy(policy_id):
 def create_policy():
     """Create new certificate policy"""
     data = request.get_json()
+    if not isinstance(data, dict):
+        return error_response('Request body must be a JSON object', 400)
+    refused = _POLICY_BODY.refuse(data)
+    if refused:
+        return refused
     
     if not data.get('name'):
         return error_response("Policy name is required", 400)
@@ -1302,7 +1459,7 @@ def create_policy():
     emails, emails_error = validated_emails(data.get('notification_emails'))
     if emails_error:
         return error_response(emails_error, 400)
-    refused = _approval_fields_refusal(data)
+    refused = _approval_fields_refusal(data) or _scope_refusal_of(data)
     if refused:
         return refused
     refused, warnings, pool = _approval_feasibility(_approval_state(data))
@@ -1318,16 +1475,16 @@ def create_policy():
         approval_group_id=data.get('approval_group_id'),
         min_approvers=data.get('min_approvers', 1),
         acme_renewal_without_approval=data.get('acme_renewal_without_approval', False),
-        notify_on_violation=bool(data.get('notify_on_violation', True)),
+        notify_on_violation=data.get('notify_on_violation', True),
         is_active=data.get('is_active', True),
-        priority=data.get('priority', 100),
+        priority=whole_number(data.get('priority', 100)),
         created_by=g.current_user.username if hasattr(g, 'current_user') and g.current_user else None
     )
     
     if data.get('rules'):
-        rules, rules_error = _validated_rules(data['rules'])
-        if rules_error:
-            return error_response(rules_error, 400)
+        rules, refused = _validated_rules(data['rules'])
+        if refused:
+            return refused
         policy.set_rules(rules)
     policy.set_operations(operations or legacy_operations('issuance'))
     
@@ -1347,7 +1504,7 @@ def create_policy():
         resource_type='policy',
         resource_id=policy.id,
         resource_name=policy.name,
-        details=f'Created policy: {policy.name}',
+        details=f'Created policy: {policy.name}; {content(policy_state(policy))}',
         success=True
     )
     
@@ -1360,22 +1517,30 @@ def update_policy(policy_id):
     """Update certificate policy"""
     policy = db.get_or_404(CertificatePolicy, policy_id)
     data = request.get_json()
+    if not isinstance(data, dict):
+        return error_response('Request body must be a JSON object', 400)
+    # A value sent back as stored passes: the save of another field is not blocked by it
+    refused = _POLICY_BODY.refuse({
+        k: v for k, v in data.items() if k not in _POLICY_BODY.fields or not _as_stored(data, policy, k)})
+    if refused:
+        return refused
     if 'rules' in data:
-        rules, rules_error = _validated_rules(data['rules'] or {})
-        if rules_error:
-            return error_response(rules_error, 400)
+        rules, refused = _validated_rules(data['rules'] or {}, policy.get_rules())
+        if refused:
+            return refused
     operations, operations_error = _validated_operations(data)
     if operations_error:
         return error_response(operations_error, 400)
     emails, emails_error = validated_emails(data.get('notification_emails'))
     if emails_error:
         return error_response(emails_error, 400)
-    refused = _approval_fields_refusal(data, policy)
+    refused = _approval_fields_refusal(data, policy) or _scope_refusal_of(data, policy)
     if refused:
         return refused
     refused, warnings, pool = _approval_feasibility(_approval_state(data, policy), policy, data)
     if refused:
         return refused
+    before = policy_state(policy)
 
     # Update fields
     if 'name' in data:
@@ -1401,11 +1566,11 @@ def update_policy(policy_id):
     if 'acme_renewal_without_approval' in data:
         policy.acme_renewal_without_approval = data['acme_renewal_without_approval']
     if 'notify_on_violation' in data:
-        policy.notify_on_violation = bool(data['notify_on_violation'])
+        policy.notify_on_violation = data['notify_on_violation']
     if 'is_active' in data:
         policy.is_active = data['is_active']
     if 'priority' in data:
-        policy.priority = data['priority']
+        policy.priority = whole_number(data['priority'])
     if 'rules' in data:
         policy.set_rules(rules)
     if 'notification_emails' in data:
@@ -1420,7 +1585,7 @@ def update_policy(policy_id):
         resource_type='policy',
         resource_id=policy.id,
         resource_name=policy.name,
-        details=f'Updated policy: {policy.name}',
+        details=f'Updated policy: {policy.name}; {changes(before, policy_state(policy))}',
         success=True
     )
     
@@ -1460,10 +1625,14 @@ def delete_policy(policy_id):
             f"Cannot delete policy with {undelivered} approved requests not yet delivered", 400)
     
     try:
-        # Clean up completed/rejected approval requests
-        ApprovalRequest.query.filter_by(policy_id=policy_id).delete()
-        
-        policy_name = policy.name
+        # Its decided requests stay, under its name
+        from services.approval_evidence import release_policy
+        release_policy(policy)
+        if ApprovalRequest.query.filter_by(policy_id=policy_id).count():
+            db.session.rollback()  # queued since the count above, before the write lock was taken
+            return error_response("Cannot delete policy with pending approval requests", 400)
+
+        policy_name, state = policy.name, policy_state(policy)
         db.session.delete(policy)
         db.session.commit()
         
@@ -1472,7 +1641,7 @@ def delete_policy(policy_id):
             resource_type='policy',
             resource_id=policy_id,
             resource_name=policy_name,
-            details=f'Deleted policy: {policy_name}',
+            details=f'Deleted policy: {policy_name}; {content(state)}',
             success=True
         )
         
@@ -1496,6 +1665,10 @@ def toggle_policy(policy_id):
     try:
         db.session.commit()
         status = "enabled" if policy.is_active else "disabled"
+        AuditService.log_action(
+            action='update', resource_type='policy', resource_id=policy.id, resource_name=policy.name,
+            details=f"{status.capitalize()} policy: {policy.name}; "
+                    f"{changes({'active': not policy.is_active}, {'active': bool(policy.is_active)})}")
         return success_response(data={**policy.to_dict(pool), 'warnings': warnings}, message=f"Policy {status}")
     except Exception as e:
         db.session.rollback()
@@ -1531,8 +1704,22 @@ def _scope_refusal(approval):
     return None
 
 
-def _decision_rights(user, approval, member_of=None):
-    """What approve and reject would refuse the current user, in their order: None when allowed."""
+def _has_voted(approval, user_id, digest=None):
+    """Whether *user_id*'s vote still counts: an approval of other terms than *digest* may be given again."""
+    from services.approval_votes import void_reason
+    return approval is not None and user_id is not None and any(
+        v.get('user_id') == user_id and not approval.outdated(v, digest) and not void_reason(approval, v)
+        for v in approval.get_approvals())
+
+
+def _requester_disabled(approval) -> bool:
+    """A request waits while the account that made it is disabled: nothing is carried out for it."""
+    return approval.requester is not None and not approval.requester.active
+
+
+def _decision_rights(user, approval, member_of=None, digest=None):
+    """What approve and reject would refuse the current user, in their order: None when allowed.
+    *digest*: the terms approving would issue now, when known."""
     deciding = ca_scope.scope_of('write:approvals')
     if not deciding:
         # Not held on any CA: a lack of the right, not of scope
@@ -1543,16 +1730,69 @@ def _decision_rights(user, approval, member_of=None):
     if not allowed:
         return {'approve': 'not_in_group', 'reject': 'not_in_group'}
     user_id = getattr(user, 'id', None)
-    if user_id is not None and any(v.get('user_id') == user_id for v in approval.get_approvals()):
+    if _has_voted(approval, user_id, digest):
         return {'approve': 'already_voted', 'reject': 'already_voted'}
     # A requester may withdraw (reject) their request, never approve it
     own = user_id is not None and approval.requester_id == user_id
-    return {'approve': 'own_request' if own else None, 'reject': None}
+    held = 'requester_disabled' if _requester_disabled(approval) else None
+    return {'approve': 'own_request' if own else held, 'reject': None}
 
 
-def _with_rights(approval, member_of=None):
+def _issuers_of_second(approval, related, live) -> set:
+    """The ids of the CAs of what an answer may tell of the second certificate of a pair: its names kept in the
+    request, its kept terms, and with *live* the pair as it is now, which may name another since. None: no CA."""
+    from services.policy_service import PolicyEvaluationService
+    found, kept = {related[0]} if related else set(), (approval_terms.stored(approval) or {}).get('related') or {}
+    if kept.get('ca_refid'):
+        found.add(db.session.query(CA.id).filter_by(refid=kept['ca_refid']).scalar())
+        live = live and approval.status == 'pending'
+    if live and approval.request_type == 'renewal':
+        cert = _row(Certificate, (PolicyEvaluationService.get_request_data(approval) or {}).get('certificate_id'))
+        second = db.session.get(Certificate, cert.related_certificate_id) if cert and cert.related_certificate_id else None
+        if second is not None and second.caref != cert.caref:
+            found.add(db.session.query(CA.id).filter_by(refid=second.caref).scalar() if second.caref else None)
+    # One of the CA of the request is told with it
+    return found - ({approval.ca_id} if approval.ca_id is not None else set())
+
+
+def _reads_second(approval, related, live=True):
+    """Whether the caller may read all that is told of the second certificate of a pair, *related* being what the
+    request kept of it. *live*: the pair as it is now is told too."""
+    scope = ca_scope.scope_of('read:certificates')
+    return scope is ca_scope.ALL or all(ca_scope.covers(scope, ca_id) for ca_id in _issuers_of_second(approval, related, live))
+
+
+def _without_hidden_ca(data) -> dict:
+    """A request as its reader may know it: the CA to cross-sign is named by its certificate alone, never by the
+    name and number UCM gives it, to who may not read that CA."""
+    summary = data.get('request_summary') or {}
+    if data.get('request_type') == ca_approval.CROSS_SIGNING and not ca_scope.covers(
+            ca_scope.read_scope_of('read:cas'), summary.get('target_ca_id')):
+        summary.update(description=None, target_ca_id=None)
+        if data.get('certificate'):
+            data['certificate'] = {**data['certificate'], 'ca_id': None}
+    return data
+
+
+def _told_of_second(approval, text):
+    """*text*, about the second certificate of a pair, for a caller who may read it; else that it is refused."""
+    if approval is None or _reads_second(approval, approval.related_names()):
+        return text
+    return RELATED_REFUSED
+
+
+def _with_rights(approval, member_of=None, outcome=None, alone=False):
+    """*alone*: one request read by itself, with *outcome*, what approving it would issue now."""
     user = getattr(g, 'current_user', None)
-    return {**approval.to_dict(), 'decision_rights': _decision_rights(user, approval, member_of)}
+    related = approval.related_names()
+    readable = _reads_second(approval, related, live=alone or bool((approval_terms.stored(approval) or {}).get('related')))
+    data = approval.to_dict(outcome, related=readable, alone=alone)
+    if related and data.get('request_summary') and readable:
+        data['request_summary']['related_certificate'] = related[1]
+    rights = _decision_rights(user, approval, member_of, outcome.digest if outcome is not None else None)
+    if (data.get('request_summary') or {}).get('unreadable'):
+        rights = {**rights, 'approve': rights['approve'] or 'unreadable'}
+    return {**_without_hidden_ca(data), 'decision_rights': rights}
 
 
 def _group_membership_of(user):
@@ -1568,6 +1808,18 @@ def _group_membership_of(user):
     return member_of
 
 
+def decidable_approvals() -> set:
+    """Ids of the pending requests the caller sees and approve would accept from it: its work left, not all it reads."""
+    if not ca_scope.scope_of('write:approvals'):
+        return set()
+    user = getattr(g, 'current_user', None)
+    member_of = _group_membership_of(user)
+    pending = (ApprovalRequest.query.options(db.joinedload(ApprovalRequest.policy))
+               .filter(ApprovalRequest.status == 'pending', _approvals_seen(), _approvals_seen('write:approvals')))
+    return {req.id for req in pending
+            if _decision_rights(user, req, member_of)['approve'] is None and not req.unreadable()}
+
+
 @bp.route('/api/v2/approvals', methods=['GET'])
 @require_auth(['read:approvals'], ca_scoped=True)
 def list_approvals():
@@ -1578,13 +1830,15 @@ def list_approvals():
     from services.approval_gate import expire_stale_requests
     expire_stale_requests()
 
-    query = ApprovalRequest.query.filter(_approvals_seen())
+    query = ApprovalRequest.query.options(
+        db.joinedload(ApprovalRequest.policy), db.joinedload(ApprovalRequest.requester)).filter(_approvals_seen())
     if status != 'all':
         query = query.filter_by(status=status)
     
     requests = query.order_by(ApprovalRequest.created_at.desc()).all()
     user = getattr(g, 'current_user', None)
     member_of = _group_membership_of(user) if user is not None else None
+    named = ApprovalRequest.templates_named(requests)  # held until the answer is written: each is read once  # noqa: F841
     return success_response(data=[_with_rights(r, member_of) for r in requests])
 
 
@@ -1597,7 +1851,8 @@ def get_approval(request_id):
         return error_response('Approval request not found', 404)
     if approval.status == 'pending' and _approval_is_expired(approval):
         _expire_request(approval, notify=False)
-    return success_response(data=_with_rights(approval))
+    outcome = approval_terms.rehearse(approval) if approval.status == 'pending' else None
+    return success_response(data=_with_rights(approval, outcome=outcome, alone=True))
 
 
 @bp.route('/api/v2/approvals/<int:request_id>/approve', methods=['POST'])
@@ -1605,38 +1860,140 @@ def get_approval(request_id):
 def approve_request(request_id):
     """Approve a request — triggers certificate issuance if fully approved."""
     comment, refused = optional_json_text('comment')
-    return refused or approve_approval_request(request_id, comment or None)
+    if refused:
+        return refused
+    as_read, refused = optional_json_text('terms_digest', absent=None)
+    return refused or approve_approval_request(request_id, comment or None, as_read)
 
 
-def approve_approval_request(request_id, comment=None):
+def approve_approval_request(request_id, comment=None, as_read=None):
     """Record the current user's approval of a request (also reached from
-    the SCEP queue for a request a policy holds).
+    the SCEP queue for a request a policy holds). *as_read*: the digest of the terms
+    the approver read; without it, those of the request must still be those issued now.
 
-    Race-safe: takes a row-level lock on the approval (Postgres SELECT
-    ... FOR UPDATE; harmless no-op on SQLite which serialises writes
-    anyway) so concurrent reviewers cannot both flip status='approved'
-    and trigger duplicate certificate issuance. Also enforces:
+    Race-safe: the pending row is taken by a write (``lock_pending``) before
+    anything is decided, held until the commit on both engines, so a
+    concurrent vote or rejection waits, then reads this one. Also enforces:
       * one vote per user (idempotency for double-clicks / multiple tabs)
       * single issuance via approval.certificate_id sentinel
+      * nothing issued but the terms read (``services.approval_terms``)
     """
     user = g.current_user if hasattr(g, 'current_user') else None
     user_id = getattr(user, 'id', None)
     username = getattr(user, 'username', None) or 'system'
 
-    # Drop any stale identity-map copy so with_for_update actually
-    # re-reads the row inside the lock.
     db.session.expire_all()
-    approval = (
-        ApprovalRequest.query
-        .with_for_update()
-        .filter_by(id=request_id)
-        .first()
-    )
+    from services.protocol_approval import directory_asked
+    # The directory may take seconds: it answers before the row is locked, and the state is read again under the lock
+    with directory_asked(_issued_by_this_vote(user, request_id), lambda: _outcome_of(request_id)) as outcome:
+        try:
+            return _approve_locked(request_id, comment, user, user_id, username, outcome, as_read)
+        except signature_watch.NotAsRead as e:
+            # Changed between the reading and the signature: nothing was signed, no vote is kept
+            db.session.rollback()
+            if outcome.of_related:
+                logger.warning('Approval #%s: %s', request_id, outcome.error)
+                outcome = outcome._replace(error=_told_of_second(db.session.get(ApprovalRequest, request_id), outcome.error))
+            return refused_as_not_read(outcome, e.certificate, 'approval', request_id, f'Approval #{request_id}',
+                                       'approval_issue_failed', username)
+
+
+def refused_as_not_read(outcome, certificate, kind, request_id, label, action, username):
+    """The answer to an approval whose *certificate*, never signed, was not the one read; logged and audited."""
+    differing = approval_terms.differing(outcome, certificate) if certificate is not None else []
+    logger.warning('%s: not signed, what it issues is not what was read (%s)', label,
+                   ', '.join(differing) or outcome.error or 'nothing could be read')
+    AuditService.log_action(
+        action=action, resource_type=kind, resource_id=str(request_id), resource_name=label,
+        details=f"Approval vote by {username} not kept: what it issues is not what was read"
+                f"{' (' + ', '.join(differing) + ')' if differing else ''}", success=False)
+    if not outcome.terms:
+        return error_response('What this request would issue could not be told'
+                              f"{': ' + outcome.error if outcome.error else ''}", 409,
+                              problem_type=approval_terms.CHANGED_PROBLEM)
+    return terms_changed(differing)
+
+
+def _outcome_of(request_id):
+    approval = db.session.get(ApprovalRequest, request_id)
+    if approval is None or approval.status != 'pending' or _scope_refusal(approval):
+        return approval_terms.Outcome()
+    return approval_terms.rehearse(approval)
+
+
+def terms_changed(changes):
+    return error_response(
+        'What this request would issue changed since you read it: read it again, then decide', 409,
+        details={'changes': changes}, problem_type=approval_terms.CHANGED_PROBLEM)
+
+
+def _issued_by_this_vote(user, request_id):
+    """The request when the caller's approval would issue it, as far as is known before it is locked; else None."""
+    approval = db.session.get(ApprovalRequest, request_id)
+    if approval is None or approval.status != 'pending' or _decision_rights(user, approval)['approve']:
+        return None
+    votes = sum(1 for v in approval.votes_now() if v.get('action') == 'approve' and not v.get('void'))
+    return approval if votes + 1 >= (approval.required_approvals or 1) else None
+
+
+def issue_error_text(e) -> str:
+    """What an approver is told of an issuance that raised *e*."""
+    from services.cert.renewal import RenewalError
+    from services import compromised_keys
+    from services.cert.unique_subject import SubjectTaken
+    from services.policy_service import PolicyViolation
+    from services.protocol_approval import GENERIC_ISSUE_ERROR, is_key_material_error
+    from utils.custom_extensions import TemplateConfigError
+    from services.hsm import provider_guard
+    from services.hsm.base_provider import HsmError
+    if isinstance(e, HsmError):
+        return provider_guard.sentence(e)
+    if isinstance(e, compromised_keys.CompromisedKey):
+        return compromised_keys.told(e)
+    if isinstance(e, SubjectTaken):
+        return e.audited[:1].upper() + e.audited[1:]  # the approver may know the serial
+    if isinstance(e, PolicyViolation):
+        return str(e) if str(e).startswith('Policy violation:') else f'Policy violation: {e}'
+    if isinstance(e, RenewalError):
+        return e.message
+    if isinstance(e, TemplateConfigError):
+        return str(e)
+    if isinstance(e, RuntimeError) and 'already issued' in str(e):
+        return 'A certificate was already issued for this request by another approver; reload it'
+    if isinstance(e, ValueError) and not is_key_material_error(e):
+        # The issuance service's own refusals (CA offline, validity past the CA, template gone...): the
+        # approver needs the reason to know what to fix before retrying. Key-material failures stay
+        # generic, as on the direct route.
+        return str(e)
+    # A service may have wrapped what the HSM of the CA answered: named then as on the direct route
+    failure = provider_guard.noted_failure()
+    return provider_guard.sentence(failure) if failure is not None else GENERIC_ISSUE_ERROR
+
+
+def _vote_refused(approval, message, status):
+    """Refuse a vote, audited: nothing of it is kept, and the row is released."""
+    entry = audit_entry(approval, 'approval_vote_refused', f'Vote refused: {message}', success=False)
+    db.session.rollback()
+    AuditService.log_action(**entry)
+    return error_response(message, status)
+
+
+def _voter_refusal(user, approval):
+    """``(message, status)`` when the current user may not vote on *approval*, read under its lock."""
+    if user is not None and getattr(user, 'id', None) is not None and not db.session.query(
+            User.id).filter(User.id == user.id, User.active.is_(True)).first():
+        return 'Your account is disabled', 403
+    allowed, reason = _user_can_act_on_approval(user, approval)
+    return None if allowed else (reason or 'Not authorized to act on this request', 403)
+
+
+def _approve_locked(request_id, comment, user, user_id, username, outcome, as_read):
+    approval = lock_pending(ApprovalRequest, request_id)
     if approval is None:
         return error_response('Approval request not found', 404)
     refused = _scope_refusal(approval)
     if refused:
-        return refused
+        return refused if refused[1] == 404 else _vote_refused(approval, ca_scope.NOT_IN_SCOPE, 403)
 
     if approval.status != 'pending':
         return error_response(f"Request is already {approval.status}", 400)
@@ -1646,22 +2003,27 @@ def approve_approval_request(request_id, comment=None):
         _expire_request(approval)
         return error_response("Request has expired", 410)
 
-    # Group-membership gate: enforce policy.approval_group_id
-    allowed, reason = _user_can_act_on_approval(user, approval)
-    if not allowed:
-        return error_response(reason or "Not authorized to act on this request", 403)
+    refusal = _voter_refusal(user, approval)
+    if refusal:
+        return _vote_refused(approval, *refusal)
 
     # Prevent self-approval
     if user_id and approval.requester_id == user_id:
-        return error_response("Cannot approve your own request", 403)
+        return _vote_refused(approval, "Cannot approve your own request", 403)
 
     # Idempotency: same user must not vote twice (covers double-click,
     # multiple tabs, replay). Anonymous/system votes (user_id is None)
     # bypass this check — these only happen for backfill/automation.
-    if user_id is not None:
-        existing_votes = approval.get_approvals()
-        if any(v.get('user_id') == user_id for v in existing_votes):
-            return error_response('You have already voted on this request', 409)
+    if _has_voted(approval, user_id, outcome.digest):
+        return _vote_refused(approval, 'You have already voted on this request', 409)
+
+    if approval.unreadable():
+        return _vote_refused(approval, 'What this request asks for cannot be read, so it cannot be approved: '
+                                       'reject it, and have it made again', 409)
+
+    if _requester_disabled(approval):
+        return _vote_refused(approval, 'The account that made this request is disabled: the request waits '
+                                       'until the account is enabled, or can be rejected', 409)
 
     gone = _approval_target_gone(approval) or _requester_out_of_scope(approval)
     if gone:
@@ -1669,12 +2031,20 @@ def approve_approval_request(request_id, comment=None):
         # closed by this vote rather than left pending until it expires
         return _close_request_target_gone(approval, gone, user_id, username)
 
+    asked = approval_terms.stored(approval)
+    if outcome.digest and (as_read if as_read is not None else (asked or outcome.terms)['digest']) != outcome.digest:
+        db.session.rollback()
+        return terms_changed(approval_terms.changes(asked, outcome.terms))
+
     approval.add_approval(
         user_id=user_id,
         username=username,
         action='approve',
         comment=comment,
+        terms=outcome.digest,
     )
+    if approval.status == 'approved':
+        approval_terms.keep(approval, outcome.terms)
 
     # Issue the certificate inside the SAME transaction so the row
     # lock is held until certificate_id is set. A concurrent approver
@@ -1682,9 +2052,13 @@ def approve_approval_request(request_id, comment=None):
     issued_cert = None
     issue_error = None
     issue_refusal = None
+    of_second = False  # the refusal is the one of the second certificate of a pair
     if approval.status == 'approved' and approval.request_data and approval.certificate_id is None:
         try:
-            issued_cert = _issue_approved_certificate(approval)
+            with approval_terms.signing_only(outcome), carrying_out(approval):
+                issued_cert = _issue_approved_certificate(approval)
+                if (issued_cert or {}).get('deferred') and not outcome.terms:
+                    raise signature_watch.NotAsRead(None)  # issued later: by then nothing would say what was read
             if issued_cert:
                 logger.info(f"Certificate issued for approval #{approval.id}")
         except Exception as e:
@@ -1692,37 +2066,24 @@ def approve_approval_request(request_id, comment=None):
             from services.cert.renewal import RenewalError
             from services.cert.related_pair import RelatedCertificateRefused
             from services.cert.unique_subject import SubjectTaken
+            from services import compromised_keys
+            from services.compromised_keys import CompromisedKey
             from services.cabf.errors import CabfRefused, PROBLEM_TYPE as CABF_PROBLEM
-            if isinstance(e, (RelatedCertificateRefused, SubjectTaken, UnissuableRequest, CabfRefused)) or (
+            if isinstance(e, (RelatedCertificateRefused, SubjectTaken, UnissuableRequest, CabfRefused,
+                              CompromisedKey)) or (
                     isinstance(e, RenewalError) and e.status < 500):
                 # A refusal the approver is told about, not a failure
                 logger.warning(f"Certificate for approval #{approval.id} refused: {e}")
             else:
                 logger.error(f"Failed to issue certificate for approval #{approval.id}: {e}",
                              exc_info=True)
-            from services.protocol_approval import GENERIC_ISSUE_ERROR, is_key_material_error
-            from utils.custom_extensions import TemplateConfigError
             if isinstance(e, CabfRefused):
                 # Each violation as the direct route's problem names it (#483)
                 issue_refusal = {'type': CABF_PROBLEM, 'details': e.as_details()}
-            if isinstance(e, SubjectTaken):
-                issue_error = e.audited[:1].upper() + e.audited[1:]  # the approver may know the serial
-            elif isinstance(e, PolicyViolation):
-                issue_error = str(e) if str(e).startswith('Policy violation:') else f'Policy violation: {e}'
-            elif isinstance(e, RenewalError):
-                issue_error = e.message
-            elif isinstance(e, TemplateConfigError):
-                issue_error = str(e)
-            elif isinstance(e, RuntimeError) and 'already issued' in str(e):
-                issue_error = 'A certificate was already issued for this request by another approver; reload it'
-            elif isinstance(e, ValueError) and not is_key_material_error(e):
-                # The issuance service's own refusals (CA offline, validity
-                # past the CA, template gone...): the approver needs the
-                # reason to know what to fix before retrying. Key-material
-                # failures stay generic, as on the direct route.
-                issue_error = str(e)
-            else:
-                issue_error = GENERIC_ISSUE_ERROR
+            elif isinstance(e, CompromisedKey):
+                issue_refusal = {'type': compromised_keys.PROBLEM_TYPE, 'details': compromised_keys.named(e)}
+            issue_error = issue_error_text(e)
+            of_second = getattr(e, 'of_related', False)
             db.session.rollback()
             # The rollback discarded the vote along with the failed
             # issuance, and that is the point: the request stays pending so
@@ -1730,7 +2091,7 @@ def approve_approval_request(request_id, comment=None):
             # unreachable, policy rule) is dealt with. Re-recording the vote
             # used to flip the request to `approved` with no certificate and
             # no way to ever issue it.
-            approval = ApprovalRequest.query.with_for_update().filter_by(id=request_id).first()
+            approval = lock_pending(ApprovalRequest, request_id)
             if approval is None:
                 return error_response('Approval request not found', 404)
             if approval.status != 'pending':
@@ -1759,15 +2120,13 @@ def approve_approval_request(request_id, comment=None):
     # What the protocol's own issuance entry would add (the WSTEP hour floor)
     audit_details = (issued_cert or {}).pop('_audit_details', '')
 
-    AuditService.log_action(
-        action='approval_issue_failed' if issue_error else 'approval_approved',
-        resource_type='approval',
-        resource_id=str(request_id),
-        resource_name=f'Approval #{request_id}',
-        details=(f'Approval vote by {username} not kept: {issue_error}' if issue_error
-                 else f'Approved by {username} (status: {approval.status}){audit_details}'),
-        success=not issue_error,
-    )
+    AuditService.log_action(**audit_entry(
+        approval, 'approval_issue_failed' if issue_error else 'approval_approved',
+        f'Approval vote by {username} not kept: {issue_error}' if issue_error
+        else f"Approved by {username} (status: {approval.status}){audit_details}"
+             f"{f', comment: {comment}' if comment else ''}",
+        success=not issue_error))
+    record_cancellations()  # the requests this one closed with it
 
     # Snapshot before emitting: bus subscribers may commit and expire the
     # ORM instance, so re-reading approval afterwards could raise.
@@ -1789,12 +2148,12 @@ def approve_approval_request(request_id, comment=None):
             result['already_issued'] = True
     elif issue_error is not None:
         result['certificate_issued'] = False
-        result['issue_error'] = issue_error
+        result['issue_error'] = _told_of_second(approval, issue_error) if of_second else issue_error
         if issue_refusal:
             result['issue_refusal'] = issue_refusal
 
     return success_response(
-        data=result, message="Approval recorded",
+        data=_without_hidden_ca(result), message="Approval recorded",
         meta=notices_mod.meta_with_notices((issued_cert or {}).get('notices')))
 
 
@@ -1816,17 +2175,20 @@ def reject_approval_request(request_id, comment):
         return error_response("Rejection reason is required", 400)
 
     db.session.expire_all()
-    approval = (
-        ApprovalRequest.query
-        .with_for_update()
-        .filter_by(id=request_id)
-        .first()
-    )
+    from services.protocol_approval import directory_asked
+    # A rejection issues nothing: only whether the approval its author gave still counts is read
+    voted = _has_voted(db.session.get(ApprovalRequest, request_id), user_id)
+    with directory_asked(None, lambda: _outcome_of(request_id) if voted else approval_terms.Outcome()) as outcome:
+        return _reject_locked(request_id, comment, user, user_id, username, outcome)
+
+
+def _reject_locked(request_id, comment, user, user_id, username, outcome):
+    approval = lock_pending(ApprovalRequest, request_id)
     if approval is None:
         return error_response('Approval request not found', 404)
     refused = _scope_refusal(approval)
     if refused:
-        return refused
+        return refused if refused[1] == 404 else _vote_refused(approval, ca_scope.NOT_IN_SCOPE, 403)
 
     if approval.status != 'pending':
         return error_response(f"Request is already {approval.status}", 400)
@@ -1835,25 +2197,25 @@ def reject_approval_request(request_id, comment):
         _expire_request(approval)
         return error_response("Request has expired", 410)
 
-    allowed, reason = _user_can_act_on_approval(user, approval)
-    if not allowed:
-        return error_response(reason or "Not authorized to act on this request", 403)
+    refusal = _voter_refusal(user, approval)
+    if refusal:
+        return _vote_refused(approval, *refusal)
 
-    if user_id is not None:
-        existing_votes = approval.get_approvals()
-        if any(v.get('user_id') == user_id for v in existing_votes):
-            return error_response('You have already voted on this request', 409)
+    if _has_voted(approval, user_id, outcome.digest):
+        return _vote_refused(approval, 'You have already voted on this request', 409)
 
     approval.add_approval(
         user_id=user_id,
         username=username,
         action='reject',
         comment=comment,
+        terms=outcome.digest,
     )
 
     ok, _err = safe_commit(logger, "Failed to reject request")
     if not ok:
         return _err
+    AuditService.log_action(**audit_entry(approval, 'approval_rejected', f'Rejected by {username}: {comment}'))
 
     result = approval.to_dict()
     if approval.status == 'rejected':
@@ -1862,13 +2224,13 @@ def reject_approval_request(request_id, comment):
         from services.webhook_service import emit_csr_rejected
         emit_csr_rejected(result, reason=comment, actor=username)
 
-    return success_response(data=result, message="Request rejected")
+    return success_response(data=_without_hidden_ca(result), message="Request rejected")
 
 
 @bp.route('/api/v2/approvals/stats', methods=['GET'])
 @require_auth(['read:approvals'], ca_scoped=True)
 def approval_stats():
-    """Get approval statistics"""
+    """Requests per status in the caller's scope; ``decidable``: the pending ones it may approve itself."""
     from services.approval_gate import expire_stale_requests
     expire_stale_requests()
     counts = dict(db.session.query(ApprovalRequest.status, db.func.count(ApprovalRequest.id))
@@ -1877,4 +2239,5 @@ def approval_stats():
              for status in ('pending', 'approved', 'rejected', 'expired', 'cancelled')}
     # The "all" list shows every request, whatever its status
     stats['total'] = sum(counts.values())
+    stats['decidable'] = len(decidable_approvals()) if stats['pending'] else 0
     return success_response(data=stats)

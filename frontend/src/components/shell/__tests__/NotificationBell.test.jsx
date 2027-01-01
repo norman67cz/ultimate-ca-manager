@@ -1,22 +1,23 @@
 /** Bell: items from the queue and the journal only, counter = unread items, rights, read marks, refresh. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, within, act, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, within, act, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
 import { ROLES, canFor, tStub } from './shellTestUtils'
 
 const m = vi.hoisted(() => ({
-  getQueue: vi.fn(), getLogs: vi.fn(), persistPreference: vi.fn(), regenerate: vi.fn(),
+  getQueue: vi.fn(), getLogs: vi.fn(), persistPreference: vi.fn(), regenerate: vi.fn(), retryDelivery: vi.fn(),
   prefs: {}, listeners: new Set(), lastEvent: null, extraLogs: [],
 }))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (k, o) => (o && o.state && o.count == null ? `${k}|${o.state}` : o && o.count != null ? `${k}|${o.count}${o.state ? `|${o.state}` : ''}` : tStub(k, o)), i18n: { language: 'en' } }),
+  useTranslation: () => ({ t: (k, o) => (k === 'table.filterChip' ? `${o.label}: ${o.value}` : o && o.state && o.count == null ? `${k}|${o.state}` : o && o.count != null ? `${k}|${o.count}${o.state ? `|${o.state}` : ''}` : tStub(k, o)), i18n: { language: 'en' } }),
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }))
-vi.mock('../../../services/dashboard.service', () => ({ dashboardService: { getQueue: m.getQueue } }))
+vi.mock('../../../services/overview.service', () => ({ overviewService: { getQueue: m.getQueue } }))
 vi.mock('../../../services/audit.service', () => ({ default: { getLogs: m.getLogs } }))
 vi.mock('../../../services/crl.service', () => ({ crlService: { regenerate: m.regenerate } }))
+vi.mock('../../../services/deploy.service', () => ({ deployService: { retryDelivery: m.retryDelivery } }))
 vi.mock('../../../hooks/useWebSocket', () => ({ useWebSocket: () => ({ lastEvent: m.lastEvent }) }))
 vi.mock('../../../stores/userPreferencesStore', () => ({
   getPreferences: () => m.prefs,
@@ -40,7 +41,8 @@ const SERVED = apiContract('dashboard_queue')
 const [FAILED, PENDING, OVERDUE] = SERVED.items
 const QUEUE = { data: { ...SERVED, items: [
   { ...FAILED, id: 7, label: 'web.example', due_at: '2026-11-09T10:00:00Z', href_hint: '/acme?tab=localorders&order=7' },
-  { ...PENDING, id: 3, label: 'Sign CSR', due_at: '2026-11-01T10:00:00Z', href_hint: '/approvals?request=3' },
+  { ...PENDING, id: 3, due_at: '2026-11-08T10:00:00Z', href_hint: '/approvals?request=3',
+    request: { ...PENDING.request, id: 3, created_at: '2026-11-01T10:00:00Z' } },
   { ...OVERDUE, id: 9, label: 'noise', due_at: '2026-11-11T10:00:00Z', href_hint: '/certificates/9' },
 ] } }
 const LOGS = { data: [
@@ -83,7 +85,8 @@ describe('NotificationBell', () => {
     const rows = within(panel).getAllByRole('listitem').map(li => li.getAttribute('data-notif'))
     // Newest first, the oldest approval last
     expect(rows).toEqual(['acme_order_failed:7', 'audit:41', 'audit:43', 'approval_pending:3'])
-    expect(m.getQueue).toHaveBeenCalledWith(expect.arrayContaining(['acme_order_failed', 'approval_pending', 'truststore_expiring']))
+    // The whole queue, read once with the page: the overview and the side menu join the same request
+    expect(m.getQueue.mock.calls[0]).toEqual([undefined, { reuse: true }])
   })
 
   // The summary counts the unread items: the panel opens on the first of them, wherever it sits in the list
@@ -113,12 +116,52 @@ describe('NotificationBell', () => {
     ] } })
     const user = setup()
     await waitFor(() => expect(m.getQueue).toHaveBeenCalled())
-    expect(m.getQueue.mock.calls[0][0]).toEqual(
-      expect.arrayContaining(['deploy_binding_left_behind', 'https_binding_left_behind']))
     await user.click(bell())
     const panel = screen.getByRole('complementary', { name: 'shell.bell.title' })
     const links = within(panel).getAllByRole('link').map(a => a.getAttribute('href'))
     expect(links).toEqual(expect.arrayContaining(['/certificates/12?binding=5', '/settings?tab=https']))
+  })
+
+  it('tells alerts that reach nobody whatever their tier, and a second failure of a deployment as a new line', async () => {
+    const failure = { kind: 'deploy_failed', tier: 'critical', id: 5, label: 'www.example.com', due_at: '2026-11-09T08:00:00Z',
+      href_hint: '/certificates/5', cause: 'Connection refused', targets: ['web01'], deliveries: [21] }
+    m.prefs = { notifications_read: ['deploy_failed:5:2026-11-08T08:00:00Z'] }
+    m.getQueue.mockResolvedValue({ data: { counts: {}, items: [failure,
+      { kind: 'alert_email_failing', tier: 'warning', id: 1, label: '', reason: 'no_recipient', cause: null,
+        due_at: '2026-11-09T10:00:00Z', href_hint: '/settings?tab=email' }] } })
+    const user = setup()
+    await waitFor(() => expect(m.getQueue).toHaveBeenCalled())
+    await user.click(bell())
+    const lines = [...document.querySelectorAll('.notif-item')].filter((li) => /deploy_failed|alert_email/.test(li.dataset.notif))
+    expect(lines.map((li) => [li.dataset.notif, li.classList.contains('unread')])).toEqual([
+      ['deploy_failed:5:2026-11-09T08:00:00Z', true], ['alert_email_failing:no_recipient:', true]])
+    expect(lines[0].querySelector('.notif-detail').textContent).toBe('web01: Connection refused')
+    await user.click(within(lines[0]).getByRole('button', { name: /^shell\.bell\.retryDeployLabel/ }))
+    expect(m.retryDelivery).toHaveBeenCalledWith(21)
+  })
+
+  it('says why a revocation is not published in words, not by the code the server gives', async () => {
+    m.getQueue.mockResolvedValue({ data: { counts: {}, items: [{ kind: 'revocation_unpublished', tier: 'critical', id: 6,
+      label: 'Issuing CA', due_at: '2026-11-09T08:00:00Z', href_hint: '/crl-ocsp?ca=6', cause: 'hsm_unreachable', count: 2 }] } })
+    const user = setup()
+    await waitFor(() => expect(m.getQueue).toHaveBeenCalled())
+    await user.click(bell())
+    const detail = document.querySelector('[data-notif="revocation_unpublished:6"] .notif-detail').textContent
+    expect(detail).toContain('overview.cause.revocation_unpublished')
+    expect(detail).not.toBe('hsm_unreachable')
+  })
+
+  it('names an approval by what is asked for and by whom, dated when it was asked', async () => {
+    m.getQueue.mockResolvedValue({ data: { counts: {}, items: [
+      { ...PENDING, id: 3, due_at: '2099-01-01T00:00:00Z', href_hint: '/approvals?request=3', request: { ...PENDING.request, id: 3 } }] } })
+    const user = setup()
+    await waitFor(() => expect(m.getQueue).toHaveBeenCalled())
+    await user.click(bell())
+    const line = document.querySelector('[data-notif="approval_pending:3"]')
+    expect(line.querySelector('.notif-title').textContent).toContain('queue-calm.test')
+    expect(line.querySelector('.notif-title').textContent).toContain('approvals.work.what.renewal')
+    expect(line.querySelector('.notif-detail').textContent).toContain('approvals.work.requestedBy')
+    expect(line.querySelector('time')).toHaveAttribute('datetime', '2026-12-01T19:58:30.076Z')
   })
 
   it('counts an expired trust anchor, names it and links to it; one expiring later stays out', async () => {
@@ -129,7 +172,6 @@ describe('NotificationBell', () => {
     m.getLogs.mockResolvedValue({ data: [] })
     const user = setup()
     await waitFor(() => expect(bell()).toHaveAccessibleName(/shell\.bell\.unread\|1/))
-    expect(m.getQueue.mock.calls[0][0]).toContain('truststore_expiring')
     await user.click(bell())
     const panel = screen.getByRole('complementary', { name: 'shell.bell.title' })
     expect(within(panel).getByText('Old Root')).toBeTruthy()
@@ -194,6 +236,18 @@ describe('NotificationBell', () => {
     expect(m.getQueue).not.toHaveBeenCalled()
   })
 
+  it('calls no one to what they cannot settle: a reader is not told of a CRL only others publish', async () => {
+    m.getQueue.mockResolvedValue({ data: { counts: {}, items: [
+      { kind: 'crl_missing', tier: 'critical', id: 1, label: 'Services CA', due_at: null, href_hint: '/crl-ocsp?ca=1' },
+      { kind: 'acme_order_failed', tier: 'critical', id: 7, label: 'web.example', due_at: null, href_hint: '/acme' }] } })
+    setup(['read:dashboard', 'write:acme'])
+    await waitFor(() => expect(bell()).toHaveAccessibleName(/\|1/))
+    cleanup()
+    setup(['read:dashboard', 'read:crl'])
+    await act(async () => {})
+    expect(bell()).toHaveAccessibleName('shell.bell.label|shell.bell.noneUnread')
+  })
+
   it('a refused source (403) empties it without an error', async () => {
     m.getQueue.mockRejectedValue(Object.assign(new Error('Forbidden'), { status: 403 }))
     setup()
@@ -206,6 +260,8 @@ describe('NotificationBell', () => {
     await waitFor(() => expect(m.getQueue).toHaveBeenCalledTimes(1))
     await user.click(bell())
     await waitFor(() => expect(m.getQueue).toHaveBeenCalledTimes(2))
+    // Past the opening it asks again rather than taking the answer of another reader
+    expect(m.getQueue.mock.calls[1]).toEqual([undefined, { reuse: false }])
     vi.useFakeTimers()
     await act(async () => { vi.advanceTimersByTime(5 * 60 * 1000) })
     expect(m.getQueue).toHaveBeenCalledTimes(2)
@@ -290,7 +346,7 @@ describe('NotificationBell', () => {
   it('makes the rest of the shell inert behind the full-screen panel of a phone, and only there', async () => {
     const shell = document.createElement('div')
     shell.className = 'shell-app'
-    shell.innerHTML = '<div class="shell-main"></div><footer class="statusbar"></footer>'
+    shell.innerHTML = '<button id="menu-button"></button><div class="shell-main"></div>'
     document.body.appendChild(shell)
     const matchMedia = vi.fn().mockReturnValue({ matches: true })
     vi.stubGlobal('matchMedia', matchMedia)
@@ -298,7 +354,7 @@ describe('NotificationBell', () => {
       const user = setup()
       await user.click(bell())
       expect(shell.querySelector('.shell-main')).toHaveAttribute('inert')
-      expect(shell.querySelector('.statusbar')).toHaveAttribute('inert')
+      expect(shell.querySelector('#menu-button')).toHaveAttribute('inert')
       await user.keyboard('{Escape}')
       expect(shell.querySelector('.shell-main')).not.toHaveAttribute('inert')
       matchMedia.mockReturnValue({ matches: false })

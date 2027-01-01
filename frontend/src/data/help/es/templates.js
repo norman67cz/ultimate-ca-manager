@@ -91,7 +91,7 @@ Al emitir un certificado o firmar un CSR, seleccione una plantilla del menú des
 
 ## Indicadores de autoinscripción de Windows
 
-Las plantillas llevan tres indicadores opcionales utilizados por los protocolos de autoinscripción de Windows (XCEP/WSTEP, configurados por realm en **Configuración → Autoinscripción de Windows**):
+Las plantillas llevan tres indicadores opcionales utilizados por los protocolos de autoinscripción de Windows (XCEP/WSTEP, configurados por realm en **Inscripción → Windows → Inscripción automática**):
 
 - **Permitir autoinscripción**: Anuncia la plantilla como \`autoEnroll=true\` en la Directiva de inscripción de certificados, de modo que los clientes autenticados por GPO/Kerberos la soliciten automáticamente al iniciar sesión sin acción del usuario. Desactivado de forma predeterminada: como en un ADCS real, una plantilla puede seguir inscribiéndose manualmente (MMC «Solicitar nuevo certificado», \`certreq\`) sin este indicador, ya que Inscribir y Autoinscribir son permisos separados.
 - **Crear sujeto desde Active Directory**: Para la autoinscripción GPO desatendida: deriva el sujeto y el SAN del certificado a partir del objeto de AD del solicitante (mediante el conector de AD) en lugar de exigir que el cliente proporcione uno. En los endpoints Kerberos, un sujeto indicado en la solicitud se ignora y las cuentas de equipo se rechazan; las plantillas de equipo toman siempre el nombre DNS del equipo.
@@ -134,7 +134,7 @@ Una plantilla puede añadir extensiones para las que UCM no tiene ningún ajuste
 - Se rechazan las extensiones que UCM establece por sí mismo (uso de clave, EKU, nombres, identificadores de clave, punteros CRL y OCSP, políticas, restricciones de nombre, qcStatements...): use sus propios ajustes
 - Un cliente que no reconoce una extensión **crítica** debe rechazar el certificado (RFC 5280, sección 4.2). Déjela no crítica salvo que todas las partes que confían en el certificado la entiendan
 
-El inspector enumera esas extensiones para certificados y CA en la pestaña Extensiones, cada una con su OID, su nombre si se conoce, su criticidad y su valor; para un certificado, un botón copia el valor completo.
+El panel de detalle enumera esas extensiones para certificados y CA en la pestaña Extensiones, cada una con su OID, su nombre si se conoce, su criticidad y su valor; para un certificado, un botón copia el valor completo.
 
 ## Copiar plantillas
 

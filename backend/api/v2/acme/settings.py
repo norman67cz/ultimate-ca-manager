@@ -1,17 +1,24 @@
 """ACME settings and stats routes"""
 import json
-from flask import request
+from flask import g, request
 from models import db, AcmeOrder, SystemConfig, CA, Certificate
 from services.audit_service import AuditService
 from services.cert_service import CertificateService
 from auth.unified import require_auth
+from utils.cert_status import current_condition
 from utils.response import success_response, error_response
 from utils.db_transaction import safe_commit
+from utils.request_fields import (
+    BOOL, CHECKED, OBJECT, Body, Field, accepts, nullable, text)
+from utils.row_id import row_id
+from utils.signing_ca import signing_ca_problem
 from utils.acme_public_url import get_acme_public_base, get_acme_public_host
-from services.acme import profiles as acme_profiles
+from services.acme import AcmeService, profiles as acme_profiles
+from services.protocol_activity import protocol_activity
 
 from . import bp, logger
 from services.acme import dns_persist as acme_dns_persist
+from services.acme.terms import terms_of_service
 
 
 def _supersedable_orders():
@@ -53,12 +60,14 @@ def _count_superseded_certificates():
     ).count()
 
 
-def _revoke_superseded_certificates():
-    """Revoke all superseded Local ACME server certificates"""
+def _revoke_superseded_certificates(user):
+    """``(revoked, held)``: the superseded certificates of the local ACME server revoked for *user*, and those
+    left because a policy submits their revocation to approval, as a renewal leaves them (``renewal_choice``)."""
+    from services.approval_gate import renewal_choice
     orders = _supersedable_orders()
 
     if not orders:
-        return 0
+        return 0, 0
 
     current_cert_ids = set()
     seen_identifiers = set()
@@ -72,7 +81,7 @@ def _revoke_superseded_certificates():
 
     superseded_ids = all_cert_ids - current_cert_ids
     if not superseded_ids:
-        return 0
+        return 0, 0
 
     from services.cert.issued_lookup import row_revoked
     # Revoked by its row or by its CA's record of its serial: left as it is
@@ -81,9 +90,12 @@ def _revoke_superseded_certificates():
         Certificate.revoked == False
     ).all() if not row_revoked(cert)]
 
-    revoked_count = 0
+    revoked_count = held_count = 0
     for cert in superseded:
         try:
+            if renewal_choice(user, cert)[1] is not None:
+                held_count += 1
+                continue
             CertificateService.revoke_certificate(
                 cert_id=cert.id, reason='superseded', username='system', revoke_related=False
             )
@@ -91,7 +103,7 @@ def _revoke_superseded_certificates():
         except Exception as e:
             logger.warning(f"Failed to revoke superseded cert {cert.id}: {e}")
 
-    return revoked_count
+    return revoked_count, held_count
 
 
 @bp.route('/api/v2/acme/settings', methods=['GET'])
@@ -100,23 +112,12 @@ def get_acme_settings():
     """Get ACME configuration"""
     # Get settings from SystemConfig
     ca_id_cfg = SystemConfig.query.filter_by(key='acme.issuing_ca_id').first()
-    tos_cfg = SystemConfig.query.filter_by(key='acme.terms_of_service').first()
 
     # Read forgivingly, like the dashboard tile: a stored `yes` or `on`
     # is an enabled server, and only an explicit off turns it off.
-    from services.settings_registry import effective
+    from services.settings_registry import effective, stored_id
     enabled = effective('acme.enabled')
     ca_id = ca_id_cfg.value if ca_id_cfg else None
-
-    # Parse ToS config
-    terms_of_service = {'title': 'Terms of Service', 'body': 'By using this ACME server, you agree to these terms.\n\n1. No abusive or unlawful use.\n2. Rate limits apply: excessive requests may be temporarily blocked.\n3. Accounts that violate these terms may be revoked.'}
-    if tos_cfg and tos_cfg.value:
-        try:
-            parsed = json.loads(tos_cfg.value)
-            if parsed and (parsed.get('title') or parsed.get('body')):
-                terms_of_service = parsed
-        except (json.JSONDecodeError, TypeError):
-            pass
 
     # Revoke on renewal setting
     revoke_on_renewal_cfg = SystemConfig.query.filter_by(key='acme.revoke_on_renewal').first()
@@ -136,18 +137,19 @@ def get_acme_settings():
     if ca_id:
         ca = CA.query.filter_by(refid=ca_id).first()
         if not ca:
-            # Try by ID
-            try:
-                ca = db.session.get(CA, int(ca_id))
-            except (ValueError, TypeError):
-                pass  # ca_id is not a valid integer
+            ca = db.session.get(CA, stored_id(ca_id)) if stored_id(ca_id) else None
         if ca:
             ca_name = ca.common_name
+        signing_ca = None if signing_ca_problem(ca) else ca
+    else:
+        signing_ca = AcmeService()._select_signing_ca(None, warn=False)
 
     return success_response(data={
         'enabled': enabled,
         'issuing_ca_id': ca_id,
         'issuing_ca_name': ca_name,
+        # The CA orders are signed by today; None: the chosen one cannot sign, or no CA can
+        'signing_ca': signing_ca and {'id': signing_ca.id, 'name': signing_ca.descr or signing_ca.common_name},
         'provider': 'Built-in ACME Server',
         'contact_email': 'admin@ucm.local',
         'acme_public_base_url': get_acme_public_base(request),
@@ -157,7 +159,7 @@ def get_acme_settings():
         'caa_identifiers': caa_identifiers,
         # HTTP-01 / TLS-ALPN-01 towards RFC 1918, loopback and link-local targets
         'allow_private_ips': allow_private_ips,
-        'terms_of_service': terms_of_service,
+        'terms_of_service': terms_of_service(),
         # ACME Profiles Extension (draft-ietf-acme-profiles). Returned
         # normalised (defaults filled in) so the UI shows what clients get.
         'profiles': acme_profiles.get_profiles(),
@@ -174,11 +176,29 @@ def get_acme_settings():
     })
 
 
+_TERMS_BODY = Body({'title': nullable(text()), 'body': nullable(text())})
+
+
 @bp.route('/api/v2/acme/settings', methods=['PATCH'])
 @require_auth(['write:acme'])
+@accepts(Body({
+    **{key: BOOL for key in ('enabled', 'revoke_on_renewal', 'revoke_superseded', 'caa_enforce',
+                             'allow_private_ips', 'dns_persist_enabled')},
+    'issuing_ca_id': nullable(Field('the id or the refid of a CA',
+                                    lambda v: isinstance(v, str) or row_id(v) is not None)),
+    'caa_identifiers': nullable(text()), 'terms_of_service': nullable(OBJECT),
+    'default_digest': CHECKED, 'default_profile': CHECKED, 'profiles': CHECKED,
+    # Documented before 3.14, never applied: a policy holds the orders, not this route
+    'require_approval': Field('false: a policy decides which orders wait for approval', lambda v: v is False),
+}, read_only=(
+    'validity_days', 'issuing_ca_name', 'signing_ca', 'provider', 'contact_email', 'acme_public_base_url',
+    'superseded_count', 'dns_persist_issuer_domains', 'revoked_count')))
 def update_acme_settings():
     """Update ACME configuration"""
     data = request.json
+    refused = _TERMS_BODY.refuse(data.get('terms_of_service') or {}, prefix='terms_of_service.')
+    if refused:
+        return refused
 
     # Update enabled status
     if 'enabled' in data:
@@ -345,20 +365,22 @@ def update_acme_settings():
         return _err
 
     # Revoke existing superseded certs if requested
-    revoked_count = 0
+    revoked_count = held_count = 0
     if data.get('revoke_on_renewal') and data.get('revoke_superseded'):
-        revoked_count = _revoke_superseded_certificates()
+        revoked_count, held_count = _revoke_superseded_certificates(getattr(g, 'current_user', None))
 
     AuditService.log_action(
         action='acme_settings_update',
         resource_type='acme',
         resource_name='ACME Settings',
-        details=f'Updated ACME server settings' + (f', revoked {revoked_count} superseded cert(s)' if revoked_count else ''),
+        details='Updated ACME server settings'
+                + (f', revoked {revoked_count} superseded cert(s)' if revoked_count else '')
+                + (f', {held_count} left valid: their revocation needs approval' if held_count else ''),
         success=True
     )
 
     return success_response(
-        data={**data, 'revoked_count': revoked_count},
+        data={**data, 'revoked_count': revoked_count, 'held_count': held_count},
         message='ACME settings updated'
     )
 
@@ -366,8 +388,10 @@ def update_acme_settings():
 @bp.route('/api/v2/acme/stats', methods=['GET'])
 @require_auth(['read:acme'])
 def get_acme_stats():
-    """Get ACME statistics"""
+    """Orders by state, what each view of the ACME page lists, and the last operation"""
     from models import AcmeOrder as _AcmeOrder, AcmeAccount as _AcmeAccount
+    from models.acme_models import AcmeEabCredential, AcmeLocalDomain
+    from models.acme_device import AcmeDevice
     total_orders = _AcmeOrder.query.count()
     pending_orders = _AcmeOrder.query.filter_by(status='pending').count()
     valid_orders = _AcmeOrder.query.filter_by(status='valid').count()
@@ -379,5 +403,11 @@ def get_acme_stats():
         'pending_orders': pending_orders,
         'valid_orders': valid_orders,
         'invalid_orders': invalid_orders,
-        'active_accounts': active_accounts
+        'active_accounts': active_accounts,
+        'total_accounts': _AcmeAccount.query.count(),
+        'local_domains': AcmeLocalDomain.query.count(),
+        'eab_credentials': AcmeEabCredential.query.count(),
+        'devices': AcmeDevice.query.count(),
+        'issued_certificates': Certificate.query.filter(Certificate.source == 'acme', current_condition()).count(),
+        **protocol_activity('acme'),
     })

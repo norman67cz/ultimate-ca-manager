@@ -5,15 +5,15 @@
  */
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Btn, CodeValue, Dock, DockBody, Facts, Icon, Pill, RecordList, RecordRow, Section } from '../../components/atelier'
+import { ActionMenu, Btn, CodeValue, Dock, DockBody, Facts, Icon, Pill, RecordList, RecordRow, Section } from '../../components/atelier'
 import { useOpenEntity } from '../../hooks/useOpenEntity'
 import { discoveryService } from '../../services'
 import { formatDate } from '../../lib/utils'
-import { extensionRows, serialHex } from '../../lib/certificateDetail'
+import { extensionRows, hexOctets, isOctets } from '../../lib/certificateDetail'
 import { digestHex } from '../../lib/digestHex'
 import { keyAlgorithmLabel } from '../../lib/keyAlgorithms'
 import { protocolLabel } from '../../lib/starttls'
-import { FOUND_TONES, RUN_TONES, SCAN_TONES, dnParts, durationLabel, errorHint, foundState, portsOf, runState, targetsOf, runTitle, foundTitle, useScanFacts } from './discoveryModel'
+import { FOUND_TONES, RUN_TONES, SCAN_TONES, VALIDITY_TONES, foundValidity, dnParts, durationLabel, errorHint, foundState, portsOf, runState, targetsOf, runTitle, foundTitle, useScanFacts } from './discoveryModel'
 
 const when = (d) => (d ? formatDate(d, { time: true }) : '—')
 const mono = (v) => <span className="mono">{v}</span>
@@ -34,7 +34,18 @@ export function RunPill({ run }) {
 export function FoundPill({ cert }) {
   const { t } = useTranslation()
   const s = foundState(cert)
+  // Held here, but its record carries another certificate by now: the endpoint still serves the old one
+  if (cert.previous_version_of) return <Pill label={t('previousVersions.one')} tone="warn" />
   return <Pill label={t(`discovery.found.state.${s}`)} tone={FOUND_TONES[s]} />
+}
+
+/** The end of a found certificate, then what it means today; nothing more while it is valid for long. */
+export function FoundEnd({ cert, time }) {
+  const { t } = useTranslation()
+  const validity = foundValidity(cert)
+  if (!cert.not_after) return '—'
+  const words = validity === 'expired' ? t('common.expired') : t('discovery.found.inDays', { count: cert.days_until_expiry })
+  return <>{formatDate(cert.not_after, time ? { time: true } : undefined)}{validity !== 'valid' && validity && <> · <span className={VALIDITY_TONES[validity]}>{words}</span></>}</>
 }
 
 export function ScanDock({ profile, run, runs, state, section, onSection, onClose, actions }) {
@@ -123,7 +134,6 @@ export function FoundDock({ cert, onClose, actions }) {
   const c = { ...cert, ...(detail || {}) }
   const title = foundTitle(cert, t)
   const hint = errorHint(cert.scan_error)
-  const days = cert.days_until_expiry
   const dn = (v) => {
     const parts = dnParts(v)
     return parts.length ? <Facts items={parts.map(([k, val], i) => [`${k}${parts.slice(0, i).some(([x]) => x === k) ? ` (${i})` : ''}`, val])} /> : <p className="muted small">—</p>
@@ -144,15 +154,16 @@ export function FoundDock({ cert, onClose, actions }) {
               [t('common.protocol'), protocolLabel(cert.protocol || 'tls', t)],
               cert.sni_hostname && ['SNI', mono(cert.sni_hostname)],
               cert.dns_hostname ? [t('discovery.reverseDnsName'), cert.dns_hostname] : { label: t('discovery.reverseDnsName'), absent: '—' },
-              { label: t('atelier.state'), state: [FOUND_TONES[foundState(cert)], t(`discovery.found.state.${foundState(cert)}`)] },
-              cert.ucm_certificate_id && [t('discovery.found.inInventory'),
-                <button type="button" className="text-link" onClick={() => openEntity('certificate', cert.ucm_certificate_id)}>#{cert.ucm_certificate_id}</button>],
+              { label: t(failed ? 'atelier.state' : 'discovery.found.inventory'), state: [FOUND_TONES[foundState(cert)], t(`discovery.found.state.${foundState(cert)}`)],
+                action: cert.ucm_certificate_id
+                  && <button type="button" className="text-link" onClick={() => openEntity('certificate', cert.ucm_certificate_id)}>#{cert.ucm_certificate_id}</button> },
+              cert.previous_version_of && { label: t('previousVersions.one'), long: true,
+                value: t('previousVersions.of', { name: cert.previous_version_of.name, date: formatDate(cert.previous_version_of.replaced_at) }) },
               !failed && (cert.serial_number
-                ? { label: t('common.serialNumber'), value: serialHex(cert.serial_number), kind: 'hex', long: serialHex(cert.serial_number).length > 23 }
+                ? { label: t('common.serialNumber'), value: hexOctets(cert.serial_number), kind: 'hex', long: hexOctets(cert.serial_number).length > 23 }
                 : { label: t('common.serialNumber'), absent: '—' }),
               !failed && moment(t('common.notBefore'), cert.not_before),
-              !failed && [t('common.notAfter'), <>{when(cert.not_after)}{cert.is_expired ? <> · <span className="bad">{t('common.expired')}</span></>
-                : days != null && days <= 30 ? <> · <span className="warn">{t('discovery.found.inDays', { count: days })}</span></> : null}</>],
+              !failed && [t('common.notAfter'), <FoundEnd key="end" cert={cert} time />],
               c.key_algorithm && [t('common.keyAlgorithm'), `${keyAlgorithmLabel(c.key_algorithm, t, c.security_level)}${c.key_size ? ` ${c.key_size}` : ''}${c.curve ? ` (${c.curve})` : ''}`],
               c.signature_algorithm && [t('common.issuerSignatureAlgorithm'), c.signature_algorithm],
               moment(t('discovery.firstSeen'), cert.first_seen),
@@ -168,7 +179,7 @@ export function FoundDock({ cert, onClose, actions }) {
                 // A key identifier takes the whole width, its octets on lines of their own
                 key: r.key, label: r.label, long: !HEX_EXTENSIONS.has(r.key), wide: HEX_EXTENSIONS.has(r.key),
                 value: HEX_EXTENSIONS.has(r.key)
-                  ? <CodeValue value={digestHex(r.values[0])} kind="hex" label={r.label} />
+                  ? r.values.map((v, i) => <div key={i}>{isOctets(digestHex(v)) ? <CodeValue value={digestHex(v)} kind="hex" label={r.label} /> : v}</div>)
                   : <>{r.values.map((v, i) => <span key={i}>{i > 0 && <br />}{v}</span>)}</>,
                 sub: <span className="mono">{r.oid}{r.critical ? ` · ${t('inspector.cert.critical')}` : ''}</span>,
               }))
@@ -200,7 +211,8 @@ export function FoundActions({ cert, canScan, canRemove, busy, resolving, onRetr
       {canScan && onResolve && (
         <Btn icon="globe" id="found-resolve" write disabled={resolving || undefined} onClick={() => onResolve(cert)}>{t('discovery.dns.resolveOne')}</Btn>
       )}
-      {canRemove && <Btn tone="danger" icon="close" id="found-remove" onClick={() => onRemove(cert)}>{t('common.delete')}…</Btn>}
+      <ActionMenu label={t('inspector.moreActions', { name: foundTitle(cert, t) })} name={foundTitle(cert, t)}
+        items={[canRemove && { id: 'delete', icon: 'trash', label: `${t('common.delete')}…`, danger: true, write: true, onClick: () => onRemove(cert) }]} />
     </>
   )
 }

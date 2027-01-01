@@ -25,7 +25,8 @@ _OPERATION_LABELS = {
     'issuance': 'Issuance', 'renewal': 'Renewal', 'revocation': 'Revocation',
     'certificate': 'Issuance', 'csr': 'CSR signing',
     'ca_revocation': 'CA revocation', 'ca_creation': 'CA creation',
-    'cross_revocation': 'Cross-certificate revocation',
+    'cross_revocation': 'Cross-certificate revocation', 'cross_signing': 'Cross-signing',
+    'ca_cross_signing': 'Cross-signing',
 }
 
 
@@ -140,6 +141,9 @@ def _current_requester():
 def violation(policies, reasons_by_policy: dict, context: dict = None):
     """Report refused rules: one message per policy and refusal, the repeats of
     the same refusal within DEDUP_WINDOW dropped."""
+    from utils.signature_watch import rehearsing
+    if rehearsing():  # read for an approver: nothing is refused yet
+        return
     context = dict(context or {})
     context.setdefault('requester', _current_requester())
     for policy in policies:
@@ -166,11 +170,12 @@ def approval_queued(policy, approval, request_data: dict):
     """Report an operation held for approval, once per request."""
     if not getattr(policy, 'notify_on_violation', False):
         return
+    from services import approval_names, approval_terms
     data = request_data or {}
-    subject = data.get('cn') or data.get('target_ca_name')
+    subject = approval_names.of_request(approval.request_type, data)[2] or data.get('target_ca_name')
     if data.get('serial_number'):
         subject = f"{subject or ''} (serial {data['serial_number']})".strip()
-    requester = data.get('requested_by') or (approval.requester.username if approval.requester else None)
+    requester = approval.requester.username if approval.requester else data.get('requested_by')
     # The id alone may be one SQLite reused from a deleted request
     born = approval.created_at.strftime('%Y%m%d%H%M%S%f') if approval.created_at else ''
     _dispatch(policy.id, APPROVAL_PENDING, f'approval:{approval.id}:{born}', {
@@ -179,6 +184,7 @@ def approval_queued(policy, approval, request_data: dict):
         'ca': _ca_name(data.get('ca_id')),
         'ca_ids': [approval.ca_id] if approval.ca_id is not None else [],
         'requester': requester or _current_requester(),
+        'warnings': approval_terms.warnings_of(approval_terms.stored(approval)),
         'reasons': [r for r in (data.get('reason'), approval.requester_comment) if r],
         'approval_id': approval.id,
         'link': _approvals_link(approval.id),
@@ -324,6 +330,7 @@ def _render(policy, kind, details):
         intro = 'An operation is waiting for approval under this policy.'
         subject = f"UCM: approval required ({operation}) - {details.get('subject') or policy.name}"
         rows.append(('Request', f"#{details['approval_id']}"))
+        rows += [('Attention', warning) for warning in details.get('warnings') or ()]
         link = details.get('link')
     else:
         title = 'Policy violation'

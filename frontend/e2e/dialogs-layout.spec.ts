@@ -116,8 +116,8 @@ test.describe('desktop', () => {
     const panel = page.locator('#inspector')
     await expect(panel.getByText(cn).first()).toBeVisible()
     await panel.getByRole('button', { name: /^Other actions for/ }).click()
-    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
-    const ask = page.getByRole('dialog', { name: 'Delete CSR' })
+    await page.getByTestId('action-menu').getByRole('menuitem', { name: 'Delete', exact: true }).click()
+    const ask = page.getByRole('dialog', { name: `Delete “${cn}”?` })
     await expect(ask).toBeVisible()
     expect(Math.round((await box(ask)).width)).toBe(520)
     await expect(ask.locator('.notice.warn')).toBeVisible()
@@ -127,11 +127,11 @@ test.describe('desktop', () => {
   })
 })
 
-// A dialog's helps and notices read on 78 characters of their own font at most, in the wide dialogs too
+// A dialog's helps and notices read on 64 ch (about 75 characters) of their own font at most, in the wide dialogs too
 const DIALOGS: [string, string][] = [['/templates', '#template-new'], ['/policies', '#policy-new'], ['/cas', '[data-action=create-ca]'],
   ['/ssh/cas', '#ssh-ca-new'], ['/hsm', '#hsm-new'], ['/certificates', '[data-action=issue]'], ['/ssh/certificates', '#ssh-cert-new'], ['/rbac', '#rbac-new']]
 for (const width of [1280, 1920]) {
-  test(`at ${width}px the helps and notices of the form dialogs stop at 78ch`, async ({ page, api: _api }) => {
+  test(`at ${width}px the helps and notices of the form dialogs stop at 64ch`, async ({ page, api: _api }) => {
     test.setTimeout(120_000)
     await page.setViewportSize({ width, height: 1200 })
     let measured = 0
@@ -152,7 +152,7 @@ for (const width of [1280, 1920]) {
         for (const el of d.querySelectorAll('small, p.small, p.muted, p.group-hint, .modal-head p, .notice > span')) {
           if (getComputedStyle(el).display === 'inline' || !(el as HTMLElement).offsetParent) continue
           const probe = document.createElement('span')
-          probe.style.cssText = 'position:absolute;visibility:hidden;width:78ch'
+          probe.style.cssText = 'position:absolute;visibility:hidden;width:64ch'
           el.appendChild(probe)
           const limit = probe.getBoundingClientRect().width
           probe.remove()
@@ -652,7 +652,7 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   const ca = await createCA(api)
   const csrCn = `${uid('short-dialog')}.example.com`
   const certCn = `${uid('short-notice')}.example.com`
-  await api.post('/csrs', { cn: csrCn, key_type: 'RSA 2048' })
+  const csr = await api.post('/csrs', { cn: csrCn, key_type: 'RSA 2048' })
   await page.setViewportSize({ width: 1600, height: 900 })
   const connected = page.waitForEvent('websocket', (ws) => ws.url().includes('/socket.io'))
     .then((ws) => ws.waitForEvent('framereceived', { predicate: (f) => String(f.payload).includes('"connected"'), timeout: 30_000 }))
@@ -661,9 +661,14 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   await page.getByRole('main').getByRole('row').filter({ hasText: csrCn }).locator('.entity-name').click()
   const panel = page.locator('#inspector')
   await expect(panel.getByText(csrCn).first()).toBeVisible()
-  await panel.getByRole('button', { name: /^Other actions for/ }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Delete CSR' })
+  const actions = panel.getByRole('button', { name: /^Other actions for CSR-/ })
+  const actionName = await actions.getAttribute('aria-label')
+  expect(actionName).toMatch(/^Other actions for CSR-\d+$/)
+  await actions.click()
+  const menu = page.getByRole('menu', { name: actionName! })
+  await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible()
+  await menu.getByRole('menuitem', { name: 'Delete', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: `Delete “${csrCn}”?` })
   await expect(dialog).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await watchNoticeSamples(page, 'dialog[open]', '.modal-actions:last-child')
@@ -688,6 +693,7 @@ test('a short confirmation keeps its actions and a live notice usable', { tag: '
   expect(state.hits).toEqual([{ name: 'Cancel', reachable: true }, { name: 'Delete', reachable: true }])
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(dialog).toBeHidden()
+  expect((await api.get(`/csrs/${csr.id}`)).common_name).toBe(csrCn)
 })
 
 // Resize and line wrapping change the popover height while the modal and its actions remain open.

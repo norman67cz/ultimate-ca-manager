@@ -21,6 +21,7 @@ from flask import current_app
 from sqlalchemy import and_, or_, inspect as sa_inspect, text as sa_text
 from sqlalchemy.exc import NoInspectionAvailable, SQLAlchemyError
 from utils.datetime_utils import utc_now
+from utils.dn_parse import most_specific_common_name
 from utils.san_parse import strip_wildcard
 from services.acme.dns_txt_lock import txt_record_lock as _txt_record_lock
 from services.acme.single_txt_value import (apex_and_wildcard_refusal, holds_one_value, keep_for_another_order,
@@ -2611,6 +2612,9 @@ class AcmeProxyService:
         csr = x509.load_pem_x509_csr(csr_pem.encode(), default_backend())
         # Checked here: the upstream CA may answer a mismatch with unauthorized, the proxy's own fault
         _require_csr_matches_order(csr, local_order)
+        from services.compromised_keys import COMPROMISED_CSR, key_revoked_as_compromised
+        if key_revoked_as_compromised(csr.public_key()):
+            raise ProxyBadCsrError(COMPROMISED_CSR)
         csr_der = csr.public_bytes(serialization.Encoding.DER)
         csr_b64 = base64.urlsafe_b64encode(csr_der).rstrip(b'=').decode()
 
@@ -2716,8 +2720,8 @@ class AcmeProxyService:
                     # Extract CN for description
                     from cryptography import x509
                     cert_obj = x509.load_pem_x509_certificate(first_cert.encode(), default_backend())
-                    cn = cert_obj.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
-                    descr = cn[0].value if cn else "External ACME Certificate"
+                    descr = most_specific_common_name(cert_obj.subject)
+                    descr = "External ACME Certificate" if descr is None else descr
 
                     # self.account may be a stub without a label in some
                     # legacy/proxy paths — stay defensive here.

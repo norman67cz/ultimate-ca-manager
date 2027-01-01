@@ -300,11 +300,11 @@ class TestRevocationFollowsTheCertificate:
         key = _gen()
         old = _cert('Revoked Sub CA', key, issuer_cert=p_cert, signer=p_key, ca=True)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
-        ca_id, _ = _store_ca(app, old, key, caref=p_refid, revoked=True, revoked_at=now, revoke_reason='keyCompromise')
+        ca_id, _ = _store_ca(app, old, key, caref=p_refid, revoked=True, revoked_at=now, revoke_reason='superseded')
         with app.app_context():
             from models import db
             db.session.add(RevokedSerial(caref=p_refid, serial_number=str(old.serial_number), revoked_at=now,
-                                         revoke_reason='keyCompromise', valid_to=now + timedelta(days=30)))
+                                         revoke_reason='superseded', valid_to=now + timedelta(days=30)))
             db.session.commit()
         new = _cert('Revoked Sub CA', key, issuer_cert=p_cert, signer=p_key, ca=True, days_ago=0)
         r = _import(auth_client, CA_IMPORT, new)
@@ -323,7 +323,7 @@ class TestEdKeys:
                 .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
                 .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
                 .sign(key, None))
-        r = _import(auth_client, path, cert, key)
+        r = _import(auth_client, path, cert, key, replace_key='true')
         assert r.status_code in (200, 201), r.data
         assert json.loads(r.data)['data']['has_private_key'] is True
 

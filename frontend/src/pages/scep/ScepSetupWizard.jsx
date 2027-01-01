@@ -31,6 +31,7 @@ import {
 } from './scepSetup'
 import {
   INTUNE_FIELDS, INTUNE_VALUES, ciscoSnippet, httpScepUrl, rootCertificate, scepUrl, templateValues, trustedCertificates,
+  isLocalAddress,
 } from './scepValues'
 
 const P = 'scep.wizard.'
@@ -478,7 +479,7 @@ export default function ScepSetupWizard({
       {abandoned.map((a) => (
         <Notice key={a.id} tone="warn" role="status">
           {t(`${P}abandoned`, { name: a.name })}{' '}
-          <Btn tone="danger" icon="close" onClick={() => deleteAbandoned(a)} disabled={busy || undefined}>{t('common.delete')}</Btn>
+          <Btn tone="danger" icon="trash" onClick={() => deleteAbandoned(a)} disabled={busy || undefined}>{t('common.delete')}</Btn>
         </Notice>
       ))}
     </div>
@@ -754,13 +755,14 @@ export default function ScepSetupWizard({
     return (
       <div className="form-fields">
         <Input id="scep-wizard-base" label={t(`${P}publicBase`)} full value={base} onChange={(e) => setBase(e.target.value)}
-          hint={t(`${P}publicBaseHint`)} />
+          hint={t(`${P}publicBaseHint`)} aria-describedby={isLocalAddress(base) ? 'scep-wizard-local' : undefined} />
+        {isLocalAddress(base) && <div className="field full"><Notice tone="warn" role="status" id="scep-wizard-local">{t(`${P}localAddress`)}</Notice></div>}
         <div className="field full">
           {vType === 'intune' ? renderIntuneValues() : renderOtherValues()}
         </div>
         {sheet && onEditProfile && (
           <div className="field full">
-            <div className="actions"><Btn icon="settings" onClick={() => onEditProfile(valuesProfile)}>{t(`${P}editProfile`)}</Btn></div>
+            <div className="actions"><Btn icon="edit" onClick={() => onEditProfile(valuesProfile)}>{t(`${P}editProfile`)}</Btn></div>
           </div>
         )}
       </div>
@@ -784,6 +786,10 @@ export default function ScepSetupWizard({
 
   const bodies = { client: renderClient, app: renderApp, profile: renderProfile, values: renderValues }
   const nexts = { client: nextClient, app: nextApp, profile: nextProfile }
+  const nextAct = {
+    app: appMode !== 'new' && apps.length ? 'test' : createdApp ? 'saveTest' : 'createTest',
+    profile: profile ? 'saveProfile' : 'createProfile',
+  }[stepKey]
   const noCa = stepKey === 'profile' && !listed.length
   const intro = stepKey === 'values' ? t(`${P}intro_values_${vType === 'intune' ? 'intune' : 'other'}`) : t(`${P}intro_${stepKey}`)
 
@@ -792,7 +798,7 @@ export default function ScepSetupWizard({
       busy={busy} onGo={sheet ? undefined : (i) => goTo(i)} onClose={close} titleId="scep-wizard-step-title" intro={intro}
       carried={carried.length > 0 && carried.map((n) => <span key={n} style={{ display: 'block' }}>{n}</span>)} carriedTone="info"
       error={error} errorId="scep-wizard-error" problem={problem} problemKeys={[appVerdict, raRefused, loaded?.error]}
-      problemTestId="scep-wizard-problem" onPrevious={() => goTo(step - 1)} onNext={nexts[stepKey]} nextId="scep-wizard-next"
+      problemTestId="scep-wizard-problem" onPrevious={() => goTo(step - 1)} onNext={nexts[stepKey]} nextAct={nextAct} nextId="scep-wizard-next"
       nextDisabled={loading || !ready || noCa} onFinish={() => onFinish?.(valuesProfile?.id ?? profileId)} finishId="scep-wizard-finish">
       {loading ? <p className="small muted">{t('common.loading')}</p> : bodies[stepKey]()}
     </WizardDialog>

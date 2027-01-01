@@ -63,9 +63,11 @@ let mine
 const stepTitle = () => document.getElementById('deploy-wizard-step-title')?.textContent
 const next = () => fireEvent.click(document.getElementById('deploy-wizard-next'))
 const problem = () => screen.queryByTestId('deploy-wizard-problem')
+const nextLabel = () => document.getElementById('deploy-wizard-next').textContent
+const finishLabel = () => document.getElementById('deploy-wizard-finish').textContent
 
 function open(props = {}) {
-  const calls = { onClose: vi.fn(), onFinish: vi.fn(), onResume: vi.fn(), onAutoRenewalChanged: vi.fn() }
+  const calls = { onClose: vi.fn(), onFinish: vi.fn(), onResume: vi.fn() }
   const view = render(
     <MemoryRouter>
       <DeployWizard certificate={CERT} resume={{}} {...calls} {...props} />
@@ -133,27 +135,24 @@ describe('3 entry rights', () => {
     await waitFor(() => expect(document.querySelector('[data-action="deploy-wizard"]')).toBeDisabled())
   })
 
-  it('3 entry rights: Paramètres › Déploiement offers it beside Ajouter une cible, held until the list is read', async () => {
+  it('3 entry rights: the Deployment page offers it beside Ajouter une cible, held until the list is read', async () => {
     let answer
     m.deploy.getTargets.mockReturnValue(new Promise((resolve) => { answer = resolve }))
     const { unmount } = render(<MemoryRouter><DeploySection /></MemoryRouter>)
-    expect(screen.queryByRole('button', { name: 'deploy.wizard.openSettings' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'deploy.wizard.openSettings' })).toBeDisabled()
     await act(async () => { answer({ data: [SSH] }) })
     const button = await screen.findByRole('button', { name: 'deploy.wizard.openSettings' })
     expect(button).not.toBeDisabled()
-    expect(button).not.toHaveAttribute('data-write')
-    expect(button.closest('.settings-actions')).toContainElement(screen.getByRole('button', { name: 'deploy.addTarget' }))
+    expect(button.getAttribute('data-write')).not.toBe('')
+    expect(button.parentElement).toContainElement(screen.getByRole('button', { name: 'deploy.addTarget' }))
     unmount()
 
     m.deploy.getTargets.mockRejectedValue(new Error('down'))
     const failed = render(<MemoryRouter><DeploySection /></MemoryRouter>)
-    const empty = await waitFor(() => { const el = document.getElementById('empty-deploy'); expect(el).not.toBeNull(); return el })
-    const actions = within(empty).getAllByRole('button')
-    expect(actions.map((b) => b.textContent)).toEqual(['deploy.wizard.openSettings', 'deploy.addTarget'])
-    expect(actions[0]).toBeDisabled()
-    // Opening the assistant writes nothing (each step's Suivant does); adding a target is a write
-    expect(actions[0].getAttribute('data-write')).not.toBe('')
-    expect(actions[1]).toHaveAttribute('data-write', '')
+    // Unread, the targets are not said to be none: the error, and nothing to start from
+    expect(await screen.findByText('deploy.loadFailed')).toBeTruthy()
+    expect(document.getElementById('empty-deploy')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'deploy.wizard.openSettings' })).toBeNull()
     failed.unmount()
 
     m.perms = ['read:deploy']
@@ -322,7 +321,9 @@ describe('7 binding post or patch', () => {
     await toFiles()
     await screen.findByText('deploy.wizard.bindingExists')
     expect(document.getElementById('deploy-wizard-cert-path')).toHaveValue('/etc/ssl/app.pem')
+    expect(nextLabel()).toBe('atelier.wizard.next')
     fireEvent.change(document.getElementById('deploy-wizard-reload'), { target: { value: 'systemctl reload nginx' } })
+    expect(nextLabel()).toBe('atelier.wizard.act.saveDeliver')
     next()
     await waitFor(() => expect(stepTitle()).toBe('deploy.wizard.stepSend'))
     expect(m.deploy.updateBinding).toHaveBeenCalledWith(5, { reload_command: 'systemctl reload nginx' })
@@ -444,6 +445,7 @@ describe('9 first delivery', () => {
     await flush()
     expect(stepTitle()).toBe('deploy.wizard.stepSend')
     expect(screen.getByText('deploy.wizard.waiting')).toBeInTheDocument()
+    expect(finishLabel()).toBe('atelier.wizard.act.closeWaiting')
     expect(m.deploy.getDeliveries).toHaveBeenCalledWith({ binding_id: 5, binding_type: 'certificate', limit: 5 })
     expect(m.deploy.getDeliveries).toHaveBeenCalledTimes(1)
     await later(3000)
@@ -451,6 +453,7 @@ describe('9 first delivery', () => {
     expect(screen.getByTestId('deploy-wizard-delivery')).toHaveTextContent('deploy.wizard.delivered|')
     expect(screen.getByTestId('deploy-wizard-delivery')).toHaveTextContent('/etc/ssl/app.pem')
     expect(screen.getByTestId('deploy-wizard-delivery')).toHaveTextContent('deploy.wizard.reloadExit|0')
+    expect(finishLabel()).toBe('atelier.wizard.finish')
     await later(30000)
     expect(m.deploy.getDeliveries).toHaveBeenCalledTimes(2)
   })
@@ -493,6 +496,7 @@ describe('9 first delivery', () => {
     expect(block).toHaveTextContent('deploy.wizard.deliveryFailed|Permission denied')
     expect(block).toHaveTextContent('deploy.nextRetry|')
     expect(block).toHaveTextContent('nginx: bad')
+    expect(finishLabel()).toBe('atelier.wizard.act.closeFailed')
     expect(m.deploy.getDeliveries).toHaveBeenCalledTimes(1)
 
     fireEvent.click(screen.getByRole('button', { name: 'deploy.deployNow' }))
@@ -595,8 +599,10 @@ describe('9 first delivery', () => {
     await toFiles()
     const certPath = await waitFor(() => { const el = document.getElementById('deploy-wizard-cert-path'); expect(el).not.toBeNull(); return el })
     fireEvent.change(certPath, { target: { value: '/etc/ssl/app.pem' } })
+    expect(nextLabel()).toBe('atelier.wizard.act.queue')
     next()
     expect(await screen.findByText('deploy.wizard.noneQueued')).toBeInTheDocument()
+    expect(finishLabel()).toBe('atelier.wizard.finish')
   })
 })
 
@@ -619,7 +625,23 @@ describe('12 auto-renewal checkbox', () => {
     await waitFor(() => expect(view.onFinish).toHaveBeenCalled())
     expect(m.settings.updateAutoRenewalSettings).toHaveBeenCalledTimes(1)
     expect(m.settings.updateAutoRenewalSettings.mock.calls[0]).toEqual([{ enabled: true }])
-    expect(view.onAutoRenewalChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('12 auto-renewal checkbox: says what becomes of the old certificates, and sends that choice when changed', async () => {
+    const view = open({ resume: RESUMED })
+    await waitFor(() => expect(box()).not.toBeNull())
+    expect(screen.queryByTestId('old-certificate')).toBeNull()
+    fireEvent.click(box())
+    expect(screen.getByTestId('old-certificate-effect')).toHaveTextContent('previousVersions.effect.after_deployment_any')
+    fireEvent.change(document.getElementById('deploy-wizard-old'), { target: { value: 'after_days' } })
+    const days = document.getElementById('deploy-wizard-old_days')
+    fireEvent.change(days, { target: { value: '0' } })
+    finish()
+    expect(m.settings.updateAutoRenewalSettings).not.toHaveBeenCalled()
+    fireEvent.change(days, { target: { value: '30' } })
+    finish()
+    await waitFor(() => expect(view.onFinish).toHaveBeenCalled())
+    expect(m.settings.updateAutoRenewalSettings.mock.calls).toEqual([[{ enabled: true, old_certificate: 'after_days', old_certificate_days: 30 }]])
   })
 
   it('12 auto-renewal checkbox: unchecked, or closed, sends nothing', async () => {
@@ -645,7 +667,6 @@ describe('12 auto-renewal checkbox', () => {
     const problemBox = await screen.findByTestId('deploy-wizard-problem')
     expect(within(problemBox).getByRole('alert')).toHaveTextContent('Failed to update auto-renewal settings')
     expect(view.onFinish).not.toHaveBeenCalled()
-    expect(view.onAutoRenewalChanged).not.toHaveBeenCalled()
   })
 
   it('12 auto-renewal checkbox: none without write:settings, none when another reason holds', async () => {

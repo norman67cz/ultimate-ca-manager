@@ -46,7 +46,7 @@ const counter = (id) => document.querySelector(`#card-${id}-title .counter`)
 
 describe('card states', () => {
   const cases = [
-    ['queue', QueueCard, api.getQueue, { items: [], counts: {}, total: 0 }, 'overview.queue.emptyTitle'],
+    ['queue', QueueCard, api.getQueue, { items: [], counts: {}, total: 0 }, 'overview.queue.none'],
     ['compliance', ComplianceCard, api.getCompliance, { total: 0, counters: {}, by_key_algorithm: [] }, 'overview.state.empty'],
     ['health', HealthCard, api.getHealth, { protocols: {} }, 'overview.state.empty'],
     ['hierarchy', HierarchyCard, api.getAll, [], 'overview.hierarchy.emptyTitle'],
@@ -68,6 +68,9 @@ describe('card states', () => {
     fetcher.mockResolvedValueOnce({ data: empty, meta: { total: 0 } })
     show(<Card />)
     expect(await screen.findByText(emptyText)).toBeTruthy()
+    // Nothing is counted: no « ? » that explains figures
+    expect(document.getElementById(`card-${id}-help`)).toBeNull()
+    expect(card(id).querySelector('.card-title .help-tip, .card-title button')).toBeNull()
 
     fetcher.mockRejectedValueOnce(Object.assign(error(500), { request: 'GET /api/v2/x' })).mockResolvedValueOnce({ data: empty, meta: { total: 0 } })
     show(<Card />)
@@ -170,6 +173,8 @@ describe('compliance card', () => {
     expect(['rsa_below_3072', 'server_lifetime_over_398_days', 'weak_signature_hash', 'no_private_key'].map((n) => meter(n).dataset.tone))
       .toEqual(['bad', 'warn', 'good', 'info'])
     for (const name of Object.keys(counters)) expect(meter(name).querySelector('.rule-state[role="img"]').getAttribute('aria-label')).toMatch(/^overview\.compliance\.state\./)
+    // A rule that is only information takes the dash, not the crossed circle of a revocation
+    expect(meter('no_private_key').querySelector('.rule-state .icon').innerHTML).toBe('<path d="M6 12h12"></path>')
   })
 
   it('lists the rules in the mockup order', async () => {
@@ -209,7 +214,7 @@ describe('compliance card', () => {
     await waitFor(() => expect(meter('rsa_below_3072')).not.toBeNull())
     expect(meter('rsa_below_3072').querySelector('.val').textContent).toContain('22/211')
     fireEvent.click(document.getElementById('card-menu-btn-compliance'))
-    fireEvent.click(document.querySelector('[data-card-table="compliance"]'))
+    fireEvent.click(document.querySelector('[data-action="card-table"]'))
     const [rules, grades] = [...document.querySelectorAll('#card-compliance table.viz-table')]
     const sum = [...grades.querySelectorAll('tbody tr')].reduce((n, tr) => n + Number(tr.children[1].textContent), 0)
     expect(sum).toBe(211)
@@ -229,7 +234,7 @@ describe('compliance card', () => {
     render(<MemoryRouter><OverviewContext.Provider value={{ hide: vi.fn() }}><ComplianceCard /></OverviewContext.Provider></MemoryRouter>)
     await waitFor(() => expect(meter('rsa_below_3072')).not.toBeNull())
     fireEvent.click(document.getElementById('card-menu-btn-compliance'))
-    fireEvent.click(document.querySelector('[data-card-table="compliance"]'))
+    fireEvent.click(document.querySelector('[data-action="card-table"]'))
     const tables = [...document.querySelectorAll('#card-compliance table.viz-table')]
     expect(tables.map((tb) => tb.querySelector('caption').textContent)).toEqual([
       'overview.compliance.tableRules', 'overview.compliance.tableGrades', 'overview.compliance.byAlgorithm'])
@@ -238,8 +243,8 @@ describe('compliance card', () => {
     expect(document.querySelector('#card-compliance [data-action="export-csv"]')).not.toBeNull()
     expect(document.querySelector('#card-compliance .meter')).toBeNull()
     fireEvent.click(document.getElementById('card-menu-btn-compliance'))
-    expect(document.querySelector('[data-card-table="compliance"]').textContent).toBe('atelier.chartView')
-    fireEvent.click(document.querySelector('[data-card-table="compliance"]'))
+    expect(document.querySelector('[data-action="card-table"]').textContent).toBe('atelier.chartView')
+    fireEvent.click(document.querySelector('[data-action="card-table"]'))
     expect(document.querySelector('#card-compliance table.viz-table')).toBeNull()
     expect(meter('rsa_below_3072')).not.toBeNull()
   })

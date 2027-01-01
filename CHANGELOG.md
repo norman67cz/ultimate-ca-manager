@@ -7,6 +7,234 @@ Starting with v2.48, UCM uses Major.Build versioning (e.g., 2.48, 2.49). Earlier
 
 ---
 
+## [3.14] - 2026-12-29
+
+### Security
+
+- Compromised keys: a key revoked for key compromise, or the key of a CA revoked for CA compromise, is never certified again, on any path: issuance, CSR signing, renewal, approvals, ACME server, client and proxy, EST, SCEP, Windows enrollment, Microsoft CA requests, SSH and CAs. A certificate that carries such a key is no longer renewed: issue another one with a new key, deploy it, then revoke it.
+- Compromised keys: a revocation for key compromise names the other certificates still valid on the key.
+- EST, SCEP and Windows enrollment: a certificate whose key was revoked as compromised, through another certificate, can no longer renew, nor sign in to EST. A renewal already approved is closed before its delivery.
+- SCEP and Windows enrollment: the renewal of a certificate no longer gives an extended key usage it lacks, unless the template sets the usages. A device could turn a client certificate into a server or a code signing one.
+- CAs: revoking a CA for a key compromise also revokes the other certificates of its key that UCM can revoke, those it had before and its cross-certificates, which stayed valid until now. For the other reasons, UCM names them and lets you choose.
+- CAs: a CA whose key is recorded as compromised no longer takes another certificate of that key, whatever the import or installation used, and no renewal request is made for it. One still valid from a CA whose key UCM holds is attached beside the CA so that you can revoke it, and never served. An external CA is no longer created on an HSM key recorded as compromised.
+- CAs: deleting a CA no longer loses the revocations it made. They are kept until each certificate expires, the window says how many, and a CA imported again with the same name and key lists them on its next CRL.
+- CAs: UCM no longer presents a cross-certificate of a revoked CA or of a compromised key, in chains, protocols, deployments and AIA addresses.
+- CRL: every entry of an uploaded CRL is kept as a revocation, even when UCM does not hold the certificate. A listed certificate shows as revoked, OCSP answers revoked and an mTLS sign-in with it is refused; a cross-certificate or a replaced CA certificate it lists is revoked too.
+- CRL: the first CRL UCM signs once a CA gets its key lists every revocation of the CRLs uploaded before, under a higher number. These entries were lost.
+- CRL: an uploaded CRL that misses a revocation UCM knows is installed only once confirmed. UCM names what is missing.
+- Restore: a backup no longer makes a certificate, a CA, a cross-certificate or an SSH certificate revoked since valid again. The report counts and names the revocations the backup does not carry.
+- Restore: a CSR or a CA restored as it was before a renewal or a signature no longer comes back revoked by the revocation of the certificate received since, which stays on the CRL.
+- Restore: a hold made by an uploaded CRL ends when the CRL served no longer lists it, even when a backup brought it back. A hold decided in UCM is never lifted by a CRL.
+- Backup: the uploaded CRL each CA serves is in the backup, so a new server distributes it at once. A restore never brings back a CRL older than the last one published here.
+- CRL: when an uploaded CRL cannot be read, UCM says that this is why it signs none, and accepts a newer one, with a warning that the revocations the unreadable one alone listed are unknown. An entry it cannot read, or a serial number of more than 100 digits, no longer stops the others.
+- EST: a device that authenticates with a certificate obtains only names its own certificate carries, and no key usage it lacks. The new setting **Names a certificate may request** restores the previous behavior.
+- EST: the sign-in certificate of a disabled account, one disabled for sign-in, and a certificate its renewal replaced are refused.
+- Approvals: the creation of an intermediate CA and a cross-signing wait for approval when a policy of the CA that signs requires one. Both were signed at once.
+- Approvals: an approval no longer counts once its author is disabled, deleted, or has lost the right or the approver group, and an open request of a disabled account waits while it is disabled.
+- Approvals: the approver was not told of an intermediate CA, nor of usages and extensions a CSR or a template brings, such as OCSP response signing. The details and the decision window now describe the certificate as its issuance builds it, for every kind of request, renewals included, and UCM signs nothing else than what was read; the e-mail names a CA and the usages that act for others.
+- Approvals: a template or a policy changed, or a CA replaced, while a request waited changed what was issued without a word. The request now says what changed, the approvals given before no longer count, and an approved request keeps the terms of its decision.
+- SCEP: a request waiting for manual approval that no policy holds showed its names only. It now shows everything its certificate will carry, usages for code signing included, and approving it signs nothing else.
+- HSM: a refused PIN is tried once, so UCM can no longer lock a module by asking again: the provider is then suspended on every node and across restarts, until the PIN is changed or **Retry** succeeds. A cloud key service is suspended only when it names the credentials as wrong or expired, not for a missing right or an outage.
+- HSM: a certificate, a CRL, an OCSP answer, a timestamp or an SSH certificate is issued only when the public key of the CA verifies what the module signed.
+- SSO: a switch of a provider sent as the text `"false"` through the API turned it on, the second factor and the sign-in started by the identity provider included. It takes `true` or `false` only.
+- API: API keys, policies, webhooks, users, roles, groups, SSO providers and the settings of the enrollment protocols refuse a field they do not know or a value of another type. A misspelled source address list, rule or switch is no longer saved without effect.
+- ACME server: turning on **Revoke old certificate after renewal** with the certificates already replaced no longer goes round an approval policy. For anyone but an administrator, those a policy holds stay valid, and are counted.
+- API keys: a key whose stored source addresses cannot be read is refused from every address, and the system log says why.
+- API: `expires_days` of an API key and `expires_in_days` of an ACME EAB credential refuse a value that is not a whole number of days; some gave a key or a credential that never expires.
+- Webhooks: a webhook limited to a CA receives the events of that CA only. Events tied to no CA were sent to it as well.
+- Import: analyzing a file needs the right to write certificates, as the import does.
+- CAs: importing a CA certificate with the name of a CA already held but another key replaced that CA, and its private key was lost. The import is now refused; `replace_key=true` replaces the key on purpose, with the right to delete CAs when that CA has its key here or issued certificates.
+- PostgreSQL whose time zone was not UTC: the revocation of a CA or of a cross-certificate could still leave the CRL hours before it expired. The upgrade puts these records right too.
+
+### Fixed
+
+- Revocation: UCM no longer says only that a revocation succeeded when clients cannot learn of it. The message, the certificate, the CA, the CRL page and the audit log say that it is not published, why, and what to do.
+- CRL: the scheduled task reported a success when a CRL could not be signed. The run is now failed and names the CAs, and the CRLs of the others are still published.
+- CRL: a revoked certificate stays on the CRL until a CRL issued after its expiry has listed it (RFC 5280 section 3.3), on delta CRLs too.
+- CRL: a cross-certificate revoked under a CA deleted then imported again was missing from the first CRL signed.
+- CRL: the lists of CAs with revocations not published are read much faster with many CAs.
+- CRL: an uploaded CRL numbered by date and time, such as 20261229101500, is now accepted, backed up and restored on PostgreSQL as on SQLite. A number above 9223372036854775807 is refused with the reason instead of an internal error.
+- CRL: an offline CA given its key back signs its CRL at once when revocations were made meanwhile, and the interface accepts a CRL up to 10 MB, as the server does.
+- CAs: the certificate a CA had before a renewal, an import or a new installation is kept. The OCSP responder of its issuer answers for it until it expires, where it answered `unknown`, and the CRL lists it once revoked.
+- CAs: a new certificate installed on a revoked CA was shown as revoked and listed on the CRL of its issuer, though nobody had revoked it. Every import and installation now follows one rule: the new certificate is valid, the old one stays revoked.
+- CAs: a CA whose files could not be written, a full disk for example, was reported as failed though it was created. The next file check writes them.
+- CAs: **Take Offline** shows when the CRL of the CA ends, or that it has none, and can publish a long one first. UCM cannot sign one while the CA is offline.
+- CAs: deleting a CA whose key is in an HSM says that the key stays there and can still sign, where the window said that nothing could.
+- Renewals: the start and the end of a renewed certificate were read from the clock on either side of the generation of its key, so it could last seconds less than asked. It now lasts exactly what was granted.
+- Renewals: a certificate a device already renewed through SCEP, EST or WSTEP no longer raises expiry alerts, and renewing a certificate of a Microsoft CA no longer overwrites the key UCM holds for it.
+- Key recovery: a request opens the key it was made for, even when the certificate is renewed between the approval and the download.
+- Certificates: the automatic deletion of expired revoked certificates no longer deletes a certificate whose key recovery is under way.
+- Certificates: a server certificate for a one-word name such as `nas` carries it as a DNS name when no alternative name is given, and the form shows it before the issuance.
+- Certificates: the search of the certificates and signing requests, and the global search, find an alternative name: DNS, IP, email, URI or UPN. The URI of a certificate issued over EST or Windows enrollment is recorded from now on.
+- Certificates: exporting more than 100 certificates in PEM works, up to 10,000 in one file.
+- CAs, trust store and discovered certificates: the details showed a wrong serial number when its hexadecimal form holds digits only, `0A` for `10`; the certificate itself was right.
+- Public certificates: an order with manual DNS shows the TXT record and waits for **I have added the record**, as long as the CA keeps it open and across a restart. It was sent after two minutes, ready or not, and lost.
+- ACME proxy: a certificate says that its client renews it, and which one replaced it. It no longer stays in **To handle** as a manual renewal.
+- Approvals: deleting an account, a policy or a certificate, or restoring a backup that removes one, no longer deletes the decided requests and their votes: they stay readable, under the names of the time.
+- Approvals: on SQLite, the number of a deleted request or policy is no longer given to a new one.
+- Approvals: a certificate issued after an approval is written to the audit log as `certificate_created`, like one issued directly.
+- Approvals: the review step of the issue form no longer tells an administrator that an approval will be asked.
+- Approvals: the list reads each policy, account and template once, instead of once per request, and a duration stored as no number no longer makes its answer invalid JSON.
+- EST, SCEP and Windows enrollment: a renewal tells apart two alternative names of type otherName that hold the same value under different types.
+- SCEP: a device that sends its request again while the certificate is being signed receives that certificate instead of a failure.
+- SCEP: a certificate the database could not record is no longer reported to Intune as a refusal, and the text of the database error is no longer sent to Intune nor written to the audit log.
+- EST: a request held for approval is checked again when it is approved, and closed when its client certificate can no longer be used.
+- HSM: a slow module no longer stops the whole of UCM. Each call has a time limit, requests wait their turn, most of them without holding a database connection (an approval, and a renewal on PostgreSQL, keep theirs), and pages, sign-in and the CAs with a software key go on meanwhile.
+- HSM: a failure gives its cause (refused PIN, no answer in time, unreachable module, missing key, wrong key) instead of a generic error, and the page shows the new state of a provider after a failed test or sync.
+- HSM: editing a provider created by the API without `tls_skip_verify`, `mount_path`, `location` or `use_managed_identity` asked for its secret again though nothing had changed. A default value sent or left out is now the same.
+- HSM: on a phone, a long error of a provider widened its panel and cut the text on the right.
+- Import: a large file no longer stops UCM from answering. Each private key is read once, the other requests are served meanwhile, and the certificates are written together at the end.
+- Import: a cross-certificate a CA already has is reported as held, with that CA, instead of refused: `ca_held` for an OPNsense import, `cross_certificate_held` for a file.
+- Sessions kept in files (SQLite without Redis): past 500 sessions, UCM closed some that were still valid. Only expired sessions are removed now.
+- Restore: in a merge, a certificate or a CA renewed, signed or completed since the backup keeps its certificate, and a key the backup does not hold is kept. The backup overwrote or emptied them without a word.
+- SSH: the setup script of a user CA adds its key to the ones the server already trusts instead of replacing them. Every setup script writes its lines outside any `Match` block, checks what sshd reads, and puts the previous files back with an error when a check fails.
+- SSH: the command shown at the end of the host setup script runs once pasted. Its line endings held one backslash too many.
+- Messages: a warning, such as a revocation that is not published, stays on screen for its whole time. A success or the event of the same action replaced it at once, and only the last of several warnings was seen.
+- E-mail: alerts that are on without a mail server can be switched off from the page.
+- API: what `GET /api/v2/system/security/rate-limit` answers can be sent back with `PUT`.
+- Alerts: an address the mail server refuses is recorded as a failure and told again at the next pass, and **Check Now** names it. It used to be recorded as sent.
+- Alerts: an expiry threshold set further ahead than the retention of the history could be announced again after 30 days.
+- Settings: a session timeout of 0 or below no longer locks everybody out, and a setting that is not a number no longer breaks the settings page. Such values are refused when saved, and read as the default when already stored.
+- Settings: turning a service off with the text `"false"` through the API no longer turns it on. A switch takes `true` or `false` only.
+- Backup: the window said that an archive holds all data. It now says that the keys held in an HSM and the audit log are not in it, and the page says that the archives are lost with the server until you download them.
+- Upgrade: for two certificates that share a serial number, UCM asked to revoke one, which revoked the one in service too. The message and the guide now ask to renew it first.
+- Upgrade guide: going back to 2.254 loses the revocations made since. The guide says so, keeps the newer database aside instead of overwriting it, and lists what to revoke again.
+
+### Changed
+
+- Renewals: renewing a certificate no longer revokes the one it replaces nor deletes its key. It is kept as a **previous version**, and by default revoked only once every deployment uses the new one and has reloaded its service. Without a deployment that can prove it, it stays valid until its end, and the window says so.
+- Renewals: Renew, the renewal of a selection, the automatic renewal settings and the deployment assistant let you choose what becomes of the previous version: revoke it once the new one is deployed, after a number of days, or now, or keep it until its end. A request for approval shows the choice to the approver.
+- Approvals: a request to revoke a renewed certificate shows its previous versions still valid, and the approval revokes those only. Where a policy submits revocations to approval, a renewal by an operator keeps the previous version, that of a public certificate included.
+- Public certificates: **Revoke old certificate after renewal** waits for the deployments that can prove the new certificate is in use. Without one, the previous version is revoked at once, as before.
+- Revocation: revoking a certificate also revokes its previous versions still valid, unless you say otherwise.
+- CAs: the revocation of a CA waits for approval when a policy of any CA whose CRL will list it requires one, and the request lists the certificates it revokes and those left valid.
+- CAs: detaching a cross-certificate still valid says that clients keep accepting it, and offers to revoke it instead. Asking an export for a chain through a revoked one is refused with `400`.
+- Approvals: an account with open requests can be deleted, which cancels them with the reason. A group that approves the requests of a policy cannot be deleted while the policy names it.
+- Audit log: a line for each approval request, vote, refused vote, rejection, expiry and cancellation, and the value before and after for the changes of a policy, of the role or state of an account, and of the rights and members of a group or a role.
+- Audit log: EST enrollments name the certificate the device presented, and the requests refused to a client certificate are recorded with the name and the cause.
+- HSM: a request a module cannot serve answers `503` or `409` with the cause in `details.cause`, instead of `500`, and OCSP answers `tryLater`. PKCS#11 calls to the same library take turns.
+- HSM: an approval that an HSM made fail names the cause too.
+- Settings: a refused setting answers 400 with the field, the value received and what is expected, and nothing of the request is saved. This covers the protocols, CRL, e-mail, notifications, backup schedule, automatic renewal, audit, syslog, alerts, updates, rate limits, mTLS and reports.
+- Alerts: the e-mail about failed automatic renewals is sent once per failure instead of at every pass, to the recipients of the expiry alerts when it has no address of its own.
+- History: UCM keeps the last delivery of each deployment, and the record of the alerts sent for a certificate or a CA still valid, whatever the retention.
+- Webhooks: the CA of a webhook is chosen in a list.
+- Lock screen: the lock screen, its help, the API messages and the audit log say security key, as the sign-in page does, where they said passkey (#528, #529).
+
+### Added
+
+- Certificates: the details list the previous versions with their serial, dates, state and planned revocation, which can be cancelled. Each one can be opened, downloaded, revoked, and its key exported or recovered with the usual rights.
+- Certificates: the expiry alert follows the previous version while nothing proves its replacement, and discovery recognizes a server that still serves it.
+- Certificates: the **Authority Key Identifier** shows the issuer and the serial number it names, when it carries them, in the details of certificates, CAs and discovered certificates and in the certificate decoder, which did not show the extension at all (#527).
+- CAs: the details have a **Revoke** button for each cross-certificate, and list the replaced certificates with their state, a download and a **Revoke** button.
+- CAs: reissuing a root with the same key links to the certificates that keep its old serial number, the first 100, instead of only counting them (#527).
+- CAs: the guide explains how to have the root trusted on Windows, Firefox, macOS, iOS, Android and Linux, linked from the details of a root and from the end of **Set up a PKI**.
+- **To handle** and the bell show what UCM gave up on, with its cause, until it is settled: an automatic renewal, a deployment, an order to a public CA, a revocation not published, an HSM suspended or unreachable. A failed deployment can be retried from the row.
+- **To handle** says when the alerts reach nobody: no recipient, no mail server, or an address the mail server refuses.
+- Alerts: CAs have their own expiry alerts by e-mail, 365, 180, 90, 30, 14, 7 and 1 days before their end, set in **Settings** > **E-mail and alerts**.
+- Alerts: one e-mail when a deployment fails its last attempt, and one when the renewal of a public certificate has failed five times.
+- Webhooks: events `ca.expiring`, `ca.expired`, `certificate.auto_renewal_failed` and `deployment.failed`.
+- CRL: the revocations to make where the key of a CA is kept can be downloaded as CSV from the CRL page.
+- HSM: a time limit per call for each provider, 15 seconds by default, and the audit events `hsm_provider_suspended`, `hsm_provider_unavailable`, `hsm_provider_recovered` and `hsm_provider_retried`.
+- API: `old_certificate` and `old_certificate_days` on renewals, `GET /api/v2/certificates/{id}/versions`, `DELETE /api/v2/certificates/{id}/planned-revocation` and `revoke_previous` on a revocation, whose answer gives `previous_revoked`, `previous_not_revoked` and `same_key_certificates`.
+- API: `GET /api/v2/cas/{id}/key-certificates`, `POST /api/v2/cas/{id}/key-certificates/revoke`, `GET /api/v2/cas/{id}/crl/missing`, and `certificates` on the revocation of a CA. Certificate, CA and CRL answers say whether a revocation is published (`revocation_publication`, `unlisted_revocations`, `signing_block`).
+- API: `POST /api/v2/hsm/providers/{id}/retry`, `certificate_names` in the EST settings, `ca_alert_days` in `/api/v2/system/alerts/expiry`, and the cause of a failure on the rows of the overview queue.
+
+## [3.13] - 2026-12-27
+
+### Added
+
+- Webhooks: a payload template per webhook (**Custom payload**, `payload_template` in the API) sends the JSON body the receiver expects, with the event, a readable summary and any field of `data`. Without one the body is unchanged (#526).
+
+### Changed
+
+- Navigation: a side menu in groups replaces the Modules menu, the pinned pages and the status bar. It folds to its icons, opens over the page on a phone, and counts the approvals you may decide and the certificates to renew by hand.
+- Navigation: pages that go together are tabs under one title: users, groups and roles; approvals and key recovery; certificates and user certificates; the audit log and the system logs; the three SSH pages. Former addresses still work.
+- Navigation: a page, its browser tab, its help and its chapter of the guide bear the name of its menu entry, where **Timestamping** opened "TSA" and **Import and export** opened "Operations". The search of the pages and that of the guide still find the former names, and the messages that send to a page give its new one.
+- Details open beside the list, or over the page when there is no room, one object at a time; **Keep open** keeps several certificates. The main action sits beside the name of the object, for a CA in a bar that stays in view, and the rest is in one ⋯ menu, the same everywhere, dangerous actions last. The interface and its help call it the detail panel, no longer the inspector.
+- Readability: text is 14 px and help 13 px, the contrast of texts, field borders and disabled controls is higher in every theme, and one icon has one meaning.
+- Overview: it opens on what waits for you, names each approval by its object and requester, lists the services only when they need attention and folds the statistics.
+- ACME: the server and the client have a page each, **ACME server** and **Public certificates** (orders, CA accounts, DNS providers, domains, proxy, settings).
+- Protocols: each page opens on a line that says whether the service works or what it lacks, its CA, the address to copy, the last operation and the last failure. EST and time-stamping show their service at once instead of a list of one row.
+- SCEP: the challenge password of the address without a profile is in **Default profile**, and **SCEP setup** warns when the address of UCM cannot be reached from the network.
+- Windows enrollment and Deployment, with automatic renewal, have their own pages in the **Enrollment** group; their former addresses in the Settings lead there. The deployment history names the certificate and the target.
+- Settings: one section at a time, with a search by name. Leaving with changes pending, by Back or Forward too, asks whether to keep editing, discard or save; so do the settings of ACME, SCEP, EST and time-stamping, and a role whose permissions were changed, where the changes used to be lost without a word.
+- Backup: the section says when the last backup was made, or that there is none, and asks for the password twice. The restore report starts with what is left to do.
+- Certificates: a renewal fits in one window with the end date before and after. Issuing shows the key usages applied, offers **Download** and **Deploy**, and leads to **Set up a PKI** when there is no CA.
+- Revocation and deletion: the confirmation names the object and says who will refuse it (CRL, OCSP or UCM alone) and whether it is permanent. Deleting a valid certificate offers to revoke it first.
+- Assistants: the button of each step says what it creates or saves.
+- Sign-in: the security key button names the account it signs in, and a refusal is explained under the button, in the same words whatever the reason.
+- Reports: the list of reports is unfolded while none is scheduled.
+- API: `stats` of ACME, SCEP, EST and the TSA give the last operation and the last failure; the overview queue names an approval (`request`) and says whether a CRL can be signed (`can_publish`); `GET /api/v2/approvals/stats` counts the requests the caller may approve (`decidable`), as the overview queue does; `GET /api/v2/dashboard/expirations` counts the certificates to renew by hand now (`to_renew`). The `pins` preference is dropped.
+
+### Security
+- Policies: a DNS pattern read only the first common name of a subject, so that `CN=bob.sandbox.test, CN=db.prod.test` escaped a policy on `*.prod.test`, and a name under a laxer policy could replace the approval another name needed. Every name is judged apart now, the strictest approval governs, and a new request whose DNS names need approvals that do not combine is refused with the names to separate; a renewal without a new name is not, nor any revocation, which waits under the policy asking for the most votes.
+- Policies: a wildcard name escaped a policy on a name it can stand for (`*.prod.test` under the pattern `db.prod.test`). It now falls under it, approval and limits included.
+- Policies: a `template_id` sent as a text escaped the policies of that template, approval and limits included. Ids are compared by value now, and one that names no template is refused with a `400`.
+- Policies: a DNS pattern outside ASCII covered no DNS name. It is kept in its A-label form and covers the names written either way.
+- Approvals: a request whose details could not be read was shown without them and could still be approved. It now shows the names it holds and can only be rejected.
+- Approvals: an approved Windows request is issued only if the organization, the unit and the SID the directory gives are those it was held with, as for its names.
+- Approvals: an EST or WSTEP renewal whose request had no alternative name was issued with those of the renewed certificate without the approval they needed, and an approved Windows request was issued under the name the directory gave at that moment. Policies judge the names issued, and a request whose names changed since is closed.
+- Approvals: the approver did not see the alternative names of a request, and a body sent to the API could make it show other names, another protocol or another requester. Every name asked for is listed, the one that brought the policy marked, and nothing is shown but what UCM will issue.
+
+### Fixed
+
+- Approvals: approving a Windows, EST or SCEP request no longer keeps the database locked while the directory answers; every write waited for it on SQLite.
+- Approvals: a long identifier, such as a SCEP transaction, no longer runs under the date and the buttons of the list beside the open details.
+- SCEP: the list of requests reads only the approvals of the page shown.
+- PostgreSQL whose time zone is not UTC: the validity dates of CAs, certificates, mTLS enrollments and trust store entries could be stored shifted by the server's offset. East of UTC, a CA or certificate without expiry then made its list answer `500`; west of UTC, a revoked certificate left the CRL hours before it expired. Every date is now stored in UTC whatever the zone, and the upgrade puts the stored ones right.
+- Lists: a certificate that expires within days, or whose CA is revoked, no longer pushes the list past its edge beside the open details. Once no column is left to fold, the state and the date go on several lines, and the paging under the list on a line of its own.
+- Overview: a type chosen in the queue shows its own rows on an instance with more than a hundred items to handle, where it said there were none.
+- Certificates and CSRs: the list shows its rows while certificates are issued without a pause, where each new one restarted the read before its answer.
+- Dialogs: a message that arrives while a long form is open shows above its buttons, no longer over them.
+- EST, TSA and ACME: the CA field stays editable while the service is off and a CA is saved, so that the CA can be released and deleted; on TSA, an expired or revoked dedicated signer no longer refuses that save, and stays listed (#522, by @Hemsby).
+- mTLS: the trusted CA can be cleared (**None** in the Security settings, or `null` in `PUT /api/v2/mtls/settings`), so the CA can be deleted, and the refusal says where. A non-boolean `enabled` or `required`, or a body that is not a JSON object, answers `400` (#522, reported by @ByteAfterlife, by @Hemsby).
+- mTLS: turned on without a trusted CA, the section says that UCM asks for no client certificate and that nobody signs in with one, except behind a proxy that checks them.
+- ACME proxy: its upstream CA account can no longer be deleted or deactivated while the proxy is set to use it (`409`), a setting left on a deleted account is emptied by the upgrade, and under SQLite the id of a deleted account is never given to a new one (#524, reported by @Hemsby).
+- Settings, ACME, EST, SCEP and TSA: the save bar stands in the page head, where it no longer covers the field being typed in (#525, reported by @Hemsby).
+- Settings, SCEP, EST and TSA: a save sent the whole form and could undo what another administrator, or another tab, had changed meanwhile. It now sends only what was changed, and a save asked while another is running waits for its answer.
+- Settings, protocols, roles and account: a field changed while a slow save was running could be lost when the answer came, or when the page was left with **Save**. It now stays, and leaving waits until it is written too; what was saved counts as saved even when the page cannot be read again.
+- Settings: a section whose values could not be read showed its defaults, which a save would have stored. It now says so and offers **Retry**, with nothing to edit; so do the ACME settings, the EAB rule and the EAB credentials.
+- E-mail: a mail server saved for the first time took another sender name than the one the API gave. `GET /api/v2/settings/email` now gives the name in use, empty once cleared, and `null` for a missing port, which `PATCH` takes back; there, an `smtp_port` that is not a whole number from 1 to 65535 answers `400`, where text failed with `500`.
+- Automatic renewal: its e-mails, on success and on failure, were never sent. They now reach the notification recipients.
+- E-mail: without a saved port, mail still left on port 25, or 465 with implicit TLS; nothing is sent until a port and a sender address are saved, and the section says which is missing.
+- E-mail: saving any setting of the section turned sending back on after the API had turned it off. Only the first mail server saved turns it on; while it is off, the section says so with a **Turn on** button.
+- ACME: `/acme/terms` was empty while the settings showed the default terms. Both now give the same text, and terms saved empty stay empty: the directories then leave out `termsOfService`.
+- Audit: `PUT /api/v2/system/audit/syslog` put back to its default every key the request left out; it now keeps the stored value. A value of another type answers `400`, and so does `null` except for `host` and `categories`: a `port` of `null` failed with `500` and a `tls_verify` of `null` turned the certificate check off.
+- SSH hosts and metrics: revoking an enrollment token and turning the metrics endpoint off took effect at once; both now ask first and say what stops working.
+- ACME: the details of a domain or a DNS provider closed before the deletion was confirmed; they close once it is done.
+- Overview: the approvals to handle no longer count those the account may not decide, such as its own requests, and a short-lived certificate counts as to renew only once it is due.
+- Overview: the words after the change beside a figure were off its line, or a space too far; they read as one sentence.
+- Overview, queues and reports: a day begun counts, as in the lists: the same date read "in 8 d" in the queue and "9 d" in the list. The expiry horizon counts from its first certificate, its date on one line.
+- Discovery: on the certificates found, the search showed its words cut and the states took two lines; the states have their own line, and **Delete All** is in the list's menu.
+- SSH: a host certificate named by its CA goes by its host in the list and its panel, not by `host@CA`, which stays under **Key ID**. A key ID someone chose is shown whole.
+- Certificates: a certificate just issued with a description went by it in the overview and the sort by name until the next hourly task; it goes by its common name at once.
+- Certificates: one whose subject has several common names, such as `CN=Users, CN=Alice`, went by the last in the lists and by the first in the overview, the sorts, the ACME history and the approvals. It goes by the last, the most specific, everywhere, and the upgrade corrects those already stored.
+- ACME: with no issuing CA chosen, orders were signed by the first CA able to, often the root. They are now signed by the first intermediate able to sign, not hidden from the issuance pickers and free of limits (CA/Browser Forum mode, name constraints, an extended key usage without server authentication, extensions that cannot be read); a root signs only when there is none.
+- Overview: a SCEP request waiting for approval goes by its common name, as in the list of the requests, not by its whole subject.
+- Certificate Authorities: a click on **Set up a PKI** was lost when the list was being read again at that moment.
+- CRL and OCSP: **Download** could give the previous CRL when a new one had been published since the panel was opened. It says so when there is no CRL any more.
+- Lists: on a window 1200 to 1299 px wide a filter could cut the choice it shows, such as the French "Toutes les opérations" of the activity log.
+- Phone: a link touched just after the menu was closed, while the page was busy, opened nothing and left the address on the former page.
+- Phone: a message covered **Save** and **Undo changes** at the foot of a form for about five seconds; it shows above them.
+- Keyboard: on the settings, the row of a box that takes the focus could stay cut at the edge of the screen.
+- Keyboard: **Skip to content** did not move the focus into the page.
+- Reports: `PUT /api/v2/reports/schedule` and `POST /api/v2/reports/send-test` took a format the report cannot be sent in and sent CSV without a word. They now answer `400` with the formats it takes, and nothing of a refused body is saved.
+- Issuance on SQLite: signing a CSR, or an issuance by EST or Windows enrollment, could answer `503` "database is busy" at once when another process wrote during the signature. It no longer does.
+- Issuance: a CA taken offline, or revoked (it or a CA above it), a unique subject option turned on, or a renewed certificate revoked while the certificate was being signed is now applied: the certificate is not stored, and the request is refused with the reason (`409` in the API). A renewed certificate revoked meanwhile is refused as revoked by EST, SCEP and Windows enrollment too.
+- Issuance on SQLite: signing a CSR whose key UCM generated no longer blocks the other writes during the whole signature, the Certificate Transparency logs included.
+- Signing a CSR deleted during the signature answers `409` instead of `500`.
+- Approvals on SQLite: a request approved and rejected at the same moment could take both decisions, its certificate issued after the rejection. The first decision stands and the other one is refused, in the SCEP queue too (on PostgreSQL as well).
+- Approvals: a request approved just as it expired could be written back as expired, its certificate issued. The approval stands.
+- EST on SQLite: two simultaneous retries of an approved server key generation could each be issued a certificate and a key; only one is.
+- EST: `GET /api/v2/est/stats` counted each enrollment twice and left out the refusals of `serverkeygen`.
+- States: an offline CA, a TSA without a signing certificate, an HSM never read and a certificate found by discovery now show what they really are, and the bell says e-mail alerts are on only when a mail server can send them.
+- A page the account may not open names the missing permission and leads back to the overview, and the sign-in page says in the user's language that a session is locked.
+- Detached windows: a window could stay without its layout until the page was reloaded, when the browser failed to load their style sheet; that sheet now comes with the main one. A window whose code cannot be loaded says so and offers to retry, instead of replacing the whole console.
+- Pages: when the code of a page could not be loaded, the console reloaded in a loop. It now asks again, reloads once, then shows the error.
+- Approvals: a certificate asked with a SAN field left `null` was queued and could never be issued. It is issued now, those already waiting included, and a blank SAN field or a key type the form refuses is refused before anything is queued.
+- Approvals: the stored names of an approved certificate leave none out, its CN and subject e-mail address included, and its start date is that of the certificate.
+- SCEP and approvals: the details of a SCEP request list all its names and the policy that holds it; those of an approval request also show the template, the key type, the organization, the extensions and the exemption asked for.
+
 ## [3.12] - 2026-12-24
 
 ### Added

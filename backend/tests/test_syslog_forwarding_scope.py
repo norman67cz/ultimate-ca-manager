@@ -29,7 +29,7 @@ def _received(sock):
 
 
 @pytest.fixture
-def forwarding(collector):
+def forwarding(app, collector):
     """The singleton forwarder pointed at the collector, restored afterwards."""
     saved = dict(syslog_forwarder.__dict__)
 
@@ -37,7 +37,10 @@ def forwarding(collector):
         syslog_forwarder.configure(enabled=True, host='127.0.0.1', port=collector.getsockname()[1],
                                    protocol='udp', categories=categories)
     configure()
-    syslog_forwarder._checked_at = float('inf')  # the stored rows never override this target
+    # The stored rows never override this target: neither re-read, nor taken for a change by the PUT
+    syslog_forwarder._checked_at = float('inf')
+    with app.app_context():
+        syslog_forwarder._stored = syslog_forwarder._read_stored()
     yield configure
     syslog_forwarder._close()
     syslog_forwarder.__dict__.clear()
@@ -210,7 +213,7 @@ def test_narrowing_the_categories_reaches_the_collector(app, auth_client, create
         r = auth_client.put(f"/api/v2/users/{user['id']}", content_type='application/json',
                             data=json.dumps({'role': 'admin'}))
         assert r.status_code == 200, r.get_json()
-        assert any('user_update' in p for p in _received(collector))
+        assert any('role_change' in p for p in _received(collector))
     finally:
         from models import db, User
         with app.app_context():
